@@ -687,7 +687,9 @@ impl MediaFile {
             let _ = std::fs::remove_file(&path);
             return Err(e).with_context(|| format!("cannot write the backup {}", path.display()));
         }
-        println!("backup of {} at {}", self.origin.display(), path.display());
+        // On the standard error: under `sopen --tui` the standard output is the screen, and what
+        // goes to the standard error is kept and printed once the terminal is let go.
+        eprintln!("backup of {} at {}", self.origin.display(), path.display());
         self.backup = Some(path.clone());
         Ok(path)
     }

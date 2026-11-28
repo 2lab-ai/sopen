@@ -1667,6 +1667,7 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
     Ok(outcome)
 }
 
+#[allow(clippy::print_stdout)] // A scripted run without a window: never under the TUI.
 fn autosave(mut file: ImageFile, doc: &Doc, hooks: &Hooks) -> Result<Outcome> {
     if let Some(delay) = hooks.save_delay {
         eprintln!("waiting {} ms before saving", delay.as_millis());
@@ -1767,10 +1768,11 @@ fn rgba_image(pasted: &egui::ColorImage) -> image::RgbaImage {
     image::RgbaImage::from_raw(w as u32, h as u32, bytes).expect("w×h×4 bytes")
 }
 
-/// Prints a finished save to the terminal, records it in `outcome` and returns the window's
-/// one-line status and what must be shown whole (the disclosure rows): write notes, what was
-/// not kept, a refusal and where the edit went. Also used for a save still in flight when the
-/// window went away.
+/// Prints a finished save to the terminal — on the standard error, which `sopen --tui` keeps
+/// until it lets the terminal go (the standard output is its screen) — records it in `outcome`
+/// and returns the window's one-line status and what must be shown whole (the disclosure rows):
+/// write notes, what was not kept, a refusal and where the edit went. Also used for a save still
+/// in flight when the window went away.
 fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<String>) {
     match result {
         Ok(JobDone::Saved(Saved::Written {
@@ -1781,7 +1783,7 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
         })) => {
             outcome.saved = true;
             outcome.refused = None;
-            println!(
+            eprintln!(
                 "{}",
                 super::with_notes(&format!("saved {remote}"), not_kept)
             );
@@ -1828,7 +1830,7 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
         Ok(JobDone::Encoded(_)) => (Status::info("Save As…"), Vec::new()),
         Ok(JobDone::Copy(path, not_kept)) => {
             let line = super::with_notes(&format!("saved a copy at {path}"), not_kept);
-            println!("{line}");
+            eprintln!("{line}");
             (
                 Status::info(format!("saved a copy at {path}")),
                 not_kept.clone(),

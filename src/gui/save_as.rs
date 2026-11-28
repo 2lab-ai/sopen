@@ -411,7 +411,7 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// The edits are in a new local file: the window counts them as put somewhere, as after a
-    /// Save copy. `line` is its status line, `saved <path>` (also printed on stdout, the path
+    /// Save copy. `line` is its status line, `saved <path>` (also printed on stderr, the path
     /// whole); `notes` are what the owner must read about how.
     Saved {
         path: PathBuf,
@@ -506,7 +506,8 @@ pub struct SaveAs {
     focus: bool,
     /// The modal's buttons as last laid out: one with the focus takes Enter as its click.
     buttons: Vec<egui::Id>,
-    /// Where `saved <path>` goes: stdout.
+    /// Where `saved <path>` goes: the standard error, which `sopen --tui` keeps until it lets the
+    /// terminal go (the standard output is its screen).
     say: Box<dyn FnMut(&str)>,
 }
 
@@ -526,11 +527,11 @@ impl SaveAs {
             stage: Stage::Ask,
             focus: true,
             buttons: Vec::new(),
-            say: Box::new(|line| println!("{line}")),
+            say: Box::new(|line| eprintln!("{line}")),
         }
     }
 
-    /// `saved <path>` goes to `say` instead of stdout (tests).
+    /// `saved <path>` goes to `say` instead of the standard error (tests).
     #[cfg(test)]
     fn printing(mut self, say: impl FnMut(&str) + 'static) -> Self {
         self.say = Box::new(say);
