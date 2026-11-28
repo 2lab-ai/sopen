@@ -238,6 +238,7 @@ fn at(root: &str, bar: &str) -> SwitchState {
         tree: None,
         git: Vec::new(),
         said: Vec::new(),
+        editor: None,
     }
 }
 
@@ -471,10 +472,10 @@ fn a_state_it_cannot_take_is_refused_before_any_window() {
     let refused = |line: &str| read_state(&mut line.as_bytes()).err();
     assert_eq!(
         refused(&format!(
-            "{{\"v\":4,\"panels\":[{{\"folder\":\"{root}\"}},{{\"folder\":\"{root}\"}}]}}\n"
+            "{{\"v\":5,\"panels\":[{{\"folder\":\"{root}\"}},{{\"folder\":\"{root}\"}}]}}\n"
         ))
         .as_deref(),
-        Some("the sender sent switch state v4; this sopen reads up to v3 — update one of them")
+        Some("the sender sent switch state v5; this sopen reads up to v4 — update one of them")
     );
     assert_eq!(
         refused("").as_deref(),

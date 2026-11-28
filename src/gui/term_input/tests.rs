@@ -427,6 +427,15 @@ impl Held {
                 shift: true,
                 ..command
             },
+            Mods::CommandAlt => Held {
+                alt: true,
+                ..command
+            },
+            Mods::ShiftAlt => Held {
+                shift: true,
+                alt: true,
+                ..PLAIN
+            },
             Mods::MacCmd => CMD,
         }
     }
@@ -565,6 +574,8 @@ fn window(key: Key, mods: Mods, mac: bool) -> Vec<Event> {
         Mods::Alt => Modifiers::ALT,
         Mods::Command => command,
         Mods::CommandShift => command | Modifiers::SHIFT,
+        Mods::CommandAlt => command | Modifiers::ALT,
+        Mods::ShiftAlt => Modifiers::SHIFT | Modifiers::ALT,
         Mods::MacCmd => Modifiers::MAC_CMD | Modifiers::COMMAND,
     };
     let event = |pressed| Event::Key {
@@ -619,6 +630,21 @@ fn pass(
     digits: &mut [Digit; 10],
 ) -> (Vec<Command>, Vec<Event>) {
     fkey_events(&mut events, digits, ctx == Context::Dialog, true, None);
+    if ctx == Context::Editor {
+        // The editor's keys are `edit::arm`'s (12 §5.1), as its binding gives them each event;
+        // decided as in a window (Shift known), so what is compared is what the terminal sends.
+        let mut decide = crate::edit::arm::Keys::new(crate::edit::arm::Backend::Window);
+        // F9 is the binding's (the view keys', 12 §6.4), not `edit::arm`'s.
+        let f9 = |e: &Event| matches!(e, Event::Key { key: Key::F9, pressed: true, modifiers, .. } if modifiers.is_none());
+        let commands = (events.iter())
+            .filter_map(|e| match f9(e) {
+                true => Some(Command::ViewKey),
+                false => crate::gui::browser::editing::press_of(e)
+                    .and_then(|p| keys::Ed::of(&decide.press(&p)).map(Command::Editor)),
+            })
+            .collect();
+        return (commands, Vec::new());
+    }
     let commands = std::iter::from_fn(|| keys::find(&mut events, ctx, ALL_SLICES)).collect();
     (commands, events)
 }
@@ -742,7 +768,8 @@ fn plays(enc: Enc) -> Vec<Play> {
     }
     // The spike's counts (macOS): 101 rows — the ⌘⌫ row is a Mac's — and the viewer's 1, 2, 3
     // and F9 since VM-7 (08 §8), 26 ⌘ variants of them and 20 aliases under kitty (10 in the
-    // legacy encoding, which cannot send ⌘), 7 typed.
+    // legacy encoding, which cannot send ⌘), 7 typed; X5 adds Shift+F4 in the list, the viewer
+    // and the git panel, and the editor's 68 rows (12 §5.1, EK-6), 30 of them with ⌘ too.
     let count = |pick: fn(&Play) -> bool| plays.iter().filter(|p| pick(p)).count();
     let cmd_rows = count(|p| p.label.ends_with("(⌘)"));
     let aliases = count(|p| p.label.starts_with("List Ctrl+") || p.label.starts_with("List ⌘+"));
@@ -755,8 +782,8 @@ fn plays(enc: Enc) -> Vec<Play> {
             count(|p| p.label.contains("typed"))
         ),
         (
-            if HERE { 105 } else { 104 },
-            if kitty { 26 } else { 0 },
+            if HERE { 176 } else { 175 },
+            if kitty { 56 } else { 0 },
             if kitty { 20 } else { 10 },
             7
         ),
@@ -796,9 +823,10 @@ fn tk1_under_kitty_every_row_alias_and_cmd_variant_reaches_the_windows_command()
     assert_eq!(losses(Enc::Kitty), []);
 }
 
-/// The legacy encoding loses exactly §9's 17 (16 off macOS, whose table has no ⌘⌫ row), all in
-/// what the terminal sends and crossterm decodes — each asserted with what it does instead, so a
-/// crossterm or terminal change that brings one back shows here.
+/// The legacy encoding loses exactly §9's 17 (16 off macOS, whose table has no ⌘⌫ row) and the
+/// editor's three of 12 §5.2 (EK-6), all in what the terminal sends and crossterm decodes — each
+/// asserted with what it does instead, so a crossterm or terminal change that brings one back
+/// shows here.
 #[test]
 fn tk1_the_legacy_encoding_loses_exactly_the_seventeen() {
     use Command as C;
@@ -822,6 +850,11 @@ fn tk1_the_legacy_encoding_loses_exactly_the_seventeen() {
         // Ctrl+M is CR: Enter.
         lost("Git CommandShift+M", &[C::Details]),
         lost("Git CommandShift+P", &[]),
+        // The editor's three (12 §5.2): Shift is lost with Ctrl, and with Alt on Backspace — in a
+        // terminal Ctrl+S arms `^S` then (E31), and Undo is said once (E7).
+        lost("Editor CommandShift+S", &[C::Editor(keys::Ed::Save)]),
+        lost("Editor CommandShift+Z", &[C::Editor(keys::Ed::Undo)]),
+        lost("Editor ShiftAlt+Backspace", &[C::Editor(keys::Ed::Undo)]),
         // Ctrl+1, 9, 0 are the digits; Ctrl+2 is Ctrl+Space; Ctrl+3 ESC; Ctrl+8 DEL.
         lost("List Ctrl+1", &[C::Jump('1')]),
         lost("List Ctrl+2", &[]),
@@ -1039,10 +1072,12 @@ fn t26_ctrl_is_command_on_every_os_and_cmd_only_under_kitty() {
 }
 
 /// Cmd/Ctrl+X and +C are `Cut` and `Copy` alone, then the letter's release, as egui-winit hands
-/// them over; Cmd/Ctrl+V gives nothing — the terminal's own paste is bracketed `Paste`, its CRLFs
-/// and lone CRs as LFs, then V's release; an empty paste is nothing.
+/// them over; Cmd/Ctrl+V is its key and its release, no `Paste` (12 E9, EK-5: the editor names
+/// the terminal's paste; a terminal program cannot read the clipboard) — the terminal's own paste
+/// is bracketed `Paste`, its CRLFs and lone CRs as LFs, then V's release; an empty paste is
+/// nothing. Shift+Ins is its key, as in a window.
 #[test]
-fn ctrl_x_and_c_are_cut_and_copy_ctrl_v_nothing_the_terminals_paste_a_paste() {
+fn ek5_ctrl_v_is_a_key_the_terminals_paste_a_paste() {
     let mut decoder = Decoder::start();
     let mut held = vec![(CTRL, HERE, CTRL_COMMAND)];
     held.push((CMD, true, Modifiers::MAC_CMD | Modifiers::COMMAND));
@@ -1057,8 +1092,15 @@ fn ctrl_x_and_c_are_cut_and_copy_ctrl_v_nothing_the_terminals_paste_a_paste() {
             let c = sent(Key::C, with, enc).unwrap();
             assert_eq!(play(&c), [Event::Copy, key(Key::C, false, modifiers)]);
             let v = sent(Key::V, with, enc).unwrap();
-            assert_eq!(play(&v), [], "{enc:?}");
+            assert_eq!(
+                play(&v),
+                [key(Key::V, true, modifiers), key(Key::V, false, modifiers)],
+                "{enc:?}"
+            );
         }
+        let ins = decoder.decode(&sent(Key::Insert, SHIFT, enc).unwrap());
+        let ins = plain(translated(&mut TermInput::new(HERE), &ins));
+        assert_eq!(ins[0], key(Key::Insert, true, Modifiers::SHIFT), "{enc:?}");
     }
     let pasted = decoder.decode(b"\x1b[200~a\r\nb\rc \xed\x95\x9c\x1b[201~");
     assert_eq!(
@@ -1451,4 +1493,262 @@ fn the_three_sequences_and_hangul_give_the_windows_commands() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// EK-3 (12 §14): the bytes a terminal sends, into xtools's editor.
+
+/// The files under `dir`, whatever their depth.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir).map_or(Vec::new(), |entries| {
+        entries
+            .flatten()
+            .flat_map(|e| match e.file_type().is_ok_and(|t| t.is_dir()) {
+                true => files_under(&e.path()),
+                false => vec![e.path()],
+            })
+            .collect()
+    })
+}
+
+/// EK-3 with the terminal's own bytes: each read decoded by crossterm (the pty child), turned
+/// into egui's events by the translator, and played into the real browser — the shell's hook
+/// included, as the terminal's context (Alt+digits are F-keys there) — on a fresh editor holding
+/// an edit of a local file. Every byte 0x01–0x1F, ESC then every printable character but `[` and
+/// `O` (in one read those start a CSI and an SS3, no Alt+key), and after
+/// each input that leaves a state behind (`0B` Ctrl+K, `11` Ctrl+Q's prompt, `12` Ctrl+R, `13`
+/// Ctrl+S, `17` Ctrl+W's prompt, `1B` Esc) a second key of Enter, Esc, `13` or a printable
+/// character, and `13 13` then each of those, under the legacy encoding; and under kitty each
+/// Ctrl+letter, Esc and Ctrl+3–7 those bytes are, Ctrl+S before Shift is known among them: the
+/// file's bytes and mtime unchanged, no backup, the journal kept with no `save` intent in it. The
+/// positive controls each save once: `ESC [15~` (F5), `ESC O Q` (F2), `13 ESC O Q`, `0B 73`, `0B 13`
+/// (Ctrl+K then S, with or without Ctrl, §5.4), `0B ESC [15~`, under kitty `CSI 122;6u`
+/// (Ctrl+Shift+Z, Shift known) then `CSI 115;5u` (Ctrl+S), and a click on the F-key row's
+/// `5Save`; `13 63` saves a copy beside it.
+#[test]
+fn ek3_the_terminals_bytes_save_nothing_not_meant_as_save() {
+    use crate::gui::browser::{Browser, Connect, Start};
+    use crate::gui::testkit::Driver;
+    use crate::gui::Window as _;
+    use crate::remote::{LocalFs, RemoteFs};
+    let mut inputs: Vec<Vec<u8>> = Vec::new();
+    for byte in 0x01u8..=0x1F {
+        inputs.push(vec![byte]);
+    }
+    // ESC `[` and ESC `O` in one read start a CSI and an SS3: no terminal sends them alone (the
+    // decoder would wait for the rest), so Alt+[ and Alt+O are left out.
+    for c in (0x20u8..=0x7E).filter(|c| !matches!(c, b'[' | b'O')) {
+        inputs.push(vec![0x1B, c]);
+    }
+    let mut second: Vec<Vec<u8>> = vec![b"\r".to_vec(), b"\x1b".to_vec(), b"\x13".to_vec()];
+    second.extend((0x20u8..=0x7E).map(|c| vec![c]));
+    for first in [0x0Bu8, 0x11, 0x12, 0x13, 0x17, 0x1B] {
+        for then in &second {
+            // ESC then a printable is Alt+that character in one read: played above.
+            if first == 0x1B && then.len() == 1 && (0x20..=0x7E).contains(&then[0]) {
+                continue;
+            }
+            // Ctrl+K then S, with or without Ctrl, is §5.3's rule 3: a Save (12 §5.4).
+            if first == 0x0B && matches!(then.as_slice(), [b's' | b'S' | 0x13]) {
+                continue;
+            }
+            let mut seq = vec![first];
+            seq.extend(then);
+            inputs.push(seq);
+        }
+    }
+    // `^S`'s question, a second `^S` cancelling it, then a third key.
+    for then in &second {
+        let mut seq = vec![0x13, 0x13];
+        seq.extend(then);
+        inputs.push(seq);
+    }
+    // Under kitty, each key those bytes are: Ctrl+A to Ctrl+Z (Ctrl+S before Shift is known
+    // among them), Esc, and Ctrl+3 to Ctrl+7 (`1B`–`1F` in xterm's legacy bytes).
+    let kitty_ctrl_s = sent(Key::S, CTRL, Enc::Kitty).unwrap();
+    for c in b'A'..=b'Z' {
+        let key = Key::from_name(&(c as char).to_string()).unwrap();
+        inputs.extend(sent(key, CTRL, Enc::Kitty));
+    }
+    inputs.extend(sent(Key::Escape, PLAIN, Enc::Kitty));
+    for d in 3..=7 {
+        let key = Key::from_name(&d.to_string()).unwrap();
+        inputs.extend(sent(key, CTRL, Enc::Kitty));
+    }
+    // The two- and three-key inputs come as one read each key, as a hand types them; a kitty
+    // sequence is one key.
+    let split = |raw: &[u8]| match raw {
+        [0x1B, c] if (0x20..=0x7E).contains(c) => vec![raw.to_vec()],
+        [0x1B, b'[', ..] => vec![raw.to_vec()],
+        [0x13, 0x13, rest @ ..] => vec![vec![0x13], vec![0x13], rest.to_vec()],
+        [first, rest @ ..] if !rest.is_empty() => vec![vec![*first], rest.to_vec()],
+        _ => vec![raw.to_vec()],
+    };
+    let f5 = sent(Key::F5, PLAIN, Enc::Legacy).unwrap();
+    let f2 = sent(Key::F2, PLAIN, Enc::Legacy).unwrap();
+    let shift_z = sent(
+        Key::Z,
+        Held {
+            shift: true,
+            ..CTRL
+        },
+        Enc::Kitty,
+    )
+    .unwrap();
+    let controls: Vec<Vec<Vec<u8>>> = vec![
+        vec![f5.clone()],
+        vec![f2.clone()],
+        vec![b"\x13".to_vec(), f2],
+        vec![b"\x0b".to_vec(), b"s".to_vec()],
+        vec![b"\x0b".to_vec(), b"\x13".to_vec()],
+        vec![b"\x0b".to_vec(), f5],
+        vec![shift_z, kitty_ctrl_s],
+        vec![b"\x13".to_vec(), b"c".to_vec()],
+    ];
+    // Every read decoded first, by crossterm in the child, one after another as a terminal's
+    // reads come; then played.
+    let (reads, control_reads) = {
+        let mut decoder = Decoder::start();
+        let mut decode = |raw: &[u8]| decoder.decode(raw);
+        let reads: Vec<Vec<Vec<CEvent>>> = (inputs.iter())
+            .map(|raw| split(raw).iter().map(|part| decode(part)).collect())
+            .collect();
+        let controls: Vec<Vec<Vec<CEvent>>> = (controls.iter())
+            .map(|keys| keys.iter().map(|k| decode(k)).collect())
+            .collect();
+        (reads, controls)
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("notes.txt");
+    std::fs::write(&path, "plain notes\n").unwrap();
+    let cache = tmp.path().join("cache");
+    let connect: Connect =
+        std::sync::Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
+    let mut b = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect,
+        label: None,
+        destination: None,
+        abs: root.to_str().unwrap().to_string(),
+        cache: cache.clone(),
+        state_dir: tmp.path().join("state"),
+        launch: std::sync::Arc::new(|abs: &str, _| Ok(abs.to_string())),
+        git: None,
+    });
+    let mut drv = Driver::new(800.0, 480.0);
+    crate::gui::mark_terminal(&drv.ctx);
+    drv.until(&mut b, 20, |b| b.ready());
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    let (bytes, time) = (std::fs::read(&path).unwrap(), mtime(&path));
+    let mut input = TermInput::new(HERE);
+    let mut play = |drv: &mut Driver, b: &mut Browser, events: &[CEvent]| {
+        let events = translated(&mut input, events);
+        drv.frame(b, events, Modifiers::NONE);
+        drv.idle(b, 2);
+    };
+    // A fresh editor on notes.txt holding an edit (`x`), the bar on it from the start.
+    let fresh = |drv: &mut Driver, b: &mut Browser| {
+        drv.key(b, Key::F4, Modifiers::NONE);
+        drv.until(b, 20, |b| b.editing_file().is_some() && b.ready());
+        drv.frame(b, vec![Event::Text("x".into())], Modifiers::NONE);
+        drv.idle(b, 3);
+    };
+    let reset = |drv: &mut Driver, b: &mut Browser| {
+        if crate::gui::help::is_open(&drv.ctx) {
+            drv.key(b, Key::Escape, Modifiers::NONE);
+        }
+        let ctx = drv.ctx.clone();
+        b.editing_drop(&ctx);
+        drv.until(b, 20, |b| b.ready());
+        if b.viewer_open() {
+            drv.key(b, Key::Escape, Modifiers::NONE);
+            drv.until(b, 20, |b| b.ready());
+        }
+    };
+    let found = |cache: &std::path::Path| {
+        let all = files_under(&cache.join(".edits"));
+        let journal = all
+            .iter()
+            .any(|f| f.to_string_lossy().contains(".journal-"));
+        let intent = all
+            .iter()
+            .any(|f| f.file_name().is_some_and(|n| n == "save"));
+        (journal, intent)
+    };
+    // Dual mode: no preview is made again after each editor (the editor opens from a list alike).
+    drv.key(&mut b, Key::F9, Modifiers::NONE);
+    drv.frame(&mut b, vec![Event::Text("n".into())], Modifiers::NONE);
+    drv.idle(&mut b, 2);
+    drv.until(&mut b, 20, |b| b.ready());
+    for (raw, parts) in inputs.iter().zip(&reads) {
+        fresh(&mut drv, &mut b);
+        for part in parts {
+            play(&mut drv, &mut b, part);
+        }
+        let label = format!("{raw:02x?}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+        assert_eq!(mtime(&path), time, "{label}");
+        assert!(
+            files_under(&cache.join(".backup")).is_empty(),
+            "{label}: no backup"
+        );
+        let (journal, intent) = found(&cache);
+        assert!(
+            journal && !intent,
+            "{label}: the journal kept, no save intent"
+        );
+        reset(&mut drv, &mut b);
+    }
+    // The positive controls: each saves once (the session's first Save backs up: one backup).
+    let (copy, saves) = control_reads.split_last().expect("controls");
+    for (keys, raw) in saves.iter().zip(&controls) {
+        fresh(&mut drv, &mut b);
+        for k in keys {
+            play(&mut drv, &mut b, k);
+        }
+        let label = format!("{raw:02x?}");
+        let (doc, saved) = b.editing_doc().expect("the editor");
+        assert!(saved, "{label}: saved");
+        assert_eq!(std::fs::read(&path).unwrap(), doc, "{label}");
+        assert_eq!(
+            files_under(&cache.join(".backup")).len(),
+            1,
+            "{label}: its backup"
+        );
+        std::fs::remove_dir_all(cache.join(".backup")).unwrap();
+        reset(&mut drv, &mut b);
+    }
+    // A click on the F-key row's `5Save` (100 × 30 cells): one Save too.
+    fresh(&mut drv, &mut b);
+    let (_, label) = crate::gui::chrome::key_cells(100, 5);
+    let click = |kind| {
+        CEvent::Mouse(MouseEvent {
+            kind,
+            column: label.x + 1,
+            row: 29,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    play(&mut drv, &mut b, &[click(MouseEventKind::Down(MB::Left))]);
+    play(&mut drv, &mut b, &[click(MouseEventKind::Up(MB::Left))]);
+    let (doc, saved) = b.editing_doc().expect("the editor");
+    assert!(saved, "5Save: saved");
+    assert_eq!(std::fs::read(&path).unwrap(), doc, "5Save");
+    assert_eq!(
+        files_under(&cache.join(".backup")).len(),
+        1,
+        "5Save: its backup"
+    );
+    std::fs::remove_dir_all(cache.join(".backup")).unwrap();
+    reset(&mut drv, &mut b);
+    // `^S` then C: a copy beside it, the file as the last Save left it.
+    let now = std::fs::read(&path).unwrap();
+    fresh(&mut drv, &mut b);
+    for k in copy {
+        play(&mut drv, &mut b, k);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), now);
+    assert!(root.join("notes.edited.txt").exists(), "Save copy");
 }

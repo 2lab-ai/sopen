@@ -2,7 +2,8 @@
 //! 02 §3.1's inputs (the committed display among them) that the browser asks on every pass. S1-E
 //! wrote the rules O2, O5 and O7, the 150 ms commit and their table test; S5-C added the tree's
 //! O4 (rule 3's Tree and its `tree_snapshot`); S2-F added the git panel: O3, O6, the pin (rule
-//! 2) and `git_wide`.
+//! 2) and `git_wide`; ED-layout rule 1a, the editor open (12 §6.1): the column at the left and
+//! the editor in the rest, before `git_wide`.
 
 use std::time::Duration;
 
@@ -44,6 +45,35 @@ pub enum Content {
     Git(String),
     /// A viewer opened by Enter or F3 covers the side (rule 1).
     Viewer,
+    /// The editor (rule 1a, 12 §6.1): the area right of the column, or all of it.
+    Editor,
+    /// The column's Git tab outside a work tree (12 §6.3): `not in a git work tree` in its body.
+    NoWorkTree,
+}
+
+/// The column's tab (12 §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tab {
+    /// The active panel's list.
+    #[default]
+    Dir,
+    /// The git panel of the edited file's repository.
+    Git,
+}
+
+/// The editor open (02 §3.1 rule 1a, 12 §6.1): what the column shows and how much of the area the
+/// editor takes. Its file, focus and the rest are the browser's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Editing {
+    pub tab: Tab,
+    /// The column is shown (`[↕]` and Options → Column hide it).
+    pub column: bool,
+    /// Ctrl/⌘+Shift+G in the Git tab (E40): the git panel over the whole area, the editor kept
+    /// underneath.
+    pub wide: bool,
+    /// The edited file's repository (its top level), when the file is in a work tree.
+    pub repo: Option<String>,
 }
 
 /// The pin (02 §3.1 `pin`, Cmd/Ctrl+G): the side the git panel is pinned to and the
@@ -96,6 +126,8 @@ pub struct Inputs {
     pub shown: Option<[Content; 2]>,
     /// A viewer covers both sides.
     pub viewer: bool,
+    /// The editor is open (rule 1a).
+    pub editor: Option<Editing>,
 }
 
 /// What `resolve` answers.
@@ -112,6 +144,21 @@ pub struct Resolved {
 pub fn target(inputs: &Inputs) -> [Content; 2] {
     if inputs.viewer {
         return [Content::Viewer, Content::Viewer];
+    }
+    // Rule 1a: the editor open — the column (the active list, or the file's git panel) at the
+    // left and the editor in the rest; the sides' own states, the pin, the mode and the tree's
+    // snapshot are kept for when it closes, as `git_wide` keeps them.
+    if let Some(e) = &inputs.editor {
+        let git = match &e.repo {
+            Some(repo) => Content::Git(repo.clone()),
+            None => Content::NoWorkTree,
+        };
+        return match (e.column, e.tab, e.wide) {
+            (false, ..) => [Content::Editor, Content::Editor],
+            (true, Tab::Git, true) if e.repo.is_some() => [git.clone(), git],
+            (true, Tab::Git, _) => [git, Content::Editor],
+            (true, Tab::Dir, _) => [Content::List, Content::Editor],
+        };
     }
     // `git_wide`: the git panel with the keyboard is the only content shown.
     if let (true, Some(repo)) = (inputs.git_wide, &inputs.in_git) {
@@ -157,12 +204,20 @@ pub fn target(inputs: &Inputs) -> [Content; 2] {
     sides
 }
 
+/// The column's width on an area `cols` cells wide (12 §6.1): 30 % of it, at least 20 cells
+/// and at most 40 — 24 of 80, 40 of 160 — and never the whole area.
+pub fn column_width(cols: u16) -> u16 {
+    (cols * 3 / 10).clamp(20, 40).min(cols.saturating_sub(1))
+}
+
 /// What the two sides show (02 §3.1): the rules' target, except that a side whose target
 /// differs from what it shows only because the bar moved keeps what it shows until the bar has
 /// rested [`COMMIT`].
 pub fn resolve(inputs: &Inputs) -> Resolved {
     let target = target(inputs);
-    let (Some(shown), Some(rest)) = (&inputs.shown, inputs.rest) else {
+    // Rule 1a's display waits on no bar: the column's bar moves under the editor (12 §6.1).
+    let rest = inputs.rest.filter(|_| inputs.editor.is_none());
+    let (Some(shown), Some(rest)) = (&inputs.shown, rest) else {
         return Resolved {
             show: target,
             pending: None,
@@ -563,5 +618,97 @@ mod tests {
         }
         assert_eq!(Mode::Preview.other(), Mode::Dual);
         assert_eq!(Mode::Dual.other(), Mode::Preview);
+    }
+
+    /// Rule 1a (12 §6.1, E40): the editor open decides the area before `git_wide` and the pin —
+    /// the column at the left (the list on the Dir tab, the file's git panel on the Git tab, `not
+    /// in a git work tree` outside one), the editor in the rest; hidden, the editor alone; wide,
+    /// the git panel alone — in both modes, either focus, with a pin and `git_wide` set; a viewer
+    /// (rule 1) still comes first. The editor closed, the rules as they were.
+    #[test]
+    fn el6_rule_1a_comes_before_git_wide() {
+        use Content::{Editor, List, NoWorkTree};
+        let pin = Some(Pin {
+            side: 1,
+            repo: "/r".into(),
+        });
+        for mode in [Mode::Preview, Mode::Dual] {
+            for focus in [0, 1] {
+                for (pin, git_wide) in [(None, false), (pin.clone(), false), (None, true)] {
+                    let base = Inputs {
+                        mode,
+                        focus,
+                        bar: file("/r/a.rs"),
+                        repo: Some("/r".into()),
+                        in_git: git_wide.then(|| "/r".to_string()),
+                        pin: pin.clone(),
+                        git_wide,
+                        ..Default::default()
+                    };
+                    let with = |tab, column, wide, repo: Option<&str>| Inputs {
+                        editor: Some(Editing {
+                            tab,
+                            column,
+                            wide,
+                            repo: repo.map(str::to_string),
+                        }),
+                        ..base.clone()
+                    };
+                    let said = format!("{mode:?} focus {focus} pin {pin:?} wide {git_wide}");
+                    let r = Some("/r");
+                    assert_eq!(
+                        target(&with(Tab::Dir, true, false, r)),
+                        [List, Editor],
+                        "{said}"
+                    );
+                    assert_eq!(target(&with(Tab::Git, true, false, r)), [git("/r"), Editor]);
+                    assert_eq!(
+                        target(&with(Tab::Git, true, false, None)),
+                        [NoWorkTree, Editor]
+                    );
+                    assert_eq!(target(&with(Tab::Dir, false, false, r)), [Editor, Editor]);
+                    assert_eq!(target(&with(Tab::Git, false, true, r)), [Editor, Editor]);
+                    // E40: wide is the Git tab's, over the whole area; outside a work tree there
+                    // is no panel to widen.
+                    assert_eq!(
+                        target(&with(Tab::Git, true, true, r)),
+                        [git("/r"), git("/r")]
+                    );
+                    assert_eq!(
+                        target(&with(Tab::Git, true, true, None)),
+                        [NoWorkTree, Editor]
+                    );
+                    assert_eq!(target(&with(Tab::Dir, true, true, r)), [List, Editor]);
+                    // Rule 1 first.
+                    let viewer = Inputs {
+                        viewer: true,
+                        ..with(Tab::Dir, true, false, r)
+                    };
+                    assert_eq!(target(&viewer), [Content::Viewer, Content::Viewer]);
+                    // Closed: what the sides showed before, by the other rules.
+                    assert_eq!(
+                        target(&Inputs {
+                            editor: None,
+                            ..with(Tab::Dir, true, false, r)
+                        }),
+                        target(&base)
+                    );
+                    // The editor opening and closing commits at once: it is no bar move.
+                    let shown = Some(target(&base));
+                    let opened = Inputs {
+                        shown: shown.clone(),
+                        rest: Some(MS(1)),
+                        ..with(Tab::Dir, true, false, r)
+                    };
+                    assert_eq!(resolve(&opened).show, [List, Editor], "{said}");
+                }
+            }
+        }
+        // 24 of 80, 40 of 160 (12 §4), 20 at least, never the whole area.
+        assert_eq!(column_width(80), 24);
+        assert_eq!(column_width(160), 40);
+        assert_eq!(column_width(40), 20);
+        assert_eq!(column_width(250), 40);
+        assert_eq!(column_width(10), 9);
     }
 }

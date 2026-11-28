@@ -923,19 +923,19 @@ fn p13_the_side_keeps_its_display_until_the_bar_has_rested() {
 }
 
 /// 02 §4.4's exits not covered above: Tab gives the preview's side its list back, with the
-/// keyboard, and the side left follows the new bar; F4 keeps the preview; Enter on a folder
-/// drops it.
+/// keyboard, and the side left follows the new bar; Shift+F4 (VS Code / Zed, 12 E3) keeps the
+/// preview; Enter on a folder drops it.
 #[test]
-fn a_preview_gives_way_to_tab_and_a_folder_and_stays_for_f4() {
+fn a_preview_gives_way_to_tab_and_a_folder_and_stays_for_shift_f4() {
     let mut fx = fixture();
     fx.bar_on("notes.txt");
-    fx.key(Key::F4);
+    fx.drv.key(&mut fx.b, Key::F4, Modifiers::SHIFT);
     fx.wait(|b| b.launches.is_empty());
     assert_eq!(
         fx.launched.lock().unwrap().as_slice(),
         [(format!("{}/notes.txt", fx.root), false)]
     );
-    assert!(fx.on_right("plain notes"), "F4 keeps the preview");
+    assert!(fx.on_right("plain notes"), "Shift+F4 keeps the preview");
     fx.key(Key::Tab);
     assert_eq!(fx.b.active, 1);
     assert!(
@@ -1187,10 +1187,13 @@ fn k_r2_slots_and_command_digits_act_as_their_f_keys() {
         fx.key(Key::Escape);
         assert!(!crate::gui::help::is_open(&fx.drv.ctx));
     }
-    // F4.
+    // F4: xtools's editor on the text file under the bar (12 §6.2), by its slot; Esc leaves it.
     fx.drv.click_text(&mut fx.b, "Edit   ");
-    fx.wait(|b| b.launches.is_empty());
-    assert_eq!(fx.launched.lock().unwrap().len(), 1, "F4 by its slot");
+    fx.wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "F4 by its slot");
+    fx.key(Key::Escape);
+    fx.settle();
+    assert!(fx.b.editing.is_none());
     // F3.
     fx.drv.click_text(&mut fx.b, "View   ");
     fx.settle();

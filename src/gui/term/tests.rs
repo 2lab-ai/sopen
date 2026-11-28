@@ -4177,3 +4177,78 @@ fn ts6_a_box_line_beside_a_wide_glyph_in_a_name_stays_as_written() {
 
 mod questions;
 mod text;
+
+/// EW-1 (12 §14) through the terminal's own switch (10 §7.2, one process): F4 and an edit in the
+/// terminal, F12 — the window shows the same editor, the edit unsaved, its keys a window's
+/// (Ctrl/⌘+S saves at once there); F12 back — the terminal's editor is clean on the saved text, and its keys a
+/// terminal's again (Ctrl+S asks `^S` first, E31).
+#[test]
+fn ew1_the_editors_unsaved_edit_crosses_the_switch_and_back() {
+    let fx = fixture_with(0, &["notes.txt"]);
+    let path = std::path::Path::new(&fx.root).join("notes.txt");
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    // Each key once the browser has settled — and, back from the window, once a terminal pass
+    // has drawn the editor: the pass its backend changes in drops its keys (they were read for
+    // the other one).
+    let shown = fx.b.clone();
+    tape.0.borrow_mut().gate = Some(Box::new(move || {
+        let b = shown.borrow();
+        b.ready() && b.editing_in_terminal() != Some(false)
+    }));
+    let mut events = vec![plain(KeyCode::Char('n')), plain(KeyCode::F(4))];
+    events.extend(typed("ab"));
+    events.push(plain(KeyCode::F(12)));
+    events.push(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    events.push(ctrl_q());
+    tape.0.borrow_mut().events.extend(events);
+    let browser = fx.b.clone();
+    let file = path.clone();
+    let mut in_window = 0;
+    let mut switch = |b: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> {
+        in_window += 1;
+        to_window(b, &browser, Ok(Place::Here), no_host, |mut switched| {
+            let mut drv = Driver::new(800.0, 480.0);
+            drv.as_shell();
+            drv.until(&mut switched, 20, |w| w.ready());
+            drv.idle(&mut switched, 2);
+            let (doc, saved) = browser
+                .borrow()
+                .editing_doc()
+                .expect("the editor in the window");
+            assert_eq!(
+                (doc.as_slice(), saved),
+                (&b"abx\n"[..], false),
+                "unsaved, carried"
+            );
+            assert_eq!(
+                browser.borrow().editing_in_terminal(),
+                Some(false),
+                "a window's keys"
+            );
+            // A window's Ctrl/⌘+S saves at once (Shift is known there, E31).
+            let cmd = crate::gui::testkit::command(false);
+            drv.key(&mut switched, Key::S, cmd);
+            drv.idle(&mut switched, 2);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                b"abx\n",
+                "saved in the window"
+            );
+            drv.key(&mut switched, Key::F12, Modifiers::NONE);
+            drv.idle(&mut switched, 1);
+            assert!(drv.window_closed, "F12 there closes the window");
+            Ok(())
+        })
+    };
+    let mut win = Shared(fx.b.clone());
+    assert_eq!(b.run(&mut win, &mut switch).unwrap(), End::Closed);
+    assert_eq!(in_window, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"abx\n");
+    let screen = bytes.last_screen(100, 30).text();
+    assert!(
+        screen.contains("Save over notes.txt?"),
+        "a terminal's Ctrl+S asks:\n{screen}"
+    );
+    assert!(screen.contains("abx"), "{screen}");
+    assert!(!screen.contains("╚═* "), "clean:\n{screen}");
+}

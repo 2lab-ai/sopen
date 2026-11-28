@@ -7,7 +7,11 @@
 //! marks, label cursor, details pane, filters, Find's field, an open dialog with what is typed in
 //! it, the planner's plan (`git_panel::state`); from v3 (X4-state2) what is typed in a history
 //! edit's own dialog — a quick edit's (reword, squash, author) and the planner's message and
-//! author dialogs. No caches, streams or jobs: the receiver opens them again.
+//! author dialogs; from v4 (ED-layout) xtools's editor — its file, encoding, caret, block, top
+//! row, Overwrite, and the column's tab, keyboard, shown and wide ([`EditorState`]), never its
+//! text: unsaved edits cross one process as they are and ask before another machine (§7.4), so
+//! what crosses is a saved file and where the editor stood. No caches, streams or jobs: the
+//! receiver opens them again.
 //!
 //! - **Taking** ([`Browser::take_state`]) reads the browser and changes nothing; taken while a
 //!   given state is still being put back, the parts not back yet are the given ones.
@@ -56,8 +60,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 /// screen adds that screen's fields and bumps it). v2 (X4-state) adds the tree's bar and the
 /// folders the owner opened or closed ([`TreeState`]) and the git panels' parts ([`GitState`]);
 /// v3 (X4-state2) a history edit's own dialogs ([`GitDialog::Reword`] to
-/// [`GitDialog::PlanAuthor`]).
-pub(crate) const VERSION: u64 = 3;
+/// [`GitDialog::PlanAuthor`]); v4 (ED-layout) the editor ([`EditorState`]).
+pub(crate) const VERSION: u64 = 4;
 
 /// The switch's state, as its line carries it (10 §7.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +94,59 @@ pub(crate) struct SwitchState {
     /// the reader's status row says it once the state is back.
     #[serde(default, deserialize_with = "capped::list::<capped::Said, _, _>")]
     pub said: Vec<String>,
+    /// v4: xtools's editor open (12 §9.6).
+    #[serde(default)]
+    pub editor: Option<EditorState>,
+}
+
+/// xtools's editor (12 §9.6, v4): the file and where the editor stood on it. Its text never
+/// crosses (the module's header): the receiver reads the file again and puts the caret, the
+/// block and the top row back, held to the file it reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EditorState {
+    /// The file (absolute).
+    pub file: String,
+    /// Its encoding (08 §7.1's label) as the editor reads it.
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// That encoding was guessed at F4 (08 §7.2, E37): the editor asks before a character the
+    /// guess may be wrong about, there as here.
+    #[serde(default)]
+    pub guessed: bool,
+    /// The caret's byte, and the block's other end.
+    #[serde(default)]
+    pub caret: u64,
+    #[serde(default)]
+    pub anchor: Option<u64>,
+    /// The first line on screen.
+    #[serde(default)]
+    pub top: u64,
+    /// Overwrite (Ins) on.
+    #[serde(default)]
+    pub ovr: bool,
+    #[serde(default)]
+    pub tab: super::view::Tab,
+    #[serde(default)]
+    pub focus: EditorFocus,
+    /// The column is shown (`[↕]`).
+    #[serde(default = "shown")]
+    pub column: bool,
+    /// The Git tab over the whole area (E40).
+    #[serde(default)]
+    pub wide: bool,
+}
+
+fn shown() -> bool {
+    true
+}
+
+/// Where the keyboard was: the editor, or the column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditorFocus {
+    #[default]
+    Text,
+    Column,
 }
 
 /// The directory tree's part (05, v2): its bar and the folders the owner opened or closed, by
@@ -511,6 +568,13 @@ impl SwitchState {
         if let Some(v) = &self.viewer {
             absolute("the viewer's file", &v.file)?;
         }
+        if let Some(e) = &self.editor {
+            short("the editor's file", &e.file, bound::NAME)?;
+            absolute("the editor's file", &e.file)?;
+            if let Some(enc) = &e.encoding {
+                short("the editor's encoding", enc, bound::NAME)?;
+            }
+        }
         if let Some(t) = &self.tree {
             t.check()?;
         }
@@ -579,6 +643,9 @@ impl SwitchState {
         }
         if let Some(viewer) = &mut out.viewer {
             place(&mut viewer.file)?;
+        }
+        if let Some(editor) = &mut out.editor {
+            place(&mut editor.file)?;
         }
         if let Some(t) = &mut out.tree {
             for path in t
@@ -1236,9 +1303,12 @@ impl Given {
         if self.step <= Step::Dialog && given.dialog.is_some() {
             state.dialog.clone_from(&given.dialog);
         }
-        // Every step left is the viewer's.
+        // Every step left is the viewer's, or the editor's.
         if given.viewer.is_some() {
             state.viewer.clone_from(&given.viewer);
+        }
+        if given.editor.is_some() {
+            state.editor.clone_from(&given.editor);
         }
     }
 }
@@ -1255,7 +1325,7 @@ impl Browser {
                 bar: p.current().map(|e| e.name.clone()),
                 selected: p.selection().iter().map(|e| e.name.clone()).collect(),
                 top: p.top,
-                tree: self.tree.as_ref().is_some_and(|t| t.side == i),
+                tree: self.tree_kept().is_some_and(|t| t.side == i),
                 pin: (self.git.pin.as_ref())
                     .filter(|pin| pin.side == i)
                     .map(|pin| pin.repo.clone()),
@@ -1294,12 +1364,17 @@ impl Browser {
             mode: self.mode.into(),
             active: self.active,
             panels: [panel(0), panel(1)],
-            git_focus: self.git.focus,
+            // Under the editor, where the keyboard was at F4: the column's is the editor's own.
+            git_focus: match &self.editing {
+                Some(e) => e.git_focus_was,
+                None => self.git.focus,
+            },
             dialog: self.ops.open_dialog(ctx),
             viewer,
             tree: self.tree_part(),
             git: self.git_parts(),
             said: Vec::new(),
+            editor: self.editor_part(),
         };
         if let Some(given) = &self.given {
             given.not_back_yet(&mut state);
@@ -1604,7 +1679,12 @@ impl Browser {
                 Step::Viewer
             }
             // The viewer as `SOPEN_STATE` opens one: at its place, in its encoding, then its view.
+            // The editor (v4) as F4 opens it, at its caret.
             Step::Viewer => {
+                if let Some(e) = state.editor.clone().filter(|_| at_source) {
+                    self.give_editor(ctx, e);
+                    return None;
+                }
                 let v = state.viewer.clone().filter(|_| at_source)?;
                 if v.revision {
                     given.said.push(format!(

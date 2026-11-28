@@ -218,6 +218,8 @@ pub enum GitAction {
     /// F4: the top level in the editor (`None`), or the file under the pane's bar, its path now
     /// (03 §6.3).
     Edit(Option<String>),
+    /// Shift+F4: what F4 names, in VS Code or Zed (12 E3).
+    External(Option<String>),
     /// Tab, Shift+Tab: the keyboard back to the origin list (02 §3.2).
     OtherSide,
     /// F9: the browser's mode (02 §2).
@@ -1285,6 +1287,7 @@ impl GitView {
             }
             Command::Details => self.details_of_bar(),
             Command::Edit => vec![A::Edit(None)],
+            Command::External => vec![A::External(None)],
             Command::LabelPrev => {
                 self.label_cursor = self.label_cursor.saturating_sub(1);
                 Vec::new()
@@ -1360,6 +1363,7 @@ impl GitView {
                 vec![A::Details(subject)]
             }
             Command::Edit => vec![A::Edit(None)],
+            Command::External => vec![A::External(None)],
             Command::Back => {
                 if self.pane.take().is_some() {
                     return Vec::new();
@@ -1426,7 +1430,11 @@ impl GitView {
             }
             // A name that is not UTF-8 names nothing: no diff, no file, no folder's listing.
             (
-                Command::Details | Command::RevisionFile | Command::Edit | Command::LabelNext,
+                Command::Details
+                | Command::RevisionFile
+                | Command::Edit
+                | Command::External
+                | Command::LabelNext,
                 _,
                 Some((_, f)),
             ) if f.lossy => {
@@ -1454,6 +1462,8 @@ impl GitView {
             }],
             (Command::Edit, _, Some((_, f))) => vec![A::Edit(Some(f.path))],
             (Command::Edit, _, None) => vec![A::Edit(None)],
+            (Command::External, _, Some((_, f))) => vec![A::External(Some(f.path))],
+            (Command::External, _, None) => vec![A::External(None)],
             _ => Vec::new(),
         }
     }

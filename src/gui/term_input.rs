@@ -17,7 +17,8 @@
 //!   key-up, which the image and media windows and the view keys wait for before the next).
 //!   Cmd/Ctrl+X and +C are `Cut` / `Copy`, then X's or C's release. The terminal's own paste
 //!   (bracketed) is `Paste`, its CRLFs and lone CRs as LFs, then V's release; Cmd/Ctrl+V itself
-//!   gives nothing, not even a bare V release (a terminal program cannot read the clipboard).
+//!   is its key and its release, no `Paste` (a terminal program cannot read the clipboard): the
+//!   editor answers it with the terminal's own paste keys (12 E9).
 //!   Residuals, by design: a held Cmd/Ctrl+X auto-repeats as the terminal's repeated presses, so
 //!   as repeated `Cut`s each with its release, where a window gives repeated `Cut`s and one
 //!   release; and a kitty Repeat (flag 2, not pushed) is flattened into a press with its release.
@@ -221,20 +222,17 @@ fn press(code: KeyCode, mods: Modifiers, out: &mut Vec<Event>) {
     };
     // egui-winit: Cmd/Ctrl+X and C are the clipboard's, alone (the letter's release follows, as it
     // comes later in a window); Cmd/Ctrl+V reads the clipboard there — here the terminal's own
-    // paste arrives as `Event::Paste` (bracketed paste, with V's release), so Ctrl+V gives nothing.
+    // paste arrives as `Event::Paste` (bracketed paste, with V's release), so Ctrl+V is only its
+    // key: the editor names the terminal's paste for it (12 E9), where nothing came before.
     if let Some(key) = key.filter(|_| mods.command_only()) {
-        match key {
-            Key::X | Key::C => {
-                out.push(if key == Key::X {
-                    Event::Cut
-                } else {
-                    Event::Copy
-                });
-                out.push(event(key, false));
-                return;
-            }
-            Key::V => return,
-            _ => {}
+        if let Key::X | Key::C = key {
+            out.push(if key == Key::X {
+                Event::Cut
+            } else {
+                Event::Copy
+            });
+            out.push(event(key, false));
+            return;
         }
     }
     if let Some(key) = key {

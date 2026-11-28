@@ -51,7 +51,9 @@ given, is at the commit named beside it, else at `main` 3a426b6.
 - **The edit list is unchanged.** Hex overwrites bytes and never changes the size. Image edits are
   crop, pixelize and clipboard copy / cut / paste. Media edits are PR #15's. AGENTS.md "No new edit
   features without the owner" stands: this document changes where edits live and how they are
-  written, not what can be edited. The text viewer stays read-only.
+  written, not what can be edited. The text viewer has one editing state, xtools's editor (owner
+  message 21, `.prd/12-editor.md`): F4 in the browser; its buffer, journal and guarded Save are 12
+  §7 and §9, on this document's journal and save intent.
 
 ## 2. What each editor keeps
 
@@ -60,6 +62,7 @@ given, is at the commit named beside it, else at `main` 3a426b6.
 | Hex | the patches: offset → (the byte replaced, the byte wanted), from 06 §7.1; the undo steps (at most 100 000) | the patch list, and a hash of each edited 4 KiB page as shown | never |
 | Image | the decoded image and its undo of whole images (at most 32 steps or 1 GiB), as today | the operations in order from the file as opened or last saved, and each pasted picture (a picture Undo takes back past a Save is not operations on the saved file: it is not kept, §8) | crop, as today |
 | Media (PR #15) | the timeline's clips, Mono → Stereo, the crop, In/Out | the same, in ticks | a render is a new file |
+| Text (xtools's editor, 12 §7) | a piece table over the file's bytes (the original and the add buffer), its undo steps (at most 100 000) | kind `text`: `original` (the bytes as read, durable before any generation), the add buffer in immutable `add-<n>` chunks, each generation's pieces (12 §9.5) | yes: saved by a guarded whole-file replace (12 §9.1), never §4.2's patch route |
 
 ## 3. The journal
 
@@ -75,7 +78,7 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
 - **What it holds:**
   - **`gen-<n>`**: one immutable file per generation (`n` counts up from 1). It holds three things
     together, with its own SHA-256 on its last line:
-    - **`head`**: the kind (`hex`, `image`, `media`), the host, the absolute path, the sopen version,
+    - **`head`**: the kind (`hex`, `image`, `media`, `text`), the host, the absolute path, the sopen version,
       the time created, and the **baseline** the edits are against: size, mtime, and the whole
       file's SHA-256 when known.
     - **`seen`**: the evidence Restore and Save check (Recovery below, §4.5).
@@ -800,6 +803,7 @@ size rule. Image and media upload their output, as today.
 | Write in place… | Only in §4.1's refusal rows, behind §4.4's dialog. |
 | Closing with unsaved edits (closing the window, Esc out of a browser viewer, F3) | `Save the changes to host:/abs before closing?` → **Save** · **Save As…** · **Discard** · **Cancel**. Save copy stands in for Save where Save is off, as today. Save As… opens the modal, and the window closes only after a save that landed. Discard's hover says it deletes the kept edits at <path>. Today's rules stay: closing during a save waits; a save that did not land keeps the window. |
 | Recovery | §3's rows on open, and §5.1's undo-file rows in the hex window: the newest three, the rest counted in a line. A row's buttons are disabled while a Save runs. |
+| The editor (12) | F4 on a text file in the browser: the Text view's editing state, in cells. Save F2, F5 (Ctrl/⌘+S, in a terminal once Shift is known, 12 E31), Save copy, Save As… F7; a conflict found before anything is replaced asks Reload · Overwrite · Save As… · Cancel, focus on Cancel (12 §9.2); every exit with unsaved edits asks this table's four choices, focus on Cancel (12 §9.6). |
 | The hex view in the browser's viewer | Opens viewing: typed text is not read, so a view key (08 §4) is never a byte. Enter or Insert starts editing (`editing — Esc ends`), Esc or F9 ends it (08 D35); its edits stay unsaved until saved in either mode. `--hex` and the binary dialog type at once, as before. §2's hex model is unchanged. |
 
 ## 11. Robustness and bounds

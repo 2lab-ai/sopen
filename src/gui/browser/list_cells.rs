@@ -49,7 +49,10 @@ impl Browser {
         let ctx = ui.ctx().clone();
         let rect = grid.rect(side);
         let p = chrome::Palette::of(ui.visuals());
-        let active = i == self.active && self.viewer.is_none() && !self.git.focus;
+        let active = i == self.active
+            && self.viewer.is_none()
+            && !self.git.focus
+            && (self.editing.as_ref()).is_none_or(|e| e.focus == super::editing::Focus::Column);
         let title = show(self.label.as_deref(), &self.panels[i].dir);
         let mut buf = Buffer::empty(side);
         let inner = cells::frame(&mut buf, side, &title, active);
@@ -205,8 +208,11 @@ impl Browser {
                 self.git.focus = false;
                 self.git.wide = false;
                 self.panels[i].highlight = idx;
-                if open {
-                    self.enter(&ctx, false);
+                // In the editor's column a double click is its Enter (12 §6.3: asks first).
+                match (open, self.editing.is_some()) {
+                    (true, true) => self.column_command(&ctx, keys::Command::Open),
+                    (true, false) => self.enter(&ctx, false),
+                    _ => {}
                 }
             }
         }

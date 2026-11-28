@@ -1,6 +1,6 @@
 //! The editor's dialogs in cells (`.prd/12-editor.md` §4, §5.1, §5.5, §7.2, §9.2, §9.6, E6,
-//! E10; ED-dialogs), driven from [`EditView`] as its screen is: nothing opens the editor yet
-//! (ED-layout), so its tests drive the view.
+//! E10; ED-dialogs), driven from [`EditView`] as its screen is: the browser's F4 opens the
+//! editor (`browser::editing`, ED-layout); its tests drive the view.
 //!
 //! - **On the status row** (§4: "Find, Go to, `^K` and `^S` use this row as fields and prompts,
 //!   as Turbo C 2.0's Find did"): Find's fields — `Find:`, Tab to `Replace:`, Enter on to
@@ -258,6 +258,11 @@ impl Dialogs {
         self.held.clear();
     }
 
+    /// The keys come from `backend` from now on (`EditView::set_backend`).
+    pub(super) fn set_backend(&mut self, backend: Backend) {
+        self.backend = backend;
+    }
+
     /// A Save runs, as the binding last said.
     pub(super) fn running(&self) -> bool {
         self.file.running
@@ -311,11 +316,8 @@ fn items(menu: usize, backend: Backend) -> Vec<Item> {
     use Act::*;
     use Command as C;
     let terminal = backend == Backend::Terminal;
-    let cmd = if !terminal && cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
+    // One text in both backends (10 T27, TS-1's 1:1): the command key as the help names it.
+    let cmd = "Ctrl/⌘+";
     let it = |label, key: &str, letter, act| Item {
         label,
         key: key.replace("Cmd+", cmd),

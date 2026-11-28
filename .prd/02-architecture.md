@@ -69,8 +69,17 @@ else; the browser asks it whenever an input changes. The only content it remembe
 | `rest` | how long the bar has rested since it last moved within the same folder |
 | `shown` | the **committed display** of each side: the content the side shows now, with its identity (a Preview's file and its prepared viewer or preparation, a Git's repo, a List). It is what the side keeps while the bar has not rested 150 ms; see "Committing" below |
 | `viewer` | whether a viewer covers both sides |
+| `editor` | `None`, or xtools's editor open (`.prd/12-editor.md` §6.1): `{ tab: Dir \| Git, column: shown \| hidden, wide, repo }` — the column's tab, whether `[↕]` shows it, Ctrl/⌘+Shift+G's whole-area Git tab (E40), the edited file's repository |
 
 1. **A viewer is open** (Enter or F3 on a file): it covers both sides (01 §3a, unchanged).
+1a. **The editor is open** (F4 on a text file, 12 §6): the area is the column at the left — 30 % of
+   the columns, 20 to 40 cells — and the editor in the rest. The column shows the active List (tab
+   Dir), or Git for the file's repository (tab Git; outside a work tree `not in a git work tree`).
+   With the column hidden the editor takes the whole area; with `wide` the Git tab does, the editor
+   kept underneath. The sides' own states, the pin, the mode, `tree_snapshot` and the other panel are
+   kept, as `git_wide` keeps them, and come back when the editor closes. It comes before `git_wide`
+   (E40): F4 saves `git_wide` and clears it, and leaving the editor restores it. Its display waits on
+   no bar: the column's bar moves under it.
 2. **The pinned side** (`pin.side`) shows Git for `pin.repo`, whatever has the keyboard and whatever
    the mode. The pin belongs to a side, not to the keyboard.
 3. **The side with the keyboard** shows what the keyboard is in: its List; its Tree while the tree is
@@ -92,7 +101,8 @@ else; the browser asks it whenever an input changes. The only content it remembe
   change commits **at once**, without the deadline: the window opening (the initial `shown` is the
   first target), a focus change (Tab, a pin taking the keyboard), a mode change (F9), a folder change
   (entering a folder, going up, a re-read that changes the folder), a detection answer for the active
-  folder, pin and unpin, the tree opening or closing, `git_wide` on or off, and a viewer closing.
+  folder, pin and unpin, the tree opening or closing, `git_wide` on or off, a viewer closing, and the
+  editor opening or closing (rule 1a).
 - **Committing and the preview's lifecycle.** When the bar leaves a previewed file, its **preparation**
   (if still running) is cancelled at once, freeing the single preparation slot (§4.4), while the side
   keeps showing what the preview last drew — a finished preview stays as it is, a running one freezes
@@ -329,7 +339,8 @@ bar does not have to move).
 | the tree opens | kept as it is, inside `tree_snapshot` (O4); cancelled when the tree closes if the rules no longer show it |
 | Enter or F3 on the previewed file | **handed over** (below) |
 | Enter or F3 on a file showing an info card | the preview is dropped (its preparation cancelled) and the file opens as Enter opens it in the list (01 §3a), from the start — a remote one through a stream of its own (06 §13): an image over the preview's 64 megapixels opens in the image window at its memory line, and one that does not decode in the hex window on its stream (06 §7.3). A video that `ffprobe` reads but none of whose frames decode fails the open — after it was made ready: the media window, still as it was opened (nothing edited, nothing being written), gives up at its first frame, and the list is back with the reason on its status row |
-| Enter on another entry, F4 | cancel / kept (F4 does not change the bar) |
+| Enter on another entry | cancel |
+| F4 on the previewed text file | the editor takes the side's place (rule 1a, 12 §6): the preview is dropped, the editor reads the file whole (12 §7.4), and the preview is made again when the editor closes — over the saved file after a Save (12 §9.3) |
 | the window closes | cancel; the window does not wait for a cancelled preview. Its worker reads and writes nothing, and for a video or a sound may hold one `ffprobe` or `ffmpeg`: the window sends that process its kill itself as it goes (`Host::cancel`), since sopen may end before the worker has looked at its stop flag. That call is on a frame, so it only signals — it waits neither for the process nor for the worker; the worker reaps, and its stream closes with it |
 
 - **The hand-over** (Enter or F3 on a previewed file). The live preview window becomes the viewer:
@@ -378,7 +389,8 @@ bar does not have to move).
   events during its pass. Withholding alone is not enough: egui computes clicks from the pointer
   state at the start of the frame, and the media window's Play button is clickable.
 - **A previewed medium never plays** and opens no audio output.
-- **F4** opens the file in the editor as from the list (01 §3a).
+- **F4** edits the file in xtools's editor, as from the list (12 §6.2); **Shift+F4** opens it in VS
+  Code / Zed (01 A2).
 
 ### 4.5 Acceptance (preview)
 

@@ -638,7 +638,8 @@ Every file row has two **endpoints**, old and new — a blob, the index, the wor
 - **Read-only** means the viewer's Save and Save copy are off, with the reason on hover — a row
   where there is no hover (a screen in cells, 10 §6: the binary dialog's): `a file at a revision
   has no place to be saved` (the viewers' `read_only` flag, slice S2-E, 02 §8).
-- F4 on a file row opens the working file (its path now) in the editor, as the list's F4 does (01 A2).
+- F4 on a file row edits the working file (its path now) in xtools's editor, as the list's F4 does
+  (`.prd/12-editor.md` §6.2); Shift+F4 opens it in VS Code / Zed (01 A2).
 
 ### 6.4 Compare two commits
 
@@ -738,7 +739,7 @@ hash first, and a mismatch (the list changed) refreshes instead of acting.
 | `reset-changes` | Reset the changes… | mixed (default: unstage all) / hard (discard all tracked changes) | `reset --mixed\|--hard HEAD` | hard: `worktree` |
 | `clean` | Remove untracked files… | folders too `-d` (on) | `clean -f [-d]` (ignored files stay: no `-x`) | `files` (the untracked files it removes) |
 | `ours`, `theirs`, `resolved` | conflicts: Take ours / Take theirs / Mark resolved; Redo the merge of the file | — | `checkout --ours\|--theirs -- <p>` · `add -- <p>` · redo: `checkout --merge -- <p>` (puts the conflict and its markers back, *verified, git 2.56.1*, before Mark resolved) | ours / theirs / redo: `files` of the file's bytes as they are (§8.5) |
-| editor | F4: the file under the bar, or the top level, in VS Code / Zed (01 A2) | — | — | — |
+| editor | F4: the file under the bar in xtools's editor (12 §6.2), the top level in VS Code / Zed; Shift+F4: either in VS Code / Zed (01 A2) | — | — | — |
 
 The uncommitted row is the place where Git Graph hands over to VS Code's own source-control view;
 sopen has none to hand over to, so staging, committing and amending are here (message 14: "자유롭게
@@ -1069,7 +1070,8 @@ that does not exist now). So undo, redo and undo again each restore the previous
 - **Conflicted files** are the uncommitted row's `Conflicts` group (§6.1). Take ours, Take theirs and
   Redo the merge replace the file's bytes, so each first writes a `files` backup of the file as it is
   (the hand-made resolution survives; Restore brings it back, *verified*). Mark resolved (`add`); F4
-  opens the file in the editor to merge it by hand; Enter shows its diff.
+  opens the file in xtools's editor to merge it by hand (Shift+F4 in VS Code / Zed); Enter shows its
+  diff.
 - **An edit stop** (`edit`, `split`): `stopped to edit abc12345`, with Amend, Split, Continue, Abort.
   git writes the stopped commit in full in `rebase-merge/stopped-sha` and in `done`'s last line
   (*verified, git 2.56.1*, S4-C), so Split names it by its whole id (HEAD's, at the stop, otherwise).
@@ -1121,7 +1123,7 @@ slot keeps the meaning it has in the file list where git has one, so a mis-press
 | 1 | Help | the git panel's keys | ← | ← | ← |
 | 2 | Reword | `reword` | `rename` (a local branch) | — | — |
 | 3 | View | details (§6.1); with one marked row, compare (§6.4) | `tag-details` | details | details |
-| 4 | Edit | the top level in the editor | ← | the file under the bar | — |
+| 4 | Edit | the top level in VS Code / Zed | ← | the file under the bar in xtools's editor (12 §6.2); Shift+F4 in VS Code / Zed | — |
 | 5 | Pick | `pick` (the bar's or the marked commits) | `pick` of its commit | — | `stash-apply` |
 | 6 | Rebase | `rebase` onto it | `rebase` onto the branch | — | — |
 | 7 | Branch | `branch` here | — | `commit` (label: Commit) | `stash-branch` |

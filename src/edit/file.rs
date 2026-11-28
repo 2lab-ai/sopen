@@ -699,7 +699,9 @@ impl Session {
             },
             None => write_new(path, b.original().bytes()),
         })?;
-        println!(
+        // On the standard error: under `sopen --tui` the standard output is the screen, and
+        // what goes to the standard error is kept and printed once the terminal is let go.
+        eprintln!(
             "backup of {} at {}",
             self.show(&self.target),
             path.display()
@@ -1074,7 +1076,7 @@ impl Session {
         if id(fs)? != before {
             bail!("{} kept changing while it was read; try again", self.name());
         }
-        println!("backup of {} at {}", self.show(&target), backup.display());
+        eprintln!("backup of {} at {}", self.show(&target), backup.display());
         let sha = at.sha256.context("a fetch hashes what it read")?;
         self.baseline = Baseline::of(&at, sha, before);
         self.replace(editor, fs, observe, Some(backup))

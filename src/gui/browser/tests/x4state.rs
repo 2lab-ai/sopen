@@ -34,7 +34,7 @@ fn across(state: &SwitchState) -> SwitchState {
     );
     let line = out.line();
     assert!(
-        line.starts_with(r#"{"v":3,"#) && !line.contains('\n'),
+        line.starts_with(r#"{"v":4,"#) && !line.contains('\n'),
         "{line}"
     );
     let read = switch_state::read(&line, "laptop").expect("HOST reads it");

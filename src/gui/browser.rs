@@ -5,8 +5,9 @@
 //! cells of the window's grid ([`list_cells`], [`super::cells`]; 10 §4), the other panes today's
 //! egui at their sides' cells. Enter on a file shows the viewer for its kind in
 //! the same window: text in the text viewer, an image in the image window, video and audio in
-//! the media window, anything else in the hex window. F4 opens the highlighted file or folder in
-//! VS Code or Zed.
+//! the media window, anything else in the hex window. F4 on a text file opens xtools's editor in
+//! place, the list narrowed into a column at the left ([`editing`], `.prd/12-editor.md` §6);
+//! Shift+F4, and F4 on a folder, open it in VS Code or Zed.
 //!
 //! The window has two modes (02 §2, F9): in preview mode, the default, the side opposite the
 //! active list previews the file under its bar ([`view`] decides what each side shows,
@@ -29,6 +30,7 @@
 //! all but Esc, a preview none, a file operation none but a second operation. Esc stops a fetch
 //! or a file operation.
 
+pub(crate) mod editing;
 mod git_host;
 mod git_panel;
 pub(crate) mod keys;
@@ -965,11 +967,28 @@ pub(crate) struct Browser {
     /// The switch goes with Discard's answer: the viewer's edits are dropped once HOST's state
     /// has come back and been given ([`Browser::take_discard`], [`Browser::discard_viewer`]).
     discarding: bool,
+    /// xtools's editor, while it is open (12 §6; [`editing`]).
+    editing: Option<Box<editing::Editing>>,
+    /// What the browser holds for the editor besides it ([`editing::Around`]).
+    ed: editing::Around,
 }
 
 impl Drop for Browser {
     /// Whatever is still running when the window goes away is handed to [`open`], which waits.
     fn drop(&mut self) {
+        // The editor's session closes (§9.5: no journal of a document at its saved state).
+        drop(self.drop_editor());
+        // The viewer F4 left — the Enter viewer a read is on its way from, a revision's kept
+        // behind the editor — goes as the one on screen does.
+        let reading = self.ed.reading.take();
+        if let Some(r) = &reading {
+            // Its worker stops at its next chunk; nothing waits for it.
+            r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let left = reading.and_then(|r| r.parked).or(self.ed.behind.take());
+        if self.viewer.is_none() {
+            self.viewer = left;
+        }
         let mut leftover = self.leftover.borrow_mut();
         if let Some(viewer) = self.viewer.take() {
             let file = show(self.label.as_deref(), &viewer.abs);
@@ -1118,6 +1137,8 @@ impl Browser {
             given: None,
             switching: None,
             discarding: false,
+            editing: None,
+            ed: editing::Around::default(),
         };
         browser.list(None, start.abs, None, None);
         browser
@@ -1297,7 +1318,8 @@ impl Browser {
             self.stop();
             return;
         }
-        if self.opening.is_some() {
+        // The editor's whole read on its way holds the list's keys as an opening does (12 §7.4).
+        if self.opening.is_some() || self.ed.reading.is_some() {
             return;
         }
         if !self.listing.is_empty() {
@@ -1324,12 +1346,16 @@ impl Browser {
             Command::Open => self.enter(ctx, false),
             Command::View => self.enter(ctx, true),
             Command::Up => self.up(ctx),
-            Command::Edit => match panel.current() {
+            Command::Edit | Command::External => match panel.current() {
                 Some(entry) if entry.lossy => self.status = Status::error(not_utf8(&entry.name)),
+                Some(entry) if entry.name == panel::UP => {}
                 Some(entry) => {
                     let is_dir = entry.kind == EntryKind::Dir;
                     let path = panel.path_of(entry);
-                    self.edit(ctx, path, is_dir);
+                    match command {
+                        Command::External => self.launch_external(ctx, path, is_dir),
+                        _ => self.edit(ctx, path, is_dir),
+                    }
                 }
                 None => {}
             },
@@ -1447,6 +1473,8 @@ impl Browser {
     fn stop(&mut self) {
         if let Some(opening) = &self.opening {
             opening.cancel.store(true, Ordering::Relaxed);
+        } else if self.ed.reading.is_some() {
+            self.reading_cancel();
         } else if self.ops.busy() {
             self.ops.stop();
         } else if self.git.pin.take().is_some() {
@@ -1555,6 +1583,10 @@ impl Browser {
                     let (dir, at) = (panel.dir.clone(), panel.highlight);
                     self.relist(Some(i), dir, name, Some(at), Some(ctx));
                 }
+                // §9.4: the edited file is looked at itself, whether a panel lists it or not.
+                for dir in &dirs {
+                    self.editor_looks(ctx, dir, false);
+                }
             }
         }
     }
@@ -1611,6 +1643,7 @@ impl Browser {
             self.listed(ctx, listing, result);
         }
         self.poll_opening(ctx);
+        self.poll_reading(ctx);
         self.poll_trash_check();
         self.launches.retain(|rx| match rx.try_recv() {
             Ok(Ok(line)) => {
@@ -1673,6 +1706,8 @@ impl Browser {
             }
             self.given_listed(i, &dir);
         }
+        // §9.4 (E30): a listing of the edited file's folder makes the editor look at the file.
+        self.editor_looks(ctx, &dir, false);
         // A listing is not a bar move: what it changes commits at once (02 §3.1). A folder whose
         // detection failed (an answer it could not read, a lost channel) is asked again on this
         // visit (S2-B: such a result is not cached).
@@ -1683,19 +1718,26 @@ impl Browser {
         ) {
             self.git.detections.remove(&dir);
         }
-        let first = self.open_first.take().map(|name| (name, true));
-        let first = first.or_else(|| self.bar_first.take().map(|name| (name, false)));
+        let first = self.open_first.take().map(|name| (name, 1));
+        let first = first.or_else(|| self.ed.first.take().map(|name| (name, 2)));
+        let first = first.or_else(|| self.bar_first.take().map(|name| (name, 0)));
         if let Some((name, open)) = first {
             let panel = &mut self.panels[self.active];
             match panel.entries.iter().position(|e| e.name == name) {
                 Some(i) => {
                     panel.highlight = i;
-                    if open {
-                        self.enter(ctx, false);
+                    match open {
+                        1 => self.enter(ctx, false),
+                        // `edit=`: as F4 opens it (12 §15).
+                        2 => {
+                            let path = panel.path_of(&panel.entries[i]);
+                            self.edit_here(ctx, path);
+                        }
+                        _ => {}
                     }
                 }
                 None => {
-                    let key = if open { "open" } else { "bar" };
+                    let key = ["bar", "open", "edit"][open];
                     self.status = Status::error(format!("SOPEN_STATE {key}: no {name} in {dir}"));
                 }
             }
@@ -1860,6 +1902,10 @@ impl Browser {
         self.open_view = state.view;
         self.mode = state.mode;
         self.bar_first = state.bar.clone();
+        self.ed.first = state.edit.clone();
+        self.ed.tab_git = state.tab_git;
+        self.ed.exit = state.exit_editor;
+        self.ed.close_ask = state.ask_close && state.edit.is_some();
         self.git.script = GitScript {
             pin: state.git_pin,
             select: state.select.clone(),
@@ -2000,9 +2046,18 @@ impl Browser {
         }
     }
 
-    /// F4: the entry (or the viewer's file) in VS Code or Zed, on a worker (the editor's CLI
-    /// may take a moment to hand over).
+    /// F4: a file in xtools's editor (12 §6.2, [`Browser::edit_here`]); a folder — and with
+    /// Shift+F4 anything ([`Browser::launch_external`]) — in VS Code or Zed, on a worker (the
+    /// editor's CLI may take a moment to hand over).
     fn edit(&mut self, ctx: &egui::Context, abs: String, is_dir: bool) {
+        // The editor's read on its way holds F4 and Shift+F4 wherever they come from (12 §7.4).
+        if self.ed.reading.is_some() {
+            return;
+        }
+        if !is_dir && !self.ed.external {
+            self.edit_here(ctx, abs);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let (launch, waker) = (self.launch.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2137,10 +2192,15 @@ impl Browser {
         self.moved_at = None;
     }
 
+    /// The tree open, or put away under the editor (12 §6.1): its part crosses a switch alike.
+    fn tree_kept(&self) -> Option<&TreeSide> {
+        (self.tree.as_ref()).or_else(|| self.editing.as_ref()?.tree_was.as_ref())
+    }
+
     /// The tree's part of the switch's state (10 §7.4, v2), once it has rows: its bar's folder,
     /// where the bar is on screen, and the folders the owner opened or closed.
     pub(super) fn tree_part(&self) -> Option<switch_state::TreeState> {
-        let t = self.tree.as_ref().filter(|t| t.rows_given)?;
+        let t = self.tree_kept().filter(|t| t.rows_given)?;
         let TreeModel::Open(model) = &t.model else {
             return None;
         };
@@ -2527,6 +2587,7 @@ impl Browser {
     fn list_keys(&mut self, ctx: &egui::Context) {
         while !self.ops.holds_keyboard()
             && self.viewer.is_none()
+            && self.editing.is_none()
             && self.tree.is_none()
             && self.git_focused().is_none()
         {
@@ -2550,8 +2611,15 @@ impl Browser {
             .as_ref()
             .filter(|p| p.side == 1 - self.active)
             .map(|p| p.repo.clone());
-        let in_git = match self.shown.as_ref().map(|s| &s[1 - self.active]) {
+        // The editor open (rule 1a): the keyboard is in the column's Git tab, or not in git.
+        let column_git = self.editing.as_ref().map(|e| {
+            (e.layout.tab == view::Tab::Git && e.focus == editing::Focus::Column)
+                .then(|| e.layout.repo.clone())
+                .flatten()
+        });
+        let in_git = match self.shown.as_ref().map(|s| &s[self.git_side()]) {
             _ if !self.git.focus => None,
+            _ if column_git.is_some() => column_git.clone().flatten(),
             // The pinned side shows its panel whatever the display showed (rule 2).
             _ if pinned_there.is_some() && self.viewer.is_none() => {
                 self.git.focus_top = pinned_there.clone();
@@ -2617,6 +2685,7 @@ impl Browser {
                 .map(|at| Duration::from_secs_f64((now - at).max(0.0))),
             shown: self.shown.take(),
             viewer: self.viewer.is_some(),
+            editor: self.editing.as_ref().map(|e| e.layout.clone()),
         });
         self.uncommitted = resolved.pending.is_some();
         if let Some(wait) = resolved.pending {
@@ -2644,7 +2713,12 @@ impl Browser {
             Some(_) => None,
             None => file
                 .as_ref()
-                .filter(|_| self.opening.is_none() && self.viewer.is_none() && in_git.is_none())
+                .filter(|_| {
+                    self.opening.is_none()
+                        && self.viewer.is_none()
+                        && self.editing.is_none()
+                        && in_git.is_none()
+                })
                 .map(|w| w.path.as_str()),
         };
         self.preview.sync(ctx, display, bar);
@@ -2657,6 +2731,13 @@ impl Browser {
     /// not leave.
     fn viewer_ui(&mut self, ui: &mut egui::Ui, esc_was_a_fields: bool) {
         let ctx = ui.ctx().clone();
+        // F4's editor waits for the viewer's prompt (12 §6.2): a prompt answered Cancel lets it go.
+        if let Some(v) = self.viewer.as_mut().filter(|_| self.ed.after.is_some()) {
+            if v.embedded.window.view_state() != crate::view_keys::State::Question {
+                self.ed.after = None;
+                self.ed.enc = None;
+            }
+        }
         // F8's list of encodings, over the view (08 §7.5).
         self.picker_ui(&ctx, ui.max_rect());
         let Some(viewer) = self.viewer.as_mut() else {
@@ -2702,6 +2783,10 @@ impl Browser {
                 if let Some(why) = failed {
                     self.status = Status::error(why);
                 }
+                // F4 asked for the editor while its prompt was up (12 §6.2's Hex row).
+                if let Some((abs, name, place)) = self.ed.after.take() {
+                    self.start_editor(&ctx, abs, name, editing::From::Viewer, place);
+                }
             }
             return;
         }
@@ -2725,6 +2810,10 @@ impl Browser {
                 Command::Edit => {
                     let abs = viewer.abs.clone();
                     self.edit(&ctx, abs, false);
+                }
+                Command::External => {
+                    let abs = viewer.abs.clone();
+                    self.launch_external(&ctx, abs, false);
                 }
                 Command::Help => {
                     let own = viewer.embedded.window.keys();
@@ -2843,6 +2932,9 @@ impl Browser {
                 Status::info(format!("opening {name}…"))
             };
         }
+        if let Some(r) = &self.ed.reading {
+            return Status::info(format!("reading {} for the editor…", r.name()));
+        }
         if let Some(t) = &self.tree {
             if let Some(said) = &t.said {
                 return said.clone();
@@ -2918,10 +3010,12 @@ impl Browser {
             && self.given.is_none()
             && self.listing.is_empty()
             && self.opening.is_none()
+            && self.ed.reading.is_none()
             && !self.uncommitted
-            && match &self.viewer {
-                Some(viewer) => viewer.embedded.window.ready() && viewer.views.settled(),
-                None => self.preview.settled(),
+            && match (&self.viewer, &self.editing) {
+                (Some(viewer), _) => viewer.embedded.window.ready() && viewer.views.settled(),
+                (None, Some(e)) => e.view.ready() && e.looking.is_none(),
+                (None, None) => self.preview.settled(),
             }
             // A running operation counts only while it waits at its question — not while a
             // rename's field shows it pending.
@@ -2943,8 +3037,12 @@ impl Browser {
         self.viewer_hold() == crate::views::Hold::Unsaved || self.writing_here().is_some()
     }
 
-    /// What the viewer on screen holds (07 §10); clean without one.
+    /// What the editor and the viewer on screen — over it, or alone — hold (07 §10): unsaved
+    /// when either is; clean with neither.
     fn viewer_hold(&mut self) -> crate::views::Hold {
+        if self.editor_hold() == Some(crate::views::Hold::Unsaved) {
+            return crate::views::Hold::Unsaved;
+        }
         (self.viewer.as_mut()).map_or(crate::views::Hold::Clean, |v| v.embedded.window.hold())
     }
 
@@ -3066,6 +3164,10 @@ impl Browser {
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.embedded.window.discard();
         }
+        // The editor's as its own Discard (§9.6): the journal goes.
+        if let Some(session) = self.editing.as_mut().and_then(|e| e.session.take()) {
+            session.discard();
+        }
     }
 
     /// The switch ended without HOST's state (10 §7.3): the terminal stays and lists again —
@@ -3082,12 +3184,24 @@ impl Browser {
     /// A viewer is on screen with no question of its own up and no Save running — its prompt,
     /// if it asked one, was answered by staying (HOST's half drops the state it took when the
     /// prompt came up, X2-switch).
+    /// The front is asked: a viewer, over the editor too, else the editor.
     pub(crate) fn viewer_stays(&mut self) -> bool {
-        self.viewer.as_mut().is_some_and(|v| {
+        if let Some(v) = self.viewer.as_mut() {
             let window = &mut v.embedded.window;
-            window.view_state() != crate::view_keys::State::Question
-                && window.hold() != crate::views::Hold::Saving
-        })
+            return window.view_state() != crate::view_keys::State::Question
+                && window.hold() != crate::views::Hold::Saving;
+        }
+        self.editing.as_ref().is_some_and(|e| !e.view.asking())
+    }
+
+    /// The file whose unsaved edits the question before a switch is about: the editor's when
+    /// it holds them, else the viewer's, else the editor's.
+    fn unsaved_file(&self) -> Option<String> {
+        let editor = self.editing.as_ref().map(|e| e.abs.clone());
+        if self.editor_hold() == Some(crate::views::Hold::Unsaved) {
+            return editor;
+        }
+        self.viewer.as_ref().map(|v| v.abs.clone()).or(editor)
     }
 
     /// What of the git panels the switch to `to` asks about first (10 §7.4), as the question says
@@ -3166,12 +3280,12 @@ impl Browser {
             SwitchStep::Saving => {
                 let question = self.viewer.as_mut().is_some_and(|v| {
                     v.embedded.window.view_state() == crate::view_keys::State::Question
-                });
+                }) || self.editing.as_ref().is_some_and(|e| e.view.asking());
                 match self.viewer_hold() {
                     crate::views::Hold::Saving => Some(SwitchStep::Saving),
                     crate::views::Hold::Unsaved if question => Some(SwitchStep::Saving),
                     crate::views::Hold::Unsaved => {
-                        let file = self.viewer.as_ref().map(|v| v.abs.clone());
+                        let file = self.unsaved_file();
                         let file = show(self.label.as_deref(), &file.unwrap_or_default());
                         self.status = Status::error(format!(
                             "not switched to {to}: {file} still has unsaved changes"
@@ -3246,10 +3360,10 @@ impl Browser {
         let held = id.with("question");
         let (title, text, buttons) = match ask {
             Ask::Unsaved => {
-                let Some(viewer) = self.viewer.as_ref() else {
+                let Some(abs) = self.unsaved_file() else {
                     return;
                 };
-                let file = show(self.label.as_deref(), &viewer.abs);
+                let file = show(self.label.as_deref(), &abs);
                 let buttons = vec![
                     Button::new("Save", id.with("save")),
                     Button::new("Save As…", id.with("save as")),
@@ -3285,11 +3399,21 @@ impl Browser {
             .memory(|m| m.focused())
             .filter(|f| *f == held || shown.controls.contains(f))
             .or(Some(held));
+        // The editor's when it holds the unsaved edits; else a viewer's over it, which has the
+        // keys.
+        let editor = self.editor_hold() == Some(crate::views::Hold::Unsaved);
         let step = if shown.clicked(id.with("save")) {
-            self.script.push_back(played(Key::F5));
+            // The editor's own Save, wherever its keyboard is (the column's F5 is empty).
+            match editor {
+                true => self.editor_command(ctx, crate::edit::arm::Command::Save),
+                false => self.script.push_back(played(Key::F5)),
+            }
             Some(SwitchStep::Saving)
         } else if shown.clicked(id.with("save as")) {
-            self.script.push_back(played(Key::F7));
+            match editor {
+                true => self.editor_command(ctx, crate::edit::arm::Command::SaveAs),
+                false => self.script.push_back(played(Key::F7)),
+            }
             Some(SwitchStep::Saving)
         } else if shown.clicked(id.with("discard")) {
             answered = answered.with(Ask::Unsaved);
@@ -3372,18 +3496,28 @@ impl Window for Browser {
             drop_keys(&ctx);
         }
         self.git_follow_dialog();
-        if self.tree.is_some() {
-            self.tree_pass(&ctx);
-        } else if self.git_focused().is_some() {
-            self.git_keys(&ctx);
-        } else {
-            self.list_keys(&ctx);
+        self.editing_before(&ctx);
+        let editor_has_keys = (self.editing.as_ref()).map(|e| (e.focus, e.layout.tab));
+        let editor_asks = (self.editing.as_ref()).is_some_and(|e| e.view.asking());
+        match editor_has_keys {
+            _ if self.tree.is_some() => self.tree_pass(&ctx),
+            // A viewer over the editor (the Git tab's diff, 03 §6.2) has the keys in its pass.
+            Some(_) if self.viewer.is_some() => {}
+            // The editor's menu, field or prompt has every key (`EditView::dialogs_ui`).
+            Some(_) if editor_asks => {}
+            // The editor open (12 §5, §6.3): its keys, or the column's.
+            Some((editing::Focus::Text, _)) => self.editor_keys(&ctx),
+            Some((editing::Focus::Column, view::Tab::Git)) => self.git_column_keys(&ctx),
+            Some((editing::Focus::Column, view::Tab::Dir)) => self.column_keys(&ctx),
+            None if self.git_focused().is_some() => self.git_keys(&ctx),
+            None => self.list_keys(&ctx),
         }
         self.resolve(&ctx);
         self.git_follow(&ctx);
         // The F-key row is the key table's, by the context and the mode (04 §2).
         let in_git = self.git_focused().is_some();
         let keys: Vec<FKey> = match (&self.viewer, &self.tree) {
+            (None, _) if self.editing.is_some() => self.editing_fkeys(),
             (Some(v), _) => chrome::merged(
                 &keys::row(Context::Viewer, self.mode),
                 v.embedded.window.keys(),
@@ -3395,13 +3529,19 @@ impl Window for Browser {
             (None, None) => keys::row(Context::List, self.mode),
         };
         // The title, F-key and status rows in cells, a row each (10 §6); over a viewer, its
-        // views on the title row (08 §8).
+        // views on the title row (08 §8). While the editor is open its screen draws the title
+        // and status rows itself, in one grid with its dialogs (12 §4).
         let strip = self.viewer.as_ref().map(|v| v.views.strip());
-        chrome::title_panel_with(ui, "sopen-browser-title", &self.title, strip.as_ref());
+        let own_rows = self.editing.is_none() || self.viewer.is_some();
+        if own_rows {
+            chrome::title_panel_with(ui, "sopen-browser-title", &self.title, strip.as_ref());
+        }
         chrome::key_panel_cells(ui, "sopen-browser-keys", &keys);
         self.fkeys_line = super::fkeys_status(&ctx);
         let status = self.status_line();
-        chrome::status_panel_cells(ui, "sopen-browser-status", &status);
+        if own_rows {
+            chrome::status_panel_cells(ui, "sopen-browser-status", &status);
+        }
         // A running file operation is heard on every pass, whatever the window shows — before the
         // panels, so a question or a report that arrives in this pass is a dialog the list
         // blanks its cells under (`Ops::covered`) in this pass too.
@@ -3420,10 +3560,13 @@ impl Window for Browser {
                         ui.shrink_clip_rect(rect);
                         self.viewer_ui(ui, esc_was_a_fields);
                     });
+                } else if self.editing.is_some() {
+                    self.editing_ui(ui);
                 } else {
                     self.panels_ui(ui);
                 }
             });
+        self.editing_after(&ctx);
         // The operations' dialogs — a question, the report — are the list's, over the panels.
         if self.viewer.is_none() {
             self.ops.dialogs(&ctx, area, &mut self.panels[self.active]);
@@ -3435,6 +3578,7 @@ impl Window for Browser {
         self.switch_question(&ctx, area, switch_keys);
         let working = !self.listing.is_empty()
             || self.opening.is_some()
+            || self.ed.reading.is_some()
             || !self.launches.is_empty()
             || self.preview.busy()
             || self.ops.busy()
@@ -3459,6 +3603,10 @@ impl Window for Browser {
     /// a fetch is stopped, a preview's preparation cancelled (nothing waits for it); a running
     /// file operation is waited for after the window ([`open`]).
     fn close_requested(&mut self) -> bool {
+        // A read on its way stops, and the viewer F4 left is back to be asked as any viewer.
+        self.reading_cancel();
+        // The viewer on screen first — over the editor too (the Git tab's diff), so the editor's
+        // prompt is never drawn under it.
         if let Some(viewer) = self.viewer.as_mut() {
             self.exit = Exit::Quit;
             if !viewer.embedded.window.close_requested() {
@@ -3466,6 +3614,15 @@ impl Window for Browser {
             }
             self.exit = Exit::List;
             self.drop_viewer();
+        }
+        // Then the editor (12 §9.6, E8): with unsaved edits its close prompt, on Cancel; a Save
+        // that lands, or Discard, asks to close again.
+        if let Some(e) = self.editing.as_mut() {
+            if !e.view.leave(crate::gui::edit::Exit::Close) {
+                return false;
+            }
+            // Gone as `close_editor` takes it: the display and `git_wide` as they were.
+            self.drop_editor();
         }
         if let Some(opening) = &self.opening {
             opening.cancel.store(true, Ordering::Relaxed);

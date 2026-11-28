@@ -38,7 +38,7 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
 | 1 | F1 | Help: a read-only screen listing the keys of where the keyboard is (list, viewer, git panel, tree) | no | — |
 | 2 | F2 | Rename (§5.3) | yes | Shift+F6 |
 | 3 | F3 | View (01 §3a, unchanged) | no | Enter on a file |
-| 4 | F4 | Edit: VS Code / Zed (01 A2, unchanged) | no | — |
+| 4 | F4 | Edit: xtools's editor on a text file, in place (`.prd/12-editor.md` §6); a folder in VS Code / Zed (01 A2) | the editor's Save does | Shift+F4: VS Code / Zed (12 E3) |
 | 5 | F5 | Copy to the other panel's folder (§5.2) | yes | — |
 | 6 | F6 | Move to the other panel's folder (§5.2) | yes | — |
 | 7 | F7 | Make folder (§5.4) | yes | — |
@@ -363,7 +363,10 @@ contexts where it acts (list, viewer, git panel, tree, a dialog) and its `Comman
   slot with an empty label does nothing (today `chrome::fkey_row` only paints).
 - **Cmd/Ctrl+1…9, 0 act as F1…F10** in every window — the digit printed on the row. They follow the
   F-key's rules (§3: not while a text field has the typing). Ctrl+digits are free on the measured KDE
-  Plasma; Meta+digits are not (keys.md §1).
+  Plasma; Meta+digits are not (keys.md §1). **While xtools's editor has the keyboard no digit makes
+  F2 or F5** (12 E5): a terminal sends Ctrl+] as Ctrl+5, which must not save. The press stays the
+  digit with its modifiers (the editor says what saves); a 2 or 5 already held as its F-key has its
+  repeats dropped; every other digit, a real F2 or F5 and a click on a slot are as above.
 - Those two always work, whatever the keyboard sends for its top row. Both are turned into that
   F-key's key event **once**, in the shell's raw-input hook (`gui/mod.rs`), before any window's pass,
   so every window and the browser's key table see a plain F-key (the same exact-modifier rule then
