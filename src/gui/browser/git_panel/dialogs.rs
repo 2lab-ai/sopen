@@ -700,6 +700,32 @@ pub struct ActionDialog {
     /// The action and target [`ActionDialog::open`] opened it as, when it has options: what a
     /// switch carries (10 §7.4, v2).
     origin: Option<(ActionId, Target)>,
+    /// Its box as last laid out ([`ActionDialog::layout`]), kept while what it is laid out from
+    /// stays: a pass that changes nothing — `covers` and the pass alike — lays nothing out, so a
+    /// restore of 20,000 entries is not laid out twice a pass (F-restore-scroll).
+    boxed: std::cell::RefCell<Option<KeptBox>>,
+    /// The form's controls ([`controls`]) as the last pass left them, and the draft's revision and
+    /// terminal (ambiguous-wide or not) they were made for: a pass that changes nothing makes
+    /// them no more — a restore has one per entry, each with its words (review L-e). A pass whose
+    /// choices changed the draft moves its revision, so the next makes them anew from the draft
+    /// (a choice can bring rows of its own: Amend's message, Pull's merge options).
+    made: Option<(u64, bool, Vec<Control>)>,
+}
+
+/// What an action's dialog's box is laid out from: the grid, the draft's and the screen's
+/// revisions (`drafted`, `revision`), how many plans were made, the form's
+/// refusal, whether what shows can run and whether the hint says the plan changed — the draft
+/// being where its options and choices' words come from, the plan its title, lost line and rows.
+type BoxKey = (Grid, u64, u64, u64, Option<String>, bool, bool);
+
+/// An action's dialog's box as laid out: what from, for an ambiguous-wide terminal or not (a
+/// restore entry's arrow, T38), the box and whether it stands whole.
+#[derive(Debug)]
+struct KeptBox {
+    key: BoxKey,
+    wide: bool,
+    layout: Arc<kit::Layout>,
+    fits: bool,
 }
 
 /// What a pass of an action's dialog painted: the revision of what it showed — the draft, its
@@ -772,9 +798,10 @@ const HINT: &str = "Enter runs · Esc cancels";
 /// screen runs (X4-dialogs' round-1 decision).
 pub(super) const CHANGED: &str = "the plan changed — Enter runs it · Esc cancels";
 
-/// The box's first line when the grid holds less than it: its parts that never give way stand
-/// past the grid's foot, so it does not run until all of it shows (X4-dialogs, until a restore's
-/// entries scroll).
+/// The box's first line when the grid holds less than it: its parts that never give way — its
+/// fields and buttons, and one row each of the plan's and its entries' or options' choices, which
+/// scroll (F-restore-scroll) — stand past the grid's foot, so it does not run until all of it
+/// shows (X4-dialogs).
 pub(super) const TOO_SHORT: &str =
     "the window is too short for all of it: make it taller to run it";
 
@@ -876,6 +903,8 @@ impl ActionDialog {
             screen: cells::OnScreen::default(),
             laid_once: false,
             origin: None,
+            boxed: Default::default(),
+            made: None,
         }))
     }
 
@@ -1051,9 +1080,9 @@ impl ActionDialog {
     /// The cells of `grid` (the panels') the dialog covers, its box and its shadow, for the panel
     /// and the other side to blank (10 §17, X4-graph's seam), as the dialog stands now.
     pub fn covers(&self, grid: &Grid) -> Vec<Cells> {
-        // A restore's arrow is one cell either way: the box stands where the pass lays it.
-        let controls = controls(&self.form, false);
-        self.layout(*grid, &controls).0.covers()
+        // A restore's arrow is one cell either way: the box stands where the pass lays it, the one
+        // kept for either terminal.
+        self.layout(*grid, None, None).0.covers()
     }
 
     /// Rebase's "Plan the commits first…" button, which its box draws (tests).
@@ -1084,14 +1113,54 @@ impl ActionDialog {
     // -----------------------------------------------------------------------------------------
     // In cells.
 
-    /// The box on `grid` with `controls` (the form's, [`controls`]), and whether it stands whole
-    /// there: if not, it says so first ([`TOO_SHORT`]) and its Run is off.
-    fn layout(&self, grid: Grid, controls: &[Control]) -> (kit::Layout, bool) {
-        let whole = self.laid(grid, controls, true);
-        if whole.fits() {
-            return (whole, true);
+    /// The box on `grid` with the form's controls ([`controls`]: `controls`, else made for an
+    /// ambiguous-wide terminal or not, `wide`), and whether it stands whole there: if not, it says
+    /// so first ([`TOO_SHORT`]) and its Run is off. The one kept ([`KeptBox`]) while what it is
+    /// laid out from stays — for either terminal where `wide` is `None` (`covers`: where it stands
+    /// is the same) — else laid out and kept.
+    fn layout(
+        &self,
+        grid: Grid,
+        wide: Option<bool>,
+        controls: Option<&[Control]>,
+    ) -> (Arc<kit::Layout>, bool) {
+        let key = (
+            grid,
+            self.drafted,
+            self.revision,
+            self.plans,
+            self.form.refusal(),
+            self.ready(),
+            self.changed,
+        );
+        if let Some(kept) = &*self.boxed.borrow() {
+            if kept.key == key && wide.is_none_or(|w| w == kept.wide) {
+                return (kept.layout.clone(), kept.fits);
+            }
         }
-        (self.laid(grid, controls, false), false)
+        let wide = wide.unwrap_or(false);
+        let made;
+        let controls = match controls {
+            Some(controls) => controls,
+            None => {
+                made = self::controls(&self.form, wide);
+                &made
+            }
+        };
+        let whole = self.laid(grid, controls, true);
+        let (layout, fits) = match whole.fits() {
+            true => (whole, true),
+            false => (self.laid(grid, controls, false), false),
+        };
+        let layout = Arc::new(layout);
+        let kept = KeptBox {
+            key,
+            wide,
+            layout: layout.clone(),
+            fits,
+        };
+        *self.boxed.borrow_mut() = Some(kept);
+        (layout, fits)
     }
 
     /// The box on `grid` with `controls`: the lost line first, then the options, the plan in rows
@@ -1147,6 +1216,27 @@ impl ActionDialog {
     /// its controls see them (Shift+Enter is a message field's new line); `planner` plans the
     /// draft again whenever an option changed it.
     pub fn ui(&mut self, ctx: &egui::Context, grid: Grid, planner: Planner) -> Option<DialogEnd> {
+        let wide = cells::ambiguous_wide(ctx);
+        let drafted = self.drafted;
+        let mut controls = match self.made.take() {
+            Some((at, w, made)) if (at, w) == (drafted, wide) => made,
+            _ => controls(&self.form, wide),
+        };
+        let end = self.pass(ctx, grid, planner, &mut controls);
+        // Kept for the revision they were made for: one the pass moved makes them anew.
+        self.made = Some((drafted, wide, controls));
+        end
+    }
+
+    /// [`ActionDialog::ui`]'s pass, its form's controls `controls` (made for the draft as the pass
+    /// begins).
+    fn pass(
+        &mut self,
+        ctx: &egui::Context,
+        grid: Grid,
+        planner: Planner,
+        controls: &mut [Control],
+    ) -> Option<DialogEnd> {
         if self.replan(planner) {
             ctx.request_repaint();
         }
@@ -1158,13 +1248,13 @@ impl ActionDialog {
         });
         let escape = ctx.input_mut(|i| keys::take(i, Key::Escape, Mods::None));
         let began = ctx.memory(|m| m.focused());
-        let mut controls = controls(&self.form, cells::ambiguous_wide(ctx));
+        let wide = cells::ambiguous_wide(ctx);
         // egui moves the keyboard by an arrow unless a field has it (its caret's).
         let in_field = (controls.iter())
             .filter_map(Control::text_field)
             .any(|n| began == Some(field_id(n)));
         let enters = take_enters(ctx, began.is_some() && !in_field, in_field);
-        let (layout, fits) = self.layout(grid, &controls);
+        let (layout, fits) = self.layout(grid, Some(wide), Some(controls));
         // What the owner saw — the painting of the last pass that reached the screen (the
         // terminal prints none while input waits) — and what this pass paints.
         let seen = self.screen.start(ctx).cloned();
@@ -1172,7 +1262,7 @@ impl ActionDialog {
             let painting = self.painted(fits);
             self.screen.painted(painting);
         } else {
-            fresh_fields(ctx, &controls, &mut self.form);
+            fresh_fields(ctx, controls, &mut self.form);
         }
         // The form's first text field takes the keyboard when it shows anew, or while nothing
         // has it.
@@ -1195,15 +1285,17 @@ impl ActionDialog {
             by_id,
             ..Inputs::default()
         };
-        let pass = kit::show(ctx, cells_id(), &layout, inputs);
+        // Its modal by which dialog it is: what the kit keeps by it (where a run of choices
+        // stands) is this dialog's, never one opened before under the same ids (review round 1).
+        let pass = kit::show(ctx, cells_id().with(self.serial), &layout, inputs);
         let now = ctx.memory(|m| m.focused());
         if let Some((draft, dont_ask)) = before {
-            apply(&mut self.form, &controls);
+            apply(&mut self.form, controls);
             copying(&draft);
             // A choice swapped a field's text for another's (Move tag's tag, Edit a remote's
             // remote): its fields start afresh, nothing of the text before to undo (round 1).
             if swapped(&draft, &self.form.draft) {
-                let now = self::controls(&self.form, cells::ambiguous_wide(ctx));
+                let now = self::controls(&self.form, wide);
                 fresh_fields(ctx, &now, &mut self.form);
             }
             if draft != self.form.draft || dont_ask != self.form.dont_ask {
@@ -1236,8 +1328,7 @@ impl ActionDialog {
         // Only what the screen showed runs: what would run now — this pass's options, a refresh's
         // plan, reads that came — is what the last pass painted, its Run on; else the screen shows
         // it now and the next Run or Enter runs it.
-        let wide = cells::ambiguous_wide(ctx);
-        let (_, fits_now) = self.layout(grid, &self::controls(&self.form, wide));
+        let (_, fits_now) = self.layout(grid, Some(wide), None);
         let end = self.painted(fits_now);
         if seen.as_ref() != Some(&end) {
             self.changed |= seen.is_some();
@@ -1260,6 +1351,14 @@ impl ActionDialog {
 thread_local! {
     /// The bytes of drafts' texts the dialogs' passes copied or compared on this thread.
     static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The forms' controls built on this thread ([`controls`]).
+    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a form's controls were built since the last call (a test's bound on a pass).
+#[cfg(test)]
+pub(super) fn built() -> usize {
+    BUILT.with(|c| c.replace(0))
 }
 
 /// The bytes of drafts' texts copied or compared since the last call (a test's bound on a pass).
@@ -1800,6 +1899,8 @@ fn index<T: PartialEq>(all: &[T], value: &T) -> Option<usize> {
 /// The controls of `form`'s options in cells, with their values now (none for a form without
 /// options); `wide`: for an ambiguous-wide terminal ([`restore_controls`]).
 fn controls(form: &Form, wide: bool) -> Vec<Control> {
+    #[cfg(test)]
+    BUILT.with(|c| c.set(c.get() + 1));
     let one = |label, row, all: &[String], value: &str| Control::One {
         label,
         row,
@@ -2119,7 +2220,12 @@ fn controls(form: &Form, wide: bool) -> Vec<Control> {
 /// A restore's entries (03 §8.3): each a row of its own — `[X] <subject> → <value then>`, and for
 /// a path in the way its `[ ] replace` — with `moved since (now …)` and the occupied path's rule
 /// under it. The `→` is sopen's own, between a name and a value: `wide`, an ambiguous-wide
-/// terminal gets §10's `>` there, at the source (T38), as the panel's `↔` in a label.
+/// terminal gets §10's `>` there, at the source (T38), as the panel's `↔` in a label. The entries
+/// and their notes are one run of choices to the kit, which scrolls where the box would not stand
+/// whole otherwise (F-restore-scroll); Run does not wait for every entry to have shown: 03 §8.1's
+/// confirmation names files by count and the first few paths, and an entry the rows never showed
+/// keeps what the dialog opened it with (the kit takes no press or click on a choice the screen
+/// does not show).
 fn restore_controls(entries: &[RestoreEntry], wide: bool) -> Vec<Control> {
     if entries.is_empty() {
         return vec![Control::Note("nothing in this group to restore".into())];

@@ -945,6 +945,40 @@ impl crate::gui::Window for Alone {
     }
 }
 
+/// Fix-check (Claude 1): on a grid so short that the filters' rows of choices scroll (80×11, no
+/// remotes), ↓ and ↑ from Stashes move the keyboard to the Order row and back, never to the field
+/// of typed branches, which takes the keyboard only while no control of the dialog has it.
+#[test]
+fn the_filters_arrows_keep_the_keyboard_in_their_choices() {
+    let row = |name: &str| egui::Id::unique("sopen-git-filters").with(("row", name));
+    let typed = egui::Id::unique("sopen-git-filters-typed");
+    let stashes = kit::choice_id(row("shows"), 1);
+    let mut host = Alone::filters();
+    let mut drv = Driver::new(80.0 * 8.0, 11.0 * 16.0);
+    drv.idle(&mut host, 2);
+    drv.ctx
+        .memory_mut(|m| m.request_focus(kit::choice_id(row("shows"), 0)));
+    drv.idle(&mut host, 2);
+    drv.frame(
+        &mut host,
+        key_events(Key::Tab, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    drv.idle(&mut host, 1);
+    assert_eq!(
+        drv.ctx.memory(|m| m.focused()),
+        Some(stashes),
+        "Tab: Stashes"
+    );
+    for k in [Key::ArrowDown, Key::ArrowUp] {
+        drv.frame(&mut host, key_events(k, Modifiers::NONE), Modifiers::NONE);
+        drv.idle(&mut host, 1);
+        let now = drv.ctx.memory(|m| m.focused());
+        assert_ne!(now, Some(typed), "{k:?}: the typed field took it");
+    }
+    assert_eq!(drv.ctx.memory(|m| m.focused()), Some(stashes));
+}
+
 /// The presses and texts `events` hold, in order: `Enter`, `Space`, `text:fix`.
 fn presses(events: &[Event]) -> Vec<String> {
     (events.iter())
