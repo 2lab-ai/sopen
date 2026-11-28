@@ -1146,7 +1146,11 @@ fn open_media(
                 .unwrap_or_default(),
             started.elapsed().as_secs_f64()
         );
-        println!("{}", super::with_notes(&line, &notes));
+        // `SOPEN_AUTOEXPORT`: a scripted run without a window, never under the TUI.
+        #[allow(clippy::print_stdout)]
+        {
+            println!("{}", super::with_notes(&line, &notes));
+        }
         return Ok(Outcome {
             exported: true,
             ..Outcome::default()
@@ -1231,6 +1235,7 @@ fn backup_words(backup: &Backup, host: &str) -> String {
 /// `SOPEN_AUTOSAVE`: the state's edits saved without a window (exit 3 when refused). Its journal
 /// goes when it ends — the edits are the state's — unless a request got no reply: then its
 /// record is kept, and where is said, since it is what tells later whether that Save landed.
+#[allow(clippy::print_stdout)] // A scripted run without a window: never under the TUI.
 fn autosave(
     file: &mut MediaFile,
     media: &Media,
@@ -1320,6 +1325,7 @@ fn autosave(
 /// `SOPEN_AUTOSAVE` with `SOPEN_SAVE_AS=<folder>`: the state's edit rendered into
 /// `<folder>/<stem>.edited<ext>` without a window (progress on stderr, `saved <path>` on
 /// stdout; exit 0 saved, 3 not).
+#[allow(clippy::print_stdout)] // A scripted run without a window: never under the TUI.
 fn autosave_as(
     file: &MediaFile,
     media: Media,
@@ -1498,8 +1504,10 @@ pub fn embed_preview(origin: Origin, made: preview::Prepared, cache: &Path) -> s
     }
 }
 
-/// Prints a finished export to the terminal, records it and returns the one-line status and
-/// what must be shown whole (the disclosure rows): what the export did not keep, or the error.
+/// Prints a finished export to the terminal — on the standard error, which `sopen --tui` keeps
+/// until it lets the terminal go (the standard output is its screen) — records it and returns
+/// the one-line status and what must be shown whole (the disclosure rows): what the export did
+/// not keep, or the error.
 fn report_export(
     result: Result<(String, Vec<String>)>,
     outcome: &mut Outcome,
@@ -1507,7 +1515,7 @@ fn report_export(
     match result {
         Ok((path, notes)) => {
             outcome.exported = true;
-            println!("{}", super::with_notes(&format!("exported {path}"), &notes));
+            eprintln!("{}", super::with_notes(&format!("exported {path}"), &notes));
             (Status::info(format!("exported {path}")), notes)
         }
         Err(e) if crate::remote::is_cancelled(&e) => {
@@ -1522,8 +1530,9 @@ fn report_export(
     }
 }
 
-/// Prints a finished save, records it and returns the status and the rows to show whole. `host`
-/// is how the file's host is named in the backup link's words.
+/// Prints a finished save (on the standard error, as [`report_export`]), records it and returns
+/// the status and the rows to show whole. `host` is how the file's host is named in the backup
+/// link's words.
 fn report_save(result: &Result<Saved>, outcome: &mut Outcome, host: &str) -> (Status, Vec<String>) {
     match result {
         Ok(Saved::Written {
@@ -1540,7 +1549,7 @@ fn report_save(result: &Result<Saved>, outcome: &mut Outcome, host: &str) -> (St
                 Backup::Local(_) => format!("saved {remote}"),
                 _ => format!("saved {remote} · {words}"),
             };
-            println!("{}", super::with_notes(&line, not_kept));
+            eprintln!("{}", super::with_notes(&line, not_kept));
             for note in notes {
                 eprintln!("sopen: {note}");
             }
@@ -4537,7 +4546,9 @@ impl MediaWindow {
         };
         let disp = super::fit(panel.shrink(4.0), self.media.shape().unwrap_or(src));
         let map = Map { disp, src };
-        let resp = ui.allocate_rect(disp, Sense::click_and_drag());
+        // Over the whole frame inside, as the image window's: a handle on the picture's edge is
+        // painted half outside it, and a click reaches only the rect it falls in (F-click-slop).
+        let resp = ui.allocate_rect(panel, Sense::click_and_drag());
         painter.image(
             tex.id(),
             disp,

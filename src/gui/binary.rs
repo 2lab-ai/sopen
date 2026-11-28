@@ -1527,6 +1527,7 @@ impl FileOutcome {
 /// it. With no display the local copy's path is printed, as before the dialog existed. `run`
 /// shows the dialog window ([`run_on_screen`]; tests drive it instead).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::print_stdout)] // The binary route (`main.rs`'s `open_binary`): never under the TUI.
 pub fn open_file(
     info: Info,
     mut source: FileSource,
@@ -1703,6 +1704,7 @@ pub fn run_on_screen(window: BinaryWindow, hooks: &Hooks) -> Result<()> {
 /// The dialog (one window: the dialog, the transfer, then the hex window if chosen), shown by
 /// `run`; returns how it ended once it closed. A transfer or a save still running when the
 /// window went away is waited for, its result printed.
+#[allow(clippy::print_stdout)] // The binary route (`main.rs`'s `open_binary`): never under the TUI.
 pub fn dialog(
     info: Info,
     source: Box<dyn Source>,
@@ -2084,6 +2086,7 @@ impl BinaryWindow {
     }
 
     /// A fetch or a download came back.
+    #[allow(clippy::print_stdout)] // The binary dialog's window (`dialog`): never under the TUI.
     fn landed(&mut self, ctx: &egui::Context, moved: Landed) {
         self.source = Some(moved.source);
         self.stage = Stage::Ask;

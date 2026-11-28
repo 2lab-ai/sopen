@@ -699,7 +699,8 @@ size rule. Image and media upload their output, as today.
 - **Progress, cancel, result.** Progress shows the bytes and the time left: `37 % (8.9 of 24.0 GB)
   — about 1 h 10 min left`, at the transfer's own rate after its first second and at the viewer's
   rate before that. Esc or Cancel stops it, and only sopen's own staging folder is removed. The
-  result line is `saved <local path>`, also on stdout.
+  result line is `saved <local path>`, also on stderr (F-backup-stdout: under `sopen --tui` stdout
+  is the screen, and stderr is kept until the terminal is let go).
   - After a cancel the modal stays open and says `cancelled; nothing was saved`. Save again starts
     a new fill from the beginning. Esc with no save running closes the modal.
   - A cancel that comes once the complete file is getting its name is refused (`binary::Decision`):
