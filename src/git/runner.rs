@@ -1043,6 +1043,15 @@ impl Via {
         !matches!(self, Via::Ssh(_))
     }
 
+    /// Whether the local process starts in a session of its own: every route that leads one,
+    /// and the ssh route once a TUI has held the terminal (`latched`,
+    /// [`crate::remote::terminal_latched`]) — with no controlling terminal, a connection it opens
+    /// afresh (the master gone between 03 §3.2's check and the command) cannot ask a jump host's
+    /// question on it. Its stop is the remote group's still ([`Via::leads_session`]).
+    fn own_session(&self, latched: bool) -> bool {
+        self.leads_session() || (latched && matches!(self, Via::Ssh(_)))
+    }
+
     /// Is the master there? (03 §3.2's pre-flight check; locally always.)
     fn check(&self) -> bool {
         match self {
@@ -1071,6 +1080,7 @@ impl Via {
             Via::Ssh(g) => {
                 let mut c = Command::new("ssh");
                 c.args(g.argv(words));
+                off_the_terminal(&mut c, self.own_session(crate::remote::terminal_latched()));
                 c
             }
             #[cfg(test)]
@@ -1095,6 +1105,14 @@ impl Via {
         bounded_output(c)
             .filter(|(code, _)| *code == 0)
             .map(|(_, stdout)| group_answers(&stdout))
+    }
+}
+
+/// The stop session's ssh in a session of its own when `own` ([`Via::own_session`]: from the
+/// latch on), as the run's: a connection it opens afresh cannot ask on the terminal.
+fn off_the_terminal(c: &mut Command, own: bool) {
+    if own {
+        crate::remote::own_session(c);
     }
 }
 
@@ -1294,7 +1312,8 @@ impl GitRunner {
             }
         }
         let mut c = inner.via.command(cmd);
-        prepare(&mut c, cmd.feed.is_some(), inner.via.leads_session());
+        let own = inner.via.own_session(crate::remote::terminal_latched());
+        prepare(&mut c, cmd.feed.is_some(), own);
         let line = cmd.command_line();
         crate::debug!("git {}: {line} (in {})", self.host(), lossy(&cmd.dir));
         let started = Instant::now();
@@ -3127,5 +3146,62 @@ mod stop_lane_tests {
         wait_for("the group gone", Duration::from_secs(2), || {
             !group_alive(leader)
         });
+    }
+
+    /// A stand-in ssh in `dir` that records what it kept of the terminal in `session`
+    /// (`testutil::record_session`) and exits 0.
+    fn session_stand_in(dir: &Path) -> (PathBuf, PathBuf) {
+        let (ssh, session) = (dir.join("ssh"), dir.join("session"));
+        let words = crate::testutil::record_session(&session);
+        std::fs::write(&ssh, format!("#!/bin/sh\n{words}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::run_fresh(&mut Command::new(&ssh));
+        (ssh, session)
+    }
+
+    /// F-ssh-tty: under the latch (a TUI has held the terminal) the remote route's ssh starts in a
+    /// session of its own, with no controlling terminal — a connection it opens afresh cannot ask
+    /// a jump host's question on it — and without the latch in sopen's, on its terminal; its stop
+    /// is the remote group's either way.
+    #[test]
+    fn under_the_latch_the_remote_ssh_starts_in_a_session_of_its_own() {
+        let test = "git::runner::stop_lane_tests::\
+                    under_the_latch_the_remote_ssh_starts_in_a_session_of_its_own";
+        if crate::testutil::rerun_on_a_terminal(test) {
+            return;
+        }
+        let via = Via::Ssh(SshGit::with_exec_args("box", "box", vec![]));
+        assert!(!via.leads_session(), "its stop goes over the master");
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, session) = session_stand_in(dir.path());
+        for latched in [true, false] {
+            let mut c = Command::new(&ssh);
+            prepare(&mut c, false, via.own_session(latched));
+            assert!(c.output().unwrap().status.success());
+            let own = crate::testutil::own_session(&session);
+            assert_eq!(own, latched, "latched {latched}");
+        }
+    }
+
+    /// L1: the stop session's ssh — over the master, to signal the remote group — starts the
+    /// same way: in a session of its own under the latch, in sopen's without it.
+    #[test]
+    fn under_the_latch_the_stop_sessions_ssh_starts_in_a_session_of_its_own() {
+        let test = "git::runner::stop_lane_tests::\
+                    under_the_latch_the_stop_sessions_ssh_starts_in_a_session_of_its_own";
+        if crate::testutil::rerun_on_a_terminal(test) {
+            return;
+        }
+        let via = Via::Ssh(SshGit::with_exec_args("box", "box", vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, session) = session_stand_in(dir.path());
+        for latched in [true, false] {
+            let mut c = Command::new(&ssh);
+            off_the_terminal(&mut c, via.own_session(latched));
+            assert_eq!(bounded_output(c).map(|(code, _)| code), Some(0));
+            let own = crate::testutil::own_session(&session);
+            assert_eq!(own, latched, "latched {latched}");
+        }
     }
 }

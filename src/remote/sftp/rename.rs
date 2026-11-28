@@ -163,9 +163,28 @@ impl Plain {
     }
 
     /// A second `sftp` subsystem over `session`, the master the session's own channel runs on
-    /// (E2's route B). What `ssh` says on its stderr goes with a failed start.
+    /// (E2's route B). What `ssh` says on its stderr goes with a failed start. The master is
+    /// checked first (`ssh -O check`, which never connects): the `ssh` the crate starts for a
+    /// channel over a master that is gone connects afresh — to `none`, port 9, with the owner's
+    /// config (openssh 0.11.6 `process_impl/session.rs:40-51`, `:87`) — and a jump host there is
+    /// not reached by its BatchMode, nor is it kept off sopen's terminal (F-ssh-tty).
     pub(crate) fn over(session: std::sync::Arc<openssh::Session>) -> Result<Self> {
         let rt = runtime()?;
+        match rt.block_on(within(META_TIMEOUT, session.check())) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(anyhow!(
+                    "cannot open a second sftp channel: sopen's ssh master is gone ({e})"
+                ))
+            }
+            Err(()) => {
+                return Err(anyhow!(
+                    "cannot open a second sftp channel: the ssh master's check gave no reply in \
+                     {}s",
+                    META_TIMEOUT.as_secs()
+                ))
+            }
+        }
         let spawned = rt.block_on(within(META_TIMEOUT, async {
             openssh::Session::to_subsystem(session, "sftp")
                 .stdin(openssh::Stdio::piped())

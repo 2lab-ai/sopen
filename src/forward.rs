@@ -962,21 +962,26 @@ fn hearing<R: std::io::Read + Send + 'static>(
 
 impl Switch<'_> {
     /// Starts HOST's half: ssh with [`switch_args`], `SSH_ASKPASS_REQUIRE=never` in its
-    /// environment (as the ssh layer's commands and git's runner run it), `state` and a newline
-    /// on its input — written on a thread of its own, so a full pipe never holds the terminal —
-    /// which then stays open; its output read for the cues, its standard error line by line.
+    /// environment (as the ssh layer's commands and git's runner run it) and in a session of its
+    /// own (the TUI holds the terminal: nothing ssh starts — a jump host's ssh, a `ProxyCommand`,
+    /// which BatchMode does not reach — may ask on it; `remote::own_session`), `state` and a
+    /// newline on its input — written on a thread of its own, so a full pipe never holds the
+    /// terminal — which then stays open; its output read for the cues, its standard error line by
+    /// line.
     pub(crate) fn start(&self, state: &str) -> Result<SwitchRun> {
         use std::io::Write as _;
         use std::process::Stdio;
         let words = switch_words(self.host, self.folder, self.env, self.install_paths);
         let args = switch_args(self.connection.clone(), self.host, words);
         crate::debug!("{}", crate::render_command(self.ssh, &args));
-        let mut child = Command::new(self.ssh)
-            .args(&args)
+        let mut cmd = Command::new(self.ssh);
+        cmd.args(&args)
             .env("SSH_ASKPASS_REQUIRE", "never")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::remote::own_session(&mut cmd);
+        let mut child = cmd
             .spawn()
             .context("cannot run ssh (is OpenSSH installed?)")?;
         let (input, closed) = std::sync::mpsc::channel::<()>();
@@ -2308,6 +2313,41 @@ mod tests {
         let last = errs.last().expect("its last stderr line");
         assert_eq!(last.len(), ERR_LINE_MAX, "cut");
         assert!(last.chars().all(|c| c == 'b'));
+    }
+
+    /// F-ssh-tty: the switch's ssh runs while the TUI holds the terminal, so beside BatchMode it
+    /// runs in a session of its own: no controlling terminal, so nothing it starts — a jump
+    /// host's ssh, a `ProxyCommand`, which BatchMode does not reach — can ask on `/dev/tty`.
+    #[test]
+    fn the_switchs_ssh_runs_in_a_session_of_its_own() {
+        let test = "forward::tests::the_switchs_ssh_runs_in_a_session_of_its_own";
+        if crate::testutil::rerun_on_a_terminal(test) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = tmp.path().join("ssh");
+        let session = tmp.path().join("session");
+        let words = crate::testutil::record_session(&session);
+        executable(&ssh, &format!("#!/bin/sh\n{words}\n"));
+        crate::testutil::run_fresh(&mut Command::new(&ssh));
+        let switch = Switch {
+            ssh: ssh.as_os_str(),
+            connection: vec![],
+            host: "box",
+            folder: "/x",
+            env: &[],
+            install_paths: "",
+        };
+        let mut run = switch.start("{}").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while run.ended().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the stand-in ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crate::testutil::own_session(&session),
+            "ssh kept sopen's terminal"
+        );
     }
 
     /// A reader of `prefix`, then `fill` bytes of `pad`, then `tail` — made as it is read, so a
