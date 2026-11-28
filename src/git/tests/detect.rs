@@ -588,7 +588,6 @@ fn the_status_row_says_why_as_03_writes_it() {
 /// elsewhere.
 #[test]
 fn which_git_is_sopen_git_then_path_without_the_shim() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c) = (
         tmp.path().join("a"),
@@ -599,8 +598,7 @@ fn which_git_is_sopen_git_then_path_without_the_shim() {
         std::fs::create_dir(d).unwrap();
     }
     for d in [&b, &c] {
-        std::fs::write(d.join("git"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(d.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_stub(d.join("git"), "#!/bin/sh\n");
     }
     std::fs::write(a.join("git"), "not executable").unwrap();
     let path = std::env::join_paths([&a, &b, &c]).unwrap();

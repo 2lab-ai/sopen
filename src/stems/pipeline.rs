@@ -602,33 +602,17 @@ mod tests {
 
     /// A stand-in ffmpeg: `/bin/sh` running `body`.
     fn fake_ffmpeg(dir: &Path, body: &str) -> Tools {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-ffmpeg");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_stub(&path, format!("#!/bin/sh\n{body}\n"));
         Tools {
             ffmpeg: path.clone(),
             ffprobe: path,
         }
     }
 
-    /// `Ffmpeg::start`, retried while Linux calls the just-written script busy (ETXTBSY).
+    /// `Ffmpeg::start` of a stand-in ([`fake_ffmpeg`]), its output piped.
     fn start(tools: &Tools) -> Ffmpeg {
-        for _ in 0..50 {
-            match Ffmpeg::start(tools, &[], Pipe::Out) {
-                Ok(f) => return f,
-                Err(e)
-                    if e.chain().any(|c| {
-                        c.downcast_ref::<std::io::Error>()
-                            .is_some_and(|io| io.kind() == std::io::ErrorKind::ExecutableFileBusy)
-                    }) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20))
-                }
-                Err(e) => panic!("{e:#}"),
-            }
-        }
-        panic!("the stand-in stayed busy");
+        Ffmpeg::start(tools, &[], Pipe::Out).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     /// However much is fed — 50 MB of error lines, then a 1 MiB line that never ends — the tail

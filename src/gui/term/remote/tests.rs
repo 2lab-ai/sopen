@@ -27,18 +27,12 @@ use crate::gui::Window as _;
 use crossterm::event::{KeyCode, KeyModifiers};
 use eframe::egui::{self, Key, Modifiers};
 use std::cell::Cell;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// This machine's name in these tests: the switch tells HOST `here:/abs` for a folder here.
 const HOSTNAME: &str = "here.lan";
-
-fn executable(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 /// A stand-in ssh and HOST sopen in `dir`. The ssh records its arguments (`ssh-args`, a line
 /// each) and `SSH_ASKPASS_REQUIRE` (`askpass`), then runs the words after `--` as sshd hands a
@@ -49,9 +43,9 @@ fn executable(path: &Path, body: &str) {
 fn stand_in(dir: &Path, body: &str) -> PathBuf {
     let file = |name: &str| forward::quote(dir.join(name).to_str().unwrap());
     let ssh = dir.join("ssh");
-    executable(
+    crate::testutil::write_stub(
         &ssh,
-        &format!(
+        format!(
             "#!/bin/sh\n\
              echo $$ > {ssh_pid}\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > {args}\n\
@@ -65,9 +59,9 @@ fn stand_in(dir: &Path, body: &str) -> PathBuf {
             ssh_pid = file("ssh-pid"),
         ),
     );
-    executable(
-        &dir.join("sopen"),
-        &format!(
+    crate::testutil::write_stub(
+        dir.join("sopen"),
+        format!(
             "#!/bin/sh\n\
              printf '%s\\n' \"$@\" > {args}\n\
              echo $$ > {pid}\n\
