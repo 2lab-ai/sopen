@@ -19,7 +19,8 @@ pub(crate) use ranged::{
     SentRecord, PIPE_REQUEST, STAT_REPLY,
 };
 pub use ranged::{Asked, Completion, Ranged, Refused, Reply, Ticket, Wake};
-pub use sftp::{connection_args, SftpRemote};
+pub use sftp::{connection_args, latch_terminal, take_refusals, SftpRemote};
+pub(crate) use sftp::{own_session, terminal_latched};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
