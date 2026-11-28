@@ -2705,9 +2705,11 @@ impl Browser {
             _ => None,
         });
         // While a file is being opened nothing new is prepared: an opening taken over from the
-        // preview is still that preparation's worker. While the tree is open the other side is
-        // its snapshot (O4): a preview in it is kept, its preparation not cancelled, and the
-        // tree's bar prepares nothing.
+        // preview is still that preparation's worker. Nor while the editor's whole read is on
+        // its way (12 E15): a preview on screen stays, lent to the read, and the Enter viewer F4
+        // left is not prepared again as a preview on a session more. While the tree is open the
+        // other side is its snapshot (O4): a preview in it is kept, its preparation not
+        // cancelled, and the tree's bar prepares nothing.
         let bar = match self.tree.as_ref().map(|t| &t.snapshot) {
             Some(view::Content::Preview(path)) => Some(path.as_str()),
             Some(_) => None,
@@ -2715,6 +2717,7 @@ impl Browser {
                 .as_ref()
                 .filter(|_| {
                     self.opening.is_none()
+                        && self.ed.reading.is_none()
                         && self.viewer.is_none()
                         && self.editing.is_none()
                         && in_git.is_none()

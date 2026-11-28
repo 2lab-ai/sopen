@@ -1988,55 +1988,61 @@ fn es4_a_checkout_from_the_git_tab() {
 // ---------------------------------------------------------------------------------------------
 // Round 1: the read, the sides, the rest.
 
-/// How [`OddFs`] reads its file once armed.
+/// How the stream of [`OddFs`]'s file reads once armed (12 §7.4, E14: the editor's whole read
+/// is a stream's, so its transport is what misbehaves).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Odd {
-    /// The file's bytes, then 64 KiB more at a time for as long as they are taken (32 MiB at
-    /// most): a file that grows while it is read.
+    /// Every `fstat` and `stat` says 64 KiB more than the file holds: a file that grew while it
+    /// was read.
     Grows,
-    /// The file's bytes 4 KiB at a time, 10 ms apart: a slow connection.
+    /// Each read's reply held [`OddRead::delay`]: a slow connection.
     Slow,
-    /// The read fails.
+    /// A read's reply is an error: the connection dropped.
     Fails,
-    /// Half the file's bytes, then the end: a file that shrank while it was read.
+    /// Nothing past half the file comes back: a file that shrank while it was read.
     Shrinks,
 }
 
-/// What an [`OddFs`] read was told and did.
+/// What an [`OddFs`]'s streams were told and did.
 struct OddRead {
-    /// The file's name: the read of a path ending in `/<name>` misbehaves.
+    /// The file's name: a stream of a path ending in `/<name>` misbehaves.
     name: String,
     odd: Odd,
     /// Off until the bar has rested, so the listing and the preview read the disk.
     armed: AtomicBool,
-    /// The bytes the reader took.
+    /// Only reads at this offset or past it misbehave (0: every read), so a viewer's first
+    /// screen comes before it.
+    from: std::sync::atomic::AtomicU64,
+    /// How long `Slow` holds each reply, in ms (50 unless a test sets it): a test that shows a
+    /// read stops makes its slow part last well past the time it waits for the stop.
+    delay: std::sync::atomic::AtomicU64,
+    /// The bytes the stream's replies to reads from `from` on brought once armed.
     taken: std::sync::atomic::AtomicU64,
-    /// The misbehaving read returned.
-    ended: AtomicBool,
-    /// The misbehaving reads begun.
+    /// Whole reads (`read_to`) of the file begun once armed: §9.4's look must make none.
     calls: std::sync::atomic::AtomicU64,
 }
 
-/// This machine's disk, but for the read of one file once armed ([`OddRead`]).
+/// This machine's disk, but for the stream of one file once armed ([`OddRead`]).
 struct OddFs {
-    inner: LocalFs,
+    inner: Box<dyn RemoteFs + Send>,
     read: Arc<OddRead>,
 }
 
-/// A connect whose connections are [`OddFs`] over `name`, and what they read.
+/// A connect whose connections are [`OddFs`] over `name`, and what their streams do.
 fn odd_fs(name: &str, odd: Odd) -> (Connect, Arc<OddRead>) {
     let read = Arc::new(OddRead {
         name: name.to_string(),
         odd,
         armed: AtomicBool::new(false),
+        from: Default::default(),
+        delay: std::sync::atomic::AtomicU64::new(50),
         taken: Default::default(),
-        ended: AtomicBool::new(false),
         calls: Default::default(),
     });
     let shared = read.clone();
     let connect: Connect = Arc::new(move || {
         Ok(Box::new(OddFs {
-            inner: LocalFs::new(),
+            inner: Box::new(LocalFs::new()),
             read: shared.clone(),
         }) as Box<dyn RemoteFs + Send>)
     });
@@ -2068,42 +2074,11 @@ impl RemoteFs for OddFs {
         out: &mut dyn Write,
         progress: &mut dyn FnMut(u64),
     ) -> anyhow::Result<u64> {
-        let r = self.read.clone();
-        let mine = path.ends_with(&format!("/{}", r.name));
-        if !mine || !r.armed.load(Ordering::Relaxed) {
-            return self.inner.read_to(path, out, progress);
+        let r = &self.read;
+        if path.ends_with(&format!("/{}", r.name)) && r.armed.load(Ordering::Relaxed) {
+            r.calls.fetch_add(1, Ordering::Relaxed);
         }
-        r.calls.fetch_add(1, Ordering::Relaxed);
-        let bytes = std::fs::read(path)?;
-        let mut give = |chunk: &[u8]| -> anyhow::Result<()> {
-            out.write_all(chunk)?;
-            r.taken.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            Ok(())
-        };
-        let result = match r.odd {
-            Odd::Fails => Err(anyhow::anyhow!("the connection dropped")),
-            Odd::Grows => (|| {
-                give(&bytes)?;
-                let more = vec![b'x'; 64 << 10];
-                for _ in 0..512 {
-                    give(&more)?;
-                }
-                Ok(bytes.len() as u64 + (512 << 16))
-            })(),
-            Odd::Shrinks => (|| {
-                give(&bytes[..bytes.len() / 2])?;
-                Ok(bytes.len() as u64 / 2)
-            })(),
-            Odd::Slow => (|| {
-                for chunk in bytes.chunks(4096) {
-                    give(chunk)?;
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Ok(bytes.len() as u64)
-            })(),
-        };
-        r.ended.store(true, Ordering::Relaxed);
-        result
+        self.inner.read_to(path, out, progress)
     }
     fn create_from(
         &mut self,
@@ -2129,31 +2104,166 @@ impl RemoteFs for OddFs {
         self: Box<Self>,
         path: &str,
     ) -> std::result::Result<Box<dyn crate::remote::Ranged>, crate::remote::Refused> {
-        Box::new(self.inner).into_ranged(path)
+        let read = self.read;
+        match self.inner.into_ranged(path) {
+            Ok(inner) => Ok(OddRanged::wrap(inner, read)),
+            Err(refused) => Err(crate::remote::Refused {
+                conn: Box::new(OddFs {
+                    inner: refused.conn,
+                    read,
+                }),
+                error: refused.error,
+            }),
+        }
     }
 }
 
-/// EL-2's refusals (12 §6.2, §7.4), a remote read that grows: the stream gives more than the
-/// stat said — the read takes no byte past the stat's size, says the file grew, and nothing
-/// opens.
+/// The transport of a stream over [`OddFs`]: its file's replies, once armed, as [`Odd`] says.
+struct OddRanged {
+    inner: Box<dyn crate::remote::Ranged>,
+    read: Arc<OddRead>,
+    /// The stream reads the odd file.
+    mine: bool,
+}
+
+impl OddRanged {
+    fn wrap(
+        inner: Box<dyn crate::remote::Ranged>,
+        read: Arc<OddRead>,
+    ) -> Box<dyn crate::remote::Ranged> {
+        let mine = inner.path().ends_with(&format!("/{}", read.name));
+        Box::new(OddRanged { inner, read, mine })
+    }
+}
+
+impl crate::remote::Ranged for OddRanged {
+    fn path(&self) -> &str {
+        self.inner.path()
+    }
+    fn opened(&self) -> Stat {
+        self.inner.opened()
+    }
+    fn read(&mut self, off: u64, len: u32) -> crate::remote::Ticket {
+        self.inner.read(off, len)
+    }
+    fn fstat(&mut self) -> crate::remote::Ticket {
+        self.inner.fstat()
+    }
+    fn stat_path(&mut self) -> crate::remote::Ticket {
+        self.inner.stat_path()
+    }
+    fn pending(&self) -> usize {
+        self.inner.pending()
+    }
+    fn next(&mut self, timeout: Option<Duration>) -> Option<crate::remote::Completion> {
+        use crate::remote::{Asked, Reply};
+        let mut c = self.inner.next(timeout)?;
+        let r = &self.read;
+        if !self.mine || !r.armed.load(Ordering::Relaxed) {
+            return Some(c);
+        }
+        let from = r.from.load(Ordering::Relaxed);
+        let read_at = match c.asked {
+            Asked::Read { off, .. } => Some(off),
+            _ => None,
+        };
+        let odd_read = read_at.is_some_and(|off| off >= from);
+        let half = self.inner.opened().size / 2;
+        match (r.odd, &mut c.reply) {
+            (Odd::Grows, Ok(Reply::Stat(Some(stat)))) => stat.size += 64 << 10,
+            (Odd::Slow, Ok(Reply::Data(_))) if odd_read => {
+                std::thread::sleep(Duration::from_millis(r.delay.load(Ordering::Relaxed)));
+            }
+            (Odd::Fails, Ok(Reply::Data(_))) if odd_read => {
+                c.reply = Err(anyhow::anyhow!("the connection dropped"));
+            }
+            (Odd::Shrinks, Ok(Reply::Data(bytes))) => {
+                let off = read_at.unwrap_or(0);
+                let keep = half.saturating_sub(off).min(bytes.len() as u64) as usize;
+                *bytes = bytes.slice(..keep);
+            }
+            _ => {}
+        }
+        if let Some(bytes) = c.data().filter(|_| odd_read) {
+            r.taken.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        Some(c)
+    }
+    fn waker(&self) -> crate::remote::Wake {
+        self.inner.waker()
+    }
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+    fn reopen(
+        self: Box<Self>,
+        path: &str,
+    ) -> std::result::Result<Box<dyn crate::remote::Ranged>, crate::remote::Refused> {
+        let read = self.read;
+        Ok(OddRanged::wrap(self.inner.reopen(path)?, read))
+    }
+    fn into_connection(self: Box<Self>) -> Box<dyn RemoteFs + Send> {
+        Box::new(OddFs {
+            inner: self.inner.into_connection(),
+            read: self.read,
+        })
+    }
+    fn close(self: Box<Self>) {
+        self.inner.close()
+    }
+}
+
+/// Whether the read the editor started sent its result (`done`, its worker's flag) within
+/// `secs`: its worker needs no pass for it.
+fn ed_done(done: &AtomicBool, secs: u64) -> bool {
+    let t = std::time::Instant::now();
+    while !done.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    done.load(Ordering::Relaxed)
+}
+
+/// The read on its way: its worker's flag, sent with its result.
+fn ed_reading_done(fx: &Fx) -> Arc<AtomicBool> {
+    let reading = fx.b.ed.reading.as_ref().expect("a read on its way");
+    reading.done.clone()
+}
+
+/// Passes until the stream's slow part has brought more than `past` bytes (at most 10 s): a read
+/// on it is inside its slow reads, not before them.
+fn ed_taken_past(fx: &mut Fx, odd: &OddRead, past: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while odd.taken.load(Ordering::Relaxed) <= past && std::time::Instant::now() < deadline {
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        odd.taken.load(Ordering::Relaxed) > past,
+        "the slow reads began"
+    );
+}
+
+/// EL-2's refusals (12 §6.2, §7.4), a remote read that grows, with no preview (dual mode): the
+/// stream's fences say the file is larger than the stat it opened at — the read says the file
+/// changed, and nothing opens.
 #[test]
 fn el2_a_remote_read_that_grows_is_refused() {
     let (connect, odd) = odd_fs("notes.txt", Odd::Grows);
     let mut fx = fixture_with(Some("box"), connect, None);
     fx.settle();
+    fx.key(Key::F9);
     fx.ed_bar_on("notes.txt");
     odd.armed.store(true, Ordering::Relaxed);
     fx.key(Key::F4);
     fx.ed_wait(|b| b.ed.reading.is_none());
     assert!(fx.b.editing.is_none(), "nothing opens");
     let said = fx.b.status_line().text;
-    assert!(said.contains("grew past"), "{said}");
-    let taken = odd.taken.load(Ordering::Relaxed);
-    assert!(taken <= 12, "{taken} bytes taken of a 12-byte file");
+    assert!(said.contains("changed while it was read"), "{said}");
 }
 
-/// EL-2 (12 §7.4): Esc while a remote read is slow on its way — nothing opens at once, the
-/// status row says so, and the read itself stops at its next chunk.
+/// EL-2 (12 §7.4): Esc while a remote read is slow on its way, with no preview (dual mode) —
+/// nothing opens at once, the status row says so, and the read itself stops: within 2 s, where
+/// the read would take 8 (32 replies of 64 KiB, 250 ms each).
 #[test]
 fn el2_esc_stops_a_slow_remote_read() {
     let (connect, odd) = odd_fs("big.txt", Odd::Slow);
@@ -2167,23 +2277,21 @@ fn el2_esc_stops_a_slow_remote_read() {
     let root = fx.root.clone();
     fx.b.list(None, root, None, None);
     fx.settle();
+    fx.key(Key::F9);
     fx.ed_bar_on("big.txt");
+    odd.delay.store(250, Ordering::Relaxed);
     odd.armed.store(true, Ordering::Relaxed);
     fx.key(Key::F4);
-    fx.drv.idle(&mut fx.b, 3);
+    ed_taken_past(&mut fx, &odd, 0);
     assert!(fx.b.ed.reading.is_some(), "on its way");
+    let done = ed_reading_done(&fx);
     fx.key(Key::Escape);
     fx.drv.idle(&mut fx.b, 2);
     assert!(fx.b.ed.reading.is_none(), "Esc: nothing opens, at once");
     assert!(fx.b.editing.is_none());
     let said = fx.b.status_line().text;
     assert!(said.contains("cancelled; big.txt was not opened"), "{said}");
-    let t = std::time::Instant::now();
-    while !odd.ended.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(odd.ended.load(Ordering::Relaxed), "the read stopped");
-    assert!(odd.taken.load(Ordering::Relaxed) < 2 << 20);
+    assert!(ed_done(&done, 2), "the read stopped");
 }
 
 /// EK-3 (E31): in a terminal, a focus report or a resize while the column has the keyboard
@@ -2451,7 +2559,8 @@ fn es1_a_remote_link_saves_to_its_file() {
 /// a revision's viewer gives the revision's viewer back, nothing left behind.
 #[test]
 fn el2_a_read_that_fails_or_is_cancelled_gives_the_viewer_back() {
-    // Big enough that the slow read is still on its way when Esc comes (2.5 s).
+    // Big enough that the slow read is still on its way when Esc comes (12 replies of 64 KiB
+    // past the first screen, 50 ms each).
     let big = |fx: &mut Fx| {
         let line = "a line of notes\n";
         let path = format!("{}/notes.txt", fx.root);
@@ -2464,8 +2573,12 @@ fn el2_a_read_that_fails_or_is_cancelled_gives_the_viewer_back() {
         let (connect, read) = odd_fs("notes.txt", odd);
         let mut fx = fixture_with(Some("box"), connect, None);
         big(&mut fx);
-        fx.open("notes.txt");
+        // Past the viewer's first screen its stream misbehaves, so F4 never finds the file
+        // cached whole (the read is on the viewer's stream, 12 E14, or a new one when that one
+        // failed).
+        read.from.store(256 << 10, Ordering::Relaxed);
         read.armed.store(true, Ordering::Relaxed);
+        fx.open("notes.txt");
         fx.key(Key::F4);
         if odd == Odd::Slow {
             fx.drv.idle(&mut fx.b, 2);
@@ -2767,7 +2880,7 @@ fn ew2_v4_carries_guessed() {
 // ---------------------------------------------------------------------------------------------
 // Fix-check: the keyboard back through a viewer, the read's ends, the tree.
 
-/// `notes.txt` 1 MiB long, listed again: a slow read of it takes 2.5 s.
+/// `notes.txt` 1 MiB long, listed again.
 fn ed_big_notes(fx: &mut Fx) {
     let line = "a line of notes\n";
     let path = format!("{}/notes.txt", fx.root);
@@ -2775,15 +2888,6 @@ fn ed_big_notes(fx: &mut Fx) {
     let root = fx.root.clone();
     fx.b.list(None, root, None, None);
     fx.settle();
-}
-
-/// Waits up to `secs` for the stand-in's read to return.
-fn ed_ended(read: &OddRead, secs: u64) -> bool {
-    let t = std::time::Instant::now();
-    while !read.ended.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(secs) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    read.ended.load(Ordering::Relaxed)
 }
 
 /// EL-6 through a viewer the git panel opened (E40, 12 §6.2): `git_wide` on, Shift+F3 on a
@@ -2995,18 +3099,26 @@ fn es4_a_failed_re_read_says_so_once() {
 }
 
 /// 12 §7.4, the read's ends: a read on its way stops when the window goes — dropped, or closed
-/// through `close_requested` — and when another read replaces it.
+/// through `close_requested` — and when another read replaces it: within 1 s, where its slow
+/// part would take 3 (12 replies of 64 KiB past the first 256 KiB, 250 ms each).
 #[test]
 fn el2_a_read_in_flight_stops_with_the_window_or_another_read() {
     for way in 0..3 {
         let (connect, read) = odd_fs("notes.txt", Odd::Slow);
         let mut fx = fixture_with(Some("box"), connect, None);
         ed_big_notes(&mut fx);
-        fx.ed_bar_on("notes.txt");
+        // Past the preview's first screen its stream is slow, so the read F4 makes on it (12
+        // E15) never finds the file cached whole.
+        read.from.store(256 << 10, Ordering::Relaxed);
+        read.delay.store(250, Ordering::Relaxed);
         read.armed.store(true, Ordering::Relaxed);
+        fx.ed_bar_on("notes.txt");
+        let before = read.taken.load(Ordering::Relaxed);
         fx.key(Key::F4);
-        fx.drv.idle(&mut fx.b, 2);
+        // A slow reply after F4: the read is inside the slow part, 250 ms a reply.
+        ed_taken_past(&mut fx, &read, before);
         assert!(fx.b.ed.reading.is_some(), "{way}: on its way");
+        let done = ed_reading_done(&fx);
         let ctx = fx.drv.ctx.clone();
         let abs = format!("{}/notes.txt", fx.root);
         let kept = match way {
@@ -3025,7 +3137,7 @@ fn el2_a_read_in_flight_stops_with_the_window_or_another_read() {
                 None
             }
         };
-        assert!(ed_ended(&read, 1), "{way}: the read stopped");
+        assert!(ed_done(&done, 1), "{way}: the read stopped");
         drop(kept);
     }
 }
@@ -3081,11 +3193,17 @@ fn el2_the_git_panels_keys_wait_for_the_read() {
     read.armed.store(true, Ordering::Relaxed);
     g.key(Key::F4);
     g.idle(2);
-    assert!(g.fx.b.ed.reading.is_some(), "on its way");
+    let first = (g.fx.b.ed.reading.as_ref()).map(|r| r.cancel.clone());
+    let first = first.expect("on its way");
     g.key(Key::F4);
     g.key(Key::ArrowDown);
     g.idle(2);
-    assert_eq!(read.calls.load(Ordering::Relaxed), 1, "one read");
+    let now = (g.fx.b.ed.reading.as_ref()).map(|r| r.cancel.clone());
+    let same = now.is_some_and(|now| Arc::ptr_eq(&now, &first));
+    assert!(
+        same && !first.load(Ordering::Relaxed),
+        "one read, still on its way"
+    );
     let on = g.panel().view.pane_file().map(|f| f.path.clone());
     assert_eq!(on.as_deref(), Some("a.txt"), "the pane's bar stayed");
     g.key(Key::Escape);
@@ -3117,22 +3235,21 @@ fn el1_the_tree_comes_back_after_the_editor() {
     assert_eq!(fx.b.shown.clone().unwrap()[0], view::Content::Tree);
 }
 
-/// 12 §7.4: a remote file that shrinks while it is read is refused with the size line.
+/// 12 §7.4: a remote file that shrinks while it is read, with no preview (dual mode), is
+/// refused: the stream finds it shorter than the stat it opened at.
 #[test]
 fn el2_a_remote_file_that_shrinks_is_refused() {
     let (connect, read) = odd_fs("notes.txt", Odd::Shrinks);
     let mut fx = fixture_with(Some("box"), connect, None);
     fx.settle();
+    fx.key(Key::F9);
     fx.ed_bar_on("notes.txt");
     read.armed.store(true, Ordering::Relaxed);
     fx.key(Key::F4);
     fx.ed_wait(|b| b.ed.reading.is_none());
     assert!(fx.b.editing.is_none());
     let said = fx.b.status_line().text;
-    assert!(
-        said.contains("changed while it was read (12 bytes, 6 read)"),
-        "{said}"
-    );
+    assert!(said.contains("changed while it was read"), "{said}");
 }
 
 /// 12 §7.4: an empty file opens empty, here and on a remote.
@@ -3152,4 +3269,538 @@ fn el2_a_zero_byte_file_opens_empty() {
         let path = format!("{}/empty.txt", fx.root);
         assert_eq!(std::fs::read(&path).unwrap(), b"x", "{label:?}: saved");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ED-stream (12 §7.4, E14, E15, ES-6): the remote read on the opening's stream.
+
+/// The browser in preview mode "on host box" over real SFTP (this machine's `sftp-server`),
+/// every connection metered with these budgets ([`Meter`]), `name` holding `body` — or, as
+/// `Err(size)`, `size` bytes, sparse — and listed. `None` (the test skips) where there is no
+/// `sftp-server`.
+fn sftp_box(
+    name: &str,
+    body: Result<&[u8], u64>,
+    (stream_budget, whole_budget): (u64, u64),
+) -> Option<(Fx, Arc<Meter>)> {
+    crate::remote::SftpRemote::local_server()?;
+    let meter = Meter::new(stream_budget, whole_budget);
+    let connect = meter.connect(|| {
+        let server = crate::remote::SftpRemote::local_server().expect("sftp-server");
+        Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+    });
+    let mut fx = fixture_with(Some("box"), connect, None);
+    let abs = format!("{}/{name}", fx.root);
+    match body {
+        Ok(bytes) => std::fs::write(&abs, bytes).unwrap(),
+        Err(size) => std::fs::File::create(&abs).unwrap().set_len(size).unwrap(),
+    }
+    let root = fx.root.clone();
+    fx.b.list(None, root, None, None);
+    fx.settle();
+    Some((fx, meter))
+}
+
+/// What has crossed the metered connections: the streams' bytes and the whole reads'.
+fn crossed(meter: &Meter) -> u64 {
+    meter.stream_bytes.load(Ordering::SeqCst) + meter.whole_bytes.load(Ordering::SeqCst)
+}
+
+/// Passes until nothing more crosses for 200 ms (at most 20 s): what the preview read is all
+/// in. What crossed then.
+fn crossing_ends(fx: &mut Fx, meter: &Meter) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut seen = crossed(meter);
+    loop {
+        for _ in 0..4 {
+            fx.drv.idle(&mut fx.b, 1);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let now = crossed(meter);
+        if now == seen || std::time::Instant::now() > deadline {
+            return now;
+        }
+        seen = now;
+    }
+}
+
+/// ES-6 (12 §7.4, E14, E15), over real SFTP: a remote 6 MiB text, previewed, then F4 — the
+/// editor's whole read is a `Bulk` reader on the preview's stream, so what crossed grows by the
+/// file's size less what the preview had read, within one 64 KiB block; nothing is read whole
+/// and no session is opened for it. A Save connects the editor's `Origin` (its first use), and
+/// the sessions never pass 2 — through the Save and the editor's close, the preview made again
+/// on the window's preview session.
+#[test]
+fn es6_a_previewed_remote_text_reads_only_what_the_preview_did_not() {
+    const SIZE: usize = 6 << 20;
+    let block = crate::stream::BLOCK;
+    let body = lines_of(SIZE);
+    // Streams: the file once, then the preview made again over the saved file (its 4 MiB
+    // index, 02 §4.3). Whole reads: none for the editor's read; a Save's re-read and link
+    // check read it twice.
+    let budgets = (SIZE as u64 + (4 << 20) + 4 * block, 3 * SIZE as u64);
+    let Some((mut fx, meter)) = sftp_box("big.txt", Ok(&body), budgets) else {
+        return;
+    };
+    fx.ed_bar_on("big.txt");
+    let previewed = crossing_ends(&mut fx, &meter);
+    assert!(
+        previewed > 0 && previewed < SIZE as u64 - block,
+        "{previewed}: the preview read a part of it"
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        1,
+        "the preview session"
+    );
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "{}", fx.b.status_line().text);
+    assert!(fx.ed_bytes() == body, "the file, whole");
+    let grew = crossed(&meter) - previewed;
+    let rest = SIZE as u64 - previewed;
+    assert!(
+        grew.abs_diff(rest) <= block,
+        "grew by {grew}: the file less what the preview read is {rest}"
+    );
+    let asked: u64 = (meter.asked.lock().unwrap().iter())
+        .map(|a| u64::from(a.2))
+        .sum();
+    assert!(
+        asked <= SIZE as u64 + block,
+        "{asked} bytes asked: none twice"
+    );
+    assert_eq!(
+        meter.whole_bytes.load(Ordering::SeqCst),
+        0,
+        "nothing read whole"
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        1,
+        "no session opened for the read"
+    );
+    fx.typed("x");
+    fx.key(Key::F2);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(
+        fx.ed().view.editor().buffer().is_saved(),
+        "{}",
+        fx.ed_said()
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        2,
+        "the Origin, at the first Save (E14)"
+    );
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, REST);
+    fx.settle();
+    assert!(fx.b.editing.is_none());
+    crossing_ends(&mut fx, &meter);
+    assert!(
+        fx.b.preview.shown_window().is_some(),
+        "the preview made again"
+    );
+    // The `Origin`'s session went with the editor: the preview's alone is left.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while meter.live.load(Ordering::SeqCst) != 1 && std::time::Instant::now() < deadline {
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        meter.live.load(Ordering::SeqCst),
+        1,
+        "the Origin closed with the editor"
+    );
+    let peak = meter.peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} sessions at once");
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        2,
+        "on the window's session"
+    );
+    assert!(!meter.tripped(), "within the budgets");
+}
+
+/// ES-6's second half: a 300 MiB remote text — F4 refused with the line, and nothing of it read
+/// for the editor: from the list (its listed size), and for a file no listing has (the stat's
+/// size, as a v4 switch's `edit=` meets it), before the sniff and before any stream opens.
+#[test]
+fn es6_a_300_mib_remote_text_is_refused_with_nothing_read() {
+    const SIZE: u64 = 300 << 20;
+    let Some((mut fx, meter)) = sftp_box("huge.log", Err(SIZE), (64 << 20, 0)) else {
+        return;
+    };
+    fx.ed_bar_on("huge.log");
+    let before = crossing_ends(&mut fx, &meter);
+    let streams = meter.opened.lock().unwrap().len();
+    let (heads, connects) = (
+        meter.heads.load(Ordering::SeqCst),
+        meter.connects.load(Ordering::SeqCst),
+    );
+    fx.key(Key::F4);
+    fx.drv.idle(&mut fx.b, 4);
+    assert!(fx.b.ed.reading.is_none() && fx.b.editing.is_none());
+    let said = fx.b.status_line().text;
+    assert!(
+        said.contains("huge.log is 314.6 MB: the editor reads files of at most 256 MiB"),
+        "{said}"
+    );
+    assert_eq!(crossing_ends(&mut fx, &meter), before, "nothing read");
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        connects,
+        "no session"
+    );
+    // Not listed: the worker's stat refuses it.
+    let abs = format!("{}/unlisted.log", fx.root);
+    std::fs::File::create(&abs).unwrap().set_len(SIZE).unwrap();
+    let ctx = fx.drv.ctx.clone();
+    let name = "unlisted.log".to_string();
+    assert!(fx
+        .b
+        .start_editor(&ctx, abs, name, editing::From::List, None));
+    fx.ed_wait(|b| b.ed.reading.is_none());
+    assert!(fx.b.editing.is_none());
+    let said = fx.b.status_line().text;
+    assert!(
+        said.contains("unlisted.log is 314.6 MB: the editor reads files of at most 256 MiB"),
+        "{said}"
+    );
+    assert_eq!(crossing_ends(&mut fx, &meter), before, "nothing read");
+    assert_eq!(meter.heads.load(Ordering::SeqCst), heads, "no sniff");
+    assert_eq!(meter.opened.lock().unwrap().len(), streams, "no stream");
+    assert!(!meter.tripped());
+}
+
+/// A text of `size` bytes in lines, in `name` under the fixture's folder, listed.
+fn ed_text_file(fx: &mut Fx, name: &str, size: usize) -> Vec<u8> {
+    let body = lines_of(size);
+    std::fs::write(format!("{}/{name}", fx.root), &body).unwrap();
+    let root = fx.root.clone();
+    fx.b.list(None, root, None, None);
+    fx.settle();
+    body
+}
+
+/// ES-6, Esc (12 §7.4): a previewed remote text whose rest comes slowly — F4, Esc while the read
+/// is on its way on the preview's stream: nothing opens, at once; the read stops within 2 s, where
+/// its slow part would take 4 (16 replies of 64 KiB past 5 MiB, 250 ms each); the preview is the
+/// one that was there, the same window.
+#[test]
+fn es6_esc_cancels_a_read_on_the_previews_stream() {
+    let (connect, odd) = odd_fs("big.txt", Odd::Slow);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    ed_text_file(&mut fx, "big.txt", 6 << 20);
+    // Past what the preview reads (its index stops at 4 MiB, 02 §4.3) the stream is slow.
+    odd.from.store(5 << 20, Ordering::Relaxed);
+    odd.delay.store(250, Ordering::Relaxed);
+    odd.armed.store(true, Ordering::Relaxed);
+    fx.ed_bar_on("big.txt");
+    let window = fx.b.preview.shown_window();
+    assert!(window.is_some(), "the preview");
+    assert_eq!(
+        odd.taken.load(Ordering::Relaxed),
+        0,
+        "the preview reads none of it"
+    );
+    fx.key(Key::F4);
+    // The read is past what the preview cached, on the slow part, before Esc.
+    ed_taken_past(&mut fx, &odd, 0);
+    assert!(fx.b.ed.reading.is_some(), "on its way");
+    let done = ed_reading_done(&fx);
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.b.ed.reading.is_none(), "Esc: nothing opens, at once");
+    assert!(fx.b.editing.is_none());
+    let said = fx.b.status_line().text;
+    assert!(said.contains("cancelled; big.txt was not opened"), "{said}");
+    assert!(ed_done(&done, 2), "the read stopped");
+    fx.settle();
+    assert_eq!(fx.b.preview.shown_window(), window, "the preview as it was");
+}
+
+/// ES-6, a read that fails (12 §6.2's last column): a previewed remote text whose rest cannot be
+/// read — F4: nothing opens, the status row says why, and the preview is the one that was there,
+/// the same window.
+#[test]
+fn es6_a_failed_read_gives_the_preview_back() {
+    let (connect, odd) = odd_fs("big.txt", Odd::Fails);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    ed_text_file(&mut fx, "big.txt", 6 << 20);
+    odd.from.store(5 << 20, Ordering::Relaxed);
+    odd.armed.store(true, Ordering::Relaxed);
+    fx.ed_bar_on("big.txt");
+    let window = fx.b.preview.shown_window();
+    assert!(window.is_some(), "the preview");
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.ed.reading.is_none());
+    assert!(fx.b.editing.is_none(), "nothing opens");
+    let said = fx.b.status_line();
+    assert!(said.error, "{}", said.text);
+    assert!(
+        said.text.contains("the connection dropped"),
+        "{}",
+        said.text
+    );
+    assert_eq!(fx.b.preview.shown_window(), window, "the preview as it was");
+}
+
+/// 12 §7.4: the read takes the preview's cached blocks as the version its stream opened. A
+/// change the stream cannot see — the same size, the same second — is not in the editor, and
+/// Save does not write over it: the conflict dialog (E22), the file as the other writer left it.
+#[test]
+fn es6_a_change_the_stream_has_not_seen_is_caught_at_save() {
+    let mut fx = fixture_with(Some("box"), local_connect(), None);
+    let path = format!("{}/notes.txt", fx.root);
+    fx.ed_bar_on("notes.txt");
+    let then = mtime(&path);
+    std::fs::write(&path, "PLAIN NOTES\n").unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(then).unwrap();
+    drop(file);
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert_eq!(fx.ed_bytes(), b"plain notes\n", "the stream's version");
+    fx.typed("x");
+    fx.key(Key::F2);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(
+        fx.ed().view.asking(),
+        "the conflict dialog: {}",
+        fx.ed_said()
+    );
+    let grid = Grid::over(fx.drv.ctx.content_rect());
+    let screen = fx.ed_rows(grid.cols, grid.rows).join("\n");
+    assert!(screen.contains("its content changed"), "{screen}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "PLAIN NOTES\n");
+}
+
+/// 12 E14 from the Enter viewer: F4 reads the file on the stream the viewer's views share (the
+/// preview's, handed over) — the blocks it holds are not read again, no session is opened for
+/// the read, and none for a preview while it is on its way (the viewer it left is not prepared
+/// again behind it).
+#[test]
+fn es6_f4_in_the_viewer_reads_on_its_stream() {
+    const SIZE: usize = 2 << 20;
+    let block = crate::stream::BLOCK;
+    let body = lines_of(SIZE);
+    let budgets = (SIZE as u64 + 2 * block, 0);
+    let Some((mut fx, meter)) = sftp_box("big.txt", Ok(&body), budgets) else {
+        return;
+    };
+    fx.ed_bar_on("big.txt");
+    fx.open("big.txt");
+    let viewed = crossing_ends(&mut fx, &meter);
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "{}", fx.b.status_line().text);
+    assert!(fx.ed_bytes() == body, "the file, whole");
+    let grew = crossed(&meter) - viewed;
+    let rest = SIZE as u64 - viewed;
+    assert!(
+        grew.abs_diff(rest) <= block,
+        "grew by {grew}, the rest is {rest}"
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        1,
+        "no session opened"
+    );
+    assert_eq!(
+        meter.peak.load(Ordering::SeqCst),
+        1,
+        "one session throughout"
+    );
+    assert!(!meter.tripped());
+}
+
+/// 12 E14 with nothing to lend (dual mode, no preview), over real SFTP: F4 opens a stream for the
+/// read as an opening opens one — the file whole, nothing read whole, nothing asked twice, that
+/// stream closed with the read — and the `Origin` connects at the first Save, the sessions never
+/// more than 2.
+#[test]
+fn es6_with_no_preview_the_read_opens_a_stream_of_its_own() {
+    const SIZE: usize = 2 << 20;
+    let block = crate::stream::BLOCK;
+    let body = lines_of(SIZE);
+    let budgets = (SIZE as u64 + block, 3 * SIZE as u64);
+    let Some((mut fx, meter)) = sftp_box("big.txt", Ok(&body), budgets) else {
+        return;
+    };
+    fx.key(Key::F9);
+    fx.ed_bar_on("big.txt");
+    assert_eq!(meter.connects.load(Ordering::SeqCst), 0, "no preview");
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "{}", fx.b.status_line().text);
+    assert!(fx.ed_bytes() == body, "the file, whole");
+    assert_eq!(
+        meter.whole_bytes.load(Ordering::SeqCst),
+        0,
+        "nothing read whole"
+    );
+    assert_eq!(meter.opened.lock().unwrap().len(), 1, "one stream");
+    assert_eq!(meter.connects.load(Ordering::SeqCst), 1, "its connection");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while meter.closed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        meter.closed.lock().unwrap().len(),
+        1,
+        "closed with the read"
+    );
+    fx.typed("x");
+    fx.key(Key::F2);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(
+        fx.ed().view.editor().buffer().is_saved(),
+        "{}",
+        fx.ed_said()
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        2,
+        "the Origin, at the first Save (E14)"
+    );
+    let peak = meter.peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} sessions at once");
+    assert!(!meter.tripped(), "nothing asked twice");
+}
+
+/// 12 §9.2's Reload on a remote file, over real SFTP: the conflict dialog's Reload reads the file
+/// again whole over the editor's `Origin` (`read_remote`) — the other writer's bytes and the undo
+/// line — with no session more than the Save's.
+#[test]
+fn es6_reload_reads_a_remote_file_again_over_the_origin() {
+    let budgets = (1 << 20, 1 << 20);
+    let Some((mut fx, meter)) = sftp_box("notes.txt", Ok(b"plain notes\n"), budgets) else {
+        return;
+    };
+    fx.ed_open("notes.txt");
+    fx.typed("x");
+    let path = format!("{}/notes.txt", fx.root);
+    std::fs::write(&path, "another writer\n").unwrap();
+    fx.key(Key::F2);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(
+        fx.ed().view.asking(),
+        "the conflict dialog: {}",
+        fx.ed_said()
+    );
+    let connects = meter.connects.load(Ordering::SeqCst);
+    let reads = meter.whole_reads.load(Ordering::SeqCst);
+    fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+    fx.drv.idle(&mut fx.b, 2);
+    if fx.ed().view.asking() {
+        // Reload's own question: the edits go.
+        fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+        fx.drv.idle(&mut fx.b, 2);
+    }
+    assert_eq!(fx.ed_bytes(), b"another writer\n", "read again");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("undo history cleared — the file was read again"),
+        "{said}"
+    );
+    assert!(
+        meter.whole_reads.load(Ordering::SeqCst) > reads,
+        "read whole over the Origin"
+    );
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        connects,
+        "on the Save's session"
+    );
+    let peak = meter.peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} sessions at once");
+}
+
+/// 12 §15's `open=A;edit=B` on a remote folder: `edit=` plays at the next listing, A's viewer up —
+/// the editor titled B reads B, never A's stream (12 E14 lends a viewer's stream only to a read of
+/// its own file).
+#[test]
+fn es6_open_a_then_edit_b_reads_b() {
+    let mut fx = fixture_with(Some("box"), local_connect(), None);
+    // A in UTF-16LE (its BOM), B in UTF-8: the editor takes B's encoding, not A's viewer's.
+    let mut wide = vec![0xFF, 0xFE];
+    wide.extend("wide notes\n".encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(format!("{}/wide.txt", fx.root), wide).unwrap();
+    let state = crate::gui::State::parse("open=wide.txt;edit=zeta.md").unwrap();
+    fx.b.scripted(&state);
+    let root = fx.root.clone();
+    fx.b.list(None, root.clone(), None, None);
+    fx.ed_wait(|b| b.viewer.is_some() && b.ready());
+    let viewed = fx.b.viewer.as_ref().map(|v| v.abs.clone());
+    assert!(
+        viewed.is_some_and(|v| v.ends_with("/wide.txt")),
+        "A's viewer"
+    );
+    let shown = (fx.b.viewer.as_ref()).and_then(|v| v.embedded.window.encoding());
+    assert_eq!(
+        shown.map(|(e, _)| e.label()),
+        Some("UTF-16LE"),
+        "A's encoding"
+    );
+    fx.b.list(None, root, None, None);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "{}", fx.b.status_line().text);
+    assert_eq!(fx.ed().name, "zeta.md");
+    assert_eq!(fx.ed_bytes(), b"# zeta\n", "B's bytes");
+    let target = (fx.ed().session.as_ref()).map(|s| s.target().to_string());
+    assert!(target.is_some_and(|t| t.ends_with("/zeta.md")), "B's Saves");
+    let encoding = fx.ed().view.editor().buffer().encoding();
+    assert_eq!(encoding.label(), "UTF-8", "B's encoding");
+}
+
+/// 12 §7.4 through a link retargeted after its preview: `conf.txt` → `a.txt` previewed, then
+/// pointed at `b.txt`. The preview's stream reads `a.txt`, so it is not lent: F4 reads `b.txt`, the
+/// file the link names now, and Saves go there.
+#[test]
+fn es6_a_link_retargeted_after_its_preview_reads_what_it_names_now() {
+    let mut fx = fixture_with(Some("box"), local_connect(), None);
+    let (a, b, link) = (
+        format!("{}/a.txt", fx.root),
+        format!("{}/b.txt", fx.root),
+        format!("{}/conf.txt", fx.root),
+    );
+    std::fs::write(&a, "version a\n").unwrap();
+    std::fs::write(&b, "version b\n").unwrap();
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    let root = fx.root.clone();
+    fx.b.list(None, root, None, None);
+    fx.settle();
+    fx.ed_bar_on("conf.txt");
+    let lent = fx.b.preview.stream(&link).map(|s| s.abs);
+    assert!(
+        lent.is_some_and(|s| s.ends_with("/a.txt")),
+        "the preview reads a"
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("b.txt", &link).unwrap();
+    fx.key(Key::F4);
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert!(fx.b.editing.is_some(), "{}", fx.b.status_line().text);
+    assert_eq!(fx.ed_bytes(), b"version b\n", "what the link names now");
+    let target = (fx.ed().session.as_ref()).map(|s| s.target().to_string());
+    assert!(
+        target.is_some_and(|t| t.ends_with("/b.txt")),
+        "its Saves go to b"
+    );
+    fx.typed("x");
+    fx.key(Key::F2);
+    fx.drv.idle(&mut fx.b, 2);
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "xversion b\n",
+        "saved to b"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "version a\n",
+        "a untouched"
+    );
 }
