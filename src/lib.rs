@@ -18,6 +18,11 @@
 //! [`channel`] reports and switches the release channel and updates sopen through Homebrew
 //! (`.prd/01-spec.md` §4b).
 
+// Under `sopen --tui` the standard output is the screen: a print there draws over it
+// (F-backup-stdout). The standard error is held while the terminal is, so it stays allowed; a
+// print a run makes without the terminal held says why at its `allow`. Tests may print.
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
+
 pub mod app;
 pub mod cache;
 pub mod channel;

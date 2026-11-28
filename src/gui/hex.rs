@@ -1399,6 +1399,7 @@ fn save_as_hold() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+#[allow(clippy::print_stdout)] // A scripted run without a window: never under the TUI.
 fn autosave(mut file: HexFile, doc: &mut HexDoc, hooks: &Hooks) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     if let Some(folder) = save_as_hook() {
@@ -1493,6 +1494,7 @@ fn autosave(mut file: HexFile, doc: &mut HexDoc, hooks: &Hooks) -> Result<Outcom
 
 /// `SOPEN_AUTOSAVE` with `SOPEN_SAVE_AS`: the edits saved as a new local file in `folder`
 /// without a window (07 §7), its progress on stderr, `saved <path>` on stdout.
+#[allow(clippy::print_stdout)] // A scripted run without a window: never under the TUI.
 fn autosave_as(file: HexFile, doc: &mut HexDoc, folder: &Path) -> Result<Outcome> {
     let size = file.size();
     let name = file.name();
@@ -1555,9 +1557,10 @@ fn plural_bytes(n: u64) -> String {
 // ---------------------------------------------------------------------------------------------
 // The window.
 
-/// Prints a finished save to the terminal, records it in `outcome` and returns the window's
-/// one-line status and what must be shown whole (the disclosure rows). Also used for a save
-/// still in flight when the window went away.
+/// Prints a finished save to the terminal — on the standard error, which `sopen --tui` keeps
+/// until it lets the terminal go (the standard output is its screen) — records it in `outcome`
+/// and returns the window's one-line status and what must be shown whole (the disclosure rows).
+/// Also used for a save still in flight when the window went away.
 fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<String>) {
     match result {
         Ok(JobDone::Saved(Saved::Written {
@@ -1567,7 +1570,7 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
         })) => {
             outcome.saved = true;
             outcome.refused = None;
-            println!("saved {remote}");
+            eprintln!("saved {remote}");
             for note in notes {
                 eprintln!("sopen: {note}");
             }
@@ -1587,21 +1590,21 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
             )
         }
         Ok(JobDone::Copy(path)) => {
-            println!("saved a copy at {path}");
+            eprintln!("saved a copy at {path}");
             (Status::info(format!("saved a copy at {path}")), Vec::new())
         }
         Ok(JobDone::Streamed { line, done }) => match done {
             Streamed::Saved { notes, .. } => {
                 outcome.saved = true;
                 outcome.refused = None;
-                println!("{line}");
+                eprintln!("{line}");
                 for note in notes {
                     eprintln!("sopen: {note}");
                 }
                 (Status::info(line.clone()), notes.clone())
             }
             Streamed::Copied { path, notes, .. } => {
-                println!("saved a copy at {path}");
+                eprintln!("saved a copy at {path}");
                 for note in notes {
                     eprintln!("sopen: {note}");
                 }
@@ -1617,7 +1620,7 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
             }
             Streamed::FoundLanded { .. } => {
                 outcome.saved = true;
-                println!("{line}");
+                eprintln!("{line}");
                 (Status::info(line.clone()), Vec::new())
             }
             // The question is asked in its own row (`HexWindow::left_row`).

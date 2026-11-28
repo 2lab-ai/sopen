@@ -2095,6 +2095,9 @@ pub fn run_window_sized<W: Window + 'static>(
     started?;
     if hooks.cells.is_some() {
         match dump_result.lock().unwrap().take() {
+            // Only a window started directly: the TUI's switch never carries the cells hook
+            // (`term::here`'s `Hooks` for its window).
+            #[allow(clippy::print_stdout)]
             Some(Ok(line)) => println!("{line}"),
             Some(Err(e)) => bail!("{e}"),
             None => bail!("the window closed before its cells were written"),
@@ -2102,6 +2105,8 @@ pub fn run_window_sized<W: Window + 'static>(
     }
     if hooks.screenshot.is_some() {
         match shot_result.lock().unwrap().take() {
+            // The window has closed; a TUI's switch let the terminal go before it opened.
+            #[allow(clippy::print_stdout)]
             Some(Ok(line)) => println!("{line}"),
             Some(Err(e)) => bail!("{e}"),
             None => bail!("the window closed before the screenshot was taken"),

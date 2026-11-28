@@ -2352,7 +2352,11 @@ fn here(
         Ok(end) => Ok(match end? {
             End::Closed => {
                 if let Some(line) = written {
-                    println!("{line}");
+                    // The terminal is let go: the backend was dropped above.
+                    #[allow(clippy::print_stdout)]
+                    {
+                        println!("{line}");
+                    }
                 }
                 None
             }
