@@ -535,8 +535,12 @@ fn hex_flag_saves_patches_to_a_text_file() {
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(std::fs::read(&file).unwrap(), b"Hello, WOrld\n");
+    // The backup line on stderr (as under `sopen --tui`, whose screen stdout is), the result on
+    // stdout.
+    let said = text(&out.stderr);
+    assert!(said.contains("backup of "), "{said}");
     let printed = text(&out.stdout);
-    assert!(printed.contains("backup of "), "{printed}");
+    assert!(!printed.contains("backup of "), "{printed}");
     assert!(printed.contains("(3 bytes changed)"), "{printed}");
     let backups = files(&sopen::cache::backup_root(&tmp.path().join("cache")));
     assert_eq!(backups.len(), 1, "{backups:?}");
@@ -1343,8 +1347,9 @@ fn image_autosave_backs_up_then_overwrites() {
         ],
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stderr);
+    assert!(said.contains("backup of "), "{said}");
     let printed = text(&out.stdout);
-    assert!(printed.contains("backup of "), "{printed}");
     assert!(printed.contains("saved "), "{printed}");
     let after = std::fs::read(&png).unwrap();
     assert_ne!(after, before);

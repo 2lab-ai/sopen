@@ -914,7 +914,9 @@ impl HexFile {
             Err(e) => return Err(e.context(format!("{} was not touched", self.origin.display()))),
         };
         if let Some(path) = &pass.backup {
-            println!("backup of {} at {}", self.origin.display(), path.display());
+            // On the standard error: under `sopen --tui` the standard output is the screen, and
+            // what goes to the standard error is kept and printed once the terminal is let go.
+            eprintln!("backup of {} at {}", self.origin.display(), path.display());
             self.backup = Some(path.clone());
         }
         let backup = self.backup.clone().expect("made by the first pass");
