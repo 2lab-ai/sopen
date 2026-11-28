@@ -98,7 +98,8 @@ link (never what it points at); `Esc` stops it between entries.
 | `F1` | the keys of where you are |
 | `F2` (or `Shift+F6`) | rename the entry, in its row |
 | `F3` | view the file (as Enter) |
-| `F4` | open the folder or file in VS Code / Zed |
+| `F4` | a text file: edit it here, in xtools's editor (the list becomes a column at the left: Tab between its Dir and Git tabs, `F6` between the column and the text, `F2` saves, `Esc` or `F3` goes back, asking first when there are unsaved edits); a folder: open it in VS Code / Zed |
+| `Shift+F4` | open the folder or file in VS Code / Zed |
 | `F5` / `F6` | copy / move the selection (or the entry) to the other panel's folder — asks first; the target can be any folder, `host:/path` too |
 | `F7` | make a folder here (asks its name); the bar goes on it |
 | `F8` / `Del` / `⌘⌫` (macOS) | delete the selection (or the entry) — asks first, and says where it goes: a local entry to the Trash (macOS's, or the freedesktop Trash on Linux; where there is none, permanently, said before anything is removed), a remote one permanently (SFTP has no Trash) |

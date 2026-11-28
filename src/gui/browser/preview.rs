@@ -15,9 +15,10 @@
 //!   frees nothing. So the window has at most one preview worker and one preview session.
 //! - **The exits**: the bar on another file, a folder or `..`, F9, Tab — the display changes,
 //!   the preparation is cancelled and the preview dropped (a remote one's stream gives its
-//!   connection back for the next preparation, 06 §13; nothing of it is on disk); F4 changes
-//!   nothing; Enter or F3 takes the preview away as a viewer ([`Host::take`]); the window
-//!   closing cancels and does not wait ([`Host::cancel`]).
+//!   connection back for the next preparation, 06 §13; nothing of it is on disk); F4 on a text
+//!   file hands the side to xtools's editor (12 §6), which drops the preview until it closes;
+//!   Enter or F3 takes the preview away as a viewer ([`Host::take`]); the window closing cancels
+//!   and does not wait ([`Host::cancel`]).
 //! - **Held, not drawn** (a viewer covers the panels): the preview is told
 //!   (`Window::set_shown(false)`), so a streamed one does not poll its file (06 §5).
 //! - **The side in cells** ([`Host::ui`], 10 §17's X3-preview): its frame titled with the file,

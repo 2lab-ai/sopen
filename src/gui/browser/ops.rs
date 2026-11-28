@@ -1395,6 +1395,9 @@ pub struct DeleteDialog {
     /// ([`Ops::trash_checked`]).
     check: Option<u64>,
     keyboard: Keyboard,
+    /// The file open in xtools's editor is among them (12 §9.4): Enter cancels, the hint says
+    /// so, and Tab, then Enter, deletes.
+    edited: Option<String>,
 }
 
 fn delete_focus_id() -> egui::Id {
@@ -1434,6 +1437,7 @@ impl DeleteDialog {
             bin,
             check: None,
             keyboard: Keyboard::default(),
+            edited: None,
         })
     }
 
@@ -1461,7 +1465,15 @@ impl DeleteDialog {
         parts.extend([
             Part::Blank,
             Part::Buttons(vec![delete, Button::new("Cancel", id.with("cancel"))]),
-            Part::Text("Enter deletes · Esc cancels".to_string(), Ink::Weak),
+            match &self.edited {
+                None => Part::Text("Enter deletes · Esc cancels".to_string(), Ink::Weak),
+                Some(name) => Part::Text(
+                    format!(
+                        "{name} is open in the editor — Enter cancels; Tab, then Enter, deletes"
+                    ),
+                    Ink::Error,
+                ),
+            },
         ]);
         dialog::layout(grid, "Delete", 60, &parts)
     }
@@ -1472,8 +1484,10 @@ impl DeleteDialog {
         let layout = self.layout(grid);
         let shown = dialog::show(ctx, id, &layout, Inputs::default());
         self.keyboard.laid(&shown.controls);
-        let go = keys.enter || shown.clicked(id.with("go"));
-        let cancel = keys.escape || shown.clicked(id.with("cancel"));
+        // Holding the edited file, Enter on the question cancels (12 §9.4, E6).
+        let held = self.edited.is_some();
+        let go = (keys.enter && !held) || shown.clicked(id.with("go"));
+        let cancel = keys.escape || (keys.enter && held) || shown.clicked(id.with("cancel"));
         if cancel || shown.modal.backdrop_response.clicked() {
             Some(CopyEnd::Cancel)
         } else if go && self.bin != Bin::Checking {
@@ -1774,6 +1788,22 @@ impl Ops {
                 None
             }
             Err(why) => Some(Status::error(why)),
+        }
+    }
+
+    /// The delete dialog open holds `file`, the file xtools's editor has open, or a folder it is
+    /// in (12 §9.4): it says so, and Enter cancels it.
+    pub fn hold_edited(&mut self, file: &str) {
+        let Some(d) = self.delete.as_mut() else {
+            return;
+        };
+        let top = d.dir.dir.trim_end_matches('/');
+        let holds = |n: &String| {
+            let path = format!("{top}/{n}");
+            file == path || file.starts_with(&format!("{path}/"))
+        };
+        if d.names.iter().any(holds) {
+            d.edited = Some(crate::remote::split_parent(file).1.to_string());
         }
     }
 

@@ -78,16 +78,20 @@ pub enum Context {
     Tree,
     /// A dialog, or any text field with the typing (04 §3 rule 4): only Enter and Esc act.
     Dialog,
+    /// xtools's editor (12 §5.1): its rows are listed here, for F1, the F-key row and one table's
+    /// checks; `edit::arm::decide` decides them ([`Command::Editor`] names what it makes of each).
+    Editor,
 }
 
 impl Context {
     #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it.
-    pub const ALL: [Context; 5] = [
+    pub const ALL: [Context; 6] = [
         Context::List,
         Context::Viewer,
         Context::Git,
         Context::Tree,
         Context::Dialog,
+        Context::Editor,
     ];
 
     /// How the help screen's title names it.
@@ -98,6 +102,7 @@ impl Context {
             Context::Git => "the git panel",
             Context::Tree => "the directory tree",
             Context::Dialog => "a dialog",
+            Context::Editor => "the editor",
         }
     }
 }
@@ -131,8 +136,11 @@ pub enum Command {
     Rename,
     /// F3: the file under the bar in its viewer; a folder stays (01 §3a).
     View,
-    /// F4 (list, viewer, git panel): VS Code or Zed (01 A2; 03 §9.1).
+    /// F4 (list, viewer, git panel): a text file in xtools's editor, in place (12 §6.2); a folder,
+    /// or the git panel's top level, in VS Code or Zed (01 A2, A11; 03 §9.1).
     Edit,
+    /// Shift+F4 (list, viewer, git panel): VS Code or Zed, today's F4 (12 E3).
+    External,
     /// F5: copy to the other panel's folder (04 §5.2).
     Copy,
     /// F6: move to the other panel's folder (04 §5.2).
@@ -261,6 +269,90 @@ pub enum Command {
     Accept,
     /// Esc: cancel.
     Cancel,
+    /// A row of the editor's (12 §5.1): what `edit::arm` makes of it.
+    Editor(Ed),
+}
+
+/// What `edit::arm::decide` makes of an editor row (12 §5.1), by the name of its
+/// `edit::arm::Command`: the table lists the rows, the editor's keys decide them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ed {
+    Move,
+    ToggleInsert,
+    NewLine,
+    Tab,
+    Unindent,
+    DeleteRight,
+    DeleteLeft,
+    DeleteLine,
+    DeleteWord,
+    InsertLine,
+    ArmBlock,
+    Copy,
+    Cut,
+    /// The window's paste (Cmd/Ctrl+V, Shift+Ins); in a terminal its own paste's line (E9).
+    PasteClipboard,
+    DeleteBlock,
+    Save,
+    SaveCopy,
+    SaveAs,
+    Undo,
+    Redo,
+    Find,
+    FindAgain,
+    GoTo,
+    SelectAll,
+    Reread,
+    Help,
+    Leave,
+    View,
+    External,
+    Panel,
+    Menu,
+    Close,
+}
+
+impl Ed {
+    /// The row `command` is of (`None`: no row's — typing, nothing, an arming's own end).
+    #[cfg_attr(not(test), allow(dead_code))] // The tests' (TK-1's form, EK-6).
+    pub(crate) fn of(command: &crate::edit::arm::Command) -> Option<Ed> {
+        use crate::edit::arm::Command as A;
+        Some(match command {
+            A::Move(..) => Ed::Move,
+            A::ToggleInsert => Ed::ToggleInsert,
+            A::NewLine => Ed::NewLine,
+            A::Tab => Ed::Tab,
+            A::Unindent => Ed::Unindent,
+            A::DeleteRight => Ed::DeleteRight,
+            A::DeleteLeft => Ed::DeleteLeft,
+            A::DeleteLine => Ed::DeleteLine,
+            A::DeleteWord => Ed::DeleteWord,
+            A::InsertLine => Ed::InsertLine,
+            A::ArmBlock => Ed::ArmBlock,
+            A::Copy => Ed::Copy,
+            A::Cut => Ed::Cut,
+            A::PasteClipboard | A::TerminalPaste => Ed::PasteClipboard,
+            A::DeleteBlock => Ed::DeleteBlock,
+            A::Save => Ed::Save,
+            A::SaveCopy => Ed::SaveCopy,
+            A::SaveAs => Ed::SaveAs,
+            A::Undo { .. } => Ed::Undo,
+            A::Redo => Ed::Redo,
+            A::Find => Ed::Find,
+            A::FindAgain => Ed::FindAgain,
+            A::GoTo => Ed::GoTo,
+            A::SelectAll => Ed::SelectAll,
+            A::Reread => Ed::Reread,
+            A::Help => Ed::Help,
+            A::Leave => Ed::Leave,
+            A::View => Ed::View,
+            A::External => Ed::External,
+            A::Panel => Ed::Panel,
+            A::Menu => Ed::Menu,
+            A::Close => Ed::Close,
+            _ => return None,
+        })
+    }
 }
 
 impl Command {
@@ -285,6 +377,10 @@ pub enum Mods {
     CommandShift,
     /// ⌘ only, so macOS only (⌘⌫).
     MacCmd,
+    /// Alt with Cmd/Ctrl (the editor's Save As…, 12 §5.1).
+    CommandAlt,
+    /// Shift with Alt (the editor's Redo, Shift+Alt+Backspace).
+    ShiftAlt,
 }
 
 impl Mods {
@@ -302,6 +398,8 @@ impl Mods {
             Mods::Command => command_only && !m.alt && !m.shift,
             Mods::CommandShift => command_only && m.shift && !m.alt,
             Mods::MacCmd => m.mac_cmd && !m.ctrl && !m.alt && !m.shift,
+            Mods::CommandAlt => command_only && m.alt && !m.shift,
+            Mods::ShiftAlt => m.shift && m.alt && !any_command,
         }
     }
 
@@ -320,6 +418,8 @@ impl Mods {
             Mods::Command => "Ctrl/⌘+",
             Mods::CommandShift => "Ctrl/⌘+Shift+",
             Mods::MacCmd => "⌘+",
+            Mods::CommandAlt => "Alt+Ctrl/⌘+",
+            Mods::ShiftAlt => "Shift+Alt+",
         }
         .to_string()
     }
@@ -441,11 +541,26 @@ const MENU: &str = "The menu of what is under the bar";
 const MARK: &str = "Mark or unmark the row, then step down (a changed file: stage or unstage it)";
 const BACK_TO_LIST: &str = "Back to the list";
 const CLOSE_TREE: &str = "Close the tree, the list as it was";
+const EXTERNAL: &str = "In VS Code or Zed (as F4 was before xtools's editor)";
+// The editor's words (12 §5.1).
+const CARET: &str = "The caret: a character, the line's start or end, a page";
+const WORD: &str = "The caret a word left or right";
+const ENDS: &str = "The file's start (after a BOM) or end";
+const EXTEND: &str = "Those with Shift: extend the block";
+const ED_SAVE: &str = "Save (in a terminal Ctrl+S asks first until Shift is known)";
+const ED_UNDO: &str = "Undo";
+const ED_REDO: &str = "Redo (a legacy terminal sends Ctrl+Shift+Z as Ctrl+Z: F10 E R)";
+const ED_LEAVE: &str = "Leave the editor for where F4 was pressed (asks first when unsaved)";
+const ED_PASTE: &str = "Paste (in a terminal: the terminal's own paste, ⌘V or Ctrl+Shift+V)";
+const ED_CLOSE: &str = "sopen's close (asks first when unsaved)";
 
 use Command as C;
-use Context::{Dialog, Git, List, Tree as TreeSide, Viewer};
+use Context::{Dialog, Editor as EditorSide, Git, List, Tree as TreeSide, Viewer};
 use Key as K;
-use Mods::{Alt, Command as Cmd, CommandShift as CmdShift, MacCmd, None as Plain, Shift};
+use Mods::{
+    Alt, Command as Cmd, CommandAlt as CmdAlt, CommandShift as CmdShift, MacCmd, None as Plain,
+    Shift, ShiftAlt,
+};
 use Step::{Down, End, Home, PageDown, PageUp, Up};
 
 /// Every context's rows, landed or not, in the order the help screen lists them. Modifier
@@ -458,7 +573,8 @@ pub const TABLE: &[Row] = &[
     key(List, K::F6, Shift, C::Rename, "", RENAME, 1),
     key(List, K::F2, Plain, C::Rename, "Rename", RENAME, 1),
     key(List, K::F3, Plain, C::View, "View", "The file under the bar in its viewer", 1),
-    key(List, K::F4, Plain, C::Edit, "Edit", "The entry under the bar in VS Code or Zed", 1),
+    key(List, K::F4, Shift, C::External, "", EXTERNAL, 1),
+    key(List, K::F4, Plain, C::Edit, "Edit", "A text file in xtools's editor, here; a folder in VS Code or Zed", 1),
     key(List, K::F5, Plain, C::Copy, "Copy", "Copy to the other panel's folder (asks first)", 1),
     key(List, K::F6, Plain, C::Move, "Move", "Move to the other panel's folder (asks first)", 1),
     key(List, K::F7, Plain, C::MakeFolder, "MkDir", "Make a folder (asks its name)", 6),
@@ -498,7 +614,8 @@ pub const TABLE: &[Row] = &[
     key(Viewer, K::F1, Plain, C::Help, "Help", HELP, 1),
     key(Viewer, K::F3, Plain, C::CloseViewer, "Exit", CLOSE_VIEWER, 1),
     key(Viewer, K::Escape, Plain, C::CloseViewer, "", CLOSE_VIEWER, 1),
-    key(Viewer, K::F4, Plain, C::Edit, "Edit", "The file in VS Code or Zed", 1),
+    key(Viewer, K::F4, Shift, C::External, "", EXTERNAL, 1),
+    key(Viewer, K::F4, Plain, C::Edit, "Edit", "The file in xtools's editor, at this place", 1),
     key(Viewer, K::Num1, Plain, C::ViewKey, "", VIEWS, 1),
     key(Viewer, K::Num2, Plain, C::ViewKey, "", VIEWS, 1),
     key(Viewer, K::Num3, Plain, C::ViewKey, "", VIEWS, 1),
@@ -509,7 +626,8 @@ pub const TABLE: &[Row] = &[
     key(Git, K::F3, Shift, C::RevisionFile, "", "The file at this revision", 2),
     key(Git, K::F3, Plain, C::Details, "View", DETAILS, 2),
     key(Git, K::Enter, Plain, C::Details, "", DETAILS, 2),
-    key(Git, K::F4, Plain, C::Edit, "Edit", "The repository (uncommitted row: the file) in the editor", 2),
+    key(Git, K::F4, Shift, C::External, "", EXTERNAL, 2),
+    key(Git, K::F4, Plain, C::Edit, "Edit", "A file row in xtools's editor; elsewhere the repository in VS Code or Zed", 2),
     key(Git, K::F5, Plain, C::Pick, "Pick", "Cherry-pick it or the marked ones; a stash: apply it", 3),
     key(Git, K::F6, Plain, C::Rebase, "Rebase", "Rebase the current branch onto it", 3),
     key(Git, K::F7, Plain, C::Branch, "Branch", "A new branch here (uncommitted row: commit)", 3),
@@ -566,6 +684,75 @@ pub const TABLE: &[Row] = &[
     letter(TreeSide, C::Jump(' '), "The next folder starting with it", 5),
     key(TreeSide, K::Space, Plain, C::SizeNow, "", "Size the folder now", 5),
     key(TreeSide, K::R, Cmd, C::Reread, "", "List the folder again", 5),
+    // xtools's editor (12 §5.1): `edit::arm` decides them; listed for F1 and the F-key row.
+    key(EditorSide, K::F1, Plain, C::Editor(Ed::Help), "Help", HELP, 1),
+    key(EditorSide, K::F2, Plain, C::Editor(Ed::Save), "Save", ED_SAVE, 1),
+    key(EditorSide, K::F3, Plain, C::Editor(Ed::Leave), "Exit", ED_LEAVE, 1),
+    key(EditorSide, K::Escape, Plain, C::Editor(Ed::Leave), "", ED_LEAVE, 1),
+    key(EditorSide, K::F4, Shift, C::Editor(Ed::External), "", "Leave it, then the file in VS Code or Zed", 1),
+    key(EditorSide, K::F4, Plain, C::Editor(Ed::View), "View", "The viewer on this file, at the caret", 1),
+    key(EditorSide, K::F5, Plain, C::Editor(Ed::Save), "Save", ED_SAVE, 1),
+    key(EditorSide, K::F6, Plain, C::Editor(Ed::Panel), "Panel", "The keyboard to the column (Dir, Git) and back", 1),
+    key(EditorSide, K::F7, Plain, C::Editor(Ed::SaveAs), "SaveAs", "Save As… (a new local file)", 1),
+    key(EditorSide, K::F10, Plain, C::Editor(Ed::Menu), "Menu", "The menus: File Edit Search Block Git Options", 1),
+    key(EditorSide, K::F9, Plain, C::ViewKey, "View", "Then 1, 2 or 3: that view of the file (leaves the editor, asks first when unsaved)", 1),
+    key(EditorSide, K::ArrowLeft, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::ArrowRight, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::ArrowUp, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::ArrowDown, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::Home, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::End, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::PageUp, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::PageDown, Plain, C::Editor(Ed::Move), "", CARET, 1),
+    key(EditorSide, K::ArrowLeft, Cmd, C::Editor(Ed::Move), "", WORD, 1),
+    key(EditorSide, K::ArrowRight, Cmd, C::Editor(Ed::Move), "", WORD, 1),
+    key(EditorSide, K::Home, Cmd, C::Editor(Ed::Move), "", ENDS, 1),
+    key(EditorSide, K::End, Cmd, C::Editor(Ed::Move), "", ENDS, 1),
+    key(EditorSide, K::PageUp, Cmd, C::Editor(Ed::Move), "", ENDS, 1),
+    key(EditorSide, K::PageDown, Cmd, C::Editor(Ed::Move), "", ENDS, 1),
+    key(EditorSide, K::ArrowLeft, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::ArrowRight, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::ArrowUp, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::ArrowDown, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::Home, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::End, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::PageUp, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::PageDown, Shift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::ArrowLeft, CmdShift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::ArrowRight, CmdShift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::Home, CmdShift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::End, CmdShift, C::Editor(Ed::Move), "", EXTEND, 1),
+    key(EditorSide, K::Insert, Plain, C::Editor(Ed::ToggleInsert), "", "Insert ↔ Overwrite", 1),
+    key(EditorSide, K::Enter, Plain, C::Editor(Ed::NewLine), "", "A new line, indented as the line above while Indent is on", 1),
+    key(EditorSide, K::Tab, Plain, C::Editor(Ed::Tab), "", "A tab, or spaces to the next stop", 1),
+    key(EditorSide, K::Tab, Shift, C::Editor(Ed::Unindent), "", "Unindent the line or the block", 1),
+    key(EditorSide, K::Delete, Plain, C::Editor(Ed::DeleteRight), "", "Delete right (the block, when one is shown)", 1),
+    key(EditorSide, K::Backspace, Plain, C::Editor(Ed::DeleteLeft), "", "Delete left (the block, when one is shown)", 1),
+    key(EditorSide, K::Y, Cmd, C::Editor(Ed::DeleteLine), "", "Delete the line", 1),
+    key(EditorSide, K::T, Cmd, C::Editor(Ed::DeleteWord), "", "Delete the word right", 1),
+    key(EditorSide, K::N, Cmd, C::Editor(Ed::InsertLine), "", "Insert a line", 1),
+    key(EditorSide, K::K, Cmd, C::Editor(Ed::ArmBlock), "", "Then B K C V Y H I U L T S: the block's commands, S saves", 1),
+    key(EditorSide, K::Insert, Cmd, C::Editor(Ed::Copy), "", "Copy", 1),
+    key(EditorSide, K::C, Cmd, C::Editor(Ed::Copy), "", "Copy", 1),
+    key(EditorSide, K::Delete, Shift, C::Editor(Ed::Cut), "", "Cut", 1),
+    key(EditorSide, K::X, Cmd, C::Editor(Ed::Cut), "", "Cut", 1),
+    key(EditorSide, K::Insert, Shift, C::Editor(Ed::PasteClipboard), "", ED_PASTE, 1),
+    key(EditorSide, K::V, Cmd, C::Editor(Ed::PasteClipboard), "", ED_PASTE, 1),
+    key(EditorSide, K::Delete, Cmd, C::Editor(Ed::DeleteBlock), "", "Delete the block", 1),
+    key(EditorSide, K::S, CmdShift, C::Editor(Ed::SaveCopy), "", "Save copy: a new file beside it, never over it", 1),
+    key(EditorSide, K::S, CmdAlt, C::Editor(Ed::SaveAs), "", "Save As… (a new local file)", 1),
+    key(EditorSide, K::S, Cmd, C::Editor(Ed::Save), "", ED_SAVE, 1),
+    key(EditorSide, K::Z, CmdShift, C::Editor(Ed::Redo), "", ED_REDO, 1),
+    key(EditorSide, K::Backspace, ShiftAlt, C::Editor(Ed::Redo), "", ED_REDO, 1),
+    key(EditorSide, K::Z, Cmd, C::Editor(Ed::Undo), "", ED_UNDO, 1),
+    key(EditorSide, K::Backspace, Alt, C::Editor(Ed::Undo), "", ED_UNDO, 1),
+    key(EditorSide, K::F, Cmd, C::Editor(Ed::Find), "", "Find (Tab: Replace; options U W B N G)", 1),
+    key(EditorSide, K::L, Cmd, C::Editor(Ed::FindAgain), "", "Find again", 1),
+    key(EditorSide, K::G, Cmd, C::Editor(Ed::GoTo), "", "Go to line", 1),
+    key(EditorSide, K::A, Cmd, C::Editor(Ed::SelectAll), "", "Select all", 1),
+    key(EditorSide, K::R, Cmd, C::Editor(Ed::Reread), "", "Read the file again (asks first)", 1),
+    key(EditorSide, K::Q, Cmd, C::Editor(Ed::Close), "", ED_CLOSE, 1),
+    key(EditorSide, K::W, Cmd, C::Editor(Ed::Close), "", ED_CLOSE, 1),
     // A dialog, or a text field with the typing (04 §5.1, §3 rule 4).
     key(Dialog, K::Enter, Plain, C::Accept, "", "Go", 1),
     key(Dialog, K::Escape, Plain, C::Cancel, "", "Cancel", 1),
@@ -1392,5 +1579,71 @@ mod tests {
         assert_eq!(Trigger::Key(K::Escape, Mods::None).name(), "Esc");
         assert_eq!(Trigger::Char('*').name(), "*");
         assert_eq!(Trigger::Letter.name(), "a letter");
+    }
+
+    /// EK-6 (12 §5.1): every editor row of the table is what `edit::arm::decide` makes of its key
+    /// — in the window (Shift known) and in a terminal before Shift is known, where Ctrl+S arms
+    /// `^S` and Ctrl+V and Shift+Ins name the terminal's paste — so the table F1 and the F-key row
+    /// read from and the keys the editor acts on are one; and the editor's F-key row is §4's.
+    #[test]
+    fn ek6_every_editor_row_is_its_command() {
+        use crate::edit::arm::{decide, Armed, Backend, Press};
+        let name = |c: &dyn std::fmt::Debug| {
+            let all = format!("{c:?}");
+            all.split(['(', ' ', '{'])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut n = 0;
+        for row in TABLE.iter().filter(|r| r.context == EditorSide) {
+            let Trigger::Key(key, mods) = row.trigger else {
+                panic!("an editor row that is no key: {row:?}");
+            };
+            let modifiers = match mods {
+                Mods::None => NONE,
+                Mods::Shift => SHIFT,
+                Mods::Alt => ALT,
+                Mods::Command => Modifiers::COMMAND,
+                Mods::CommandShift => Modifiers::COMMAND | SHIFT,
+                Mods::CommandAlt => Modifiers::COMMAND | ALT,
+                Mods::ShiftAlt => SHIFT | ALT,
+                Mods::MacCmd => continue,
+            };
+            let press = Press::key(key, modifiers);
+            let want = match row.command {
+                C::Editor(ed) => name(&ed),
+                // F9 arms the view keys (08 §4): nothing of the editor's own.
+                C::ViewKey => "Nothing".to_string(),
+                other => panic!("an editor row's command: {other:?}"),
+            };
+            let (window, _) = decide(Armed::None, &press, true, Backend::Window);
+            assert_eq!(name(&window), want, "{row:?} in the window");
+            let (term, armed) = decide(Armed::None, &press, false, Backend::Terminal);
+            let want_term = match want.as_str() {
+                "Save" if key == K::S => "ArmSave",
+                "PasteClipboard" => "TerminalPaste",
+                other => other,
+            };
+            assert_eq!(name(&term), want_term, "{row:?} in a terminal");
+            assert_eq!(armed == Armed::Save, want_term == "ArmSave", "{row:?}");
+            n += 1;
+        }
+        assert!(n > 60, "{n} rows");
+        // The F-key row is the editor's own (12 §4).
+        let shown: Vec<(u8, &str)> = row(EditorSide, Mode::Preview)
+            .iter()
+            .map(|k| (k.n, k.label))
+            .collect();
+        let edit: Vec<(u8, &str)> = crate::gui::edit::KEYS
+            .iter()
+            .map(|k| (k.n, k.label))
+            .collect();
+        assert_eq!(shown, edit);
+        // F4 is the editor and Shift+F4 VS Code / Zed wherever F4 is (E3).
+        for context in [List, Viewer, Git] {
+            assert_eq!(one(context, K::F4, NONE), Some(C::Edit), "{context:?}");
+            assert_eq!(one(context, K::F4, SHIFT), Some(C::External), "{context:?}");
+        }
     }
 }

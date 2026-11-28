@@ -849,7 +849,9 @@ until F-cell-select, as §6 says of the list's dialogs.
   `planner.rs:683` (X4-quick) and `planner.rs:1108, 1165, 1228, 1275` (X4-planner2). Unused, it
   fails clippy's `dead_code` under `-D warnings` (`justfile:6`), so whichever of X4-lists,
   X4-dialogs2 and X4-planner2 merges last deletes it, a line this rule lets it edit.
-- **X5** is 12 §16's ED-units. Of X4, ED-layout needs X4-graph: the Git tab is the git panel in
+- **X5** is 12 §16's ED-units; ED-layout ships its first cut, and ED-progress (§9.1's progress
+  and Cancel on a worker), ED-recover (§9.5's recovery row at F4) and ED-stream (E14/E15's takeover
+  of the preview's stream, ES-6) follow it. Of X4, ED-layout needs X4-graph: the Git tab is the git panel in
   cells at 24–40 cells (EL-4's 1:1, EG-1's lanes). It also takes `switch_state.rs` from X4-state,
   X4's last unit, to bump `v` again for the editor's fields; that file's order alone puts it after
   X4 as a whole (were the two to run side by side, whichever merged second would take the next

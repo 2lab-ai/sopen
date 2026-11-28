@@ -148,11 +148,11 @@ fn root() -> (tempfile::TempDir, String) {
     (tmp, root.to_str().unwrap().to_string())
 }
 
-/// The state through its line: one line, `"v":3` first, read back as it was.
+/// The state through its line: one line, `"v":4` first, read back as it was.
 pub(crate) fn through_the_line(state: &SwitchState) -> SwitchState {
     let line = state.line();
     assert!(!line.contains('\n'), "one line: {line}");
-    assert!(line.starts_with(r#"{"v":3,"#), "{line}");
+    assert!(line.starts_with(r#"{"v":4,"#), "{line}");
     let read = read(&line, "HOST").expect("its own line reads");
     assert_eq!(&read, state, "{line}");
     read
@@ -457,7 +457,7 @@ fn the_keyboard_in_the_git_panel_crosses() {
 }
 
 /// A v1 line without its optional fields, and with a field this sopen does not know (ignored,
-/// §7.4), reads with their defaults — v2's and v3's among them — as a v3 state; `"v": 4` is
+/// §7.4), reads with their defaults — v2's, v3's and v4's among them — as a v4 state; `"v": 5` is
 /// refused with §7.4's line, naming who sent it, and `"v": 0` — no sopen wrote one: v1 is the
 /// first — with its own.
 #[test]
@@ -475,7 +475,7 @@ fn a_sparse_line_reads_and_other_versions_are_refused() {
     assert_eq!(
         state,
         SwitchState {
-            v: 3,
+            v: 4,
             host: None,
             mode: Mode::Preview,
             active: 0,
@@ -486,11 +486,12 @@ fn a_sparse_line_reads_and_other_versions_are_refused() {
             tree: None,
             git: Vec::new(),
             said: Vec::new(),
+            editor: None,
         }
     );
     assert_eq!(
-        read(r#"{"v":4,"panels":"a later shape"}"#, "laptop"),
-        Err("laptop sent switch state v4; this sopen reads up to v3 — update one of them".into())
+        read(r#"{"v":5,"panels":"a later shape"}"#, "laptop"),
+        Err("laptop sent switch state v5; this sopen reads up to v4 — update one of them".into())
     );
     let zero = r#"{"v":0,"panels":[{"folder":"/a"},{"folder":"/b"}]}"#;
     assert_eq!(
@@ -544,6 +545,7 @@ fn paths_are_rewritten_out_and_back_by_the_callers_map() {
         tree: None,
         git: Vec::new(),
         said: Vec::new(),
+        editor: None,
     };
     let out_map = |source: &str| {
         crate::forward::source_for("laptop", source, Some("mac.local"), |p| Ok(p.to_string()))
@@ -1107,7 +1109,7 @@ fn v2s_parts_are_checked_where_they_come_in() {
     );
     assert!(read(&both, "HOST").is_ok(), "{both}");
     let v1 = read(&format!(r#"{{"v":1,{panels}}}"#), "HOST").expect("a v1 line");
-    assert_eq!((v1.v, v1.tree, v1.git), (3, None, Vec::new()));
+    assert_eq!((v1.v, v1.tree, v1.git), (4, None, Vec::new()));
     // A v2 tree without its later fields: their defaults.
     let tree = read(
         &format!(r#"{{"v":2,{panels},"tree":{{"bar":"/a/x","folders":[]}}}}"#),
@@ -1472,19 +1474,19 @@ fn what_the_sender_left_out_is_said_here() {
 /// A v2 line, with its git part, reads as a v3 state, the new fields at their defaults; a v4 line
 /// is refused with §7.4's line.
 #[test]
-fn a_v2_line_reads_and_v4_is_refused() {
+fn a_v2_line_reads_and_v5_is_refused() {
     let panels = r#""panels":[{"folder":"/a"},{"folder":"/b"}]"#;
     let search = r#""dialog":{"search":{"fields":["msg","","","","",""],"case":true}}"#;
     let v2 = format!(r#"{{"v":2,{panels},"git":[{{"top":"/a",{search}}}]}}"#);
     let state = read(&v2, "laptop").expect("a v2 line");
-    assert_eq!(state.v, 3);
+    assert_eq!(state.v, 4);
     assert!(
         matches!(&state.git[0].dialog, Some(GitDialog::Search { fields, case: true }) if fields[0] == "msg"),
         "{state:?}"
     );
     assert_eq!(
-        read(&format!(r#"{{"v":4,{panels}}}"#), "laptop"),
-        Err("laptop sent switch state v4; this sopen reads up to v3 — update one of them".into())
+        read(&format!(r#"{{"v":5,{panels}}}"#), "laptop"),
+        Err("laptop sent switch state v5; this sopen reads up to v4 — update one of them".into())
     );
 }
 
@@ -1662,4 +1664,85 @@ fn hosts_fit_covers_v3s_dialogs() {
     );
     assert_eq!(fit.said.len(), 2, "{:?}", fit.said);
     assert!(read(&fit.line(), "HOST").is_ok());
+}
+
+/// v4 (ED-layout, 12 §9.6; the model half of EW-1 and EW-2): the editor's part — its file,
+/// encoding, caret, block, top row, Overwrite, the column's tab, keyboard, shown and wide —
+/// crosses externally tagged and round-trips as one line; it never holds the text. v1 to v3 lines
+/// still read, with no editor; a part that is not absolute, or whose file or encoding passes a
+/// name's bound (4,096 bytes), is refused; the caller's map rewrites its file with the folders.
+#[test]
+fn ew2_v4_carries_where_the_editor_stood_never_its_text() {
+    let panels = r#""panels":[{"folder":"/w"},{"folder":"/w"}]"#;
+    let editor = r#""editor":{"file":"/w/a.rs","encoding":"UTF-16LE","guessed":true,"caret":7,"anchor":2,"top":3,"ovr":true,"tab":"git","focus":"column","column":false,"wide":true}"#;
+    let state = read(&format!(r#"{{"v":4,{panels},{editor}}}"#), "laptop").expect("a v4 line");
+    let want = EditorState {
+        file: "/w/a.rs".into(),
+        encoding: Some("UTF-16LE".into()),
+        guessed: true,
+        caret: 7,
+        anchor: Some(2),
+        top: 3,
+        ovr: true,
+        tab: crate::gui::browser::view::Tab::Git,
+        focus: EditorFocus::Column,
+        column: false,
+        wide: true,
+    };
+    assert_eq!(state.editor.as_ref(), Some(&want));
+    assert_eq!(
+        read(&state.line(), "laptop"),
+        Ok(state.clone()),
+        "out and back"
+    );
+    assert!(
+        !state.line().contains("text"),
+        "no text crosses: {}",
+        state.line()
+    );
+    // Its defaults: the column shown, the Dir tab, the keyboard in the editor.
+    let sparse = read(
+        &format!(r#"{{"v":4,{panels},"editor":{{"file":"/w/a.rs"}}}}"#),
+        "x",
+    )
+    .expect("a sparse editor");
+    let e = sparse.editor.expect("an editor");
+    assert!(e.column && !e.wide && !e.ovr && e.caret == 0 && e.anchor.is_none());
+    assert_eq!((e.tab, e.focus), (Default::default(), EditorFocus::Text));
+    for v in 1..=3 {
+        let older = read(&format!(r#"{{"v":{v},{panels}}}"#), "laptop").expect("older");
+        assert_eq!(older.editor, None, "v{v}");
+    }
+    // Refused: a relative file, a file or an encoding past a name's bound.
+    let with = |e: EditorState| SwitchState {
+        editor: Some(e),
+        ..state.clone()
+    };
+    let relative = with(EditorState {
+        file: "a.rs".into(),
+        ..want.clone()
+    });
+    assert!(relative
+        .check()
+        .unwrap_err()
+        .contains("not an absolute path"));
+    let long = with(EditorState {
+        file: format!("/{}", "a".repeat(bound::NAME)),
+        ..want.clone()
+    });
+    assert!(long.check().unwrap_err().contains("the editor's file"));
+    let label = with(EditorState {
+        encoding: Some("x".repeat(bound::NAME + 1)),
+        ..want.clone()
+    });
+    assert!(label.check().unwrap_err().contains("the editor's encoding"));
+    // The map rewrites its file as the folders' (§7.3).
+    let out = state
+        .rewritten(|source| Ok(format!("mac:{source}")))
+        .expect("out");
+    assert_eq!(
+        out.editor.as_ref().map(|e| e.file.as_str()),
+        Some("/w/a.rs")
+    );
+    assert_eq!(out.host.as_deref(), Some("mac"));
 }

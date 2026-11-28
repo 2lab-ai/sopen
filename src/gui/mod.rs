@@ -296,7 +296,8 @@ pub enum Op {
 /// browser `open=NAME`, and `at=OFFSET` for the first text file it opens — by `open=NAME` or by
 /// hand, whichever comes first (the row that byte is in at the top), `view=1|2|3` for the first
 /// viewer it opens (08 §8), `mode=dual|preview` and
-/// `bar=NAME` (02 §9); the image, hex and media windows `close=ask`; the media window
+/// `bar=NAME` (02 §9), `edit=NAME`, `tab=git` and `exit=editor` (xtools's editor, 12 §15); the
+/// image, hex and media windows `close=ask`; the media window
 /// `clips=START-END[,START-END]` (its edit list, source seconds) and `stereo=1`; the image window
 /// `restore=1`; the hex window, and text, an image or a sound read through a stream, `loading=1`;
 /// every window `help=1`.
@@ -360,6 +361,13 @@ pub struct State {
     /// rest is done (`dialog=ID`, 03 §7's ids — §7.8's history edits among them — 02 §9): a
     /// confirmation's receipt.
     pub dialog: Option<DialogId>,
+    /// The file browser: `edit=NAME` — that entry opens in xtools's editor once it is listed, as
+    /// F4 opens it (12 §15); `at=` is then its caret's byte.
+    pub edit: Option<String>,
+    /// `tab=git`: the editor's column opens on its Git tab.
+    pub tab_git: bool,
+    /// `exit=editor`: xtools ends when that editor closes (12 E33).
+    pub exit_editor: bool,
 }
 
 /// What `SOPEN_STATE dialog=` names (02 §9): an action of 03 §7.1–§7.7
@@ -433,6 +441,17 @@ impl State {
                     other => bail!("SOPEN_STATE: view must be 1, 2 or 3 (got '{other}')"),
                 },
                 "open" => state.open = Some(value.to_string()),
+                "edit" if value.is_empty() => bail!("SOPEN_STATE: edit needs an entry's name"),
+                "edit" => state.edit = Some(value.to_string()),
+                "tab" => match value {
+                    "git" => state.tab_git = true,
+                    "dir" => state.tab_git = false,
+                    other => bail!("SOPEN_STATE: tab must be 'git' or 'dir' (got '{other}')"),
+                },
+                "exit" => match value {
+                    "editor" => state.exit_editor = true,
+                    other => bail!("SOPEN_STATE: exit must be 'editor' (got '{other}')"),
+                },
                 "clips" => {
                     for one in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         let (a, b) = one.split_once('-').ok_or_else(|| {
@@ -991,15 +1010,17 @@ impl egui::Plugin for FKeyInput {
         {
             self.mode = false;
         }
-        // The focus as the last pass left it: what has the typing now.
+        // The focus as the last pass left it: what has the typing now, and whether the editor
+        // has the keyboard (12 E5).
         let typing = ctx.text_edit_focused();
+        let editor = editor_keys(ctx);
         let clicked = chrome::take_clicked(ctx);
         let switch = key_aliases(
             in_terminal(ctx),
             &mut input.events,
             &mut self.digits,
             &mut self.g,
-            typing,
+            (typing, editor),
             input.focused,
             clicked,
         ) | mode_button(
@@ -1041,7 +1062,40 @@ fn fkey_events(
     clicked: Option<u8>,
 ) -> bool {
     let mut g = false;
-    key_aliases(false, events, digits, &mut g, typing, focused, clicked)
+    key_aliases(
+        false,
+        events,
+        digits,
+        &mut g,
+        (typing, false),
+        focused,
+        clicked,
+    )
+}
+
+/// The editor has the keyboard (12 E5): the browser says so each pass, as a field's focus says
+/// it has the typing; the shell's input hook reads it before the next pass.
+#[derive(Debug, Clone, Copy)]
+struct EditorKeys;
+
+fn editor_keys_id() -> egui::Id {
+    egui::Id::unique("sopen-editor-keys")
+}
+
+/// From the next pass on, whether xtools's editor has the keyboard ([`key_aliases`]: no digit
+/// becomes F2 or F5 then).
+pub(crate) fn set_editor_keys(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| match on {
+        true => {
+            d.insert_temp(editor_keys_id(), EditorKeys);
+        }
+        false => d.remove::<EditorKeys>(editor_keys_id()),
+    });
+}
+
+/// Whether the editor had the keyboard as the last pass left it ([`set_editor_keys`]).
+pub(crate) fn editor_keys(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<EditorKeys>(editor_keys_id()).is_some())
 }
 
 /// The key events of a pass (see [`FKeyInput`]); `terminal`: the terminal backend's pass
@@ -1054,6 +1108,12 @@ fn fkey_events(
 /// is the physical key's first, so on a layout whose digits need Shift, Cmd/Ctrl and the key
 /// printed 5 still make F5. `clicked` adds a press and a release of its F-key.
 ///
+/// While xtools's editor has the keyboard (`editor`, 12 E5) no digit becomes F2 or F5, decided
+/// at each press: such a press stays the digit, with its modifiers (it types nothing: Ctrl, Alt
+/// or ⌘ is held), and a 2 or 5 already held as its F-key when the editor took the keyboard has
+/// its further repeats dropped (its release still lets the F-key go); a real F2 or F5 and a
+/// row's click are untouched, and every other digit is made as before.
+///
 /// The switch (10 §9, T4, T33), a field's typing or not, as it types nothing: every F12 event
 /// is taken — no window or key-table row has one (`keys.rs`'s `no_duplicate_bindings`) — and
 /// its press without modifiers asks for it; in a terminal G pressed with exactly Alt asks for
@@ -1064,7 +1124,7 @@ fn key_aliases(
     events: &mut Vec<egui::Event>,
     digits: &mut [Digit; 10],
     g: &mut bool,
-    typing: bool,
+    (typing, editor): (bool, bool),
     focused: bool,
     clicked: Option<u8>,
 ) -> bool {
@@ -1138,8 +1198,16 @@ fn key_aliases(
         };
         let digit = &mut digits[usize::from(n - 1)];
         let alias = Mods::Command.matches(modifiers) || (terminal && Mods::Alt.matches(modifiers));
+        // E5: no Save from a digit while the editor has the keyboard.
+        let no_save = editor && matches!(n, 2 | 5);
+        if no_save && pressed && *digit == Digit::Alias {
+            // Held as F2 or F5 from before the editor took the keyboard: its repeats go, and the
+            // digit's text with them.
+            after_alias = true;
+            continue;
+        }
         let now = match (pressed, *digit) {
-            (true, Digit::Up) if !typing && alias => Digit::Alias,
+            (true, Digit::Up) if !typing && alias && !no_save => Digit::Alias,
             (true, Digit::Up) => Digit::Plain,
             (true, held) => held,
             (false, _) => Digit::Up,
@@ -2892,7 +2960,7 @@ mod tests {
         }
     }
 
-    /// The real file browser on a folder holding `main.rs` and `notes.txt`, its F4 recorded.
+    /// The real file browser on a folder holding `main.rs` and `notes.txt`, its Shift+F4 recorded.
     struct BrowserFx {
         _tmp: tempfile::TempDir,
         root: String,
@@ -2973,7 +3041,7 @@ mod tests {
     }
 
     /// 04 §6.1, K-R2: in the real browser, Cmd/Ctrl+3 is F3 (the viewer opens; in it, F3 leaves)
-    /// and Cmd/Ctrl+4 is F4 (the editor) — the shell turns them into the plain F-key before the
+    /// and Cmd/Ctrl+4 is F4 (xtools's editor) — the shell turns them into the plain F-key before the
     /// window's pass. Only exactly Cmd/Ctrl: with Shift or Alt it is nothing.
     #[test]
     fn cmd_digits_are_f_keys_in_a_real_window() {
@@ -2995,7 +3063,15 @@ mod tests {
             .key(&mut fx.b, egui::Key::Num3, egui::Modifiers::COMMAND);
         fx.settle();
         assert!(!fx.viewer(), "F3 in the viewer: back to the list");
+        // F4 on a text file: xtools's editor (12 §6.2); Esc leaves it; Shift+F4 is VS Code / Zed.
         fx.drv.key(&mut fx.b, egui::Key::Num4, real_command());
+        fx.settle();
+        assert_eq!(fx.b.editing_file(), Some(format!("{}/main.rs", fx.root)));
+        fx.drv
+            .key(&mut fx.b, egui::Key::Escape, egui::Modifiers::NONE);
+        fx.settle();
+        assert_eq!(fx.b.editing_file(), None);
+        fx.drv.key(&mut fx.b, egui::Key::F4, egui::Modifiers::SHIFT);
         assert_eq!(fx.edited(), [format!("{}/main.rs", fx.root)]);
     }
 
@@ -3032,7 +3108,8 @@ mod tests {
         // had opened would be.
         assert!(!shown(&fx), "and no dialog");
         fx.drv.click_text(&mut fx.b, "Edit   ");
-        assert_eq!(fx.edited(), [format!("{}/main.rs", fx.root)]);
+        fx.settle();
+        assert_eq!(fx.b.editing_file(), Some(format!("{}/main.rs", fx.root)));
     }
 
     /// A field with the typing and an F5 handler that counts.

@@ -2,8 +2,9 @@
 //! the edit window in cells over [`Editor`] — its frame with `[■]`, the name, `1` and `[↕]` in
 //! the top border and `* line:col` in the bottom one, the gutter, the rows in syntect's colours,
 //! the caret, the block and the scroll bar — and the rows around it: the title row's menu names,
-//! the status row's fields and armings, the F-key row. Nothing opens it yet: F4 and the layout
-//! are ED-layout's; the dialogs and the menus are [`dialogs`]' (ED-dialogs).
+//! the status row's fields and armings, the F-key row. The browser opens it on F4 and lays it
+//! beside the column (`browser::editing`, ED-layout); the dialogs and the menus are
+//! [`dialogs`]' (ED-dialogs).
 //!
 //! - **Highlighting is the viewer's** (E18): its [`Highlight`], on a worker of the viewer's pool,
 //!   reads a [`LineSource`] over a snapshot of the buffer ([`Snap`]: the original shared, the
@@ -833,6 +834,9 @@ pub struct EditView {
     column_clicked: bool,
     /// The menus, Find, Go to and the prompts (ED-dialogs).
     dialogs: dialogs::Dialogs,
+    /// Cells the title row keeps before its clock for a host's own (the browser's mode button,
+    /// ED-layout): the views and the menus stand left of them.
+    reserve: u16,
     #[cfg(test)]
     hook: Option<text::ParseHook>,
 }
@@ -880,6 +884,7 @@ impl EditView {
             commands: Vec::new(),
             column_clicked: false,
             dialogs: dialogs::Dialogs::new(name, backend),
+            reserve: 0,
             #[cfg(test)]
             hook: None,
         };
@@ -912,6 +917,35 @@ impl EditView {
     /// The editor has the keyboard (`true`), or the column has it (ED-layout).
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+    }
+
+    /// The keys come from `backend` from now on (ED-layout: the switch moved the editor to the
+    /// other backend in one process): in the window Shift is known, in a terminal not yet (E31);
+    /// an arming waiting goes with the backend it was armed in.
+    pub fn set_backend(&mut self, backend: Backend) {
+        self.keys = Keys::new(backend);
+        self.dialogs.set_backend(backend);
+    }
+
+    /// Keeps `cells` of the title row before its clock for the host's own (ED-layout: the mode
+    /// button's place, so the views and the menus stand where the browser's title row has them).
+    pub fn set_title_reserve(&mut self, cells: u16) {
+        self.reserve = cells;
+    }
+
+    /// The text of the last Copy or Cut (the binding puts it on the clipboard).
+    pub fn clip_text(&self) -> Option<&str> {
+        self.clip.as_ref().map(Clip::text)
+    }
+
+    /// The first line on screen (the switch carries it, 12 §9.6).
+    pub fn top(&self) -> u64 {
+        self.top
+    }
+
+    /// The first line on screen, as the switch gave it (the caret is kept in view after).
+    pub fn set_top(&mut self, top: u64) {
+        self.top = top.min(self.ed.buffer().lines().saturating_sub(1));
     }
 
     /// The git letter for the status row (§10, ED-git); `None` until then.
@@ -1758,7 +1792,7 @@ impl EditView {
         let strip = self.strip.as_ref()?;
         let all = usize::from(cols);
         let x = cells::width(&format!(" {} ", chrome::PROGRAM));
-        let end = all.saturating_sub(cells::width(&Self::clock()) + 1);
+        let end = all.saturating_sub(cells::width(&Self::clock()) + 1 + usize::from(self.reserve));
         let dot = if wide { "." } else { "·" };
         let entries: Vec<String> = (strip.entries().into_iter())
             .map(|(_, t)| t.replace('·', dot))
@@ -1771,7 +1805,8 @@ impl EditView {
     /// program's block, a blank either side of each name, before the views and the clock.
     fn menu_places(&self, cols: u16, wide: bool) -> Vec<u16> {
         let all = usize::from(cols);
-        let mut end = all.saturating_sub(cells::width(&Self::clock()) + 1);
+        let mut end =
+            all.saturating_sub(cells::width(&Self::clock()) + 1 + usize::from(self.reserve));
         if let Some((at, _)) = self.strip_place(cols, wide) {
             end = usize::from(at);
         }

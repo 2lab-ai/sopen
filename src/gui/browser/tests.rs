@@ -17,6 +17,7 @@ mod s3;
 mod s4;
 mod s5;
 mod s6;
+mod s7;
 mod vm7;
 mod vm7b;
 mod vm8;
@@ -57,6 +58,40 @@ fn tree(root: &Path) {
     image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8 * 4, y as u8 * 5, 90]))
         .save(root.join("photo.png"))
         .unwrap();
+}
+
+/// What the shell's, the terminal's and the translator's tests read of the editor (12, ED-layout).
+impl Browser {
+    /// The file the editor has open, as the browser names it.
+    pub(crate) fn editing_file(&self) -> Option<String> {
+        self.editing.as_ref().map(|e| e.abs.clone())
+    }
+
+    /// The document's bytes and whether it is saved.
+    pub(crate) fn editing_doc(&self) -> Option<(Vec<u8>, bool)> {
+        let e = self.editing.as_ref()?;
+        let mut out = Vec::new();
+        e.view.editor().buffer().write_to(&mut out).ok()?;
+        Some((out, e.view.editor().buffer().is_saved()))
+    }
+
+    /// A viewer is on screen.
+    pub(crate) fn viewer_open(&self) -> bool {
+        self.viewer.is_some()
+    }
+
+    /// The editor's keys are a terminal's now.
+    pub(crate) fn editing_in_terminal(&self) -> Option<bool> {
+        (self.editing.as_ref()).map(|e| e.backend == crate::edit::arm::Backend::Terminal)
+    }
+
+    /// The editor goes for good, its edits dropped (a test's reset between inputs).
+    pub(crate) fn editing_drop(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.editing.as_mut().and_then(|e| e.session.take()) {
+            session.discard();
+        }
+        self.close_editor(ctx, crate::gui::edit::Exit::Switch);
+    }
 }
 
 /// What F4 was asked to open, in order.
@@ -937,10 +972,11 @@ fn cells_fit_their_columns_at_a_glyph_boundary() {
     assert_eq!(sizes[y], format!("{:>14}", "1,099,512 MB"));
 }
 
-/// F4 runs the real editor launch (`zed::launch`) — VS Code's CLI here is a script that writes
-/// down its arguments — for the folder or file under the bar, and for the file in a viewer.
+/// F4 on a folder and Shift+F4 run the real editor launch (`zed::launch`) — VS Code's CLI here
+/// is a script that writes down its arguments — for the folder under the bar, and for the file
+/// in a viewer (12 E3: Shift+F4 is today's F4 wherever F4 is).
 #[test]
-fn f4_opens_the_entry_in_the_editor() {
+fn f4_on_a_folder_and_shift_f4_open_vs_code() {
     use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let record = bin.path().join("argv");
@@ -987,10 +1023,10 @@ fn f4_opens_the_entry_in_the_editor() {
         fx.b.status.text
     );
     fx.open("main.rs");
-    fx.key(Key::F4);
+    fx.drv.key(&mut fx.b, Key::F4, Modifiers::SHIFT);
     let lines = seen(2, &mut fx);
     assert_eq!(lines[1], format!("{}/main.rs", fx.root));
-    assert!(fx.b.viewer.is_some(), "F4 leaves the viewer open");
+    assert!(fx.b.viewer.is_some(), "Shift+F4 leaves the viewer open");
 }
 
 /// A local image is copied into the cache as the standalone route copies it (Save needs the
@@ -2444,7 +2480,7 @@ fn a_finished_f4_launch_wakes_the_window() {
     });
     let mut fx = fixture_with(None, local_connect(), Some(launch));
     fx.select("main.rs");
-    fx.key(Key::F4);
+    fx.drv.key(&mut fx.b, Key::F4, Modifiers::SHIFT);
     assert!(fx.b.status.text.starts_with("opening in the editor"));
     // From here no pass runs until the window asks for one: every repaint request is seen.
     let woken = Arc::new(Mutex::new(Vec::new()));

@@ -122,7 +122,7 @@ impl Disk for TestDisk {
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 /// The tree of this test: its disk and pool.
-struct Tree5 {
+pub(super) struct Tree5 {
     disk: Arc<TestDisk>,
     pool: Pool,
     /// The host name its cache is keyed by (and the title's prefix).
@@ -137,7 +137,7 @@ impl Drop for Tree5 {
 }
 
 /// The browser's tree reads `home` as the home, through a [`TestDisk`] on a pool of its own.
-fn with_tree(fx: &mut Fx, home: &str) -> Tree5 {
+pub(super) fn with_tree(fx: &mut Fx, home: &str) -> Tree5 {
     static N: AtomicU64 = AtomicU64::new(0);
     let host = format!("s5-{}", N.fetch_add(1, Ordering::Relaxed));
     let disk = TestDisk::new(home);
@@ -152,7 +152,7 @@ fn with_tree(fx: &mut Fx, home: &str) -> Tree5 {
 }
 
 /// F10 (or `mods`+F10), then passes until the tree is up and settled.
-fn open_tree(fx: &mut Fx, mods: Modifiers) {
+pub(super) fn open_tree(fx: &mut Fx, mods: Modifiers) {
     fx.drv.key(&mut fx.b, Key::F10, mods);
     fx.settle();
     assert!(fx.b.tree.is_some(), "F10 opened the tree");

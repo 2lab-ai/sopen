@@ -340,13 +340,22 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 | F4 on a folder, or in the git panel on anything but a file | VS Code / Zed, as today (01 A11): the built-in editor edits files | — |
 | F4 on a binary, an image or media | nothing. The status row says `<name> is not text — Enter opens its viewer (2 = Hex edits bytes), Shift+F4 opens VS Code / Zed` | — |
 | F4 on a text file above 256 MiB | nothing. The status row names the size, the limit and Shift+F4 | — |
+| F4 on a FIFO, a socket or a device (here, on a remote, or named by a switch's state) | nothing, before anything opens it (a FIFO's open would wait for a writer). The status row says `<name> is not a regular file — there is nothing to edit` | — |
+| A read that fails, or Esc while it is on its way | nothing; the status row says why. The viewer F4 was pressed in — the Enter viewer, a revision's or a diff's — is back as it was; one that closed through its own prompt first (Hex with unsaved edits) stays closed | — |
 | Shift+F4 anywhere F4 is | VS Code / Zed: today's F4 (`browser.rs:1758-1770`) | — |
 
 ### 6.3 The column (E39)
 
 - **Tabs**: `[Dir]─Git─` or `─Dir─[Git]` in its top border, the chosen tab in the bar's colours. Tab or
-  a click switches them: this is 02 §3.2's Tab from a List into Git and back (03 §9.2), inside one
-  column.
+  a click on a tab's name switches them, the keyboard in the column: this is 02 §3.2's Tab from a
+  List into Git and back (03 §9.2), inside one column.
+- **Where it is**: the active list is drawn in the column at the left whichever side it is; the
+  sides are not swapped. A git panel with the keyboard is found at the left while the editor is open
+  (`git_side`), at the side opposite the active list otherwise. The display at F4, whether a git
+  panel had the keyboard (under a viewer it opened too) and an open tree with its snapshot are kept
+  and come back as the editor closes, so `git_wide`'s panel has the keyboard back in that pass
+  (E40). A read on its way holds the git panel's keys as the list's, and F4 and Shift+F4 from
+  anywhere; a second read, the window's close and its drop cancel it.
   - Not Alt+D or Alt+G: Alt+letter types a character in a Mac window, and Alt+G is the TUI's switch
     (10 T33).
   - Not Ctrl/⌘+digits: those are F-keys (04 §6.1). In the column they act as in the list; E5's rule
@@ -357,12 +366,12 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 |---|---|---|
 | F1 | the list's help, with the column's lines | the git panel's help, likewise |
 | F2 | Rename; on the edited file refused: `editor.rs is open in the editor — leave it to rename it` | Reword (03 §9.1) |
-| F3, Enter | a text file: edit it here (asks); a folder: enter it; any other file: leave the editor (asks) for its viewer | details (03 §6.1) |
-| F4 · Shift+F4 | a text file: edit it here (asks); a folder: VS Code / Zed · VS Code / Zed | a file row: edit it here (asks); elsewhere VS Code / Zed · VS Code / Zed |
+| F3, Enter | a text file: edit it here (asks); the edited file: the keyboard to the editor; a folder: enter it; any other file: leave the editor (asks) for its viewer | details (03 §6.1); Shift+F3 on a working file: as F4 — never a viewer that edits over the editor |
+| F4 · Shift+F4 | a text file: edit it here (asks); the edited file: the keyboard to the editor; a folder: VS Code / Zed · VS Code / Zed | a file row: edit it here (asks; the edited file: the keyboard to the editor); elsewhere VS Code / Zed · VS Code / Zed (the git panel's own `External`) |
 | F5 | empty: Copy goes to the other panel's folder (02 §7 `OpsTarget`), which is not shown | Pick (03) |
 | F6 | the keyboard to the editor | the keyboard to the editor; Rebase stays in the F10 menu (03 §7) |
 | F7 | Make folder | Branch, or Commit… on the uncommitted row (03) |
-| F8, Del, Shift+F8, Shift+Del | Delete (with Shift: without the Trash, 04 §5.5); a selection holding the edited file opens on Cancel, Enter cancels, and the hint names it (§9.4) | 03's Delete; discarding the edited file changes it under the editor (§9.4) |
+| F8, Del, Shift+F8, Shift+Del | Delete (with Shift: without the Trash, 04 §5.5); a selection holding the edited file, or a folder it is in, opens on Cancel, Enter cancels, and the hint names it (§9.4) | 03's Delete; discarding the edited file changes it under the editor (§9.4) |
 | F9 | empty: the mode belongs to the layout underneath and comes back with it | empty, likewise |
 | F10 | empty: the tree belongs to a side, after the editor | Menu (03) |
 | Tab, Shift+Tab | the Git tab | the Dir tab |
@@ -386,7 +395,9 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
   F4 moves between viewing and editing a file.
 - **Shift+F4** leaves it and then opens the file in VS Code / Zed (E3). One editor at a time, so the
   two never meet at the conflict check.
-- **F9 then a view key** leaves it for the Enter viewer on that view (*editor* §7.1; 08 §5 D2).
+- **F9 then a view key** leaves it for the Enter viewer on that view (*editor* §7.1; 08 §5 D2). Any
+  other key after F9 — Esc among them — ends the waiting and goes with its text, typing nothing
+  (08 D4).
 - **Every exit asks first when there are unsaved edits** (§9.6): Esc, F3, F4, Shift+F4, F9 then
   another view, F3 / F4 / Enter on another file in the column, Ctrl/⌘+R, the window's close
   (Ctrl/⌘+Q and +W among them) and the switch (10 §7.4, T30).
@@ -502,6 +513,13 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 ### 7.4 Reading the file (E13–E15)
 
 - **Whole, at F4**: the original is held in memory.
+  - Only a regular file is read: a FIFO, a socket or a device is refused before it is opened (§6.2).
+  - Through a link, the read, the baseline and every Save are the file the link names (locally
+    `canonicalize`, remotely `realpath`); the editor's own checks — §9.4's folder, the delete guard,
+    Rename — keep the browser's name.
+  - A read takes at most the size its stat said: a byte more is a file that grew while it was read,
+    refused (`… grew past its N bytes while it was read; try again when it is quiet`). Esc stops it
+    at its next chunk, and nothing opens at once.
   - The limit is 256 MiB, `HASH_CHECK_MAX` (`remote/mod.rs:34`); up to it every Save checks the
     whole content.
   - Above it F4 opens nothing and says why (§6.2), and `sopen` on such a file opens the viewer
@@ -725,14 +743,23 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
 
 ### 9.4 sopen's own changes, and a deleted file (E30)
 
-- **A changed folder makes the editor look, not act.** A `FilesChanged` naming the file's folder, or a
-  `GitEvent::WorkTreeChanged` naming its repository (`git_host.rs:2358`: a checkout, a discard), makes
-  the editor stat the file — locally by `lstat`, remotely on the browser's listing channel (06 §6).
+- **A changed folder makes the editor look, not act.** A `FilesChanged` naming the file's folder, a
+  `GitEvent::WorkTreeChanged` naming its repository (`git_host.rs:2358`: a checkout, a discard), or a
+  listing of its folder (Ctrl/⌘+R in the column), makes the editor stat the file itself by its real
+  path, whether a panel lists its folder or not — locally by `stat`; remotely on a worker over the
+  browser's listing connection (06 §6), so no event holds the frame on the network.
   - It acts only when the stat differs from the baseline (size, mtime and, locally, device and inode).
     The editor's own Save updates the baseline first, and another operation in the folder leaves the
     file's stat alone, so neither re-reads or warns.
-  - A clean editor reads the file again at its place (§7.3's undo note). One with unsaved edits reads
-    nothing and says `editor.rs changed on disk (checkout) — Save will ask`.
+  - A clean local editor reads the file again at its place and says §7.3's `undo history cleared —
+    the file was read again`; when that read fails it keeps its text and says `editor.rs changed on
+    disk; reading it again failed: <why> — Save will ask`. A clean remote editor reads nothing on
+    the window's thread: it says `editor.rs changed on disk — Ctrl+R reads it again` and keeps its
+    text (Ctrl/⌘+R reads it on a worker). Reload, which the owner asks for, still reads on the
+    window's thread, bounded by the SFTP stall timeout; ED-progress moves both remote reads to a
+    worker. One with unsaved edits reads nothing and says `editor.rs changed on disk — Save will
+    ask` (a `FilesChanged` does not say which write it was). Each change is acted on once: the
+    same stat at a later event says and reads nothing again.
 - **A deleted file never closes the editor.** The buffer stays, and the status row says `editor.rs was
   deleted on disk — Save copy or F7 keeps your text`. Save then opens §9.2's dialog without Overwrite.
 - **A delete in the column whose selection holds the edited file** — F8, Del, Shift+F8 or Shift+Del
@@ -795,16 +822,22 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
 - **The path through the shell and the browser**:
   - The shell turns Cmd/Ctrl+Q and +W, and the window's close, into a close request, and cancels it
     when the window refuses (`closing()`, `gui/mod.rs:1180-1187`).
-  - The browser asks an open viewer first (`close_requested`, `browser.rs:2840-2857`). The editor is
-    asked there too, and refuses while it holds unsaved edits, showing the prompt.
+  - The browser asks an open viewer first (`close_requested`, `browser.rs:2840-2857`) — one over the
+    editor too (the Git tab's diff), so the editor's prompt is never drawn under it. The editor is
+    asked next, and refuses while it holds unsaved edits, showing the prompt. What a close or a
+    switch would lose (07 §10) is unsaved when the editor or a viewer over it holds edits; the
+    switch's question names that one, and its Save goes to it.
+  - A window that goes away closes the editor's session as the editor's exits do (§9.5: no journal
+    of a document at its saved state).
   - A Save that lands, or Discard, asks to close again: `request_close` (`gui/mod.rs:699-710`); a
     hosted window tells its host instead (`host_pass`, `:900-907`).
   - In the TUI the same `closing()` must run each pass, and a close it grants must end xtools. That
     is a requirement on XW-term (10 §17) [추정 until XW-term lands].
 - **Every exit of §6.4 asks the same four choices**; a running Save makes the exit wait (07 §10).
 - **The switch** carries unsaved edits within one process, and asks first across machines (10 §7.4,
-  T4, T30). Its state gains `editor: { file, encoding, caret, anchor, top, ovr, tab, focus, column,
-  wide, find }` and bumps `v` (10 T32).
+  T4, T30). Its state gains `editor: { file, encoding, guessed, caret, anchor, top, ovr, tab, focus,
+  column, wide }` and bumps `v` (10 T32); `guessed` keeps E37's question for a guessed encoding on
+  the other side. Find's field does not cross: the editor opens on the other side with none.
 
 ## 10. Git from the editor (E27)
 
@@ -1153,7 +1186,7 @@ sends (10 §15).
 - ES-5 [ED-dialogs] The close prompt at each exit of §6.4. A Save that lands closes; Discard deletes
   the journal; a running Save makes the exit wait. The close prompt, the conflict dialog, Ctrl/⌘+R's
   question and the encoding question each open on Cancel: Enter → Cancel; every letter → nothing.
-- ES-6 [ED-layout] **The remote read.** A remote 6 MiB text, previewed, then F4 → `SOPEN_STREAM_STATS`
+- ES-6 [ED-stream] **The remote read.** A remote 6 MiB text, previewed, then F4 → `SOPEN_STREAM_STATS`
   `fetched=` grows by the file's size less what the preview read, within one 64 KiB block, and the
   window's channels never pass 2. A 300 MiB remote text → F4 refused with the line, nothing read.
 - ES-7 [ED-layout] **Two editors on one file**: two xtools windows edit it; the first Save lands; the
@@ -1243,7 +1276,7 @@ they wait on.
 | ED-save | §7.4 and §9 without a screen. The whole read takes a local path or any byte reader (the stream's `Bulk` reader in the product, the `Ranged` Fake in tests) and records the baseline; Save by §9.1's steps; `replace_guarded` (E32) with its intent phases (`exchanging`, `swapped back`, `linked`, `committed`, `verified`, `kept`, beside `Step`, `remote/mod.rs:83-104`) and their reconcile; Save As, Save copy, the backup; the conflict outcomes and Overwrite; `journal::Kind::Text`, self-contained, with `original` (durable before any generation, replaced per re-read generation `k`), `add-<n>`, the recovery row's size and Restore's rebuild. A Save's result says what landed; ED-layout turns it into §9.3. ES-1's model half, ES-2, ES-3 | `src/edit/file.rs`, `src/edit/file/tests.rs` (new); `src/edit.rs` (its `mod file;` line); `src/journal.rs` (`Kind::Text`, `journal.rs:233-237`, and its format), `src/journal/tests.rs` (its tests); `src/remote/mod.rs` (`replace_guarded` and its default: the link guard, else `write_atomic_with`), `src/remote/local.rs` (the exchange), `src/remote/tests.rs` (their rows). No other open unit owns these files | ≈850 | ED-buf | no change — **starts now** (its tests run against `sftp-server`, as the hex and image Saves' do) |
 | ED-screen | §4 in cells: frame, gutter, rows with syntect's runs through a line source that both the text document and the buffer give, caret, block, scroll bar, the status row's fields and armings, the title row's menu names, the F-key row. Also: the 64-line kept states and EH-3; the window's IME output and preedit (E10, E20); the text document handing out a `Bulk` reader of its `Source`. EH-1–EH-3 | `src/gui/edit.rs`, `src/gui/edit/tests.rs` (new); `src/gui/text.rs` (only `Highlight`'s line-source seam and the document's Bulk reader: VM-2's file, then X3's, passing here after them); `src/gui/mod.rs` (its `mod edit;` line) | ≈900 | X3-text (#145; the text view in cells), XW-list (the title, status and F-key rows in cells), ED-ops | no change: nothing opens it yet |
 | ED-dialogs | In cells, with E6's focus rule: Find / Replace's confirmation, Go to line, the F10 menus, the close prompt (§9.6), the conflict dialog (§9.2), Ctrl/⌘+R's question and the encoding question (§7.2). ES-5 | `src/gui/edit/dialogs.rs`, `src/gui/edit/dialogs/tests.rs` (new); `src/gui/edit.rs` (its `mod dialogs;` line, after ED-screen) | ≈500 | XW-dialogs, ED-screen, ED-save | no change |
-| ED-layout | §6, §5's binding and §9.3–§9.4: rule 1a before `git_wide`; the column and every key of §6.3; F4 and Shift+F4 in every context; every exit through §9.6; §9.3 after a Save; §9.4's stat and the delete dialog's line; the editor's rows under `Context::Editor`; the hook's E5 rule and Shift known (E31); the translator's Ctrl+V (E9) — carried from ED-ops: while `^K` waits, Ctrl+C arrives as `Copy` (Ctrl+K C) and the window's Ctrl/⌘+V as `Paste` (Ctrl+K V), but the terminal drops Ctrl+V (`term_input.rs:236`) and the window sends no event for Ctrl/⌘+V with an empty clipboard, so `^K` stays armed there until the next key; carried from ED-dialogs: each pass gives its inputs to `EditView::press` in order until `EditView::asking`, removes every event it gave from the pass, then calls `EditView::dialogs_ui`, which reads only the rest; the switch state's `editor` fields; the editor in `close_requested`; F1's terminal lines; the receipt hooks, `exit=editor` among them. EK-2–EK-6, EL-1–EL-6, EW-1, EW-2, ES-1's view half, ES-4, ES-6, ES-7. Texts: 01 §9, A11, A2's F4 sentence; 02 §3.1, §4.4; 03 §6.2, §9.1; 04 §2 row 4, §6.1; 07 §1, §2, §3, §10; 08 §7.5; AGENTS.md; the README's F4 lines | `src/gui/browser/view.rs` (rule 1a and its table test); `src/gui/browser.rs` (`panels_ui`'s editor branch, `edit`, `close_requested`, the receipt hooks); `src/gui/browser/keys.rs` (the F4 rows `:456, 496, 503`, `Context::Editor` and its rows); `src/gui/browser/ops.rs` (the delete dialog's edited-file line); `src/gui/mod.rs` (the E5 rule and Shift known in the hook only); `src/gui/term_input.rs` and `src/gui/term_input/tests.rs` (the Ctrl+V branch, `:236`, and its rows); `src/gui/browser/switch_state.rs` and `src/gui/browser/switch_state/tests.rs` (the `editor` fields and `v`); `src/gui/help.rs` (the editor's terminal lines); `src/gui/browser/tests/s7.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈550 | XW-grid, XW-list, XW-dialogs (`ops.rs`), XW-shell and 04's KL-W4 (`gui/mod.rs`), VM-7's input half (`keys.rs`, `gui/mod.rs`), X2's units (`switch_state.rs`), X4-graph (the Git tab is the git panel in cells: EL-4, EG-1) and X4-state, X4's last unit (it hands over `switch_state.rs`, whose `v` ED-layout bumps again for the editor's fields: 10 §17), VM-D0 and KL-W6 (04, the README, AGENTS.md), ED-dialogs | **X5**: F4 edits in place |
+| ED-layout | §6, §5's binding and §9.3–§9.4: rule 1a before `git_wide`; the column and every key of §6.3; F4 and Shift+F4 in every context; every exit through §9.6; §9.3 after a Save; §9.4's stat and the delete dialog's line; the editor's rows under `Context::Editor`; the hook's E5 rule and Shift known (E31); the translator's Ctrl+V (E9) — carried from ED-ops: while `^K` waits, Ctrl+C arrives as `Copy` (Ctrl+K C) and the window's Ctrl/⌘+V as `Paste` (Ctrl+K V), but the terminal drops Ctrl+V (`term_input.rs:236`) and the window sends no event for Ctrl/⌘+V with an empty clipboard, so `^K` stays armed there until the next key; carried from ED-dialogs: each pass gives its inputs to `EditView::press` in order until `EditView::asking`, removes every event it gave from the pass, then calls `EditView::dialogs_ui`, which reads only the rest; the switch state's `editor` fields; the editor in `close_requested`; F1's terminal lines; the receipt hooks, `exit=editor` among them. EK-2–EK-6, EL-1–EL-6, EW-1, EW-2, ES-1's view half, ES-4, ES-7. Its first cut (X5's) leaves §9.1's progress and Cancel on a worker to ED-progress, §9.5's recovery row at F4 to ED-recover, and E14/E15's takeover of the preview's stream (ES-6) to ED-stream. Texts: 01 §9, A11, A2's F4 sentence; 02 §3.1, §4.4; 03 §6.2, §9.1; 04 §2 row 4, §6.1; 07 §1, §2, §3, §10; 08 §7.5; AGENTS.md; the README's F4 lines | `src/gui/browser/view.rs` (rule 1a and its table test); `src/gui/browser.rs` (`panels_ui`'s editor branch, `edit`, `close_requested`, the receipt hooks); `src/gui/browser/keys.rs` (the F4 rows `:456, 496, 503`, `Context::Editor` and its rows); `src/gui/browser/ops.rs` (the delete dialog's edited-file line); `src/gui/mod.rs` (the E5 rule and Shift known in the hook only); `src/gui/term_input.rs` and `src/gui/term_input/tests.rs` (the Ctrl+V branch, `:236`, and its rows); `src/gui/browser/switch_state.rs` and `src/gui/browser/switch_state/tests.rs` (the `editor` fields and `v`); `src/gui/help.rs` (the editor's terminal lines); `src/gui/browser/tests/s7.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈550 | XW-grid, XW-list, XW-dialogs (`ops.rs`), XW-shell and 04's KL-W4 (`gui/mod.rs`), VM-7's input half (`keys.rs`, `gui/mod.rs`), X2's units (`switch_state.rs`), X4-graph (the Git tab is the git panel in cells: EL-4, EG-1) and X4-state, X4's last unit (it hands over `switch_state.rs`, whose `v` ED-layout bumps again for the editor's fields: 10 §17), VM-D0 and KL-W6 (04, the README, AGENTS.md), ED-dialogs | **X5**: F4 edits in place |
 | ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`). ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5 and T39 for text; the README's `sopen file.txt` and `EDITOR=sopen` lines | `src/main.rs` (the text route, `main.rs:678-684`), `tests/cli.rs` (its rows), the texts above | ≈100 | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there); before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor |
 

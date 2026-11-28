@@ -1330,15 +1330,24 @@ impl Browser {
         made.as_ref().and_then(|r| r.as_ref().ok()).cloned()
     }
 
-    /// The git panel the keyboard is in (02 §3.1 `in_git`): the one shown on the side opposite
-    /// the active list.
+    /// The git panel the keyboard is in (02 §3.1 `in_git`): the one shown on
+    /// [`Browser::git_side`].
     pub(super) fn git_focused(&self) -> Option<usize> {
         if !self.git.focus || self.viewer.is_some() {
             return None;
         }
-        match self.shown.as_ref().map(|s| &s[1 - self.active]) {
+        match self.shown.as_ref().map(|s| &s[self.git_side()]) {
             Some(view::Content::Git(top)) => self.git.panel(top),
             _ => None,
+        }
+    }
+
+    /// The side a git panel with the keyboard is shown on: opposite the active list, or the
+    /// editor's column at the left (12 §6.1).
+    pub(super) fn git_side(&self) -> usize {
+        match self.editing {
+            Some(_) => 0,
+            None => 1 - self.active,
         }
     }
 
@@ -2063,7 +2072,8 @@ impl Browser {
 
     /// The git panel's keys (03 §9), through the key table's git context.
     pub(super) fn git_keys(&mut self, ctx: &egui::Context) {
-        if self.ops.holds_keyboard() {
+        // The editor's read on its way holds the panel's keys as the list's (12 §7.4).
+        if self.ops.holds_keyboard() || self.ed.reading.is_some() {
             return;
         }
         let Some(i) = self.git_focused() else {
@@ -2143,6 +2153,18 @@ impl Browser {
                         Some(path) => {
                             let abs = format!("{}/{path}", top.trim_end_matches('/'));
                             self.edit(ctx, abs, false)
+                        }
+                    }
+                }
+                GitAction::External(path) => {
+                    let top = self.git.panels[i].top.clone();
+                    let top = top.trim_end_matches('/');
+                    match path {
+                        None => self.launch_external(ctx, top.to_string(), true),
+                        // A folder's row is `dir/`.
+                        Some(path) => {
+                            let abs = format!("{top}/{}", path.trim_end_matches('/'));
+                            self.launch_external(ctx, abs, path.ends_with('/'))
                         }
                     }
                 }
@@ -2385,6 +2407,9 @@ impl Browser {
                     Some(ReadOnly { title, edit }),
                 );
             }
+            // The editor open (12 §6.3): its own file again, or another through its prompt —
+            // never a viewer that edits over it.
+            Revealed::Working(abs) if self.editing.is_some() => self.editor_open_here(ctx, abs),
             Revealed::Working(abs) => {
                 let name = file_name(&abs).to_string();
                 let (connect, label) = (self.connect.clone(), self.label.clone());
@@ -2608,13 +2633,13 @@ impl Browser {
         // nowhere. A press on the panel whose dialog it is keeps the keyboard there.
         let held = ups.iter().any(|&j| j != i) || self.git_dialog_up(Some(i));
         if pressed && !held && !list_holds && !tree && !switch && self.listing.is_empty() {
-            if side != 1 - self.active {
+            if side != self.git_side() {
                 // The other side's list had the keyboard: it is the origin list now.
                 self.active = 1 - side;
             }
             self.git.focus = true;
         }
-        let active = self.git.focus && side == 1 - self.active && self.viewer.is_none();
+        let active = self.git.focus && side == self.git_side() && self.viewer.is_none();
         // Under the list's dialogs, and under the other git panel's when two repositories' panels
         // stand side by side (a pin and the other side's own) — never its own, which it takes
         // after this pass's dialogs have opened or closed (`GitView::covered`).
@@ -2716,7 +2741,7 @@ impl Browser {
         };
         let here = view::Content::Git(self.git.panels[i].top.clone());
         let sides: Vec<usize> = (0..2).filter(|&s| shown[s] == here).collect();
-        if !sides.contains(&(1 - self.active)) {
+        if !sides.contains(&self.git_side()) {
             if let Some(&s) = sides.first() {
                 self.active = 1 - s;
             }
@@ -3311,6 +3336,8 @@ impl Browser {
                     let (dir, at) = (panel.dir.clone(), panel.highlight);
                     self.relist(Some(i), dir, name, Some(at), Some(ctx));
                 }
+                // 12 §9.4: an edited file in the work tree is looked at itself.
+                self.editor_looks(ctx, &top, true);
             }
         }
     }
