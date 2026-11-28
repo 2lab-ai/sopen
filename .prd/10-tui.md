@@ -248,6 +248,22 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   as `sopen-tunnel-open`) and exits. **Measured** [M *tui* §8], laptop TUI (no display) → Mac window:
   4,885 bytes, first frame 192 ms, a folder made there listed back, 1.1 s end to end. **The owner's
   direction (Mac TUI → laptop window) is not measured** [owner, TW-3].
+- **sopen's own master**, started once the TUI has held the terminal in this process (a connect
+  after it died, or to a new host such as a Copy / Move target) — while the TUI holds it or while a
+  window it switched to has the screen, since that latch is never let go — never asks either:
+  `-o BatchMode=yes`, `SSH_ASKPASS_REQUIRE=never` and a session of its own, so a jump host's ssh or
+  a `ProxyCommand`, which BatchMode does not reach, has no terminal to ask on
+  (`src/remote/sftp/master.rs`, F-ssh-tty); the switch's ssh and git's remote commands (from the
+  latch on) run in a session of its own too. A refusal ssh would have asked about is the
+  connect's error and a status-row line that says what to do first (`<host>: ssh cannot ask here —
+  open it with sopen in another shell first · <ssh's line>`), any other is ssh's line, so a host
+  that only takes a password is opened once outside the TUI first: the TUI's own start asks before
+  it takes the terminal. **A known limit:** the ssh the openssh crate starts for each SFTP channel
+  (`ssh -S <socket> -o BatchMode=yes … -p 9 … none`) connects afresh, with the owner's config, when
+  the master is gone, and the crate gives no way to add options or a session of its own; sopen
+  checks the master (`-O check`, which never connects) just before it opens a channel — the
+  connect's first and the plain-rename one (`src/remote/sftp/rename.rs`) — so only a master that
+  dies in the moment between the check and the channel leaves a jump host able to ask.
 - **Meanwhile** this side keeps raw mode and the alternate screen (T28): pictures deleted, the screen
   dimmed under `xtools is in a window on HOST — close it or press F12 there; Ctrl+C ends it here`,
   only Ctrl+C read.

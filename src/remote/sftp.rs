@@ -8,6 +8,7 @@
 //! progress. A request that changes the remote and times out is reported as
 //! [`OutcomeUnknown`](super::OutcomeUnknown), never as "nothing written".
 
+mod master;
 mod ops;
 mod patch;
 mod ranged;
@@ -15,6 +16,9 @@ mod rename;
 mod treefs;
 mod writes;
 
+use master::ensure_master;
+pub use master::{latch_terminal, take_refusals};
+pub(crate) use master::{own_session, terminal_latched};
 #[cfg(test)]
 pub(crate) use ranged::{SftpRanged, Timing};
 pub(crate) use writes::{Counted, Writes};
@@ -99,6 +103,11 @@ impl Said {
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (!line.is_empty()).then_some(line)
     }
+
+    /// What it said, as it came (its last [`SAID_MAX`] bytes).
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 /// Reads what `ssh` writes to `stderr` to its end into a [`Said`], on a thread of its own: the
@@ -156,6 +165,15 @@ impl Listening {
             }
         })
         .await;
+        &self.said
+    }
+
+    /// [`Listening::heard`] outside a runtime, the thread waited for by polling.
+    fn heard_by(&self, limit: Duration) -> &Said {
+        let until = std::time::Instant::now() + limit;
+        while !self.thread.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         &self.said
     }
 }
@@ -699,40 +717,6 @@ fn master_options(config: &SshConfig) -> Vec<&'static str> {
         opts.extend(["-o", "ConnectTimeout=15"]);
     }
     opts
-}
-
-fn ensure_master(dest: &str, config: &SshConfig) -> Result<()> {
-    let ctl = &config.control_path;
-    let alive = Command::new("ssh")
-        .arg("-S")
-        .arg(ctl)
-        .args(["-O", "check", dest])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if alive {
-        crate::debug!("ssh master for {dest} is running; reusing it");
-        return Ok(());
-    }
-    let mut cmd = Command::new("ssh");
-    cmd.args(connection_args_for(config))
-        .args(["-f", "-N", dest])
-        // Prompts (passphrase, host key) go through the terminal as they do for plain ssh.
-        .stdout(Stdio::null());
-    crate::debug!(
-        "{}",
-        crate::render_command(
-            cmd.get_program(),
-            &cmd.get_args().map(|a| a.to_os_string()).collect::<Vec<_>>()
-        )
-    );
-    let status = cmd.status().context("cannot run ssh")?;
-    if !status.success() {
-        bail!("ssh could not connect to {dest} ({status})");
-    }
-    Ok(())
 }
 
 fn is_not_found(e: &SftpErr) -> bool {

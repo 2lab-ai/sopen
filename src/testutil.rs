@@ -55,6 +55,100 @@ pub fn rerun_under_umask_022(test: &str) -> bool {
     true
 }
 
+/// Set in the child [`rerun_on_a_terminal`] starts, to the name of the test it runs.
+const ON_A_TERMINAL: &str = "SOPEN_TEST_ON_A_TERMINAL_CHILD";
+
+/// For tests of what a child keeps of sopen's controlling terminal, which the test process may
+/// not have (CI, an agent's shell: then every child looks as if it had none). Called first in
+/// such a test. In the test process it runs `test` (its full path) again in a child process that
+/// leads a session of its own whose controlling terminal is a pty made here, asserts that the
+/// child passed, and returns `true`: the caller returns. In that child it returns `false`: the
+/// caller runs its body, its stand-ins' parent on that terminal ([`own_session`]).
+pub fn rerun_on_a_terminal(test: &str) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    if std::env::var(ON_A_TERMINAL).is_ok_and(|t| t == test) {
+        return false;
+    }
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: two out-pointers to live ints; no name, termios or size asked for.
+    let made = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+    for fd in [master, slave] {
+        // SAFETY: fcntl on a descriptor openpty just returned: no other child inherits it.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ON_A_TERMINAL, test)
+        .stdin(std::process::Stdio::null());
+    // SAFETY: setsid and ioctl are async-signal-safe, as `pre_exec` requires; `slave` is open
+    // until the child has been waited for.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output();
+    // SAFETY: the pty's two descriptors, this function's own.
+    unsafe {
+        libc::close(master);
+        libc::close(slave);
+    }
+    let out = out.unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{test} on a terminal:\n{text}");
+    assert!(
+        text.contains("1 passed"),
+        "{test} did not run in the child:\n{text}"
+    );
+    true
+}
+
+/// Shell words a stand-in runs to record in `file` what it kept of its parent's controlling
+/// terminal: its pid, its process group, its controlling terminal and its parent's (`ps`'s
+/// `tty`: `??` on macOS and `?` on Linux for none). Read by [`own_session`].
+pub fn record_session(file: &Path) -> String {
+    format!(
+        "printf '%s %s %s %s\\n' $$ \"$(ps -o pgid= -p $$ | tr -d ' ')\" \
+         \"$(ps -o tty= -p $$ | tr -d ' ')\" \"$(ps -o tty= -p $PPID | tr -d ' ')\" > {}",
+        file.display()
+    )
+}
+
+/// What a stand-in recorded with [`record_session`], its parent on a terminal (asserted:
+/// [`rerun_on_a_terminal`]'s child): `true` for a session of its own — no controlling terminal,
+/// its own process group — and `false` for its parent's, on the same terminal; anything else (a
+/// process group of its own that keeps the terminal, `setpgid` without `setsid`) fails.
+pub fn own_session(file: &Path) -> bool {
+    let said = std::fs::read_to_string(file).unwrap();
+    let words: Vec<&str> = said.split_whitespace().collect();
+    let [pid, group, tty, parent] = words[..] else {
+        panic!("a session's record: {said:?}");
+    };
+    let none = |t: &str| t == "??" || t == "?";
+    assert!(!none(parent), "the parent is on a terminal: {said}");
+    match (none(tty), pid == group) {
+        (true, true) => true,
+        (false, false) if tty == parent => false,
+        _ => panic!("neither a session of its own nor its parent's: {said}"),
+    }
+}
+
 /// Runs `cmd` to its end, for a stub executable a test has just written. On Linux such a file can
 /// be "busy" (ETXTBSY) for a moment: a child that another test thread forked meanwhile still holds
 /// its write descriptor until that child execs. A busy start is retried, up to 50 times 20 ms
