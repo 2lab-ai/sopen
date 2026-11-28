@@ -1147,13 +1147,66 @@ fn x4d_a_click_on_run_in_one_read_of_the_terminal_runs() {
     );
 }
 
-/// A restore of more entries than the grid holds stands past its foot (its entries do not scroll
-/// yet): it says so first, Run is off and Enter restores nothing, Esc still cancels; on a taller
-/// window all of it shows and Enter runs.
+/// A restore on a grid that cannot hold one row of each of its parts — the lost line, one entry,
+/// one row of the plan, the buttons and the hint, and the blanks between — stands past its foot
+/// though its entries scroll: it says so first, Run is off and Enter restores nothing, Esc still
+/// cancels. On a taller window its entries scroll in a box that stands whole, and Enter runs.
 #[test]
 fn x4d_a_restore_taller_than_the_grid_never_runs() {
-    let stamp = "20261128T101500Z";
-    let many: Vec<RestoreEntry> = (0..30)
+    // The fewest rows inside the box: the lost line, a blank, an entry, a blank, a row of the
+    // plan, a blank, the buttons and the hint; its frame four more.
+    let least: u16 = 8 + 4;
+    let short = least - 1;
+    let d = || restore_of(untracked(30));
+    let mut fx = Fx::new(d(), fake, 100, short);
+    let l = fx.boxed(dialogs::TOO_SHORT);
+    assert_eq!(pen_of(&l, dialogs::TOO_SHORT), error_pen());
+    assert!(
+        fx.host.covers[0].bottom() >= short,
+        "past the foot: {:?}",
+        fx.host.covers
+    );
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "restored: {:?}", fx.host.ends);
+    fx.press(Key::Escape);
+    assert_eq!(fx.host.ends, [DialogEnd::Cancel]);
+    // A row more and the box stands, its shadow's row cut.
+    let fx = Fx::new(d(), fake, 100, least);
+    let l = fx.boxed("Fake restore");
+    assert!(
+        !rows(&l).join("\n").contains(dialogs::TOO_SHORT),
+        "{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+
+    let mut fx = Fx::new(d(), fake, 100, short);
+    fx.drv.resize(800.0, 20.0 * CELL.y);
+    fx.idle(2);
+    let l = fx.boxed("Fake restore");
+    stands_whole(&fx, &l);
+    assert!(
+        !rows(&l).join("\n").contains("dir/file29.txt"),
+        "its entries scroll: {:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-restore-scroll: a restore's entries scroll.
+
+/// A `files` restore of `n` untracked paths, `dir/fileNN.txt`: each absent now, none moved since
+/// (so the dialog opens with every one chosen).
+fn untracked(n: usize) -> Vec<RestoreEntry> {
+    (0..n)
         .map(|k| RestoreEntry {
             subject: Subject::Path(format!("dir/file{k:02}.txt")),
             how: RestoreHow::Files,
@@ -1164,43 +1217,644 @@ fn x4d_a_restore_taller_than_the_grid_never_runs() {
             chosen: false,
             replace: false,
         })
-        .collect();
-    let d = || {
-        dialog(ActionDialog::restore(
-            stamp.into(),
-            many.clone(),
-            None,
-            &repo(),
-            fake,
-        ))
-    };
-    let mut fx = Fx::new(d(), fake, 100, 20);
-    let l = fx.boxed(dialogs::TOO_SHORT);
-    assert_eq!(pen_of(&l, dialogs::TOO_SHORT), error_pen());
+        .collect()
+}
+
+fn restore_of(entries: Vec<RestoreEntry>) -> ActionDialog {
+    let stamp = "20261128T101500Z";
+    dialog(ActionDialog::restore(
+        stamp.into(),
+        entries,
+        None,
+        &repo(),
+        fake,
+    ))
+}
+
+fn bar_pen() -> (Option<Color32>, Option<Color32>) {
+    (Some(PALETTE.bar_text), Some(PALETTE.bar))
+}
+
+/// The symbol of cell (`x`, `y`) of the layer.
+fn symbol_at(l: &Layer, x: u16, y: u16) -> String {
+    let a = l.buf.area;
+    l.seen()[usize::from(y - a.y)][usize::from(x - a.x)]
+        .symbol
+        .clone()
+}
+
+/// The entries the restore would run with now, each chosen or not.
+fn chosen(fx: &Fx) -> Vec<bool> {
+    match fx.draft() {
+        Action::Restore { entries, .. } => entries.iter().map(|e| e.chosen).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The box stands whole on its grid, its shadow's row too: its corners and the strip under it.
+fn stands_whole(fx: &Fx, l: &Layer) {
+    let all = rows(l);
     assert!(
-        fx.host.covers[0].bottom() >= 20,
-        "past the foot: {:?}",
+        all.first().is_some_and(|r| r.contains('╔')) && all.iter().any(|r| r.contains('╚')),
+        "{all:#?}"
+    );
+    assert!(
+        !fx.host.covers[2].is_empty(),
+        "its shadow's row: {:?}",
         fx.host.covers
     );
-    fx.press(Key::Enter);
-    fx.frame(vec![down(Key::Enter)]);
-    assert!(fx.host.ends.is_empty(), "restored: {:?}", fx.host.ends);
-    fx.press(Key::Escape);
-    assert_eq!(fx.host.ends, [DialogEnd::Cancel]);
+    assert!(!all.join("\n").contains(dialogs::TOO_SHORT), "{all:#?}");
+}
 
-    let mut fx = Fx::new(d(), fake, 100, 20);
-    fx.drv.resize(800.0, 60.0 * CELL.y);
+/// F-restore-scroll: a `files` restore of 40 untracked paths on an 80×25 grid — more entries than
+/// the grid holds — stands whole, its entries scrolling in their part, a scroll bar beside them
+/// on the box's right border; the lost line, the plan, `[ Run ]`, `[ Cancel ]` and the hint on
+/// screen, Run on. ↓ moves the keyboard through the entries, the rows following it down to the
+/// last; Space turns that one off and Enter runs the restore without it.
+#[test]
+fn x4d_a_restore_of_more_entries_than_the_grid_holds_scrolls_them() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let l = fx.boxed("Fake restore");
+    stands_whole(&fx, &l);
+    let all = rows(&l).join("\n");
+    for text in [
+        "restore loses this",
+        "[X] dir/file00.txt → ffffffff",
+        "Changes",
+        "[ Run ]",
+        "[ Cancel ]",
+        "Enter runs · Esc cancels",
+    ] {
+        assert!(all.contains(text), "{text:?} not in the dialog:\n{all}");
+    }
+    assert!(
+        !all.contains("dir/file39.txt"),
+        "the last one is below:\n{all}"
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    let first = place(&l, "[X] dir/file00.txt");
+    let border = fx.host.covers[0].right() - 1;
+    assert_eq!(
+        symbol_at(&l, border, first.y),
+        "↑",
+        "the entries' scroll bar"
+    );
+
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    for _ in 0..39 {
+        fx.press(Key::ArrowDown);
+    }
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(39), 0)));
+    let l = fx.boxed("Fake restore");
+    let last = place(&l, "[X] dir/file39.txt → ffffffff");
+    assert_eq!(
+        pen_at(&l, last.x, last.y),
+        bar_pen(),
+        "the keyboard's entry shows"
+    );
+    assert!(!rows(&l).join("\n").contains("dir/file00.txt"), "scrolled");
+    stands_whole(&fx, &l);
+    fx.frame(space());
+    let l = fx.boxed("Fake restore");
+    assert!(
+        rows(&l)
+            .join("\n")
+            .contains("[ ] dir/file39.txt → ffffffff"),
+        "{:#?}",
+        rows(&l)
+    );
+    let mut want = vec![true; 40];
+    want[39] = false;
+    assert_eq!(chosen(&fx), want);
+    fx.press(Key::Enter);
+    match &fx.host.ends[..] {
+        [DialogEnd::Run {
+            action: Action::Restore { entries, .. },
+            ..
+        }] => assert_eq!(entries.iter().map(|e| e.chosen).collect::<Vec<_>>(), want),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The wheel over a restore's entries scrolls them, three rows a notch, and leaves the plan's
+/// rows as they were; the scroll bar's ↓ scrolls them a row. A click turns the entry drawn under
+/// it, and none that is scrolled out: a click on the row above the entries, where the first was,
+/// turns nothing.
+#[test]
+fn x4d_the_wheel_and_the_scroll_bar_scroll_a_restore_s_entries() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let l = fx.boxed("Fake restore");
+    let first = place(&l, "[X] dir/file00.txt");
+    let plan = place(&l, "Changes");
+    let plan_row = |l: &Layer| cells::row_text(&l.buf, plan.y).0;
+    let plan_before = plan_row(&l);
+    fx.drv
+        .wheel(&mut fx.host, at_cell(first.x + 4, first.y + 1), -1.0);
+    let l = fx.boxed("Fake restore");
+    let all = rows(&l).join("\n");
+    assert_eq!(place(&l, "[X] dir/file03.txt").y, first.y, "{all}");
+    assert!(!all.contains("dir/file02.txt"), "{all}");
+    assert_eq!(plan_row(&l), plan_before, "the plan's rows stay");
+    // The scroll bar's ↓, at the entries' last row on the border.
+    let border = fx.host.covers[0].right() - 1;
+    let foot = (first.y..plan.y)
+        .rev()
+        .find(|&y| symbol_at(&l, border, y) == "↓")
+        .expect("the entries' ↓");
+    fx.drv.click(&mut fx.host, at_cell(border, foot));
+    fx.idle(1);
+    let l = fx.boxed("Fake restore");
+    assert_eq!(
+        place(&l, "[X] dir/file04.txt").y,
+        first.y,
+        "{:#?}",
+        rows(&l)
+    );
+    // A click on the row above the entries turns nothing; one on an entry turns it and takes the
+    // keyboard.
+    let before = chosen(&fx);
+    fx.drv
+        .click(&mut fx.host, at_cell(first.x + 4, first.y - 1));
+    fx.idle(1);
+    assert_eq!(chosen(&fx), before, "nothing under that click");
+    let at = place(&fx.boxed("Fake restore"), "[X] dir/file05.txt");
+    fx.drv.click(&mut fx.host, at_cell(at.x + 4, at.y));
+    fx.idle(1);
+    let mut want = vec![true; 40];
+    want[5] = false;
+    assert_eq!(chosen(&fx), want, "the entry drawn there");
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(5), 0)));
+    same_in_a_terminal(&fx.drv);
+}
+
+/// The entry with the keyboard is always one drawn: wheeled out of the rows, the keyboard goes to
+/// the nearest that shows, so Space turns that one and nothing undrawn; Shift+Tab from `[ Run ]`
+/// gives it to the last entry, which the rows then show.
+#[test]
+fn x4d_a_restore_s_keyboard_entry_is_always_drawn() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let l = fx.boxed("Fake restore");
+    let first = place(&l, "[X] dir/file00.txt");
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    fx.drv
+        .wheel(&mut fx.host, at_cell(first.x + 4, first.y + 1), -1.0);
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(3), 0)));
+    fx.frame(space());
+    let mut want = vec![true; 40];
+    want[3] = false;
+    assert_eq!(chosen(&fx), want, "the drawn one, not the first");
+    let l = fx.boxed("Fake restore");
+    let three = place(&l, "[ ] dir/file03.txt");
+    assert_eq!(pen_at(&l, three.x, three.y), bar_pen());
+
+    fx.focus(dialogs::run_id());
+    fx.drv.key(&mut fx.host, Key::Tab, Modifiers::SHIFT);
+    fx.idle(1);
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(39), 0)));
+    let l = fx.boxed("Fake restore");
+    let last = place(&l, "[X] dir/file39.txt");
+    assert_eq!(pen_at(&l, last.x, last.y), bar_pen(), "{:#?}", rows(&l));
+}
+
+/// A terminal for [`x4d_a_scrolled_restore_is_the_same_cells_in_the_terminal`]: `size`, and one
+/// burst of events each time the backend has asked three times since the last (its pass done and
+/// printed); then the run ends.
+struct Script {
+    size: (u16, u16),
+    bursts: std::collections::VecDeque<Vec<crossterm::event::Event>>,
+    now: std::collections::VecDeque<crossterm::event::Event>,
+    asked: usize,
+}
+
+impl term::Tty for Script {
+    fn raw(&mut self, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn size(&mut self) -> std::io::Result<(u16, u16)> {
+        Ok(self.size)
+    }
+    fn probe(&mut self) -> term::Probed {
+        term::Probed {
+            kitty: false,
+            ambiguous: false,
+        }
+    }
+    fn drop_input(&mut self) {}
+    fn next(
+        &mut self,
+        _wait: std::time::Duration,
+    ) -> std::io::Result<Option<crossterm::event::Event>> {
+        if let Some(ev) = self.now.pop_front() {
+            return Ok(Some(ev));
+        }
+        self.asked += 1;
+        assert!(self.asked < 20_000, "the script ran out without an end");
+        if self.asked >= 3 {
+            if let Some(burst) = self.bursts.pop_front() {
+                self.asked = 0;
+                self.now.extend(burst);
+                return Ok(self.now.pop_front());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Ok(None)
+    }
+    fn pending(&mut self) -> std::io::Result<bool> {
+        Ok(!self.now.is_empty())
+    }
+    fn stopped(&self) -> Option<i32> {
+        (self.bursts.is_empty() && self.now.is_empty() && self.asked >= 3).then_some(libc::SIGTERM)
+    }
+}
+
+/// `d` in `term::Backend` on an 80×25 terminal sent `bursts` ([`Script`]): its last screen as
+/// `SOPEN_CELLS` writes it, and the dialog's draft then.
+fn in_terminal(d: ActionDialog, bursts: Vec<Vec<crossterm::event::Event>>) -> (String, Action) {
+    let tty = Script {
+        size: (80, 25),
+        bursts: bursts.into(),
+        now: Default::default(),
+        asked: 0,
+    };
+    let ctx = egui::Context::default();
+    chrome::install(&ctx);
+    let mut b = term::Backend::new(tty, std::io::sink(), ctx, true);
+    let ends = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut tui = InTerminal {
+        host: Host {
+            dialog: Some(d),
+            planner: fake,
+            ends: Vec::new(),
+            covers: Vec::new(),
+        },
+        ends,
+    };
+    let mut no_switch =
+        |_: &mut term::Backend<Script, std::io::Sink>| panic!("no switch in this test");
+    let end = b.run(&mut tui, &mut no_switch).expect("the run");
+    assert_eq!(end, term::End::Signal(libc::SIGTERM));
+    let draft = (tui.host.dialog.as_ref())
+        .unwrap_or_else(|| panic!("still open: {:?}", tui.host.ends))
+        .draft()
+        .clone();
+    (term::cells_text(&b.screen(), None), draft)
+}
+
+fn press(code: crossterm::event::KeyCode) -> crossterm::event::Event {
+    use crossterm::event::{Event as CEvent, KeyEvent, KeyModifiers};
+    CEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// The terminal printed twice, then Tab to the first entry.
+fn tab_in() -> Vec<Vec<crossterm::event::Event>> {
+    use crossterm::event::{Event as CEvent, KeyCode};
+    vec![
+        vec![CEvent::FocusGained],
+        vec![CEvent::FocusGained],
+        vec![press(KeyCode::Tab)],
+    ]
+}
+
+/// The scrolled restore in `term::Backend` is the window's cells: 40 entries on 80×25, Tab to the
+/// first, ↓ twenty times and Space — the same keys in both, each printed — give the same grid,
+/// character and colours, with the entries scrolled to the twenty-first and it turned off.
+#[test]
+fn x4d_a_scrolled_restore_is_the_same_cells_in_the_terminal() {
+    use crossterm::event::KeyCode;
+    let mut bursts = tab_in();
+    bursts.extend((0..20).map(|_| vec![press(KeyCode::Down)]));
+    bursts.push(vec![press(KeyCode::Char(' '))]);
+    let (in_terminal, _) = in_terminal(restore_of(untracked(40)), bursts);
+
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    fx.press(Key::Tab);
+    for _ in 0..20 {
+        fx.press(Key::ArrowDown);
+    }
+    fx.frame(space());
+    let layers = cells::layers(&fx.drv.ctx);
+    let in_window = term::cells_text(&term::compose(&fx.drv.ctx, &layers, 80, 25), None);
+    assert_eq!(in_terminal, in_window);
+    assert!(
+        in_window.contains("[ ] dir/file20.txt → ffffffff"),
+        "{in_window}"
+    );
+    assert!(!in_window.contains("dir/file00.txt"), "{in_window}");
+    assert!(!in_window.contains(dialogs::TOO_SHORT), "{in_window}");
+}
+
+/// The terminal prints no pass while input waits: ↓ ten times and Space sent back to back move
+/// the keyboard to the eleventh entry, which the printed screen never showed, so that Space turns
+/// nothing; the screen then shows it, and a Space after that turns it off.
+#[test]
+fn x4d_a_space_the_terminal_never_showed_turns_no_entry() {
+    use crossterm::event::KeyCode;
+    let mut bursts = tab_in();
+    let mut keys: Vec<_> = (0..10).map(|_| press(KeyCode::Down)).collect();
+    keys.push(press(KeyCode::Char(' ')));
+    bursts.push(keys);
+    let (screen, draft) = in_terminal(restore_of(untracked(40)), bursts.clone());
+    let Action::Restore { entries, .. } = draft else {
+        panic!("{draft:?}");
+    };
+    assert_eq!(entries.iter().filter(|e| !e.chosen).count(), 0, "{screen}");
+    assert!(screen.contains("[X] dir/file10.txt → ffffffff"), "{screen}");
+
+    bursts.push(vec![press(KeyCode::Char(' '))]);
+    let (screen, draft) = in_terminal(restore_of(untracked(40)), bursts);
+    let Action::Restore { entries, .. } = draft else {
+        panic!("{draft:?}");
+    };
+    let off: Vec<usize> = (0..40).filter(|&k| !entries[k].chosen).collect();
+    assert_eq!(off, [10], "{screen}");
+    assert!(screen.contains("[ ] dir/file10.txt → ffffffff"), "{screen}");
+}
+
+/// ↓ in passes back to back — a terminal's keys, no pass between them — moves the keyboard one
+/// entry a press: egui's own move by the arrow, which its lock on the arrows lets through in a
+/// choice's first pass with the keyboard, never adds a second.
+#[test]
+fn x4d_arrows_back_to_back_move_one_entry_each() {
+    use crossterm::event::KeyCode;
+    let mut bursts = tab_in();
+    let mut keys: Vec<_> = (0..12).map(|_| press(KeyCode::Down)).collect();
+    keys.push(press(KeyCode::Char(' ')));
+    bursts.push(keys);
+    bursts.push(vec![press(KeyCode::Char(' '))]);
+    let (screen, draft) = in_terminal(restore_of(untracked(40)), bursts);
+    let Action::Restore { entries, .. } = draft else {
+        panic!("{draft:?}");
+    };
+    let off: Vec<usize> = (0..40).filter(|&k| !entries[k].chosen).collect();
+    assert_eq!(off, [12], "{screen}");
+}
+
+/// Fix-check (both): Tab and Shift+Tab in a burst the terminal never printed go to the entry
+/// after or before the one with the keyboard, however far it is from what the screen showed:
+/// ↓ twenty times and Tab, then Space, turn the twenty-second entry; ↓ twenty times and
+/// Shift+Tab, the twentieth.
+#[test]
+fn x4d_tab_in_an_unprinted_burst_goes_to_the_next_entry() {
+    use crossterm::event::{Event as CEvent, KeyCode, KeyEvent, KeyModifiers};
+    let back = CEvent::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    for (tab, want) in [(press(KeyCode::Tab), 21), (back, 19)] {
+        let mut bursts = tab_in();
+        let mut keys: Vec<_> = (0..20).map(|_| press(KeyCode::Down)).collect();
+        keys.push(tab.clone());
+        bursts.push(keys);
+        bursts.push(vec![press(KeyCode::Char(' '))]);
+        let (screen, draft) = in_terminal(restore_of(untracked(40)), bursts);
+        let Action::Restore { entries, .. } = draft else {
+            panic!("{draft:?}");
+        };
+        let off: Vec<usize> = (0..40).filter(|&k| !entries[k].chosen).collect();
+        assert_eq!(off, [want], "{tab:?}\n{screen}");
+    }
+}
+
+/// Review L-e: a pass that changes nothing builds the form's controls no more, and finds each
+/// choice's state without walking the others': a restore of 5,000 entries scrolled to its end.
+#[test]
+fn x4d_an_idle_restore_pass_builds_and_walks_nothing_of_its_entries() {
+    use crate::gui::browser::ops::dialog::work;
+    let mut fx = Fx::new(restore_of(untracked(5_000)), fake, 80, 25);
+    let first = place(&fx.boxed("Fake restore"), "[X] dir/file00.txt");
+    fx.drv
+        .wheel(&mut fx.host, at_cell(first.x + 4, first.y), -10_000.0);
+    dialogs::built();
+    work::take();
+    fx.idle(10);
+    assert_eq!(dialogs::built(), 0, "the form's controls built again");
+    let done = work::take();
+    assert!(done.looked <= 10 * (5_000 + 100), "{done:?}");
+}
+
+/// An entry's notes come with it: ↓ onto an entry that moved since, at the rows' foot, shows its
+/// `moved since (now …)` under it, so its second, explicit choice is made with it on screen, and
+/// the last entry's shows too; ↓ from an occupied path's `[ ] replace` goes to the entry under it,
+/// ↑ back to the path's own choice.
+#[test]
+fn x4d_a_scrolled_restore_shows_an_entry_with_its_notes() {
+    let mut all = untracked(30);
+    for k in [9, 29] {
+        all[k].subject = Subject::Ref(format!("refs/heads/b{k:02}"));
+        all[k].how = RestoreHow::Ref;
+        all[k].now = Value::Object(oid('c'));
+        all[k].moved_since = true;
+    }
+    all[15].now = Value::Occupied;
+    let mut fx = Fx::new(restore_of(all), fake, 80, 25);
+    let note = "    moved since (now cccccccc)";
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    for _ in 0..9 {
+        fx.press(Key::ArrowDown);
+    }
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(9), 0)));
+    let l = fx.boxed("Fake restore");
+    let nine = place(&l, "[ ] refs/heads/b09 → ffffffff");
+    assert_eq!(place(&l, note).y, nine.y + 1, "{:#?}", rows(&l));
+    fx.frame(space());
+    assert!(chosen(&fx)[9], "its second, explicit choice");
+
+    fx.focus(choice_id(dialogs::row_id(15), 1));
+    let l = fx.boxed("Fake restore");
+    let fifteen = place(&l, "[X] dir/file15.txt → ffffffff  [ ] replace");
+    let rule = place(&l, "    occupied: left as it is unless replace is chosen");
+    assert_eq!(rule.y, fifteen.y + 1, "{:#?}", rows(&l));
+    fx.press(Key::ArrowDown);
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(16), 0)));
+    fx.press(Key::ArrowUp);
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(15), 0)));
+
+    for _ in 0..14 {
+        fx.press(Key::ArrowDown);
+    }
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(29), 0)));
+    let l = fx.boxed("Fake restore");
+    let last = place(&l, "[ ] refs/heads/b29 → ffffffff");
+    assert_eq!(place(&l, note).y, last.y + 1, "{:#?}", rows(&l));
+    stands_whole(&fx, &l);
+    same_in_a_terminal(&fx.drv);
+}
+
+/// A restore of 5,000 entries keeps its box: ten passes that change nothing lay out nothing —
+/// neither the host's `covers` nor the pass — and a Space that turns an entry off lays it out
+/// once more.
+#[test]
+fn x4d_a_restore_keeps_its_box_while_nothing_changes() {
+    use crate::gui::browser::ops::dialog::work;
+    let mut fx = Fx::new(restore_of(untracked(5_000)), fake, 80, 25);
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    work::take();
+    fx.idle(10);
+    assert_eq!(work::take().laid, 0, "ten passes that change nothing");
+    fx.frame(space());
+    assert_eq!(work::take().laid, 1, "a Space, once");
+    assert!(!chosen(&fx)[0], "turned off");
+    fx.idle(10);
+    assert_eq!(work::take().laid, 0, "and nothing after");
+}
+
+/// Review round 1 (F1), in a restore: a click in the pass right after the wheel moved the
+/// entries turns the entry the screen shows under the pointer, and no other.
+#[test]
+fn x4d_a_click_right_after_the_wheel_turns_the_entry_under_it() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let first = place(&fx.boxed("Fake restore"), "[X] dir/file00.txt");
+    fx.drv.move_to(&mut fx.host, at_cell(first.x + 4, first.y));
+    let notch = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    fx.raw(vec![notch]);
+    let l = fx.boxed("Fake restore");
+    let under = (0..40)
+        .find(|k| place_or(&l, &format!("[X] dir/file{k:02}.txt")).is_some_and(|c| c.y == first.y))
+        .unwrap_or_else(|| panic!("{:#?}", rows(&l)));
+    assert_ne!(under, 0, "the entries moved");
+    fx.drv.press(&mut fx.host, egui::PointerButton::Primary);
+    fx.drv.release(&mut fx.host, egui::PointerButton::Primary);
+    fx.idle(1);
+    let mut want = vec![true; 40];
+    want[under] = false;
+    assert_eq!(chosen(&fx), want);
+}
+
+/// Where `text` first stands in the layer, if it does.
+fn place_or(l: &Arc<Layer>, text: &str) -> Option<Cells> {
+    cells::find(std::slice::from_ref(l), text)
+        .first()
+        .map(|hit| hit.cells)
+}
+
+/// Review round 1 (GPT): keys that come with a resize, before the taller box has been painted,
+/// turn no entry: Tab from the last entry shown and Space in the pass the grid grows give the
+/// keyboard to the next entry and turn nothing; once the screen shows the box, Space turns it.
+#[test]
+fn x4d_keys_with_a_resize_turn_no_entry_the_screen_has_not_shown() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let l = fx.boxed("Fake restore");
+    let last = (0..40)
+        .rev()
+        .find(|k| place_or(&l, &format!("[X] dir/file{k:02}.txt")).is_some())
+        .expect("some shown");
+    fx.focus(choice_id(dialogs::row_id(last), 0));
+    fx.drv.resize(80.0 * CELL.x, 30.0 * CELL.y);
+    let mut events = vec![down(Key::Tab)];
+    events.extend(space());
+    fx.frame(events);
+    assert_eq!(fx.focused(), Some(choice_id(dialogs::row_id(last + 1), 0)));
+    assert_eq!(chosen(&fx), vec![true; 40], "nothing turned");
+    fx.frame(space());
+    let mut want = vec![true; 40];
+    want[last + 1] = false;
+    assert_eq!(chosen(&fx), want);
+}
+
+/// Review round 1 (L3): a restore opened in the pass after another closed starts at its top, not
+/// where the other's entries were scrolled to.
+#[test]
+fn x4d_a_restore_opened_after_another_starts_at_its_top() {
+    let mut fx = Fx::new(restore_of(untracked(40)), fake, 80, 25);
+    let first = place(&fx.boxed("Fake restore"), "[X] dir/file00.txt");
+    fx.drv
+        .wheel(&mut fx.host, at_cell(first.x + 4, first.y), -5.0);
+    let l = fx.boxed("Fake restore");
+    assert!(place_or(&l, "dir/file00.txt").is_none(), "{:#?}", rows(&l));
+    fx.host.dialog = Some(restore_of(untracked(40)));
     fx.idle(2);
     let l = fx.boxed("Fake restore");
-    assert!(!rows(&l).join("\n").contains(dialogs::TOO_SHORT));
-    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
-    fx.press(Key::Enter);
-    assert!(
-        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
-        "{:?}",
-        fx.host.ends
+    assert_eq!(
+        place_or(&l, "[X] dir/file00.txt").map(|c| c.y),
+        Some(first.y),
+        "{:#?}",
+        rows(&l)
     );
 }
+
+/// Entries that fit draw as they did before they could scroll: a restore whose box stands whole
+/// only with its shadow's row cut (14 entries on 80×25) and one a row shorter keep every entry
+/// on a row of its own, the box's border beside them, and the same rows as before F-restore-scroll
+/// (taken on 36a1058).
+#[test]
+fn x4d_a_restore_that_fits_draws_as_before() {
+    for (n, before) in [(14, FITS_14), (13, FITS_13)] {
+        let fx = Fx::new(restore_of(untracked(n)), fake, 80, 25);
+        let l = fx.boxed("Fake restore");
+        let all = rows(&l);
+        assert_eq!(all, before, "{n} entries");
+        let border = fx.host.covers[0].right() - 1;
+        for k in 0..n {
+            let at = place(&l, &format!("[X] dir/file{k:02}.txt"));
+            assert_eq!(
+                symbol_at(&l, border, at.y),
+                "║",
+                "{n}: no scroll bar at {k}"
+            );
+        }
+        assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "{n}: Run is on");
+        same_in_a_terminal(&fx.drv);
+    }
+}
+
+/// [`x4d_a_restore_that_fits_draws_as_before`]'s rows, as 36a1058 drew them.
+const FITS_14: &[&str] = &[
+    "╔══════════════════════════════ Fake restore ══════════════════════════════╗  ",
+    "║                                                                          ║  ",
+    "║ restore loses this                                                       ║  ",
+    "║                                                                          ║  ",
+    "║ [X] dir/file00.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file01.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file02.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file03.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file04.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file05.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file06.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file07.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file08.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file09.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file10.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file11.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file12.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file13.txt → ffffffff                                            ║  ",
+    "║                                                                          ║  ",
+    "║ Changes                                                                     ",
+    "║                                                                          ║  ",
+    "║ [ Run ]  [ Cancel ]                                                      ║  ",
+    "║ Enter runs · Esc cancels                                                 ║  ",
+    "║                                                                          ║  ",
+    "╚══════════════════════════════════════════════════════════════════════════╝  ",
+];
+const FITS_13: &[&str] = &[
+    "╔══════════════════════════════ Fake restore ══════════════════════════════╗  ",
+    "║                                                                          ║  ",
+    "║ restore loses this                                                       ║  ",
+    "║                                                                          ║  ",
+    "║ [X] dir/file00.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file01.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file02.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file03.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file04.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file05.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file06.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file07.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file08.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file09.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file10.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file11.txt → ffffffff                                            ║  ",
+    "║ [X] dir/file12.txt → ffffffff                                            ║  ",
+    "║                                                                          ║  ",
+    "║ Changes                                                                     ",
+    "║                                                                          ║  ",
+    "║ [ Run ]  [ Cancel ]                                                      ║  ",
+    "║ Enter runs · Esc cancels                                                 ║  ",
+    "║                                                                          ║  ",
+    "╚══════════════════════════════════════════════════════════════════════════╝  ",
+    "                                                                              ",
+];
 
 /// F-kit-tab in an action's dialog: `[Tab, Space]` from a field types the blank there and presses
 /// nothing the Tab reaches (the field read the whole pass); `[Space, Tab]` on a focused `[ Run ]`
