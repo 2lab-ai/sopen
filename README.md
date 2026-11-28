@@ -59,6 +59,8 @@ sopen myserver:/srv/app        # two panels on the folder, as in Total Commander
 <sub>Every screenshot is the real app, recorded in a Linux container with demo data under `/srv`.</sub>
 
 Rest the bar on a file and the other side previews it; `Enter` opens it in the viewer for its kind.
+`F4` edits a text file right there, in xtools's own editor (Turbo C keys, the list narrowed to a
+column with Dir and Git tabs, `F2` saves); `Shift+F4` opens it in VS Code / Zed instead.
 `F5` / `F6` copy and move (to a `host:/path` too) and `F7` makes a folder, never over anything;
 `F8` deletes, asking first. Inside a git work tree the other side is the repository's git panel:
 the graph, a commit's details and diffs, and every Git Graph action, each shown in a dialog first
@@ -228,7 +230,8 @@ source is not brew's and does not update itself this way. A file named `channel`
 - Media: `ffmpeg` and `ffprobe` (the formula installs them).
 - The git panel: git 2.20 or newer where the repository is.
 - `sopen stems`: its model (the formula installs it) and about 6.5 GB of memory at its peak.
-- Text: VS Code (for a remote file, with its Remote - SSH extension), else Zed.
+- Text: xtools's own editor for F4 in the file browser; otherwise (and for `Shift+F4`) VS Code — for
+  a remote file with its Remote - SSH extension — else Zed.
 - Linux: the ALSA and C++ runtimes, and a desktop session (X11 or Wayland) for the windows — or
   `--tui`.
 - The remote: only sshd with its SFTP subsystem.

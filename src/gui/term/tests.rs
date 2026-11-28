@@ -539,6 +539,12 @@ pub(super) struct Script {
     stop_at: Option<Instant>,
     /// Waits for input since the last event, to fail a script that never ends.
     idle: usize,
+    /// Lines told from outside the passes ([`Tty::told`]), one a look.
+    told: VecDeque<String>,
+    /// A told line comes only with one of `events` (the same pass), not before it.
+    told_with_an_event: bool,
+    /// The last look at the input gave one of `events`.
+    gave_an_event: bool,
 }
 
 #[derive(Clone, Default)]
@@ -577,12 +583,14 @@ impl Tty for Tape {
     fn next(&mut self, _wait: Duration) -> io::Result<Option<CEvent>> {
         let open = self.0.borrow().gate.as_ref().is_none_or(|g| g());
         let mut s = self.0.borrow_mut();
+        s.gave_an_event = false;
         if let Some(ev) = s.unread.pop_front() {
             return Ok(Some(ev));
         }
         if open {
             if let Some(ev) = s.events.pop_front() {
                 s.idle = 0;
+                s.gave_an_event = true;
                 if s.events.is_empty() && s.stop_with_last {
                     s.stopped = true;
                 }
@@ -608,6 +616,14 @@ impl Tty for Tape {
         let s = self.0.borrow();
         let at = s.stop_at.is_some_and(|at| Instant::now() >= at);
         s.stop.filter(|_| s.stopped || at)
+    }
+
+    fn told(&mut self) -> Option<String> {
+        let mut s = self.0.borrow_mut();
+        if s.told_with_an_event && !s.gave_an_event {
+            return None;
+        }
+        s.told.pop_front()
     }
 }
 
@@ -2580,6 +2596,145 @@ fn held_stderr_is_kept_bounded_and_written_after() {
     assert_eq!(kept.len(), STDERR_KEPT, "the last {STDERR_KEPT} bytes");
 }
 
+/// F-ssh-tty: a line told from outside the passes — an ssh master that could not ask once the TUI
+/// had held the terminal (`remote::take_refusals`), whichever worker's connect it was — is on the
+/// status row in the error colour, with no key to bring it.
+#[test]
+fn a_line_told_from_outside_the_passes_is_on_the_status_row() {
+    let fx = fixture(0);
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    let line = "ssh could not connect to box: box: Permission denied (publickey,password).";
+    tape.0.borrow_mut().told.push_back(line.to_string());
+    tape.0.borrow_mut().stop = Some(libc::SIGTERM);
+    let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> { Ok(None) };
+    let mut win = Shared(fx.b.clone());
+    assert_eq!(
+        b.run(&mut win, &mut no_switch).unwrap(),
+        End::Signal(libc::SIGTERM)
+    );
+    let vt = bytes.last_screen(100, 30);
+    assert_eq!(vt.row(28).trim(), line, "on the status row:\n{}", vt.text());
+    assert_eq!(vt.cell(1, 28).fg, Ink::Rgb(chrome::PALETTE.error));
+}
+
+/// F3: a line told from outside the passes joins the line already on the status row, before
+/// it, and never replaces it.
+#[test]
+fn a_line_told_joins_the_line_already_on_the_status_row() {
+    let fx = fixture(0);
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    b.said = Some("not switched".to_string());
+    tape.0
+        .borrow_mut()
+        .told
+        .push_back("box: refused".to_string());
+    tape.0.borrow_mut().stop = Some(libc::SIGTERM);
+    let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> { Ok(None) };
+    let mut win = Shared(fx.b.clone());
+    let end = b.run(&mut win, &mut no_switch).unwrap();
+    assert_eq!(end, End::Signal(libc::SIGTERM));
+    let vt = bytes.last_screen(100, 30);
+    assert_eq!(
+        vt.row(28).trim(),
+        "box: refused · not switched",
+        "{}",
+        vt.text()
+    );
+}
+
+/// F3: the same line told on two looks in a row (a second worker's refusal a moment later) is on
+/// the status row once, never repeated.
+#[test]
+fn a_line_told_twice_is_on_the_status_row_once() {
+    let fx = fixture(0);
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    {
+        let mut s = tape.0.borrow_mut();
+        s.told
+            .extend(["box: refused".to_string(), "box: refused".to_string()]);
+        // An event that leaves the line be, so the loop looks twice.
+        s.events.push_back(CEvent::Resize(100, 30));
+        s.stop = Some(libc::SIGTERM);
+    }
+    let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> { Ok(None) };
+    let mut win = Shared(fx.b.clone());
+    let end = b.run(&mut win, &mut no_switch).unwrap();
+    assert_eq!(end, End::Signal(libc::SIGTERM));
+    assert!(tape.0.borrow().told.is_empty(), "both looked at");
+    let vt = bytes.last_screen(100, 30);
+    assert_eq!(vt.row(28).trim(), "box: refused", "{}", vt.text());
+}
+
+/// F3: a line told in the pass that switches joins the switch's own line, before it.
+#[test]
+fn a_line_told_with_a_switch_joins_the_switchs_line() {
+    let fx = fixture(0);
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    {
+        let mut s = tape.0.borrow_mut();
+        s.events.push_back(plain(KeyCode::F(12)));
+        s.told.push_back("box: refused".to_string());
+        s.told_with_an_event = true;
+        s.stop = Some(libc::SIGTERM);
+    }
+    let mut switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> {
+        Ok(Some(NO_DISPLAY.to_string()))
+    };
+    let mut win = Shared(fx.b.clone());
+    let end = b.run(&mut win, &mut switch).unwrap();
+    assert_eq!(end, End::Signal(libc::SIGTERM));
+    let vt = bytes.last_screen(100, 30);
+    let line = format!("box: refused · {NO_DISPLAY}");
+    let shown = cells::fit_start(&line, 98);
+    assert_eq!(vt.row(28).trim(), shown, "{}", vt.text());
+}
+
+/// Bytes that cannot be written: a terminal gone.
+struct Unwritable;
+
+impl Write for Unwritable {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("the terminal is gone"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// F4: a terminal whose entering fails once raw mode is on is given back at once — raw mode
+/// off — not left raw until the backend is dropped.
+#[test]
+fn a_terminal_that_fails_while_entering_is_given_back_at_once() {
+    let fx = fixture(0);
+    let tape = Tape::default();
+    tape.0.borrow_mut().size = (100, 30);
+    let mut b = Backend::new(tape.clone(), Unwritable, skin(), true);
+    let mut no_switch =
+        |_: &mut Backend<Tape, Unwritable>| -> io::Result<Option<String>> { Ok(None) };
+    let mut win = Shared(fx.b.clone());
+    assert!(b.run(&mut win, &mut no_switch).is_err());
+    assert_eq!(tape.0.borrow().raws, [true, false], "raw mode given back");
+}
+
+/// A standard error that could not be held is said once a run — the status row's line — and
+/// not hidden; holding it again in the same run (after a switch's window) says nothing more.
+#[test]
+fn a_standard_error_not_held_is_said_once() {
+    let mut said = false;
+    let failed = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+    let (held, line) = held_or_said(failed(), &mut said);
+    assert!(held.is_none());
+    let line = line.expect("said the first time");
+    assert!(
+        line.starts_with("the standard error could not be held (")
+            && line.ends_with("what is written to it lands on this screen"),
+        "{line}"
+    );
+    let (held, line) = held_or_said(failed(), &mut said);
+    assert!(held.is_none() && line.is_none(), "once a run: {line:?}");
+}
+
 /// A repaint asked for after a delay longer than an `Instant` can reach (on every OS; short of
 /// `Duration::MAX`, which egui never passes on) is no deadline, not a panic in egui's callback.
 #[test]
@@ -4249,3 +4404,78 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
 mod questions;
 mod save_lines;
 mod text;
+
+/// EW-1 (12 §14) through the terminal's own switch (10 §7.2, one process): F4 and an edit in the
+/// terminal, F12 — the window shows the same editor, the edit unsaved, its keys a window's
+/// (Ctrl/⌘+S saves at once there); F12 back — the terminal's editor is clean on the saved text, and its keys a
+/// terminal's again (Ctrl+S asks `^S` first, E31).
+#[test]
+fn ew1_the_editors_unsaved_edit_crosses_the_switch_and_back() {
+    let fx = fixture_with(0, &["notes.txt"]);
+    let path = std::path::Path::new(&fx.root).join("notes.txt");
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    // Each key once the browser has settled — and, back from the window, once a terminal pass
+    // has drawn the editor: the pass its backend changes in drops its keys (they were read for
+    // the other one).
+    let shown = fx.b.clone();
+    tape.0.borrow_mut().gate = Some(Box::new(move || {
+        let b = shown.borrow();
+        b.ready() && b.editing_in_terminal() != Some(false)
+    }));
+    let mut events = vec![plain(KeyCode::Char('n')), plain(KeyCode::F(4))];
+    events.extend(typed("ab"));
+    events.push(plain(KeyCode::F(12)));
+    events.push(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    events.push(ctrl_q());
+    tape.0.borrow_mut().events.extend(events);
+    let browser = fx.b.clone();
+    let file = path.clone();
+    let mut in_window = 0;
+    let mut switch = |b: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> {
+        in_window += 1;
+        to_window(b, &browser, Ok(Place::Here), no_host, |mut switched| {
+            let mut drv = Driver::new(800.0, 480.0);
+            drv.as_shell();
+            drv.until(&mut switched, 20, |w| w.ready());
+            drv.idle(&mut switched, 2);
+            let (doc, saved) = browser
+                .borrow()
+                .editing_doc()
+                .expect("the editor in the window");
+            assert_eq!(
+                (doc.as_slice(), saved),
+                (&b"abx\n"[..], false),
+                "unsaved, carried"
+            );
+            assert_eq!(
+                browser.borrow().editing_in_terminal(),
+                Some(false),
+                "a window's keys"
+            );
+            // A window's Ctrl/⌘+S saves at once (Shift is known there, E31).
+            let cmd = crate::gui::testkit::command(false);
+            drv.key(&mut switched, Key::S, cmd);
+            drv.idle(&mut switched, 2);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                b"abx\n",
+                "saved in the window"
+            );
+            drv.key(&mut switched, Key::F12, Modifiers::NONE);
+            drv.idle(&mut switched, 1);
+            assert!(drv.window_closed, "F12 there closes the window");
+            Ok(())
+        })
+    };
+    let mut win = Shared(fx.b.clone());
+    assert_eq!(b.run(&mut win, &mut switch).unwrap(), End::Closed);
+    assert_eq!(in_window, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"abx\n");
+    let screen = bytes.last_screen(100, 30).text();
+    assert!(
+        screen.contains("Save over notes.txt?"),
+        "a terminal's Ctrl+S asks:\n{screen}"
+    );
+    assert!(screen.contains("abx"), "{screen}");
+    assert!(!screen.contains("╚═* "), "clean:\n{screen}");
+}

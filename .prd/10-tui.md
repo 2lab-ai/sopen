@@ -248,6 +248,22 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   as `sopen-tunnel-open`) and exits. **Measured** [M *tui* §8], laptop TUI (no display) → Mac window:
   4,885 bytes, first frame 192 ms, a folder made there listed back, 1.1 s end to end. **The owner's
   direction (Mac TUI → laptop window) is not measured** [owner, TW-3].
+- **sopen's own master**, started once the TUI has held the terminal in this process (a connect
+  after it died, or to a new host such as a Copy / Move target) — while the TUI holds it or while a
+  window it switched to has the screen, since that latch is never let go — never asks either:
+  `-o BatchMode=yes`, `SSH_ASKPASS_REQUIRE=never` and a session of its own, so a jump host's ssh or
+  a `ProxyCommand`, which BatchMode does not reach, has no terminal to ask on
+  (`src/remote/sftp/master.rs`, F-ssh-tty); the switch's ssh and git's remote commands (from the
+  latch on) run in a session of its own too. A refusal ssh would have asked about is the
+  connect's error and a status-row line that says what to do first (`<host>: ssh cannot ask here —
+  open it with sopen in another shell first · <ssh's line>`), any other is ssh's line, so a host
+  that only takes a password is opened once outside the TUI first: the TUI's own start asks before
+  it takes the terminal. **A known limit:** the ssh the openssh crate starts for each SFTP channel
+  (`ssh -S <socket> -o BatchMode=yes … -p 9 … none`) connects afresh, with the owner's config, when
+  the master is gone, and the crate gives no way to add options or a session of its own; sopen
+  checks the master (`-O check`, which never connects) just before it opens a channel — the
+  connect's first and the plain-rename one (`src/remote/sftp/rename.rs`) — so only a master that
+  dies in the moment between the check and the channel leaves a jump host able to ask.
 - **Meanwhile** this side keeps raw mode and the alternate screen (T28): pictures deleted, the screen
   dimmed under `xtools is in a window on HOST — close it or press F12 there; Ctrl+C ends it here`,
   only Ctrl+C read.
@@ -833,7 +849,9 @@ until F-cell-select, as §6 says of the list's dialogs.
   `planner.rs:683` (X4-quick) and `planner.rs:1108, 1165, 1228, 1275` (X4-planner2). Unused, it
   fails clippy's `dead_code` under `-D warnings` (`justfile:6`), so whichever of X4-lists,
   X4-dialogs2 and X4-planner2 merges last deletes it, a line this rule lets it edit.
-- **X5** is 12 §16's ED-units. Of X4, ED-layout needs X4-graph: the Git tab is the git panel in
+- **X5** is 12 §16's ED-units; ED-layout ships its first cut, and ED-progress (§9.1's progress
+  and Cancel on a worker), ED-recover (§9.5's recovery row at F4) and ED-stream (E14/E15's takeover
+  of the preview's stream, ES-6) follow it. Of X4, ED-layout needs X4-graph: the Git tab is the git panel in
   cells at 24–40 cells (EL-4's 1:1, EG-1's lanes). It also takes `switch_state.rs` from X4-state,
   X4's last unit, to bump `v` again for the editor's fields; that file's order alone puts it after
   X4 as a whole (were the two to run side by side, whichever merged second would take the next

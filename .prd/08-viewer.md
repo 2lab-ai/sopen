@@ -382,6 +382,8 @@ and 4 with step 3's slot empty; VM-4 filled step 3 (`src/encoding/cp949.rs`).
   §7.2's `(BOM)` or `(guessed)`.
 - **F8 `Encode`** (and plain `E`, as `W` is F2's) opens the list in Text and Raw (D19). It is a question
   (§4): ↑ ↓ and Enter choose; Esc leaves the encoding as it was; the choice overrides any guess.
+  **While editing** (xtools's editor, `.prd/12-editor.md` §5.1, §7.2) F8 is empty: the encoding is
+  the one on screen at F4 and stays fixed until the editor closes, and `E` is typed.
 - **Changing the encoding rebuilds the line index only when the LF unit changes** (D22). UTF-8, ASCII,
   Latin-1, CP437 and CP949 share the byte 0x0A; UTF-16LE and UCS-2LE share `0a 00`, UTF-16BE and UCS-2BE
   `00 0a`; each UTF-32 has its own. Line 1's start follows the BOM rule (§7.2) without a rebuild.

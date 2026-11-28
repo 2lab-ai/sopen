@@ -123,17 +123,54 @@ pub(crate) trait Tty {
     fn pending(&mut self) -> io::Result<bool>;
     /// The signal that ends the run, once one came.
     fn stopped(&self) -> Option<i32>;
+    /// A line for the status row from outside the passes, once: the real terminal's say that
+    /// its standard error is not held, and the refusals of ssh masters that could not ask
+    /// ([`crate::remote::take_refusals`]), one line.
+    fn told(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// `told` (a line from outside the passes) before `said`, one line: neither replaces the other,
+/// and a line `said` already carries is not said twice.
+fn joined(told: Option<String>, said: Option<String>) -> Option<String> {
+    match (told, said) {
+        (Some(told), Some(said)) if said.contains(told.as_str()) => Some(said),
+        (Some(told), Some(said)) => Some(format!("{told} · {said}")),
+        (told, said) => told.or(said),
+    }
 }
 
 /// The terminal sopen runs in: crossterm's raw mode, size and events, each read only once the
 /// input is known not to have hung up ([`wait_input`]); the start's probe ([`probe`]: the
 /// ambiguous width and the kitty keyboard protocol in one round trip); the system's input queue;
 /// SIGTERM, SIGHUP and SIGINT caught around raw mode ([`Signals`]); the standard error held
-/// while the terminal is ([`Stderr`]).
+/// while the terminal is ([`Stderr`]), or a line saying it is not; and from its first hold on, no
+/// ssh master sopen starts asks ([`crate::remote::latch_terminal`]).
 #[derive(Default)]
 struct Real {
     signals: Option<Signals>,
     stderr: Option<Stderr>,
+    /// The line [`Tty::told`] gives next.
+    told: Option<String>,
+    /// That the standard error is not held was said this run.
+    unheld_said: bool,
+}
+
+/// The standard error `hold` held, or none and — the first time in a run (`said`) — the line
+/// saying what that means: what is written to it lands on the screen.
+fn held_or_said(hold: io::Result<Stderr>, said: &mut bool) -> (Option<Stderr>, Option<String>) {
+    match hold {
+        Ok(held) => (Some(held), None),
+        Err(e) if !std::mem::replace(said, true) => (
+            None,
+            Some(format!(
+                "the standard error could not be held ({e}): what is written to it lands on \
+                 this screen"
+            )),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
 impl Real {
@@ -159,11 +196,16 @@ impl Tty for Real {
     fn raw(&mut self, on: bool) -> io::Result<()> {
         if on {
             self.signals = Some(Signals::watch());
+            // From before raw mode, held standard error or not (ssh asks on `/dev/tty`), and for
+            // good: no ssh master sopen starts asks again.
+            crate::remote::latch_terminal();
             if let Err(e) = crossterm::terminal::enable_raw_mode() {
                 self.signals = None;
                 return Err(e);
             }
-            self.stderr = Stderr::hold().ok();
+            let (held, said) = held_or_said(Stderr::hold(), &mut self.unheld_said);
+            self.stderr = held;
+            self.told = self.told.take().or(said);
         } else {
             // Raw mode off first: what was kept prints with its line ends as written.
             let off = crossterm::terminal::disable_raw_mode();
@@ -215,6 +257,11 @@ impl Tty for Real {
     fn stopped(&self) -> Option<i32> {
         let signal = STOP.load(Ordering::SeqCst);
         (signal != 0).then_some(signal)
+    }
+
+    fn told(&mut self) -> Option<String> {
+        let refusals = crate::remote::take_refusals().into_iter().map(Some);
+        refusals.fold(self.told.take(), joined)
     }
 }
 
@@ -1626,10 +1673,19 @@ impl<T: Tty, O: Write> Backend<T, O> {
     /// time the start's one round trip ([`probe`]: the ambiguous width and the kitty keyboard
     /// protocol, on the alternate screen, which the first print clears); the kitty flag where the
     /// terminal answers; its unread input dropped. A terminal that hung up meanwhile is asked
-    /// nothing more.
+    /// nothing more. One that fails once raw mode is on is given back at once ([`Self::leave`]).
     pub fn enter(&mut self) -> io::Result<()> {
         self.tty.raw(true)?;
         self.held = true;
+        let entered = self.enter_held();
+        if entered.is_err() {
+            self.leave();
+        }
+        entered
+    }
+
+    /// [`Self::enter`] once raw mode is on.
+    fn enter_held(&mut self) -> io::Result<()> {
         if let Ok((cols, rows)) = self.tty.size() {
             if cols > 0 && rows > 0 {
                 self.size = (cols, rows);
@@ -1850,6 +1906,11 @@ impl<T: Tty, O: Write> Backend<T, O> {
             if let Some(at) = self.asked.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 due = Some(due.map_or(at, |d| d.min(at)));
             }
+            // A line for the status row from outside the passes: shown by this one.
+            let told = self.tty.told();
+            if told.is_some() {
+                due = Some(Instant::now());
+            }
             // A receipt run reads no input but Ctrl+C, which ends it as SIGINT would.
             if self.receipt.is_some() && next.as_ref().is_some_and(ctrl_c) {
                 return Ok(End::Signal(libc::SIGINT));
@@ -1859,6 +1920,11 @@ impl<T: Tty, O: Write> Backend<T, O> {
                 None if due.is_some_and(|d| Instant::now() >= d) => (vec![], false),
                 None => continue,
             };
+            // After the event: a key with it puts away the line before, not this one, which
+            // joins whatever is still there.
+            if told.is_some() {
+                self.said = joined(told.clone(), self.said.take());
+            }
             // `help=1`: F1, once the screen is ready, as the window's shell presses it.
             if self.help_first && win.ready() {
                 self.help_first = false;
@@ -1880,7 +1946,8 @@ impl<T: Tty, O: Write> Backend<T, O> {
                 if let Some(signal) = self.tty.stopped() {
                     return Ok(End::Signal(signal));
                 }
-                self.said = switch(self)?;
+                // This pass's told line, if any, stays before the switch's own.
+                self.said = joined(told, switch(self)?);
                 // No pass since this one reached the screen as it was: a switch ran its own on
                 // the dimmed screen of one (`cells::set_unseen`).
                 cells::set_unseen(&self.ctx);

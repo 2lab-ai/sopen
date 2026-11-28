@@ -67,6 +67,40 @@ pub(crate) fn for_context(context: Context, mode: Mode, own: &[FKey]) -> Page {
     page_upto(context, mode, own, keys::LANDED_SLICES)
 }
 
+/// The editor's page (12 §5.1, F1): its rows, then §5.3's lines about what a terminal does to
+/// its keys — the terminal's own first when `terminal`.
+pub(crate) fn editor_page(terminal: bool) -> Page {
+    let mut page = for_context(Context::Editor, Mode::Preview, &[]);
+    let lines = [
+        (
+            "Ctrl+] (Ctrl+5)",
+            "In some terminals Ctrl+] arrives as Ctrl+5: it saves nothing — F2, F5, Ctrl+K S, a \
+             click on 2Save, or F10 F S saves",
+        ),
+        (
+            "Ctrl+S (a terminal)",
+            "Asks first (^S) until a Ctrl+Shift chord has arrived with Shift: F2 or [Save] saves, \
+             C saves a copy, any other key cancels",
+        ),
+        (
+            "Ctrl+Shift+Z (a terminal)",
+            "May arrive as Ctrl+Z (Undo): Redo is F10 E R",
+        ),
+        (
+            "Ctrl+V (a terminal)",
+            "A terminal program cannot read the clipboard: the terminal's own paste, ⌘V or \
+             Ctrl+Shift+V",
+        ),
+    ];
+    let lines = lines.map(|(keys, what)| Line {
+        keys: keys.to_string(),
+        what: what.to_string(),
+    });
+    let at = if terminal { 0 } else { page.lines.len() };
+    page.lines.splice(at..at, lines);
+    page
+}
+
 /// [`for_context`] with the rows of the slices in `upto` — the set of landed slices
 /// ([`keys::LANDED_SLICES`]; a slice's integration WU adds its number), or every slice in the
 /// tests — that this machine can press.
@@ -935,7 +969,11 @@ mod tests {
             ),
             (
                 "F4",
-                "The repository (uncommitted row: the file) in the editor",
+                "A file row in xtools's editor; elsewhere the repository in VS Code or Zed",
+            ),
+            (
+                "Shift+F4",
+                "In VS Code or Zed (as F4 was before xtools's editor)",
             ),
             ("↑, ↓, PgUp, PgDn, Home, End", "Move the bar"),
             ("←", "The label cursor to the previous label"),
@@ -993,6 +1031,28 @@ mod tests {
         assert!(page.lines.ends_with(&aliases()), "{page:#?}");
     }
 
+    /// F1 in xtools's editor (12 §5.1, §5.3): its rows — F2 and F5 Save, Esc and F3 leave,
+    /// Shift+F4 VS Code / Zed — and the lines about what a terminal does to its keys, first in a
+    /// terminal, after the rows in a window.
+    #[test]
+    fn the_editors_page_names_its_keys_and_the_terminals_lines() {
+        for terminal in [true, false] {
+            let page = editor_page(terminal);
+            assert_eq!(page.title, "Keys in the editor");
+            assert!(line(&page, "F2, F5, Ctrl/⌘+S").is_some(), "{page:#?}");
+            assert!(page
+                .lines
+                .iter()
+                .any(|l| l.keys.contains("Esc") && l.what.starts_with("Leave")));
+            assert!(line(&page, "Shift+F4").is_some(), "{page:#?}");
+            let at = |keys: &str| page.lines.iter().position(|l| l.keys == keys);
+            let ctrl5 = at("Ctrl+] (Ctrl+5)").expect("Ctrl+]'s line");
+            assert!(page.lines[ctrl5].what.contains("saves nothing"));
+            assert!(at("Ctrl+S (a terminal)").is_some() && at("Ctrl+V (a terminal)").is_some());
+            assert_eq!(ctrl5 == 0, terminal, "first in a terminal");
+        }
+    }
+
     /// A viewer in the browser: the table's viewer rows, then the viewer's own slots the table
     /// has no row for (the hex window's), described.
     #[test]
@@ -1003,7 +1063,7 @@ mod tests {
         let keys: Vec<&str> = page.lines.iter().map(|l| l.keys.as_str()).collect();
         let aliases = aliases();
         let want: Vec<&str> = [
-            "F1", "F3, Esc", "F4", "1, 2, 3", "F9", "F5", "F6", "F7", "F8",
+            "F1", "F3, Esc", "Shift+F4", "F4", "1, 2, 3", "F9", "F5", "F6", "F7", "F8",
         ]
         .into_iter()
         .chain(aliases.iter().map(|l| l.keys.as_str()))
