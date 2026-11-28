@@ -1553,3 +1553,428 @@ fn x4kit_several_fields_and_check_boxes_each_hold_their_own() {
         same_in_a_terminal(&drv);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-restore-scroll: choices that outgrow the grid scroll.
+
+/// Move branch's row of one of several over 120 branches, `branch-000` …: four a row at 80
+/// columns, 30 rows — more than an 80×25 grid holds — between a field and the buttons.
+fn branches() -> Host {
+    branches_of(120)
+}
+
+/// [`branches`] over `n` branches.
+fn branches_of(n: usize) -> Host {
+    let names: Vec<String> = (0..n).map(|k| format!("branch-{k:03}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let parts = vec![field("Name", "a"), one_of("Branch", &names), buttons()];
+    Host::new("Move", 40, parts)
+}
+
+/// The box stands whole on its grid, its shadow's row too.
+fn stands_whole(h: &Host, l: &Layer) {
+    let all = rows(l);
+    assert!(
+        all.first().is_some_and(|r| r.contains('╔')) && all.iter().any(|r| r.contains('╚')),
+        "{all:#?}"
+    );
+    assert!(!h.covers[2].is_empty(), "its shadow's row: {:?}", h.covers);
+}
+
+/// The choice `k` of the branches' row, as drawn: whether it shows and in the focus's colours.
+fn branch_shown(drv: &Driver, k: usize) -> Option<bool> {
+    let l = boxed(drv, "Move");
+    let hits = cells::find(std::slice::from_ref(&l), &format!("branch-{k:03}"));
+    let at = hits.first()?.cells;
+    Some(pen_at(&l, at.x - 4, at.y) == bar_pen())
+}
+
+/// F-restore-scroll: a row of choices taller than the grid gives way. The box stands whole, the
+/// field and the buttons on screen, the choices scrolling in their part, a scroll bar beside
+/// them on the box's right border. ↓ moves the keyboard to the choice under it — one row a press,
+/// two presses two rows — the rows following it; Space chooses the one it is on.
+#[test]
+fn x4kit_a_row_of_choices_taller_than_the_grid_scrolls() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Move");
+    stands_whole(&h, &l);
+    let all = rows(&l).join("\n");
+    for text in ["Name", "Branch ( ) branch-000", "[ Run ]", "[ Cancel ]"] {
+        assert!(all.contains(text), "{text:?} not in the dialog:\n{all}");
+    }
+    assert!(!all.contains("branch-119"), "{all}");
+    let first = place(&l, "( ) branch-000");
+    let border = h.covers[0].right() - 1;
+    assert_eq!(
+        symbol_at(&l, border, first.y),
+        "↑",
+        "the choices' scroll bar"
+    );
+    focus(&mut drv, &mut h, choice_id(id("one"), 0));
+    drv.key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(
+        focused(&drv),
+        Some(choice_id(id("one"), 4)),
+        "the one under it"
+    );
+    drv.key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    drv.key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(
+        focused(&drv),
+        Some(choice_id(id("one"), 12)),
+        "two presses, two rows"
+    );
+    drv.key(&mut h, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(focused(&drv), Some(choice_id(id("one"), 8)));
+    for _ in 0..27 {
+        drv.key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(focused(&drv), Some(choice_id(id("one"), 116)));
+    assert_eq!(branch_shown(&drv, 116), Some(true), "the rows followed it");
+    assert_eq!(branch_shown(&drv, 0), None, "scrolled out");
+    drv.key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.one, Some(116));
+    let l = boxed(&drv, "Move");
+    assert!(rows(&l).join("\n").contains("(•) branch-116"));
+    stands_whole(&h, &l);
+    same_in_a_terminal(&drv);
+}
+
+/// The wheel over the choices scrolls them, three rows a notch; the scroll bar's ↓ a row. A
+/// click chooses the choice drawn under it; one where a choice was before the scroll, now on the
+/// field's row above, chooses nothing.
+#[test]
+fn x4kit_the_wheel_and_the_scroll_bar_scroll_choices() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Move");
+    let first = place(&l, "( ) branch-000");
+    drv.wheel(&mut h, at_cell(first.x + 2, first.y + 2), -1.0);
+    let l = boxed(&drv, "Move");
+    assert_eq!(place(&l, "( ) branch-012").y, first.y, "{:#?}", rows(&l));
+    assert_eq!(branch_shown(&drv, 11), None);
+    let border = h.covers[0].right() - 1;
+    let foot = (first.y..h.covers[0].bottom())
+        .find(|&y| symbol_at(&l, border, y) == "↓")
+        .expect("the choices' ↓");
+    drv.click(&mut h, at_cell(border, foot));
+    let l = boxed(&drv, "Move");
+    assert_eq!(place(&l, "( ) branch-016").y, first.y, "{:#?}", rows(&l));
+    drv.click(&mut h, at_cell(first.x + 2, first.y - 1));
+    assert_eq!(h.one, None, "nothing chosen above the choices");
+    let at = place(&l, "( ) branch-017");
+    drv.click(&mut h, at_cell(at.x + 1, at.y));
+    assert_eq!(h.one, Some(17));
+    assert_eq!(focused(&drv), Some(choice_id(id("one"), 17)));
+    same_in_a_terminal(&drv);
+}
+
+/// The choice with the keyboard is always one drawn. Wheeled out of the rows, the keyboard goes
+/// to the nearest that shows, so Space chooses that one, never one undrawn; ↑ from `[ Run ]` and
+/// Shift+Tab from it land on a choice the next pass draws. A Tab and a Space in one pass from the
+/// last choice drawn give the keyboard to the next, which the pass before did not draw: the Space
+/// chooses nothing, the rows then show it, and the next Space chooses it.
+#[test]
+fn x4kit_the_keyboard_s_choice_is_always_drawn() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let first = place(&boxed(&drv, "Move"), "( ) branch-000");
+    focus(&mut drv, &mut h, choice_id(id("one"), 1));
+    drv.wheel(&mut h, at_cell(first.x + 2, first.y + 2), -1.0);
+    assert_eq!(
+        focused(&drv),
+        Some(choice_id(id("one"), 13)),
+        "the nearest drawn"
+    );
+    drv.key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.one, Some(13));
+    assert_eq!(branch_shown(&drv, 13), Some(true));
+
+    for (key, mods) in [
+        (Key::ArrowUp, Modifiers::NONE),
+        (Key::Tab, Modifiers::SHIFT),
+    ] {
+        focus(&mut drv, &mut h, id("ok"));
+        drv.key(&mut h, key, mods);
+        let Some(k) = (0..120).find(|&k| focused(&drv) == Some(choice_id(id("one"), k))) else {
+            panic!("{key:?}: the keyboard on {:?}", focused(&drv));
+        };
+        assert_eq!(branch_shown(&drv, k), Some(true), "{key:?}: {k} drawn");
+    }
+    assert_eq!(
+        focused(&drv),
+        Some(choice_id(id("one"), 119)),
+        "Shift+Tab: the last"
+    );
+
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let last = (0..120)
+        .take_while(|&k| branch_shown(&drv, k).is_some())
+        .last()
+        .expect("some drawn");
+    focus(&mut drv, &mut h, choice_id(id("one"), last));
+    let events = vec![
+        down(Key::Tab, Modifiers::NONE),
+        down(Key::Space, Modifiers::NONE),
+        Event::Text(" ".into()),
+    ];
+    drv.frame(&mut h, events, Modifiers::NONE);
+    drv.idle(&mut h, 1);
+    assert_eq!(focused(&drv), Some(choice_id(id("one"), last + 1)));
+    assert_eq!(h.one, None, "undrawn when the Space came");
+    assert_eq!(branch_shown(&drv, last + 1), Some(true));
+    drv.key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.one, Some(last + 1));
+}
+
+/// A run of 70,000 rows of choices — a `files` restore of 70,000 paths — lays out and scrolls to
+/// its last row: the rows' places are counted past a cell's `u16` without overflowing, the box
+/// stands whole, and the wheel takes the rows to the last, drawn at their foot. A pass costs the
+/// rows it shows: what it draws and the controls it makes are bounded by them, at the top and at
+/// the end alike.
+#[test]
+fn x4kit_a_run_of_70000_rows_lays_out_and_scrolls_to_its_end() {
+    let parts: Vec<Part> = (0..70_000)
+        .map(|k| Part::Choices {
+            label: String::new(),
+            id: egui::Id::unique(("sopen-x4kit-row", k)),
+            choices: vec![format!("p{k:05}")],
+            many: true,
+        })
+        .chain([buttons()])
+        .collect();
+    let mut h = Host::new("Huge", 40, parts);
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Huge");
+    stands_whole(&h, &l);
+    // 25 rows: at most that many rows drawn and choices made controls, and four more (the first,
+    // the last, the one before and after), a pass.
+    let idle = |drv: &mut Driver, h: &mut Host| {
+        work::take();
+        work::budget(Some(25 + 4));
+        drv.idle(h, 1);
+        work::budget(None);
+        let done = work::take();
+        assert!(done.drawn > 0 && done.controls > 0, "{done:?}");
+    };
+    idle(&mut drv, &mut h);
+    let first = place(&l, "[ ] p00000");
+    drv.wheel(&mut h, at_cell(first.x + 2, first.y), -30_000.0);
+    idle(&mut drv, &mut h);
+    let l = boxed(&drv, "Huge");
+    let all = rows(&l);
+    let last = (all.iter()).position(|r| r.contains("[ ] p69999"));
+    let foot = (all.iter()).position(|r| r.contains("[ Run ]"));
+    assert!(
+        last.zip(foot).is_some_and(|(last, foot)| last < foot),
+        "{all:#?}"
+    );
+    stands_whole(&h, &l);
+}
+
+/// A wheel notch over `at`'s run, in one frame: `lines` down (negative) or up.
+fn wheel_frame(drv: &mut Driver, h: &mut Host, lines: f32) {
+    let notch = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, lines),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    drv.frame(h, vec![notch], Modifiers::NONE);
+}
+
+/// Review round 1 (F1): a click in the pass right after the rows moved chooses the choice the
+/// screen shows under the pointer — never the one egui's rects of the pass before had there.
+#[test]
+fn x4kit_a_click_right_after_the_rows_moved_chooses_what_shows_under_it() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let first = place(&boxed(&drv, "Move"), "( ) branch-000");
+    drv.move_to(&mut h, at_cell(first.x + 1, first.y));
+    wheel_frame(&mut drv, &mut h, -1.0);
+    // What the screen shows under the pointer, as the press comes.
+    let l = boxed(&drv, "Move");
+    let row = row(&l, first.y);
+    let under = (0..120)
+        .find(|k| {
+            let at = cells::find(std::slice::from_ref(&l), &format!("( ) branch-{k:03}"));
+            at.first()
+                .is_some_and(|hit| hit.cells.y == first.y && hit.cells.x == first.x)
+        })
+        .unwrap_or_else(|| panic!("no choice under the pointer: {row:?}"));
+    assert_ne!(under, 0, "the rows moved: {row:?}");
+    drv.press(&mut h, egui::PointerButton::Primary);
+    drv.release(&mut h, egui::PointerButton::Primary);
+    drv.idle(&mut h, 1);
+    assert_eq!(h.one, Some(under), "{row:?}");
+    assert_eq!(focused(&drv), Some(choice_id(id("one"), under)));
+}
+
+/// Review round 1 (L1): at a run's first and last rows ↑ and ↓ leave it as egui moves the
+/// keyboard — ↑ from the first row to the field above, ↓ from the last row to the buttons.
+#[test]
+fn x4kit_arrows_at_a_run_s_edges_leave_it() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, choice_id(id("one"), 0));
+    drv.key(&mut h, Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(focused(&drv), Some(id("a")), "↑ to the field");
+    focus(&mut drv, &mut h, choice_id(id("one"), 116));
+    assert_eq!(branch_shown(&drv, 116), Some(true));
+    drv.key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    let now = focused(&drv);
+    assert!(
+        now == Some(id("ok")) || now == Some(id("cancel")),
+        "↓ to the buttons: {now:?}"
+    );
+}
+
+/// Review round 1 (L2): a text in the error colour after a run of choices — a quick edit's
+/// failing check — ends the run: it stays on screen however the rows scroll.
+#[test]
+fn x4kit_an_error_after_a_run_of_choices_never_scrolls_away() {
+    let names: Vec<String> = (0..120).map(|k| format!("branch-{k:03}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let why = "the branch is checked out elsewhere";
+    let parts = vec![
+        field("Name", "a"),
+        one_of("Branch", &names),
+        Part::Text(why.to_string(), Ink::Error),
+        buttons(),
+    ];
+    let mut h = Host::new("Move", 40, parts);
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Move");
+    stands_whole(&h, &l);
+    let first = place(&l, "( ) branch-000");
+    let at = place(&l, why);
+    assert!(at.y > first.y, "{:#?}", rows(&l));
+    drv.wheel(&mut h, at_cell(first.x + 2, first.y), -100.0);
+    let l = boxed(&drv, "Move");
+    assert!(branch_shown(&drv, 119).is_some(), "{:#?}", rows(&l));
+    assert_eq!(place(&l, why).y, at.y, "{:#?}", rows(&l));
+}
+
+/// Fix-check (Claude 1): ↓ from the second choice of the last row shown gives the keyboard to the
+/// choice under it, below the rows shown — and in that very pass it is one of the dialog's
+/// controls, so a dialog that keeps the keyboard among its controls (the filters) never takes it
+/// back for its field.
+#[test]
+fn x4kit_the_choice_an_arrow_gives_the_keyboard_to_is_a_control_that_pass() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let last = (0..120)
+        .rev()
+        .find(|&k| k % 4 == 1 && branch_shown(&drv, k).is_some())
+        .expect("a second choice shown");
+    focus(&mut drv, &mut h, choice_id(id("one"), last));
+    drv.frame(
+        &mut h,
+        vec![down(Key::ArrowDown, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    let now = choice_id(id("one"), last + 4);
+    assert_eq!(focused(&drv), Some(now));
+    assert!(h.controls.contains(&now), "{:?}", h.controls);
+    drv.idle(&mut h, 1);
+    assert_eq!(focused(&drv), Some(now));
+}
+
+/// Fix-check (Claude 1): the choice the keyboard goes to when the wheel scrolls its own away —
+/// thirty rows down, past every row the pass before showed — is one of the controls of that pass.
+#[test]
+fn x4kit_the_choice_the_wheel_gives_the_keyboard_to_is_a_control_that_pass() {
+    let mut h = branches_of(400);
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let first = place(&boxed(&drv, "Move"), "( ) branch-000");
+    focus(&mut drv, &mut h, choice_id(id("one"), 1));
+    drv.move_to(&mut h, at_cell(first.x + 2, first.y + 2));
+    wheel_frame(&mut drv, &mut h, -10.0);
+    let now = focused(&drv).expect("a choice has the keyboard");
+    assert_ne!(now, choice_id(id("one"), 1));
+    assert!(h.controls.contains(&now), "{now:?} not in {:?}", h.controls);
+}
+
+/// Review L-b: a click acts only where its press and its release are on the same choice — the
+/// rows scrolled under a held button, the release on another choice, choose nothing.
+#[test]
+fn x4kit_a_press_and_a_release_on_two_choices_choose_nothing() {
+    let mut h = branches();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let first = place(&boxed(&drv, "Move"), "( ) branch-000");
+    drv.move_to(&mut h, at_cell(first.x + 1, first.y));
+    drv.press(&mut h, egui::PointerButton::Primary);
+    wheel_frame(&mut drv, &mut h, -1.0);
+    drv.release(&mut h, egui::PointerButton::Primary);
+    drv.idle(&mut h, 1);
+    assert_eq!(h.one, None);
+}
+
+/// Review L-a: a choice's place among the run's, kept between passes, is checked against its id:
+/// a row taken out above the one with the keyboard leaves the keyboard on that same row's choice.
+#[test]
+fn x4kit_the_keyboard_s_choice_is_found_by_its_id_when_rows_go() {
+    let row = |k: usize| egui::Id::unique(("sopen-x4kit-entry", k));
+    let parts = |without: Option<usize>| -> Vec<Part> {
+        (0..40)
+            .filter(|k| Some(*k) != without)
+            .map(|k| Part::Choices {
+                label: String::new(),
+                id: row(k),
+                choices: vec![format!("entry {k:02}")],
+                many: true,
+            })
+            .chain([buttons()])
+            .collect()
+    };
+    let mut h = Host::new("Entries", 40, parts(None));
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let ten = choice_id(row(10), 0);
+    focus(&mut drv, &mut h, ten);
+    h.parts = parts(Some(3));
+    drv.idle(&mut h, 3);
+    assert_eq!(focused(&drv), Some(ten));
+    assert!(h.controls.contains(&ten), "{:?}", h.controls);
+}
+
+/// Review L-c: what the screen showed of a run is its choices too: choices of another word in
+/// the same places, a Space in the pass they come chooses nothing; once shown, it chooses.
+#[test]
+fn x4kit_a_space_on_choices_the_screen_has_not_shown_chooses_nothing() {
+    let names =
+        |word: &str| -> Vec<String> { (0..120).map(|k| format!("{word}-{k:03}")).collect() };
+    let parts = |word: &str| {
+        let names = names(word);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        vec![field("Name", "a"), one_of("Branch", &names), buttons()]
+    };
+    let mut h = Host::new("Move", 40, parts("branch"));
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, choice_id(id("one"), 1));
+    h.parts = parts("other!");
+    drv.frame(
+        &mut h,
+        vec![down(Key::Space, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    drv.idle(&mut h, 1);
+    assert_eq!(h.one, None, "not shown when the Space came");
+    drv.key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.one, Some(1));
+}

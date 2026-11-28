@@ -37,11 +37,21 @@
 //! Rows that scroll ([`Part::Wrapped`], F-dialog-wrap) are the caller's, shared and kept while
 //! they stay: the kit wraps them once a width and keeps them so, so a pass copies, wraps and
 //! measures none of them, as a list's rows. [`wrap`] walks a text once, however long its line.
+//!
+//! Rows of choices give way too (F-restore-scroll): a run of them — a restore's entries, each a
+//! row of its own with its notes under it, or one row of choices wrapped over many — scrolls in
+//! its part where the box would otherwise stand past the grid's foot, as the rows that scroll do:
+//! the wheel over it, its scroll bar on the box's right border, ↑ ↓ moving the keyboard to the
+//! choice above or under, the rows following the keyboard. The choice with the keyboard is always
+//! one they show, and only a choice the screen shows takes a press or a click — the last pass
+//! that reached it ([`cells::OnScreen`]): the terminal prints none while input waits. A box that
+//! stands whole without it is laid out exactly as before.
 
 use crate::gui::browser::keys::Mods;
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use crate::gui::chrome::{self, cga, CELL};
 use eframe::egui::{self, Color32, Key, Sense};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -121,7 +131,9 @@ pub enum Part {
     /// under the first: one of several (`(•) word`, its [`Input::One`]) or, `many`, any of
     /// several (`[X] word`, its [`Input::Any`]). Each choice is a control of its own
     /// ([`choice_id`]): a click, or Space or Enter while it has the keyboard, chooses it — or
-    /// turns it on or off — once a press.
+    /// turns it on or off — once a press. Rows of choices in a row of parts, with the texts among
+    /// and after them, are one run that scrolls where the box would not stand whole otherwise
+    /// ([`layout`], F-restore-scroll); where it stands is the kit's, by the first row's id.
     Choices {
         label: String,
         id: egui::Id,
@@ -291,6 +303,12 @@ enum Work {
     Wrapped,
     /// Bytes of rows that scroll wrapped at a width they were not kept for: a copy of them.
     Copied,
+    /// A box laid out ([`layout`]).
+    Laid,
+    /// The choices of a run that scrolls a pass makes controls of ([`choice_rows_pass`]).
+    Controls,
+    /// Inputs of [`Inputs::by_id`] looked at to find a row of choices' state.
+    Looked,
 }
 
 #[cfg(not(test))]
@@ -318,6 +336,9 @@ pub(crate) mod work {
         pub drawn: usize,
         pub wrapped: usize,
         pub copied: usize,
+        pub laid: usize,
+        pub controls: usize,
+        pub looked: usize,
     }
 
     thread_local! {
@@ -330,8 +351,8 @@ pub(crate) mod work {
         DONE.with(|d| d.replace(Done::default()))
     }
 
-    /// The most of any one kind but the bytes compared until the next [`take`] (`None`: no
-    /// bound).
+    /// The most of any one kind but the bytes compared and the boxes laid out until the next
+    /// [`take`] (`None`: no bound).
     pub fn budget(most: Option<usize>) {
         BUDGET.with(|b| b.set(most));
     }
@@ -346,11 +367,17 @@ pub(crate) mod work {
             super::Work::Drawn => &mut done.drawn,
             super::Work::Wrapped => &mut done.wrapped,
             super::Work::Copied => &mut done.copied,
+            super::Work::Laid => &mut done.laid,
+            super::Work::Controls => &mut done.controls,
+            super::Work::Looked => &mut done.looked,
         };
         *c += n;
         let now = *c;
         DONE.with(|d| d.set(done));
-        let bounded = !matches!(kind, super::Work::Checked);
+        let bounded = !matches!(
+            kind,
+            super::Work::Checked | super::Work::Laid | super::Work::Looked
+        );
         if let (Some(most), true) = (BUDGET.with(Cell::get), bounded) {
             assert!(now <= most, "over the work budget of {most}: {done:?}");
         }
@@ -383,6 +410,20 @@ enum Placed {
         cells: Cells,
         rows: Arc<Rows>,
         id: egui::Id,
+    },
+    /// A run of rows of choices that scrolls (F-restore-scroll): `rows` rows, `cells` the ones it
+    /// shows; its texts and choices (`items`), each with its row in the run and laid on row 0 —
+    /// counted whole, a run may have more rows than a cell's `u16` — and drawn on the row of
+    /// `cells` it shows on, in the order of their rows; its choices as controls (`members`, made
+    /// once here, not each pass) and what they are (`print`: their ids, places and words, hashed);
+    /// `id` its first row's.
+    ChoiceRows {
+        cells: Cells,
+        rows: usize,
+        id: egui::Id,
+        items: Vec<(usize, Placed)>,
+        members: Vec<Member>,
+        print: u64,
     },
 }
 
@@ -582,9 +623,12 @@ pub fn shadow(buf: &mut Buffer, frame: Cells) {
 
 /// The dialog titled `title` with `parts`, on `grid`: as wide as its widest part wants, by
 /// [`inside_width`]'s rule, and as tall as its parts; where the grid is too short, the rows that
-/// scroll give way first, then the tallest text loses its last rows ("…"). Centred with its
-/// shadow ([`centred`]).
+/// scroll give way first, then the tallest text loses its last rows ("…"). Where that box would
+/// still stand past the grid's foot, it is laid again with its runs of choices among what gives
+/// way first ([`choice_runs`], F-restore-scroll): a box that stands whole without them keeps every
+/// choice where it was. Centred with its shadow ([`centred`]).
 pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout {
+    count(Work::Laid, 1);
     let wanted = (parts.iter().map(wants))
         .chain([nominal, cells::width(title) + 2])
         .max()
@@ -621,7 +665,6 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
             _ => None,
         })
         .unwrap_or_default();
-    let mut shown = scrolled.len().min(most);
     let places: Vec<Vec<(usize, usize, usize)>> = (parts.iter())
         .map(|part| match part {
             Part::Choices { label, choices, .. } => choice_places(label, choices, width),
@@ -629,83 +672,200 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
         })
         .collect();
     // The rows each list and message field shows; they give way with the rows that scroll.
-    let mut give: Vec<usize> = (parts.iter())
+    let lists: Vec<usize> = (parts.iter())
         .map(|part| match part {
             Part::List { rows, most, .. } => rows.all.len().min(usize::from(*most)).max(1),
             Part::Message { rows, .. } => usize::from(*rows).max(1),
             _ => 0,
         })
         .collect();
-    let fixed = |texts: &[Vec<String>]| -> usize {
-        (parts.iter().zip(texts).zip(&places))
-            .map(|((part, rows), places)| match part {
-                Part::Text(..) | Part::Held(..) => rows.len(),
-                Part::Named { .. } => rows.len() + usize::from(under(part)),
-                Part::Wrapped { .. } | Part::List { .. } => 0,
-                Part::Message { label, .. } => usize::from(!label.is_empty()),
-                Part::Choices { .. } => places.last().map_or(1, |p| p.0 + 1),
-                _ => 1,
-            })
-            .sum()
+    // A part's own rows: none for the rows that scroll, a list's and a message field's (`give`).
+    let tall = |i: usize, texts: &[Vec<String>]| -> usize {
+        match &parts[i] {
+            Part::Text(..) | Part::Held(..) => texts[i].len(),
+            part @ Part::Named { .. } => texts[i].len() + usize::from(under(part)),
+            Part::Wrapped { .. } | Part::List { .. } => 0,
+            Part::Message { label, .. } => usize::from(!label.is_empty()),
+            Part::Choices { .. } => places[i].last().map_or(1, |p| p.0 + 1),
+            _ => 1,
+        }
     };
     // The box is its rows, two border rows and two margin rows; its shadow one more.
     let fits = usize::from(grid.rows).saturating_sub(5);
-    // The rows that scroll, a list's and a message field's give way first, the most first,
-    // down to one each.
-    loop {
-        if fixed(&texts) + shown + give.iter().sum::<usize>() <= fits {
-            break;
+    // The parts on `fits` rows, `runs` of choices among what gives way: the rows that scroll, a
+    // list's, a message field's and each of `runs` (its rows at its first part) give way first,
+    // the most first, down to one each; then the tallest text outside `runs` loses its last rows.
+    // How many rows that scroll show, what each list, message field and run shows, the inside.
+    // Each part is counted once, so a run of 20,000 entries costs its parts and the rows it gives
+    // way, never the one times the other.
+    let give_way = |texts: &mut Vec<Vec<String>>, runs: &[Range<usize>]| {
+        let in_run = |i: usize| runs.iter().any(|r| r.contains(&i));
+        let mut fixed: usize = (0..parts.len())
+            .filter(|&i| !in_run(i))
+            .map(|i| tall(i, texts))
+            .sum();
+        let mut give = lists.clone();
+        for r in runs {
+            give[r.start] = r.clone().map(|i| tall(i, texts)).sum();
         }
-        let big = (0..give.len())
-            .filter(|&i| give[i] > 1)
-            .max_by_key(|&i| give[i]);
-        match big {
-            Some(i) if give[i] > shown || shown <= 1 => give[i] -= 1,
-            _ if shown > 1 => shown -= 1,
-            _ => break,
+        // What gives way, and the texts that may lose rows: a few parts, whatever the rest.
+        let gives: Vec<usize> = (0..give.len()).filter(|&i| give[i] > 0).collect();
+        let cuts: Vec<usize> = (0..texts.len())
+            .filter(|&i| texts[i].len() > 1 && !in_run(i))
+            .collect();
+        let (mut shown, mut given) = (scrolled.len().min(most), give.iter().sum::<usize>());
+        loop {
+            if fixed + shown + given <= fits {
+                break;
+            }
+            let big = (gives.iter().copied())
+                .filter(|&i| give[i] > 1)
+                .max_by_key(|&i| give[i]);
+            match big {
+                Some(i) if give[i] > shown || shown <= 1 => {
+                    (give[i], given) = (give[i] - 1, given - 1)
+                }
+                _ if shown > 1 => shown -= 1,
+                _ => break,
+            }
         }
-    }
-    let shown_with = |shown: usize| shown + give.iter().sum::<usize>();
-    while fixed(&texts) + shown_with(shown) > fits {
-        let Some(i) = (0..texts.len())
-            .filter(|&i| texts[i].len() > 1)
-            .max_by_key(|&i| texts[i].len())
-        else {
-            break;
-        };
-        let tallest = &mut texts[i];
-        tallest.pop();
-        if let Some(last) = tallest.last_mut() {
-            *last = cut_short(last, room_of(&parts[i]));
+        while fixed + shown + given > fits {
+            let Some(i) = (cuts.iter().copied())
+                .filter(|&i| texts[i].len() > 1)
+                .max_by_key(|&i| texts[i].len())
+            else {
+                break;
+            };
+            let tallest = &mut texts[i];
+            tallest.pop();
+            if let Some(last) = tallest.last_mut() {
+                *last = cut_short(last, room_of(&parts[i]));
+            }
+            fixed -= 1;
         }
-    }
-    let inside = fixed(&texts) + shown_with(shown);
-    let frame = centred(grid, width as u16 + 4, inside as u16 + 4);
-    let (x0, mut y) = (frame.x + 2, frame.y + 2);
-    let width = width as u16;
-    let mut placed = vec![];
-    let label_at = |placed: &mut Vec<Placed>, y: u16, label: &str| {
-        let label = cells::fit_start(label, usize::from(width));
-        placed.push(Placed::Text(Position::new(x0, y), label, Ink::Text.pen()));
+        (shown, give, fixed + shown + given)
     };
+    // Laid with its choices whole, as ever; a box that would then stand past the grid's foot
+    // (`Layout::fits`) is laid again from its texts as wrapped, its runs of choices giving way
+    // too — before any text is cut (F-restore-scroll).
+    let runs = choice_runs(parts);
+    let uncut = (!runs.is_empty()).then(|| texts.clone());
+    let mut scrolling: &[Range<usize>] = &[];
+    let (mut shown, mut give, mut inside) = give_way(&mut texts, scrolling);
+    if let Some(uncut) = uncut.filter(|_| inside + 4 > usize::from(grid.rows)) {
+        (texts, scrolling) = (uncut, &runs);
+        (shown, give, inside) = give_way(&mut texts, scrolling);
+    }
+    // The runs that gave way: each its rows and the rows it shows.
+    let scrolled_runs: Vec<(Range<usize>, usize, usize)> = (scrolling.iter())
+        .map(|r| {
+            (
+                r.clone(),
+                r.clone().map(|i| tall(i, &texts)).sum(),
+                give[r.start],
+            )
+        })
+        .filter(|(_, rows, shows)| shows < rows)
+        .collect();
+    // Rows are counted whole (a run of 70,000 entries stands past a cell's `u16` as laid whole)
+    // and a cell's row is the nearest it can be.
+    let cell = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let frame = centred(grid, cell(width + 4), cell(inside + 4));
+    let (x0, mut y) = (frame.x + 2, usize::from(frame.y) + 2);
+    let width = width as u16;
+    // Each part placed, with the row it stands on.
+    let mut placed: Vec<(usize, Placed)> = vec![];
+    let label_at = |placed: &mut Vec<(usize, Placed)>, y: usize, label: &str| {
+        let label = cells::fit_start(label, usize::from(width));
+        let text = Placed::Text(Position::new(x0, cell(y)), label, Ink::Text.pen());
+        placed.push((y, text));
+    };
+    // A run that scrolls, its parts placed as if it stood whole (where its items start, its first
+    // row, its rows, the rows it shows, its first row's id), and the part after it.
+    type Run = (usize, usize, usize, usize, egui::Id);
+    let close = |placed: &mut Vec<(usize, Placed)>, y: &mut usize, run: Run| {
+        let (at, top, rows, shows, id) = run;
+        let items: Vec<(usize, Placed)> = (placed.split_off(at).into_iter())
+            .map(|(row, item)| (row - top, on_row(item, 0)))
+            .collect();
+        let members = (items.iter())
+            .filter_map(|(line, item)| match item {
+                Placed::Choice {
+                    cells,
+                    row,
+                    k,
+                    many,
+                    ..
+                } => Some(Member {
+                    row: *row,
+                    k: *k,
+                    many: *many,
+                    line: *line,
+                    cells: *cells,
+                }),
+                _ => None,
+            })
+            .collect();
+        let print = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (line, item) in &items {
+                if let Placed::Choice {
+                    cells,
+                    word,
+                    row,
+                    k,
+                    ..
+                } = item
+                {
+                    (line, cells.x, word, row, k).hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        let cells = Cells::new(x0, cell(top), width, cell(shows));
+        placed.push((
+            top,
+            Placed::ChoiceRows {
+                cells,
+                rows,
+                id,
+                items,
+                members,
+                print,
+            },
+        ));
+        *y = top + shows;
+    };
+    let mut open: Option<(usize, Run)> = None;
     for (i, (part, rows)) in parts.iter().zip(texts).enumerate() {
+        if let Some((_, run)) = open.filter(|(end, _)| *end == i) {
+            open = None;
+            close(&mut placed, &mut y, run);
+        }
+        if let Some((r, all, shows)) = scrolled_runs.iter().find(|(r, ..)| r.start == i) {
+            let id = match part {
+                Part::Choices { id, .. } => *id,
+                _ => egui::Id::NULL,
+            };
+            open = Some((r.end, (placed.len(), y, *all, *shows, id)));
+        }
         match part {
             Part::Text(_, ink) | Part::Held(_, ink, _) => {
                 if let Part::Held(_, _, id) = part {
-                    placed.push(Placed::Held(
-                        Cells::new(x0, y, width, rows.len() as u16),
-                        *id,
-                    ));
+                    let cells = Cells::new(x0, cell(y), width, cell(rows.len()));
+                    placed.push((y, Placed::Held(cells, *id)));
                 }
                 for row in rows {
-                    placed.push(Placed::Text(Position::new(x0, y), row, ink.pen()));
+                    placed.push((y, Placed::Text(Position::new(x0, cell(y)), row, ink.pen())));
                     y += 1;
                 }
                 continue;
             }
             Part::Named { name, at, .. } => {
                 let name = cells::fit_start(name, usize::from(width));
-                placed.push(Placed::Text(Position::new(x0, y), name, Ink::Weak.pen()));
+                let text = Placed::Text(Position::new(x0, cell(y)), name, Ink::Weak.pen());
+                placed.push((y, text));
                 // Beside the name, from cell `at`; else on the rows under it, from the left.
                 let x = match under(part) {
                     true => {
@@ -715,7 +875,8 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
                     false => x0 + u16::try_from(*at).unwrap_or(u16::MAX),
                 };
                 for row in rows {
-                    placed.push(Placed::Text(Position::new(x, y), row, Ink::Text.pen()));
+                    let text = Placed::Text(Position::new(x, cell(y)), row, Ink::Text.pen());
+                    placed.push((y, text));
                     y += 1;
                 }
                 continue;
@@ -726,35 +887,37 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
                 if !label.is_empty() {
                     let label = cells::fit_start(label, usize::from(width));
                     at += cells::width(&label) as u16 + 1;
-                    placed.push(Placed::Text(Position::new(x0, y), label, Ink::Text.pen()));
+                    let text = Placed::Text(Position::new(x0, cell(y)), label, Ink::Text.pen());
+                    placed.push((y, text));
                 }
                 let end = x0 + width;
-                placed.push(Placed::Field(
-                    Cells::new(at.min(end), y, end.saturating_sub(at), 1),
-                    *id,
-                ));
+                let cells = Cells::new(at.min(end), cell(y), end.saturating_sub(at), 1);
+                placed.push((y, Placed::Field(cells, *id)));
             }
             Part::Check { label, id } => {
                 let w = (cells::width(label) as u16 + 4).min(width);
-                placed.push(Placed::Check(Cells::new(x0, y, w, 1), label.clone(), *id));
+                let cells = Cells::new(x0, cell(y), w, 1);
+                placed.push((y, Placed::Check(cells, label.clone(), *id)));
             }
             Part::Buttons(all) => {
                 let mut at = x0;
                 for b in all {
                     let w = cells::width(&b.label) as u16 + 4;
                     let w = w.min((x0 + width).saturating_sub(at));
-                    placed.push(Placed::Button(Cells::new(at, y, w, 1), b.clone()));
+                    let button = Placed::Button(Cells::new(at, cell(y), w, 1), b.clone());
+                    placed.push((y, button));
                     at = at.saturating_add(w + 2);
                 }
             }
             Part::Wrapped { top, .. } => {
                 let max_top = scrolled.len().saturating_sub(shown);
-                placed.push(Placed::Scroll {
-                    cells: Cells::new(x0, y, width, shown as u16),
+                let scroll = Placed::Scroll {
+                    cells: Cells::new(x0, cell(y), width, cell(shown)),
                     rows: scrolled.clone(),
                     top: (*top).min(max_top),
-                });
-                y += shown as u16;
+                };
+                placed.push((y, scroll));
+                y += shown;
                 continue;
             }
             Part::Choices {
@@ -767,15 +930,16 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
                     label_at(&mut placed, y, label);
                 }
                 for (k, (word, &(row, x, w))) in choices.iter().zip(&places[i]).enumerate() {
-                    placed.push(Placed::Choice {
-                        cells: Cells::new(x0 + x as u16, y + row as u16, w as u16, 1),
+                    let choice = Placed::Choice {
+                        cells: Cells::new(x0 + x as u16, cell(y + row), w as u16, 1),
                         word: word.clone(),
                         row: *id,
                         k,
                         many: *many,
-                    });
+                    };
+                    placed.push((y + row, choice));
                 }
-                y += places[i].last().map_or(1, |p| p.0 as u16 + 1);
+                y += places[i].last().map_or(1, |p| p.0 + 1);
                 continue;
             }
             Part::Message { label, id, .. } => {
@@ -783,31 +947,82 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
                     label_at(&mut placed, y, label);
                     y += 1;
                 }
-                placed.push(Placed::Message(
-                    Cells::new(x0, y, width, give[i] as u16),
-                    *id,
-                ));
-                y += give[i] as u16;
+                let cells = Cells::new(x0, cell(y), width, cell(give[i]));
+                placed.push((y, Placed::Message(cells, *id)));
+                y += give[i];
                 continue;
             }
             Part::List { rows, id, .. } => {
-                placed.push(Placed::List {
-                    cells: Cells::new(x0, y, width, give[i] as u16),
+                let list = Placed::List {
+                    cells: Cells::new(x0, cell(y), width, cell(give[i])),
                     rows: rows.clone(),
                     id: *id,
-                });
-                y += give[i] as u16;
+                };
+                placed.push((y, list));
+                y += give[i];
                 continue;
             }
         }
         y += 1;
     }
+    if let Some((_, run)) = open {
+        close(&mut placed, &mut y, run);
+    }
     Layout {
         grid,
         frame,
         title: title.to_string(),
-        placed,
+        placed: placed.into_iter().map(|(_, p)| p).collect(),
     }
+}
+
+/// A run's text or choice `item` moved to row `y`.
+fn on_row(item: Placed, y: u16) -> Placed {
+    match item {
+        Placed::Text(at, text, pen) => Placed::Text(Position::new(at.x, y), text, pen),
+        Placed::Choice {
+            cells: c,
+            word,
+            row,
+            k,
+            many,
+        } => Placed::Choice {
+            cells: Cells::new(c.x, y, c.width, c.height),
+            word,
+            row,
+            k,
+            many,
+        },
+        other => other,
+    }
+}
+
+/// The runs of rows of choices in `parts`, each with the texts among and after its rows (a
+/// restore's entries and the notes under them): from a row of choices to the last row of choices
+/// or text that follows it unbroken — but a text in the error colour (a quick edit's failing
+/// check: why Run is off) ends it, so it never scrolls out of sight. Each scrolls as one part
+/// where the box would not stand whole otherwise ([`layout`], F-restore-scroll).
+fn choice_runs(parts: &[Part]) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < parts.len() {
+        if !matches!(parts[i], Part::Choices { .. }) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let goes_on = |part: Option<&Part>| match part {
+            Some(Part::Text(_, ink)) => *ink != Ink::Error,
+            Some(Part::Choices { .. }) => true,
+            _ => false,
+        };
+        while goes_on(parts.get(i)) {
+            i += 1;
+        }
+        out.push(start..i);
+    }
+    out
 }
 
 impl Layout {
@@ -818,8 +1033,9 @@ impl Layout {
         [self.frame, right, under]
     }
 
-    /// Whether the box stands whole on its grid: one whose parts that never give way (choices,
-    /// fields, buttons) are more than the grid holds stands past its foot (X4-dialogs).
+    /// Whether the box stands whole on its grid: one whose parts that never give way (fields,
+    /// check boxes, buttons, and one row of each part that does) are more than the grid holds
+    /// stands past its foot (X4-dialogs).
     pub fn fits(&self) -> bool {
         self.frame.intersection(self.grid.all()) == self.frame
     }
@@ -832,10 +1048,15 @@ impl Layout {
             .collect()
     }
 
-    /// Its texts' rows as laid, in order (the tests).
+    /// Its texts' rows as laid, in order, those of a run of choices that scrolls every one (the
+    /// tests).
     #[cfg(test)]
     pub fn texts(&self) -> Vec<String> {
         (self.placed.iter())
+            .flat_map(|p| match p {
+                Placed::ChoiceRows { items, .. } => items.iter().map(|(_, p)| p).collect(),
+                p => vec![p],
+            })
             .filter_map(|p| match p {
                 Placed::Text(_, text, _) => Some(text.clone()),
                 _ => None,
@@ -1048,6 +1269,29 @@ fn scroll_bar_input(
         }
     }
     first.min(max_top)
+}
+
+/// Where rows that show from `top` of `max_top + 1` places stand after the pass's wheel — read
+/// only `over` them, the pointer over their cells — and their scroll bar in column `bar` (ids
+/// under `id`, [`scroll_bar_input`]): the lists', the message fields', the rows that scroll and
+/// the runs of choices'.
+fn wheel_and_bar(
+    ui: &mut egui::Ui,
+    grid: &Grid,
+    over: bool,
+    (bar, id): (Cells, egui::Id),
+    top: usize,
+    max_top: usize,
+) -> usize {
+    let mut top = top.min(max_top);
+    if over {
+        let moved = (top as f32 + wheel_rows(ui.ctx())).round();
+        top = moved.clamp(0.0, max_top as f32) as usize;
+    }
+    if max_top > 0 {
+        top = scroll_bar_input(ui, grid, bar, id, top, max_top);
+    }
+    top.min(max_top)
 }
 
 /// The keys a list takes while it has the keyboard.
@@ -1274,21 +1518,445 @@ fn list_pass(
     } else if moved && bar.at >= bar.top + shown {
         bar.top = bar.at + 1 - shown;
     }
-    if ui.rect_contains_pointer(rect) {
-        let moved = (bar.top as f32 + wheel_rows(&ctx)).round();
-        bar.top = moved.clamp(0.0, max_top as f32) as usize;
-    }
-    if max_top > 0 {
-        bar.top = scroll_bar_input(ui, grid, column, salt.with(list), bar.top, max_top);
-    }
-    bar.top = bar.top.min(max_top);
+    let over = ui.rect_contains_pointer(rect);
+    let at = (column, salt.with(list));
+    bar.top = wheel_and_bar(ui, grid, over, at, bar.top, max_top);
     chosen
+}
+
+/// A text's row at `at` in the box `frame` of `buf`, in `pen`, and the blanks after it to the
+/// box's inside right in its pen too: one run, which a terminal that lays a glyph of ambiguous
+/// width in two cells moves into them (10 §10) where the frame's colours would have cut it (a
+/// hint's `·`, a note's `—`).
+fn text_cells(buf: &mut Buffer, frame: Cells, at: Position, text: &str, pen: Pen) {
+    let room = usize::from(frame.right().saturating_sub(at.x + 2));
+    let row = Cells::new(at.x, at.y, room as u16, 1);
+    cells::fill(buf, row, pen);
+    cells::put(buf, at.x, at.y, text, room, pen);
+}
+
+/// Where each part's state is in [`Inputs::by_id`], by its id (the first where two share one):
+/// made once a pass, so a row of choices' state is found without walking the others' — a restore
+/// has a row per entry.
+type ById = egui::IdMap<usize>;
+
+fn by_id_index(by_id: &[(egui::Id, Input<'_>)]) -> ById {
+    let mut index = ById::default();
+    for (i, (id, _)) in by_id.iter().enumerate() {
+        count(Work::Looked, 1);
+        index.entry(*id).or_insert(i);
+    }
+    index
+}
+
+/// The state `by_id` gives the part `row`, through `index`.
+fn input_of<'b, 'a>(
+    by_id: &'b [(egui::Id, Input<'a>)],
+    index: &ById,
+    row: egui::Id,
+) -> Option<&'b Input<'a>> {
+    count(Work::Looked, 1);
+    let at = index.get(&row).and_then(|&i| by_id.get(i));
+    at.map(|(_, input)| input)
+}
+
+/// Choice `k` of the row of choices `row` chosen, in the state `by_id` gives the row (through
+/// `index`): the one of several, or — `many` — turned on or off.
+fn choose(
+    (by_id, index): (&mut [(egui::Id, Input<'_>)], &ById),
+    row: egui::Id,
+    k: usize,
+    many: bool,
+) {
+    count(Work::Looked, 1);
+    match index.get(&row).and_then(|&i| by_id.get_mut(i)) {
+        Some((_, Input::One(which))) if !many => **which = Some(k),
+        Some((_, Input::Any(on))) if many => {
+            if let Some(on) = on.get_mut(k) {
+                *on = !*on;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The choice `choice` (a [`Placed::Choice`]) at cells `at` of `buf`, its mark as `by_id` holds
+/// it — `(•)` the chosen one of several, `[X]` one on of any of several — in the focus's colours
+/// while it has the keyboard.
+fn choice_cells(
+    ctx: &egui::Context,
+    buf: &mut Buffer,
+    (by_id, index): (&[(egui::Id, Input<'_>)], &ById),
+    choice: &Placed,
+    at: Cells,
+) {
+    let Placed::Choice {
+        word, row, k, many, ..
+    } = choice
+    else {
+        return;
+    };
+    let on = match input_of(by_id, index, *row) {
+        Some(Input::One(which)) => **which == Some(*k),
+        Some(Input::Any(on)) => on.get(*k).copied().unwrap_or(false),
+        _ => false,
+    };
+    // `•` is of ambiguous width: §10's `.` where a terminal draws it in two.
+    let dot = if cells::ambiguous_wide(ctx) {
+        "."
+    } else {
+        "•"
+    };
+    let shown = match (*many, on) {
+        (true, true) => format!("[X] {word}"),
+        (true, false) => format!("[ ] {word}"),
+        (false, true) => format!("({dot}) {word}"),
+        (false, false) => format!("( ) {word}"),
+    };
+    let pen = control_pen(ctx, choice_id(*row, *k), true);
+    cells::put(buf, at.x, at.y, &shown, at.width.into(), pen);
+}
+
+/// Where a run of choices that scrolls stood as a pass painted it: the first of its rows it
+/// showed, the cells it showed them in, how many rows it had and what its choices were (their
+/// print, [`Placed::ChoiceRows`]). What the screen showed of the run is all four, so after a
+/// resize, a change of the box or other choices in the same places, nothing acts on the run until
+/// the screen has shown it as it stands (review round 1, L-c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Painted {
+    top: usize,
+    cells: Cells,
+    rows: usize,
+    print: u64,
+}
+
+/// What a run of choices that scrolls keeps between passes: the first of its rows it shows, the
+/// pass it was last laid in — one not laid in the pass before (opened again, or standing whole
+/// since) starts at its top — the choice that had the keyboard (its id and its place among the
+/// run's choices), what else had it (none of the run's: no choice of it is looked for again
+/// while that keeps it), and where it stood on the screen ([`cells::OnScreen`]: the last pass
+/// that reached it, the terminal printing none while input waits).
+#[derive(Debug, Clone, Default)]
+struct RunView {
+    top: usize,
+    laid: Option<u64>,
+    focus: Option<(egui::Id, usize)>,
+    elsewhere: Option<egui::Id>,
+    screen: cells::OnScreen<Painted>,
+    /// The choice the screen showed under the pointer's last press: a click acts only on that one.
+    pressed: Option<egui::Id>,
+}
+
+/// The keys a choice of a run that scrolls takes while it has the keyboard: Space and Enter, and
+/// ↑ ↓, which move the keyboard to the choice above it or under it.
+const RUN_KEYS: [Key; 4] = [Key::Space, Key::Enter, Key::ArrowUp, Key::ArrowDown];
+
+/// A choice of a run that scrolls: its row of choices, its place there, whether that row is of
+/// any of several, its row in the run and its cells there (on row 0).
+#[derive(Debug, Clone)]
+struct Member {
+    row: egui::Id,
+    k: usize,
+    many: bool,
+    line: usize,
+    cells: Cells,
+}
+
+impl Member {
+    fn id(&self) -> egui::Id {
+        choice_id(self.row, self.k)
+    }
+
+    /// Twice the column of its middle: across, in whole numbers.
+    fn across(&self) -> i32 {
+        2 * i32::from(self.cells.x) + i32::from(self.cells.width)
+    }
+}
+
+/// The choices of `all` (in the order of their rows) on rows `lines`, as places in `all`.
+fn on_lines(all: &[Member], lines: Range<usize>) -> Range<usize> {
+    all.partition_point(|c| c.line < lines.start)..all.partition_point(|c| c.line < lines.end)
+}
+
+/// The choice in row `line` of `all` nearest across to `across` (the first of two as near).
+fn nearest(all: &[Member], line: usize, across: i32) -> Option<usize> {
+    on_lines(all, line..line + 1).min_by_key(|&j| (all[j].across() - across).abs())
+}
+
+/// The choice ↑ (`up`) or ↓ gives the keyboard to from choice `m` of `all`: in the nearest row
+/// above or under it that has one, the nearest across; none past the run's first or last row.
+fn step(all: &[Member], m: usize, up: bool) -> Option<usize> {
+    let line = all[m].line;
+    let row = match up {
+        true => all[..m].iter().rev().map(|c| c.line).find(|&r| r < line),
+        false => all[m..].iter().map(|c| c.line).find(|&r| r > line),
+    }?;
+    nearest(all, row, all[m].across())
+}
+
+/// One pass of a run of choices that scrolls — `all` its choices, `at.0` the cells it shows of
+/// its rows, `at.1` its scroll bar's column, `run.0` the key it keeps where it stands by and
+/// `run.1` its rows: the first of them it shows, after this pass.
+///
+/// - **Controls.** The choices it shows, the one before and after them, its first and last and the
+///   one with the keyboard are controls, in order — so Tab goes through every choice, the rows
+///   following it, and a pass costs the rows it shows, not the run's length. One the screen
+///   shows has its cells for egui's arrows; any other no cells.
+/// - **What acts.** Only a choice the screen shows (the last pass that reached it,
+///   [`cells::OnScreen`]), and only while the run stands where it stood then — not after a resize
+///   or a change of the box, until the screen has shown it again. Space or Enter on a choice the
+///   screen does not show is dropped, and the rows then show it. A click is one control over the
+///   run's cells, its choice the one the screen showed under the pointer: egui gives a click to
+///   the widget its rects of the pass before had there, and the rows may have moved since.
+/// - **Keys.** ↑ ↓ move the keyboard ([`step`]); past the run's first or last row they leave it as
+///   egui moves the keyboard.
+/// - **Following.** The rows follow the keyboard's choice — with the texts under it, a restore
+///   entry's notes, as many as fit, when the keyboard has just come to it — then take the wheel
+///   over them and their scroll bar; scrolled away from it, the keyboard goes to the nearest
+///   choice they show, or — none — leaves the run, so the choice with the keyboard is always one
+///   drawn.
+#[allow(clippy::too_many_arguments)]
+fn choice_rows_pass(
+    ui: &mut egui::Ui,
+    grid: &Grid,
+    at: (Cells, Cells),
+    run: (egui::Id, usize, u64),
+    all: &[Member],
+    after_tab: bool,
+    (by_id, index): (&mut [(egui::Id, Input<'_>)], &ById),
+    (clicked, controls): (&mut Vec<egui::Id>, &mut Vec<egui::Id>),
+) -> usize {
+    let ctx = ui.ctx().clone();
+    let ((cells, column), (key, rows, print)) = (at, run);
+    let shown = usize::from(cells.height);
+    let max_top = rows.saturating_sub(shown);
+    let view_id = key.with("sopen-choice-rows");
+    let now = ctx.cumulative_pass_nr();
+    let mut view: RunView = ctx.data(|d| d.get_temp(view_id)).unwrap_or_default();
+    if view.laid.is_none_or(|pass| pass + 1 < now) {
+        view = RunView::default();
+    }
+    let first = view.top.min(max_top);
+    // What the screen shows of the run — the owner's view as they pressed this pass's keys —
+    // while it stands where it stood then.
+    let here = |top: usize| Painted {
+        top,
+        cells,
+        rows,
+        print,
+    };
+    let seen = (view.screen.start(&ctx).copied())
+        .filter(|p| *p == here(p.top))
+        .map(|p| p.top);
+    // A choice's cells on the screen when the rows show from `top`, if they show it there.
+    let screen = |c: &Member, top: usize| {
+        let row = (c.line >= top)
+            .then(|| c.line - top)
+            .filter(|r| *r < shown)?;
+        let y = cells.y + u16::try_from(row).ok()?;
+        let at = Cells::new(c.cells.x, y, c.cells.width, 1);
+        (!at.intersection(grid.all()).is_empty()).then_some(at)
+    };
+    let drawn = |c: &Member| seen.and_then(|t| screen(c, t)).is_some();
+    // The choice with the keyboard: the one kept, else found among the run's — a focus asked for
+    // from outside the run, looked for once: not while what had it last pass, none of the run's,
+    // still has it.
+    let focus = ctx.memory(|m| m.focused());
+    let kept = (view.focus)
+        .filter(|(id, j)| Some(*id) == focus && all.get(*j).is_some_and(|c| c.id() == *id));
+    let had = match kept {
+        Some((_, j)) => Some(j),
+        None if focus.is_none() || focus == view.elsewhere => None,
+        None => focus.and_then(|f| all.iter().position(|c| c.id() == f)),
+    };
+    // The controls this pass, in order (see the notes).
+    let laid = seen.unwrap_or(first);
+    let shows = on_lines(all, laid..laid + shown);
+    let mut these: Vec<usize> = shows.clone().collect();
+    these.extend(
+        [Some(0), all.len().checked_sub(1), had]
+            .into_iter()
+            .flatten(),
+    );
+    these.extend(shows.start.checked_sub(1));
+    these.extend(Some(shows.end).filter(|&j| j < all.len()));
+    // The ones before and after the keyboard's, wherever it is: Tab and Shift+Tab reach them in
+    // a burst the terminal never printed, the keyboard far from the rows it showed.
+    if let Some(j) = had {
+        these.extend(j.checked_sub(1));
+        these.extend(Some(j + 1).filter(|&j| j < all.len()));
+    }
+    these.sort_unstable();
+    these.dedup();
+    let (mut moved, mut arrow) = (None, false);
+    let mut keyboard = had;
+    for &m in &these {
+        count(Work::Controls, 1);
+        let member = &all[m];
+        let cid = member.id();
+        let interact = || match screen(member, laid) {
+            Some(at) => ui.interact(grid.rect(at), cid, Sense::focusable_noninteractive()),
+            None => ui.interact(egui::Rect::NOTHING, cid, Sense::focusable_noninteractive()),
+        };
+        let (keys, _) = presses(&ctx, cid, &RUN_KEYS, after_tab, interact);
+        if ctx.memory(|mem| mem.has_focus(cid)) {
+            keyboard = Some(m);
+        }
+        // Where the keys take the keyboard: a choice of the run, or — `edge` — out of it.
+        let (mut to, mut edge) = (m, None);
+        for key in keys {
+            match key {
+                Key::ArrowUp | Key::ArrowDown => {
+                    arrow = true;
+                    let up = key == Key::ArrowUp;
+                    match step(all, to, up) {
+                        Some(next) => (to, edge) = (next, None),
+                        None if up => edge = Some(egui::FocusDirection::Up),
+                        None => edge = Some(egui::FocusDirection::Down),
+                    }
+                }
+                // Space, Enter: the choice the keyboard is on, if the screen shows it.
+                _ if drawn(&all[to]) => {
+                    let c = &all[to];
+                    clicked.push(c.id());
+                    choose((by_id, index), c.row, c.k, c.many);
+                }
+                _ => {}
+            }
+        }
+        if to != m || edge.is_some() {
+            moved = Some((cid, to, edge));
+        }
+        controls.push(cid);
+    }
+    // A click: one control over the run's cells, on top of its choices, its choice the one the
+    // screen showed under the pointer — at its press and at its release alike (L-b).
+    let under = |p: egui::Pos2| {
+        let x = ((p.x - grid.origin.x) / CELL.x).floor().max(0.0) as u16;
+        let y = ((p.y - grid.origin.y) / CELL.y).floor().max(0.0) as u16;
+        let line = seen.filter(|_| y >= cells.y)? + usize::from(y - cells.y);
+        on_lines(all, line..line + 1).find(|&j| {
+            let c = &all[j];
+            drawn(c) && (c.cells.x..c.cells.x + c.cells.width).contains(&x)
+        })
+    };
+    let area = ui.interact(grid.rect(cells), key.with("sopen-run-click"), Sense::CLICK);
+    let press = ctx.input(|i| {
+        (i.events.iter().rev()).find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(p) = press {
+        view.pressed = under(p).map(|j| all[j].id());
+    }
+    if area.clicked_by(egui::PointerButton::Primary) {
+        let at = area.interact_pointer_pos().and_then(under);
+        let pressed = view.pressed.take();
+        if let Some(j) = at.filter(|&j| Some(all[j].id()) == pressed) {
+            let c = &all[j];
+            clicked.push(c.id());
+            choose((by_id, index), c.row, c.k, c.many);
+            ctx.memory_mut(|m| m.request_focus(c.id()));
+            keyboard = Some(j);
+        }
+    }
+    // egui read this pass's arrow as a move of the focus before the run could keep it — a choice's
+    // first pass with the keyboard, which egui's lock on the arrows waits a pass for (two arrows
+    // in passes back to back, as a terminal sends them): no move. A Tab's is egui's.
+    if arrow && !tab_pressed(&ctx) {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    // ↑ ↓ moved the keyboard — or, past the run's edge, egui moves it out — unless a Tab in the
+    // pass took it on from there.
+    let moved = moved.filter(|(from, ..)| ctx.memory(|m| m.has_focus(*from)));
+    if let Some((_, to, edge)) = moved {
+        match edge {
+            Some(out) => ctx.memory_mut(|m| m.move_focus(out)),
+            None => {
+                ctx.memory_mut(|m| m.request_focus(all[to].id()));
+                keyboard = Some(to);
+            }
+        }
+    }
+    let focused = keyboard.filter(|&j| ctx.memory(|m| m.has_focus(all[j].id())));
+    // A choice's rows in the run: its own and the last of the texts under it, before the next
+    // row of choices (a restore entry and its notes).
+    let group = |f: usize| {
+        let row = all[f].line;
+        let next = all[f..].iter().map(|c| c.line).find(|&r| r > row);
+        (row, next.unwrap_or(rows) - 1)
+    };
+    // The rows follow the keyboard's choice: a Tab's, ↑ ↓'s, a click's, a Shift+Tab's of the pass
+    // before; one the keyboard has just come to with the texts under it, as many as fit.
+    let mut top = first;
+    if let Some(f) = focused {
+        let (row, end) = group(f);
+        if row < top {
+            top = row;
+        } else if row >= top + shown {
+            top = row + 1 - shown;
+        }
+        let new = view.focus.is_none_or(|(id, _)| id != all[f].id());
+        if new && end >= top + shown {
+            top = (end + 1 - shown).min(row);
+        }
+    }
+    let over = ui.rect_contains_pointer(grid.rect(cells));
+    let top = wheel_and_bar(ui, grid, over, (column, key), top, max_top);
+    // Scrolled away from the keyboard's choice: the keyboard goes to the nearest one shown.
+    let mut focused = focused;
+    if let Some(f) = focused.filter(|&f| !(top..top + shown).contains(&all[f].line)) {
+        // The first row shown with a choice when the rows went down past it, else the last.
+        let window = on_lines(all, top..top + shown);
+        let near = match (window.is_empty(), all[f].line < top) {
+            (true, _) => None,
+            (false, true) => Some(all[window.start].line),
+            (false, false) => Some(all[window.end - 1].line),
+        };
+        focused = near.and_then(|line| nearest(all, line, all[f].across()));
+        match focused {
+            Some(j) => ctx.memory_mut(|m| m.request_focus(all[j].id())),
+            None => ctx.memory_mut(|m| m.surrender_focus(all[f].id())),
+        }
+    }
+    // The choice the run leaves the keyboard on — ↑ ↓'s, the wheel's — is a control of this very
+    // pass, with a widget for egui: a dialog that keeps the keyboard among its controls (the
+    // filters) never takes it back.
+    if let Some(f) = focused.filter(|f| these.binary_search(f).is_err()) {
+        count(Work::Controls, 1);
+        let c = &all[f];
+        let at = screen(c, top).map_or(egui::Rect::NOTHING, |at| grid.rect(at));
+        ui.interact(at, c.id(), Sense::focusable_noninteractive());
+        controls.push(c.id());
+    }
+    // While one of its choices has the keyboard, ↑ ↓ are the run's: egui moves the focus by them
+    // otherwise.
+    if let Some(f) = focused {
+        let arrows = egui::EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        ctx.memory_mut(|m| m.set_focus_lock_filter(all[f].id(), arrows));
+    }
+    (view.top, view.laid) = (top, Some(now));
+    view.focus = focused.map(|f| (all[f].id(), f));
+    view.elsewhere = ctx.memory(|m| m.focused()).filter(|_| focused.is_none());
+    view.screen.painted(here(top));
+    ctx.data_mut(|d| d.insert_temp(view_id, view));
+    top
 }
 
 /// Shows `layout` as a modal `id` at its cells for one pass: one buffer of cells — the shadow,
 /// the frame, the texts — and each control an egui interaction at its cells, in the order of the
 /// parts (Tab's order); the fields' engines at their cells; the wheel over the box and the scroll
-/// bar ([`scroll_bar_input`]) scroll its rows — over a list or a message field, those.
+/// bar ([`scroll_bar_input`]) scroll its rows — over a list, a message field or a run of choices
+/// that scrolls ([`choice_rows_pass`]), those.
 /// Painted once every control has had its say, so the focus it shows is this pass's.
 pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) -> Shown {
     let Inputs {
@@ -1297,6 +1965,7 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
         mut top,
         mut by_id,
     } = inputs;
+    let index = by_id_index(&by_id);
     // The first field and check box `by_id` does not name take `field` and `check`.
     let named = |id: egui::Id| by_id.iter().any(|(k, _)| *k == id);
     let first_field = (layout.placed.iter()).find_map(|p| match p {
@@ -1328,10 +1997,12 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
         Placed::Field(_, id) | Placed::Message(_, id) => Some(*id) == began,
         _ => false,
     });
-    // The lists' and message fields' cells: the wheel over them is theirs.
+    // The lists', message fields' and runs of choices' cells: the wheel over them is theirs.
     let own_wheel: Vec<Cells> = (layout.placed.iter())
         .filter_map(|p| match p {
-            Placed::Message(cells, _) | Placed::List { cells, .. } => Some(*cells),
+            Placed::Message(cells, _)
+            | Placed::List { cells, .. }
+            | Placed::ChoiceRows { cells, .. } => Some(*cells),
             _ => None,
         })
         .collect();
@@ -1362,20 +2033,15 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
             let mut fields_at = vec![];
             let mut messages_at = vec![];
             let mut lists_at = vec![];
+            // Each run of choices that scrolls: the first of its rows it shows this pass.
+            let mut runs_at = vec![];
             // A control's cells on the grid: one with none there (a grid smaller than the dialog)
             // is not there to click, nor its field to hold the keyboard.
             let visible = |c: &Cells| Some(c.intersection(grid.all())).filter(|v| !v.is_empty());
             for placed in &layout.placed {
                 match placed {
                     Placed::Text(at, text, pen) => {
-                        let room = usize::from(frame_cells.right().saturating_sub(at.x + 2));
-                        // The blanks after it in its pen too: one run, which a terminal that
-                        // lays a glyph of ambiguous width in two cells moves into them (10 §10)
-                        // where the frame's colours would have cut it (a hint's `·`, a note's
-                        // `—`).
-                        let row = Cells::new(at.x, at.y, room as u16, 1);
-                        cells::fill(&mut buf, row, *pen);
-                        cells::put(&mut buf, at.x, at.y, text, room, *pen);
+                        text_cells(&mut buf, frame_cells, *at, text, *pen)
                     }
                     Placed::Held(cells, id) => {
                         if let Some(cells) = visible(cells) {
@@ -1450,17 +2116,30 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                         let cid = choice_id(*row, *k);
                         for _ in 0..acts(ui, grid.rect(cells), cid, after_tab) {
                             clicked.push(cid);
-                            match by_id.iter_mut().find(|(i, _)| i == row) {
-                                Some((_, Input::One(which))) if !*many => **which = Some(*k),
-                                Some((_, Input::Any(on))) if *many => {
-                                    if let Some(on) = on.get_mut(*k) {
-                                        *on = !*on;
-                                    }
-                                }
-                                _ => {}
-                            }
+                            choose((&mut by_id, &index), *row, *k, *many);
                         }
                         controls.push(cid);
+                    }
+                    Placed::ChoiceRows {
+                        cells,
+                        rows,
+                        id: run,
+                        members,
+                        print,
+                        ..
+                    } => {
+                        let column = Cells::new(border, cells.y, 1, cells.height);
+                        let top = choice_rows_pass(
+                            ui,
+                            &grid,
+                            (*cells, column),
+                            (id.with(*run), *rows, *print),
+                            members,
+                            after_tab,
+                            (&mut by_id, &index),
+                            (&mut clicked, &mut controls),
+                        );
+                        runs_at.push(top);
                     }
                     Placed::Message(cells, mid) => {
                         let (Some(text), Some(cells)) = (text_of(&mut by_id, *mid), visible(cells))
@@ -1470,17 +2149,9 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                         message(ui, &grid, cells, *mid, text);
                         let mut view = MessageView::load(ctx, *mid);
                         let max_top = view.rows.saturating_sub(usize::from(cells.height));
-                        if ui.rect_contains_pointer(grid.rect(cells)) {
-                            let moved = (view.top as f32 + wheel_rows(ctx)).round();
-                            view.top = moved.clamp(0.0, max_top as f32) as usize;
-                        }
-                        if max_top > 0 {
-                            let bar = Cells::new(border, cells.y, 1, cells.height);
-                            let first = view.top;
-                            view.top =
-                                scroll_bar_input(ui, &grid, bar, id.with(*mid), first, max_top);
-                        }
-                        view.top = view.top.min(max_top);
+                        let over = ui.rect_contains_pointer(grid.rect(cells));
+                        let bar = (Cells::new(border, cells.y, 1, cells.height), id.with(*mid));
+                        view.top = wheel_and_bar(ui, &grid, over, bar, view.top, max_top);
                         view.store(ctx, *mid);
                         controls.push(*mid);
                         messages_at.push((cells, *mid));
@@ -1536,18 +2207,12 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                     } => {
                         let rows: &[(String, Ink)] = rows;
                         let max_top = rows.len().saturating_sub(usize::from(cells.height));
-                        let mut first = top.as_deref().copied().unwrap_or(*laid).min(max_top);
+                        let first = top.as_deref().copied().unwrap_or(*laid);
                         let theirs =
                             (own_wheel.iter()).any(|c| ui.rect_contains_pointer(grid.rect(*c)));
-                        if ui.rect_contains_pointer(body) && !theirs {
-                            let moved = (first as f32 + wheel_rows(&ctx)).round();
-                            first = moved.clamp(0.0, max_top as f32) as usize;
-                        }
-                        if max_top > 0 {
-                            let x = frame_cells.right() - 1;
-                            let bar = Cells::new(x, cells.y, 1, cells.height);
-                            first = scroll_bar_input(ui, &grid, bar, id, first, max_top);
-                        }
+                        let over = ui.rect_contains_pointer(body) && !theirs;
+                        let bar = (Cells::new(border, cells.y, 1, cells.height), id);
+                        let first = wheel_and_bar(ui, &grid, over, bar, first, max_top);
                         if let Some(top) = top.as_deref_mut() {
                             *top = first;
                         }
@@ -1561,36 +2226,41 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                         }
                         if max_top > 0 {
                             let at = first as f32 / max_top as f32;
-                            let x = frame_cells.right() - 1;
-                            cells::scroll_bar(&mut buf, x, cells.y, cells.height, Some(at));
+                            cells::scroll_bar(&mut buf, border, cells.y, cells.height, Some(at));
                         }
                     }
-                    Placed::Choice {
-                        cells,
-                        word,
-                        row,
-                        k,
-                        many,
+                    Placed::Choice { cells, .. } => {
+                        choice_cells(&ctx, &mut buf, (&by_id, &index), placed, *cells)
+                    }
+                    Placed::ChoiceRows {
+                        cells, rows, items, ..
                     } => {
-                        let on = match by_id.iter().find(|(i, _)| i == row) {
-                            Some((_, Input::One(which))) => **which == Some(*k),
-                            Some((_, Input::Any(on))) => on.get(*k).copied().unwrap_or(false),
-                            _ => false,
-                        };
-                        // `•` is of ambiguous width: §10's `.` where a terminal draws it in two.
-                        let dot = if cells::ambiguous_wide(&ctx) {
-                            "."
-                        } else {
-                            "•"
-                        };
-                        let shown = match (*many, on) {
-                            (true, true) => format!("[X] {word}"),
-                            (true, false) => format!("[ ] {word}"),
-                            (false, true) => format!("({dot}) {word}"),
-                            (false, false) => format!("( ) {word}"),
-                        };
-                        let pen = control_pen(&ctx, choice_id(*row, *k), true);
-                        cells::put(&mut buf, cells.x, cells.y, &shown, cells.width.into(), pen);
+                        let top = runs_at.remove(0);
+                        let end = top + usize::from(cells.height);
+                        // Only the items it shows are walked (they are in the order of their
+                        // rows), each on the row of the cells it shows on.
+                        let from = items.partition_point(|(l, _)| *l < top);
+                        let to = items.partition_point(|(l, _)| *l < end);
+                        for (line, item) in &items[from..to] {
+                            count(Work::Drawn, 1);
+                            let y = cells.y + u16::try_from(line - top).unwrap_or(u16::MAX);
+                            match item {
+                                Placed::Text(at, text, pen) => {
+                                    let at = Position::new(at.x, y);
+                                    text_cells(&mut buf, frame_cells, at, text, *pen);
+                                }
+                                Placed::Choice { cells: c, .. } => {
+                                    let c = Cells::new(c.x, y, c.width, c.height);
+                                    choice_cells(&ctx, &mut buf, (&by_id, &index), item, c);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let max_top = rows.saturating_sub(usize::from(cells.height));
+                        if max_top > 0 {
+                            let at = top as f32 / max_top as f32;
+                            cells::scroll_bar(&mut buf, border, cells.y, cells.height, Some(at));
+                        }
                     }
                     _ => {}
                 }
