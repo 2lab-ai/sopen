@@ -1584,6 +1584,8 @@ impl GitView {
     /// the panel blanks them, and the other side's list, preview or tree
     /// (`Browser::git_covered`), before they are painted (10 §17, X4-graph).
     pub fn covered(&self, grid: &Grid) -> Vec<Cells> {
+        // An action's and a quick edit's box for the terminal the pass is shown in (F-wide-cut).
+        let wide = cells::pass_wide();
         let mut out = Vec::new();
         if let Some(d) = &self.filters_dialog {
             out.extend(d.covers(grid));
@@ -1596,9 +1598,9 @@ impl GitView {
         if let Some(m) = &self.menu {
             out.extend(m.covers(grid));
         } else if let Some(d) = &self.quick {
-            out.extend(d.covers(grid));
+            out.extend(d.covers(grid, wide));
         } else if let Some(d) = &self.dialog {
-            out.extend(d.covers(grid));
+            out.extend(d.covers(grid, wide));
         } else if let Some(r) = &self.result {
             out.extend(r.covers(grid));
         } else if let Some((what, _)) = &self.stop_question {
@@ -1610,7 +1612,7 @@ impl GitView {
             out.extend(log.covers(grid));
         }
         if let Some(p) = &self.planner {
-            out.extend(p.covers(grid));
+            out.extend(p.covers(grid, wide));
         }
         #[cfg(test)]
         out.extend(self.test_covers.iter().copied());
@@ -2572,9 +2574,10 @@ impl GitView {
             // panel after `modals` would record its cells after its dialogs' in every pass a
             // dialog is up.
             if self.menu.is_none() && (self.quick.is_some() || self.dialog.is_some()) {
+                let wide = cells::ambiguous_wide(ctx);
                 let covers = match (&self.quick, &self.dialog) {
-                    (Some(quick), _) => quick.covers(&grid),
-                    (None, Some(dialog)) => dialog.covers(&grid),
+                    (Some(quick), _) => quick.covers(&grid, wide),
+                    (None, Some(dialog)) => dialog.covers(&grid, wide),
                     (None, None) => Vec::new(),
                 };
                 blank(&covers);

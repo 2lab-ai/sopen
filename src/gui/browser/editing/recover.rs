@@ -29,9 +29,13 @@
 //!   next journal's row, else leaves the editor on the file as it is now — or, where the read
 //!   failed, closes the editor as Esc does, the viewer F4 was pressed in back where one was kept
 //!   and nothing opened where none was, the read's error on the status row.
-//! - Restore and Discard run on the window's thread, as Save and Reload do here (Restore hashes
-//!   the file whole when its size and mtime are the baseline's; both reconcile a cut-off Save
-//!   from fresh reads): ED-progress's to move.
+//! - Restore and Discard run on the editor's worker (`job`, ED-progress): Restore hashes the file
+//!   whole when its size and mtime are the baseline's, and both reconcile a cut-off Save from
+//!   fresh reads. The row stays up meanwhile with its buttons off, saying where they are. Esc
+//!   (or a click outside it) stops them before anything changes — while their connection is
+//!   made, and during the reads before their first change (`file::Stop`): the journal byte for
+//!   byte as it was, its row offered again. Once the settle has begun they run to the end, and
+//!   the row says so.
 
 use super::*;
 use crate::edit::file::{Recovery, Restoring};
@@ -186,7 +190,7 @@ fn rows(cache: &Path, host: &str, target: &str, cancel: &AtomicBool) -> Vec<Row>
         drop(recs);
         std::thread::sleep(Duration::from_millis(50));
     };
-    recs.into_iter().map(checked).collect()
+    recs.into_iter().map(|rec| checked(rec, cancel)).collect()
 }
 
 /// Whether a text journal of the file is on disk that the listing `recs` did not take: locked
@@ -206,13 +210,115 @@ fn waits(cache: &Path, host: &str, target: &str, recs: &[Recovery]) -> bool {
 /// original or a chunk is not the one its generation names (`Orphan::check_text`: sizes, then
 /// streamed hashes, no copy of it held). One at its saved state is offered too (`kept` says so),
 /// and one whose save record cannot be read is an unknown outcome Restore names and ends (07
-/// §3.1): only the owner's Discard removes a journal.
-fn checked(rec: Recovery) -> Row {
+/// §3.1): only the owner's Discard removes a journal. Its hashes stop once the read is cancelled
+/// (`cancel`), and a listing cancelled offers nothing.
+fn checked(rec: Recovery, cancel: &AtomicBool) -> Row {
     let refused = match &rec.orphan.found {
         Found::Unusable { why, .. } => Some(why.clone()),
-        Found::Edits(_) => rec.orphan.check_text().err().map(|e| format!("{e:#}")),
+        Found::Edits(_) => (rec.orphan.check_text(cancel).err()).map(|e| format!("{e:#}")),
     };
     Row { rec, refused }
+}
+
+/// What a Restore or Discard on the editor's worker came to (ED-progress), with the `Origin` it
+/// ran on.
+pub(crate) struct Ended {
+    fs: Origin,
+    came: Came,
+}
+
+enum Came {
+    /// Nothing was changed — stopped before the first change, no connection could be made, or
+    /// Restore refused it: the journal as it was, offered again, and what to say.
+    Back(Box<Row>, Said),
+    /// Restore rebuilt the edits.
+    Restored(Box<file::Restored>),
+    /// What became of the journal otherwise: a cut-off Save found landed, Discard done, a
+    /// failure once the settle began.
+    Said(Said),
+}
+
+/// Restore or Discard of `row`'s journal over `origin`, on the editor's worker: the connection
+/// made first (E14), then `file::restore` or `file::discard`, watched for its line. Esc stops
+/// them while they connect and, through [`file::Stop`], during every read before their first
+/// change — the reconcile of a cut-off Save, Restore's hash of the file — the Recovery handed
+/// back untouched, its row offered again. From the settle on they run to their end (a reconcile
+/// cut short after it would read as an unknown outcome, 07 §3.1).
+fn recover_on(
+    origin: &mut Origin,
+    row: Row,
+    answer: Recover,
+    (label, cache, guessed): (Option<&str>, &Path, bool),
+    ctl: &job::Ctl,
+) -> Came {
+    let dir = crate::gui::binary::tilde(row.rec.orphan.dir());
+    ctl.set(job::Stage::Connecting, 0);
+    let conn = match origin.fs() {
+        Ok(conn) => conn,
+        Err(why) => {
+            let line = format!("{}; the edits stay at {dir}", crate::stream::explain(&why));
+            return Came::Back(Box::new(row), Said::Refused(line));
+        }
+    };
+    let stopped = format!("stopped: nothing was changed; the edits stay at {dir}");
+    if ctl.halt() {
+        return Came::Back(Box::new(row), Said::Warned(stopped));
+    }
+    let stage = match (answer, &row.rec.orphan.save) {
+        (_, SaveFile::Intent(_) | SaveFile::Unreadable(_)) => job::Stage::Settling,
+        (Recover::Discard, SaveFile::None) => job::Stage::Removing,
+        (_, SaveFile::None) => job::Stage::Restoring,
+    };
+    ctl.set(stage, ctl.whole());
+    let mut fs = job::Watched::new(conn, ctl, false);
+    // The first change decides it: Esc came first, nothing changes; else it runs to its end.
+    let settle = || ctl.commit();
+    let esc = file::Stop {
+        stop: ctl.stop_flag(),
+        settle: &settle,
+    };
+    let refused = row.refused.clone();
+    let back = |rec: Box<Recovery>, refused: Option<String>, said: Said| {
+        let row = Row { rec: *rec, refused };
+        Came::Back(Box::new(row), said)
+    };
+    match answer {
+        // A Save it records as cut off is settled first (its provable temp removed, any other
+        // named), so nothing of it is left beside the file unnamed.
+        Recover::Discard => match file::discard(row.rec, &mut fs, label, &esc) {
+            Ok(file::Discarding::Stopped(rec)) => back(rec, refused, Said::Warned(stopped)),
+            Ok(file::Discarding::Done(lines)) => Came::Said(Said::Warned(
+                std::iter::once(format!("deleted the unsaved edits kept at {dir}"))
+                    .chain(lines)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )),
+            Err(why) => Came::Said(Said::Refused(format!(
+                "the edits kept at {dir} could not be deleted: {why:#}"
+            ))),
+        },
+        _ => {
+            let disk = crate::journal::disk();
+            match file::restore(row.rec, &mut fs, label, cache, disk, guessed, &esc) {
+                Ok(Restoring::Restored(restored)) => Came::Restored(restored),
+                Ok(Restoring::Stopped(rec)) => back(rec, refused, Said::Warned(stopped)),
+                // Refused before anything changed: its lock never let go, offered again,
+                // refused.
+                Ok(Restoring::Refused { rec, why }) => {
+                    let said = Said::Refused(format!("not restored: {why}"));
+                    back(rec, Some(why), said)
+                }
+                // A Save it recorded as cut off had landed, nothing kept after it: the journal
+                // is gone, the file holds the edits.
+                Ok(Restoring::Landed(lines)) => Came::Said(Said::Warned(lines.join("; "))),
+                // Failed once the cut-off Save was being settled: what it settled is said with
+                // why, and the journal stays for the next F4.
+                Err(why) => Came::Said(Said::Refused(format!(
+                    "not restored: {why:#}; the edits stay at {dir}"
+                ))),
+            }
+        }
+    }
 }
 
 /// `2026-11-20 11:42 UTC`.
@@ -268,6 +374,7 @@ fn kept(row: &Row, more: usize, unread: Option<&str>, name: &str) -> Kept {
         line,
         refused,
         notes,
+        busy: None,
     }
 }
 
@@ -304,89 +411,136 @@ impl Browser {
         e.view.recover(said);
     }
 
-    /// What the row chose (`Chosen::Recover`) for its journal; then the next one's row, or the
-    /// row is done.
+    /// What the row chose (`Chosen::Recover`) for its journal: Later, then the next one's row or
+    /// the row is done; Restore and Discard on the editor's worker ([`job`], the row up and inert
+    /// meanwhile); Esc on the row while they run, a stop where it still can be.
     pub(super) fn recovery_answer(&mut self, ctx: &egui::Context, answer: Recover) {
-        let label = self.label.clone();
-        let cache = self.cache.clone();
         let Some(e) = self.editing.as_mut() else {
             return;
         };
+        if answer == Recover::Stop {
+            if let Some(job) = e.job.as_ref() {
+                job.ctl.cancel();
+            }
+            return;
+        }
+        // Another job runs (the row's own is Stop's): the row comes back, its journal untouched,
+        // for the answer to be given again once it has ended.
+        if e.job.is_some() {
+            self.recovery_show();
+            return;
+        }
         let Some(r) = e.recovery.as_mut() else {
             return;
         };
         let Some(row) = r.rows.pop_front() else {
             return;
         };
-        let dir = crate::gui::binary::tilde(row.rec.orphan.dir());
-        // Restore and Discard read the file: the `Origin` connects at its first use (E14). With
-        // no connection the row stays, its journal untouched.
-        let fs = match answer {
-            Recover::Later => None,
-            Recover::Restore if row.refused.is_some() => None,
-            Recover::Restore | Recover::Discard => match e.fs.fs() {
-                Ok(fs) => Some(fs),
-                Err(why) => {
-                    let line = format!("{}; the edits stay at {dir}", crate::stream::explain(&why));
-                    r.rows.push_front(row);
-                    e.view.say(Said::Refused(line));
-                    return;
-                }
-            },
-        };
-        let said = match (answer, fs) {
-            (Recover::Restore, Some(fs)) => {
-                let restored = file::restore(
-                    row.rec,
-                    fs,
-                    label.as_deref(),
-                    &cache,
-                    crate::journal::disk(),
-                    e.guessed,
-                );
-                match restored {
-                    Ok(Restoring::Restored(back)) => {
-                        self.recovery_install(*back);
-                        return;
-                    }
-                    // A Save it recorded as cut off had landed, nothing kept after it: the
-                    // journal is gone, the file holds the edits.
-                    Ok(Restoring::Landed(lines)) => Said::Warned(lines.join("; ")),
-                    // Refused before anything changed: the Recovery comes back, its lock never
-                    // let go, and is offered again, refused.
-                    Ok(Restoring::Refused { rec, why }) => {
-                        let said = Said::Refused(format!("not restored: {why}"));
-                        r.rows.push_front(Row {
-                            rec: *rec,
-                            refused: Some(why),
-                        });
-                        said
-                    }
-                    // Failed once the cut-off Save was being settled: what it settled is said
-                    // with why, and the journal stays for the next F4.
-                    Err(why) => {
-                        Said::Refused(format!("not restored: {why:#}; the edits stay at {dir}"))
-                    }
-                }
+        match answer {
+            Recover::Restore if row.refused.is_none() => self.recovery_job(ctx, answer, row),
+            Recover::Discard => self.recovery_job(ctx, answer, row),
+            // Later — and Restore of a journal the model refuses, which offers none: kept.
+            _ => {
+                let dir = crate::gui::binary::tilde(row.rec.orphan.dir());
+                drop(row);
+                let said = Said::Warned(format!(
+                    "the unsaved edits stay kept at {dir} — offered again at the next F4"
+                ));
+                self.recovery_next(ctx, said);
             }
-            // A Save it records as cut off is settled first (its provable temp removed, any
-            // other named), so nothing of it is left beside the file unnamed.
-            (Recover::Discard, Some(fs)) => match file::discard(row.rec, fs, label.as_deref()) {
-                Ok(lines) => Said::Warned(
-                    std::iter::once(format!("deleted the unsaved edits kept at {dir}"))
-                        .chain(lines)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                ),
-                Err(why) => Said::Refused(format!(
-                    "the edits kept at {dir} could not be deleted: {why:#}"
-                )),
-            },
-            _ => Said::Warned(format!(
-                "the unsaved edits stay kept at {dir} — offered again at the next F4"
-            )),
+        }
+    }
+
+    /// Restore or Discard of `row`'s journal on the editor's worker (ED-progress): they read the
+    /// file, so the `Origin` connects at its first use (E14). Esc stops them there and during
+    /// every read before their first change, the journal untouched ([`recover_on`]); from the
+    /// settle on they run to the end. The row stays up meanwhile, inert, saying where they are.
+    fn recovery_job(&mut self, ctx: &egui::Context, answer: Recover, row: Row) {
+        let (label, cache) = (self.label.clone(), self.cache.clone());
+        let file = self.editing_shown().unwrap_or_default();
+        let Some(e) = self.editing.as_mut() else {
+            return;
         };
-        self.recovery_next(ctx, said);
+        let Some(r) = e.recovery.as_mut() else {
+            return;
+        };
+        let Some(fs) = e.fs.take() else {
+            r.rows.push_front(row);
+            return;
+        };
+        let ctl = Arc::new(job::Ctl::default());
+        if let Found::Edits(gen) = &row.rec.orphan.found {
+            ctl.set_whole(gen.head.baseline.size);
+        }
+        let row_dir = row.rec.orphan.dir().to_path_buf();
+        let mut busy = kept(&row, r.rows.len(), r.unread.as_deref(), &e.name);
+        busy.busy = Some(String::new());
+        e.view.recover(busy);
+        let (job, tx) = job::Job::new(job::What::Recover(answer), ctl.clone(), Vec::new());
+        e.view.set_running(true);
+        e.job = Some(job);
+        let guessed = e.guessed;
+        let waker = ctx.clone();
+        let gate = self.results_gate();
+        let (dir, file_shown) = (crate::gui::binary::tilde(row_dir.as_path()), file.clone());
+        let handle = std::thread::spawn(move || {
+            let mut fs = fs;
+            let how = (label.as_deref(), cache.as_path(), guessed);
+            // The `Origin` stays out of the unwind: a panic is said, the journal as it is on
+            // disk for the next F4.
+            let run = std::panic::AssertUnwindSafe(|| recover_on(&mut fs, row, answer, how, &ctl));
+            let came = std::panic::catch_unwind(run).unwrap_or_else(|p| {
+                let why = job::panic_words(p.as_ref());
+                Came::Said(Said::Refused(format!(
+                    "stopped unexpectedly ({why}); the edits stay at {dir} for the next F4 — \
+                     check {file_shown} for anything of an interrupted save"
+                )))
+            });
+            job::hold(&gate);
+            // The editor went meanwhile: what Restore took over goes with this thread, the
+            // journal as it is on disk for the next F4.
+            let ended = Ended { fs, came };
+            let _ = tx.send(job::Done::Recovered(ended));
+            waker.request_repaint();
+        });
+        self.editor_leftover(handle, file);
+    }
+
+    /// A Restore or Discard's end: the row of the journal again where nothing was changed (or
+    /// Restore refused it), the restored edits installed, or what became of the journal said —
+    /// then the next journal's row, or the row is done. An exit that waited for it is asked for
+    /// again.
+    pub(super) fn recovery_ended(&mut self, ctx: &egui::Context, ended: Ended) {
+        let Some(e) = self.editing.as_mut() else {
+            return;
+        };
+        e.view.set_running(false);
+        let waiting = e.view.take_waiting();
+        e.fs = Some(ended.fs);
+        let said = match ended.came {
+            Came::Back(row, said) => {
+                if let Some(r) = e.recovery.as_mut() {
+                    r.rows.push_front(*row);
+                }
+                Some(said)
+            }
+            Came::Restored(back) => {
+                self.recovery_install(*back);
+                None
+            }
+            Came::Said(said) => Some(said),
+        };
+        if let Some(said) = said {
+            if let Some(e) = self.editing.as_mut() {
+                e.view.recover_done();
+            }
+            self.recovery_next(ctx, said);
+        }
+        match (waiting, self.editing.is_some()) {
+            (Some(exit), true) => self.editor_leave(ctx, exit),
+            (Some(Leaving::Close), false) => crate::gui::request_close(ctx),
+            _ => {}
+        }
     }
 
     /// The next journal's row; else the row is done — the editor stays on the file as it is,
@@ -439,7 +593,7 @@ impl Browser {
         view.set_focused(e.focus == Focus::Text);
         view.set_file(FileState {
             shown: session.show(session.target()),
-            can_replace: e.fs.can_replace(),
+            can_replace: e.fs.as_ref().is_some_and(Origin::can_replace),
             journal: session.journal_dir().map(Path::to_path_buf),
             running: false,
         });

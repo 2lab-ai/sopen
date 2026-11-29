@@ -53,10 +53,23 @@
 //! first, the other texts are cut, and a grid that still cannot hold it leaves the box standing
 //! past its foot ([`Layout::fits`]), which the git panel's dialogs never run. A box where no such
 //! text would have been cut is laid out exactly as with a plain text.
+//!
+//! A box laid out for an ambiguous-wide terminal (F-wide-cut) — [`layout`] for the pass running
+//! on this thread (`cells::pass_wide`, said before every pass of every context sopen runs), or
+//! [`layout_in`] for a terminal given — measures, wraps and cuts what it says by the cells that
+//! terminal lays it in ([`width_in`]: a glyph of ambiguous width two, the cut's `…` one): its
+//! texts, its rows that scroll, its title, its lists' rows, its choices', check boxes' and
+//! buttons' words and its fields' labels — so each leaves, in its own pen, the blanks the
+//! printer moves a letter into ([`show`] draws a row that scrolls and a control over all its
+//! cells there). [`prints_whole`] asks that printer whether a row drawn as [`show`] draws it is
+//! cut all the same (a box line taken for a frame ends its run early). Laid out for any other
+//! screen — every window, a terminal that draws such a glyph in one cell — a box is exactly as
+//! before. What a field or a message field holds is still drawn by the grid's cells.
 
 use crate::gui::browser::keys::Mods;
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use crate::gui::chrome::{self, cga, CELL};
+use crate::gui::term;
 use eframe::egui::{self, Color32, Key, Sense};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -219,12 +232,33 @@ impl Row {
 pub struct Rows {
     all: Vec<Row>,
     widest: usize,
+    /// What the widest wants in an ambiguous-wide terminal ([`width_in`]), measured the first time
+    /// a box for one asks (F-wide-cut).
+    widest_wide: std::sync::OnceLock<usize>,
 }
 
 impl Rows {
     pub fn new(all: Vec<Row>) -> Arc<Self> {
-        let widest = all.iter().map(row_wants).max().unwrap_or(0);
-        Arc::new(Self { all, widest })
+        let widest = all.iter().map(|r| row_wants(r, false)).max().unwrap_or(0);
+        let widest_wide = std::sync::OnceLock::new();
+        Arc::new(Self {
+            all,
+            widest,
+            widest_wide,
+        })
+    }
+
+    /// How many cells the widest row wants, `wide` or not ([`row_wants`]).
+    fn widest_in(&self, wide: bool) -> usize {
+        match wide {
+            false => self.widest,
+            true => *(self.widest_wide).get_or_init(|| {
+                (self.all.iter())
+                    .map(|r| row_wants(r, true))
+                    .max()
+                    .unwrap_or(0)
+            }),
+        }
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -241,7 +275,15 @@ impl Rows {
 pub struct Wrapped {
     all: ScrollRows,
     widest: usize,
-    laid: Mutex<Option<(usize, ScrollRows)>>,
+    /// The cells the widest takes as an ambiguous-wide terminal lays it ([`width_in`]), measured
+    /// the first time a box for such a terminal asks (F-wide-cut).
+    widest_wide: std::sync::OnceLock<usize>,
+    /// The cells a box wants inside for them however narrow they are ([`Wrapped::at_least`]).
+    floor: usize,
+    laid: Mutex<Option<(usize, bool, ScrollRows)>>,
+    /// Whether every row, wrapped at a width for an ambiguous-wide terminal, prints whole there
+    /// ([`Wrapped::whole_at`]), and that width: asked once a width (F-wide-cut).
+    whole: Mutex<Option<(usize, bool)>>,
 }
 
 /// Rows that scroll wrapped at a width, shared by the layouts at that width.
@@ -249,13 +291,56 @@ type ScrollRows = Arc<Vec<(String, Ink)>>;
 
 impl Wrapped {
     pub fn new(all: Vec<(String, Ink)>) -> Arc<Self> {
+        Self::at_least(all, 0)
+    }
+
+    /// [`Wrapped::new`], a box wanting at least `floor` cells inside for them however narrow they
+    /// are ([`wants`]): a git dialog's plan waiting for its reads keeps the width its rows that
+    /// last had (F-box-jump). They are wrapped as [`Wrapped::new`]'s are.
+    pub fn at_least(all: Vec<(String, Ink)>, floor: usize) -> Arc<Self> {
         count(Work::Measured, all.len());
         let widest = all.iter().map(|(t, _)| cells::width(t)).max().unwrap_or(0);
         Arc::new(Self {
             all: Arc::new(all),
             widest,
+            widest_wide: std::sync::OnceLock::new(),
+            floor,
             laid: Mutex::default(),
+            whole: Mutex::default(),
         })
+    }
+
+    /// Whether every row, wrapped at `width` for an ambiguous-wide terminal ([`Wrapped::at`]),
+    /// prints whole there ([`prints_whole`], a row without a glyph laid in two cells needing no
+    /// asking): judged once a width and kept, so a pass that changes nothing measures none of the
+    /// rows (F-wide-cut, F-dialog-wrap).
+    pub fn whole_at(&self, width: usize) -> bool {
+        let mut kept = self.whole.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, whole)) = *kept {
+            if at == width {
+                return whole;
+            }
+        }
+        let rows = self.at(width, true);
+        let whole = (rows.iter()).all(|(row, ink)| {
+            width_in(row, true) == cells::width(row) || prints_whole(row, *ink, width)
+        });
+        *kept = Some((width, whole));
+        whole
+    }
+
+    /// How many cells the widest wants, as [`width_in`] measures it, `wide` or not.
+    pub fn widest_in(&self, wide: bool) -> usize {
+        match wide {
+            false => self.widest,
+            true => *(self.widest_wide).get_or_init(|| {
+                count(Work::Measured, self.all.len());
+                (self.all.iter())
+                    .map(|(t, _)| width_in(t, true))
+                    .max()
+                    .unwrap_or(0)
+            }),
+        }
     }
 
     /// The rows as they were made.
@@ -263,26 +348,29 @@ impl Wrapped {
         &self.all
     }
 
-    /// The rows each wrapped at `width` ([`wrap`]): as made where they all fit (`wrap` keeps a text
-    /// that fits whole), else the ones kept for that width, else wrapped — a copy of them, counted
-    /// ([`Work::Copied`]) — and kept.
-    fn at(&self, width: usize) -> ScrollRows {
-        if self.widest <= width {
+    /// The rows each wrapped at `width` ([`wrap_in`], `wide` or not): as made where they all fit
+    /// (`wrap` keeps a text that fits whole), else the ones kept for that width and terminal, else
+    /// wrapped — a copy of them, counted ([`Work::Copied`]) — and kept.
+    fn at(&self, width: usize, wide: bool) -> ScrollRows {
+        if self.widest_in(wide) <= width {
             return self.all.clone();
         }
         let mut laid = self.laid.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, rows)) = &*laid {
-            if *at == width {
+        if let Some((at, was, rows)) = &*laid {
+            if (*at, *was) == (width, wide) {
                 return rows.clone();
             }
         }
         let rows: ScrollRows = Arc::new(
             (self.all.iter())
-                .flat_map(|(text, ink)| wrap(text, width).into_iter().map(|row| (row, *ink)))
+                .flat_map(|(text, ink)| {
+                    let rows = wrap_in(text, width, wide).into_iter();
+                    rows.map(|row| (row, *ink))
+                })
                 .inspect(|(row, _)| count(Work::Copied, row.len()))
                 .collect(),
         );
-        *laid = Some((width, rows.clone()));
+        *laid = Some((width, wide, rows.clone()));
         rows
     }
 }
@@ -448,6 +536,12 @@ pub struct Layout {
     frame: Cells,
     title: String,
     placed: Vec<Placed>,
+    /// Laid out for an ambiguous-wide terminal ([`layout_in`]): its title and its rows that scroll
+    /// are drawn for one too ([`show`]).
+    wide: bool,
+    /// Its rows that scroll and the width they are wrapped at, which [`Layout::scroll_prints_whole`]
+    /// judges when it is asked, never in the layout itself.
+    wrapped: Option<(Arc<Wrapped>, usize)>,
 }
 
 /// The whole window's grid, for a dialog shown with no title or status row around it (the
@@ -464,12 +558,23 @@ pub fn wrap(text: &str, room: usize) -> Vec<String> {
     wrap_measured(text, room).0
 }
 
+/// [`wrap`] by the cells a dialog's row takes for `text` ([`width_in`]): as the grid has them, or —
+/// `wide` — as an ambiguous-wide terminal lays them (F-wide-cut).
+pub fn wrap_in(text: &str, room: usize, wide: bool) -> Vec<String> {
+    wrap_measured_in(text, room, wide).0
+}
+
 /// [`wrap`]'s rows and how many graphemes it measured: each row its own and the first past it,
 /// never what is left of the text — a row broken at a blank measures the glyphs after the blank
 /// again for the next, so at most about twice the text's (F-dialog-wrap: measuring the rest at
 /// each row took minutes on a line of a mebibyte). The count is for a caller that bounds its own
 /// work (the details pane's tests).
 pub fn wrap_measured(text: &str, room: usize) -> (Vec<String>, usize) {
+    wrap_measured_in(text, room, false)
+}
+
+/// [`wrap_measured`] by [`width_in`]'s cells, `wide` or not.
+fn wrap_measured_in(text: &str, room: usize, wide: bool) -> (Vec<String>, usize) {
     let room = room.max(1);
     // `text[start..]` is blank (or empty) once `start` is past its last glyph that is not.
     let end = text.trim_end().len();
@@ -479,7 +584,10 @@ pub fn wrap_measured(text: &str, room: usize) -> (Vec<String>, usize) {
         let (mut used, mut cut, mut blank, mut over, mut walked) = (0, 0, None, false, 0);
         for (i, g) in rest.grapheme_indices(true) {
             walked += 1;
-            let w = cells::width(g);
+            let w = match cells::width(g) {
+                w if wide => term::laid_cells(g, w),
+                w => w,
+            };
             if g == " " && i > 0 {
                 blank = Some(i);
             }
@@ -514,12 +622,25 @@ pub fn wrap_measured(text: &str, room: usize) -> (Vec<String>, usize) {
     (rows, measured)
 }
 
-/// How many cells a part wants in a row to stand whole.
-fn wants(part: &Part) -> usize {
-    let w = cells::width;
+/// The cells `text` takes in a dialog's row: as the grid has it ([`cells::width`]), or — `wide`
+/// — as an ambiguous-wide terminal lays it, a glyph of ambiguous width in two cells
+/// ([`term::laid_cells`], F-wide-cut).
+pub fn width_in(text: &str, wide: bool) -> usize {
+    if !wide {
+        return cells::width(text);
+    }
+    (text.graphemes(true))
+        .map(|g| term::laid_cells(g, cells::width(g)))
+        .sum()
+}
+
+/// How many cells a part wants in a row to stand whole: its texts' as [`width_in`] measures them,
+/// `wide` or not.
+fn wants(part: &Part, wide: bool) -> usize {
+    let w = |t: &str| width_in(t, wide);
     match part {
-        Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => w(text),
-        Part::Named { value, at, .. } => at + w(value),
+        Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => width_in(text, wide),
+        Part::Named { value, at, .. } => at + width_in(value, wide),
         Part::Blank => 0,
         Part::Field { label, .. } if label.is_empty() => FIELD,
         Part::Field { label, .. } => w(label) + 1 + FIELD,
@@ -528,31 +649,33 @@ fn wants(part: &Part) -> usize {
             let each: usize = all.iter().map(|b| w(&b.label) + 4).sum();
             each + 2 * all.len().saturating_sub(1)
         }
-        Part::Wrapped { rows, .. } => rows.widest,
+        Part::Wrapped { rows, .. } => rows.widest_in(wide).max(rows.floor),
         Part::Choices { label, choices, .. } => {
             let each: usize = choices.iter().map(|c| w(c) + 4).sum();
-            lead(label) + each + 2 * choices.len().saturating_sub(1)
+            lead(label, wide) + each + 2 * choices.len().saturating_sub(1)
         }
         Part::Message { label, .. } => w(label).max(FIELD),
-        Part::List { rows, .. } => rows.widest,
+        Part::List { rows, .. } => rows.widest_in(wide),
     }
 }
 
 /// The fewest cells a field has.
 const FIELD: usize = 12;
 
-/// The cells a row of choices' label takes before its first choice: the label and a blank.
-fn lead(label: &str) -> usize {
-    match cells::width(label) {
+/// The cells a row of choices' label takes before its first choice: the label and a blank, as
+/// [`width_in`] measures them, `wide` or not.
+fn lead(label: &str, wide: bool) -> usize {
+    match width_in(label, wide) {
         0 => 0,
         w => w + 1,
     }
 }
 
-/// How many cells a list's row wants: a blank, its label, two blanks and its key, a blank.
-fn row_wants(row: &Row) -> usize {
+/// How many cells a list's row wants: a blank, its label, two blanks and its key, a blank — as
+/// [`width_in`] measures them, `wide` or not.
+fn row_wants(row: &Row, wide: bool) -> usize {
     count(Work::Measured, 1);
-    let w = cells::width;
+    let w = |t: &str| width_in(t, wide);
     match w(&row.key) {
         0 => w(&row.label) + 2,
         key => w(&row.label) + 2 + key + 2,
@@ -562,10 +685,17 @@ fn row_wants(row: &Row) -> usize {
 /// Where each choice of a row after `label` stands in a dialog `width` cells wide: its row, its
 /// first cell and its cells (`(•) ` and its word). Two blank cells apart; one that does not fit
 /// in what is left of a row starts the next, under the first choice — or at the row's start,
-/// where the label leaves no room there for the widest. A choice wider than a row is cut.
-fn choice_places(label: &str, choices: &[String], width: usize) -> Vec<(usize, usize, usize)> {
-    let lead = lead(label);
-    let wants = |c: &String| cells::width(c) + 4;
+/// where the label leaves no room there for the widest. A choice wider than a row is cut. Its
+/// cells are [`width_in`]'s, `wide` or not: in an ambiguous-wide terminal a choice's cells hold
+/// the blanks its letters move into, in its own pen (F-wide-cut).
+fn choice_places(
+    label: &str,
+    choices: &[String],
+    width: usize,
+    wide: bool,
+) -> Vec<(usize, usize, usize)> {
+    let lead = lead(label, wide);
+    let wants = |c: &String| width_in(c, wide) + 4;
     let widest = choices.iter().map(wants).max().unwrap_or(0);
     let under = if lead + widest <= width { lead } else { 0 };
     let (mut row, mut x) = (0, lead);
@@ -584,13 +714,75 @@ fn choice_places(label: &str, choices: &[String], width: usize) -> Vec<(usize, u
     out
 }
 
-/// `row` cut to end in "…" within `room` cells: a text with rows below it that do not fit.
-fn cut_short(row: &str, room: usize) -> String {
-    let mut s = cells::fit_start(row, room.saturating_sub(1));
+/// `row` cut to end in "…" within `room` cells as [`width_in`] measures them, `wide` or not: a
+/// text with rows below it that do not fit.
+fn cut_short(row: &str, room: usize, wide: bool) -> String {
+    let mut s = match wide {
+        false => cells::fit_start(row, room.saturating_sub(1)),
+        true => {
+            let mut used = 0;
+            (row.graphemes(true))
+                .take_while(|g| {
+                    used += width_in(g, true);
+                    used < room
+                })
+                .collect()
+        }
+    };
     if !s.ends_with('…') {
         s.push('…');
     }
     s
+}
+
+/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
+/// longest start before "…" ([`cells::fit_start`], a name's cut). The git panel's dialogs cut so,
+/// to the plan's width and never past the box, a plan's row there only while its reads are on
+/// their way, so it never widens the box (F-box-jump).
+pub fn fit_start_in(text: &str, room: usize, wide: bool) -> String {
+    if !wide {
+        return cells::fit_start(text, room);
+    }
+    if width_in(text, true) <= room {
+        return text.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut used = 1;
+    let mut out: String = (text.graphemes(true))
+        .take_while(|g| {
+            used += width_in(g, true);
+            used <= room
+        })
+        .collect();
+    out.push('…');
+    out
+}
+
+/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
+/// longest end after "…" ([`cells::fit_left`], a title's cut).
+fn fit_left_in(text: &str, room: usize, wide: bool) -> String {
+    if !wide || width_in(text, true) <= room {
+        return match wide {
+            false => cells::fit_left(text, room),
+            true => text.to_string(),
+        };
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let all: Vec<&str> = text.graphemes(true).collect();
+    let mut used = 1;
+    let kept = (all.iter().rev())
+        .take_while(|g| {
+            used += width_in(g, true);
+            used <= room
+        })
+        .count();
+    std::iter::once("…")
+        .chain(all[all.len() - kept..].iter().copied())
+        .collect()
 }
 
 /// The most cells a dialog's inside takes on a wide window, unless its nominal width is more: a
@@ -644,9 +836,22 @@ pub fn shadow(buf: &mut Buffer, frame: Cells) {
 /// text shown whole that the grid cannot hold beside one row of each part that gives way leaves
 /// the box standing past its foot. Centred with its shadow ([`centred`]).
 pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout {
+    // The pass's terminal is read here: a box is laid out inside a pass (`cells::pass_wide`). The
+    // tests lay boxes out between passes too.
+    #[cfg(not(test))]
+    debug_assert!(cells::in_pass(), "a dialog laid out outside a pass");
+    layout_in(grid, title, nominal, parts, cells::pass_wide())
+}
+
+/// [`layout`] for a screen that draws a glyph of ambiguous width in two cells (`wide`: an
+/// ambiguous-wide terminal) or in one: `wide`, its texts — [`Part::Text`], [`Part::Whole`],
+/// [`Part::Held`] and a [`Part::Named`]'s value — are measured and wrapped by the cells that
+/// terminal lays them in ([`width_in`]), so each row leaves the blanks its printer moves a letter
+/// into (F-wide-cut); not `wide`, it is [`layout`] exactly.
+pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: bool) -> Layout {
     count(Work::Laid, 1);
-    let wanted = (parts.iter().map(wants))
-        .chain([nominal, cells::width(title) + 2])
+    let wanted = (parts.iter().map(|part| wants(part, wide)))
+        .chain([nominal, width_in(title, wide) + 2])
         .max()
         .unwrap_or(nominal);
     let width = inside_width(grid.cols, nominal, wanted);
@@ -661,11 +866,11 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
     let mut texts: Vec<Vec<String>> = (parts.iter())
         .map(|part| match part {
             Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => {
-                wrap(text, width)
+                wrap_in(text, width, wide)
             }
             Part::Named { value, .. } => match room_of(part) {
                 0 => vec![],
-                room => wrap(value, room),
+                room => wrap_in(value, room, wide),
             },
             _ => vec![],
         })
@@ -679,13 +884,13 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
     );
     let (scrolled, most): (ScrollRows, usize) = (parts.iter())
         .find_map(|part| match part {
-            Part::Wrapped { rows, most, .. } => Some((rows.at(width), usize::from(*most))),
+            Part::Wrapped { rows, most, .. } => Some((rows.at(width, wide), usize::from(*most))),
             _ => None,
         })
         .unwrap_or_default();
     let places: Vec<Vec<(usize, usize, usize)>> = (parts.iter())
         .map(|part| match part {
-            Part::Choices { label, choices, .. } => choice_places(label, choices, width),
+            Part::Choices { label, choices, .. } => choice_places(label, choices, width, wide),
             _ => vec![],
         })
         .collect();
@@ -759,7 +964,7 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
             let tallest = &mut texts[i];
             tallest.pop();
             if let Some(last) = tallest.last_mut() {
-                *last = cut_short(last, room_of(&parts[i]));
+                *last = cut_short(last, room_of(&parts[i]), wide);
             }
             fixed -= 1;
         }
@@ -905,8 +1110,8 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
             Part::Field { label, id } => {
                 let mut at = x0;
                 if !label.is_empty() {
-                    let label = cells::fit_start(label, usize::from(width));
-                    at += cells::width(&label) as u16 + 1;
+                    let label = fit_start_in(label, usize::from(width), wide);
+                    at += width_in(&label, wide) as u16 + 1;
                     let text = Placed::Text(Position::new(x0, cell(y)), label, Ink::Text.pen());
                     placed.push((y, text));
                 }
@@ -915,14 +1120,14 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
                 placed.push((y, Placed::Field(cells, *id)));
             }
             Part::Check { label, id } => {
-                let w = (cells::width(label) as u16 + 4).min(width);
+                let w = (width_in(label, wide) as u16 + 4).min(width);
                 let cells = Cells::new(x0, cell(y), w, 1);
                 placed.push((y, Placed::Check(cells, label.clone(), *id)));
             }
             Part::Buttons(all) => {
                 let mut at = x0;
                 for b in all {
-                    let w = cells::width(&b.label) as u16 + 4;
+                    let w = width_in(&b.label, wide) as u16 + 4;
                     let w = w.min((x0 + width).saturating_sub(at));
                     let button = Placed::Button(Cells::new(at, cell(y), w, 1), b.clone());
                     placed.push((y, button));
@@ -988,9 +1193,16 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
     if let Some((_, run)) = open {
         close(&mut placed, &mut y, run);
     }
+    // Its rows that scroll and their width, for `scroll_prints_whole` to judge where it is asked.
+    let wrapped = (parts.iter()).find_map(|part| match part {
+        Part::Wrapped { rows, .. } => Some((rows.clone(), usize::from(width))),
+        _ => None,
+    });
     Layout {
         grid,
         frame,
+        wide,
+        wrapped,
         title: title.to_string(),
         placed: placed.into_iter().map(|(_, p)| p).collect(),
     }
@@ -1090,6 +1302,21 @@ impl Layout {
             .collect()
     }
 
+    /// Whether it was laid out for an ambiguous-wide terminal ([`layout_in`]).
+    pub fn wide(&self) -> bool {
+        self.wide
+    }
+
+    /// Whether its rows that scroll print whole on the screen it was laid out for: always but in
+    /// an ambiguous-wide terminal, whose printer may cut one ([`Wrapped::whole_at`]) — what an
+    /// action's dialog asks before it runs (F-wide-cut).
+    pub fn scroll_prints_whole(&self) -> bool {
+        match &self.wrapped {
+            Some((rows, width)) if self.wide => rows.whole_at(*width),
+            _ => true,
+        }
+    }
+
     /// Its rows that scroll as laid, every one of them (the tests).
     #[cfg(test)]
     pub fn scroll_rows(&self) -> Vec<String> {
@@ -1187,8 +1414,10 @@ impl Shown {
 }
 
 /// The dialog's frame in `r`: filled black on cyan, its border a double line, `title` centred in
-/// the top line with a blank either side — cut as [`cells::frame`] cuts a title.
-fn frame(buf: &mut Buffer, r: Cells, title: &str) {
+/// the top line with a blank either side — cut as [`cells::frame`] cuts a title, by the cells
+/// [`width_in`] gives it (`wide`: as an ambiguous-wide terminal lays it, its blanks the room the
+/// printer moves its letters into, before the `═` that ends their run, F-wide-cut).
+fn frame(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     let pen = Ink::Text.pen();
     cells::fill(buf, r, pen);
     if r.width < 2 || r.height < 2 {
@@ -1209,9 +1438,9 @@ fn frame(buf: &mut Buffer, r: Cells, title: &str) {
     for (x, y, corner) in [(l, t, "╔"), (rt, t, "╗"), (l, b, "╚"), (rt, b, "╝")] {
         glyph(buf, x, y, corner);
     }
-    let shown = cells::fit_left(title, usize::from(r.width).saturating_sub(6));
+    let shown = fit_left_in(title, usize::from(r.width).saturating_sub(6), wide);
     if !shown.is_empty() {
-        let w = cells::width(&shown) as u16;
+        let w = width_in(&shown, wide) as u16;
         let x = l + (r.width - w) / 2;
         cells::fill(buf, Cells::new(x - 1, t, w + 2, 1), pen);
         cells::put(buf, x, t, &shown, w.into(), pen);
@@ -1444,7 +1673,7 @@ fn check_value(by_id: &[(egui::Id, Input<'_>)], id: egui::Id) -> Option<bool> {
 /// The list's rows at `cells` of `buf`, from the bar's `top`: a blank, the label, the key at the
 /// right and a blank; the bar's row in the bar's colours; ↑ ░ ↓ in column `border` beside them
 /// when there are more.
-fn list_cells(buf: &mut Buffer, cells: Cells, rows: &[Row], bar: Bar, border: u16) {
+fn list_cells(buf: &mut Buffer, cells: Cells, rows: &[Row], bar: Bar, (border, wide): (u16, bool)) {
     let p = chrome::PALETTE;
     let width = usize::from(cells.width);
     let shown = usize::from(cells.height);
@@ -1456,12 +1685,14 @@ fn list_cells(buf: &mut Buffer, cells: Cells, rows: &[Row], bar: Bar, border: u1
             false => Ink::Text.pen(),
         };
         cells::fill(buf, Cells::new(cells.x, y, cells.width, 1), pen);
-        let key = cells::width(&row.key);
+        let key = width_in(&row.key, wide);
         let room = match key {
             0 => width.saturating_sub(2),
             _ => width.saturating_sub(key + 4),
         };
-        let label = cells::fit_start(&row.label, room);
+        // In an ambiguous-wide terminal cut by the cells it lays the label in, so the blanks
+        // before the key hold its letters laid in two cells (F-wide-cut).
+        let label = fit_start_in(&row.label, room, wide);
         cells::put(buf, cells.x + 1, y, &label, room, pen);
         if key > 0 && key + 2 <= width {
             cells::put_right(buf, cells.right() - 1, y, &row.key, pen);
@@ -1561,6 +1792,18 @@ fn text_cells(buf: &mut Buffer, frame: Cells, at: Position, text: &str, pen: Pen
     cells::put(buf, at.x, at.y, text, room, pen);
 }
 
+/// Whether `row`, a text's row in `ink` at the left of a box `width` cells inside, prints whole in
+/// an ambiguous-wide terminal: drawn as [`show`] draws it — the frame, its margins, the row and
+/// the blanks after it — and asked of that terminal's printer ([`term::prints_whole`]), which
+/// cuts a run whose letters laid in two cells find no blank after them (F-wide-cut).
+pub fn prints_whole(row: &str, ink: Ink, width: usize) -> bool {
+    let frame = Cells::new(0, 0, u16::try_from(width + 4).unwrap_or(u16::MAX), 3);
+    let mut buf = Buffer::empty(frame);
+    self::frame(&mut buf, frame, "", true);
+    text_cells(&mut buf, frame, Position::new(2, 1), row, ink.pen());
+    term::prints_whole(&buf, 1)
+}
+
 /// Where each part's state is in [`Inputs::by_id`], by its id (the first where two share one):
 /// made once a pass, so a row of choices' state is found without walking the others' — a restore
 /// has a row per entry.
@@ -1614,7 +1857,7 @@ fn choice_cells(
     buf: &mut Buffer,
     (by_id, index): (&[(egui::Id, Input<'_>)], &ById),
     choice: &Placed,
-    at: Cells,
+    (at, wide): (Cells, bool),
 ) {
     let Placed::Choice {
         word, row, k, many, ..
@@ -1640,7 +1883,18 @@ fn choice_cells(
         (false, false) => format!("( ) {word}"),
     };
     let pen = control_pen(ctx, choice_id(*row, *k), true);
-    cells::put(buf, at.x, at.y, &shown, at.width.into(), pen);
+    control_cells(buf, at, &shown, pen, wide);
+}
+
+/// A control's text (a choice, a check box, a button) in its cells `at`, in `pen`: in an
+/// ambiguous-wide terminal (`wide`) its cells after the text in its pen too — one run with it,
+/// which that terminal's printer moves its letters laid in two cells into ([`choice_places`],
+/// F-wide-cut); else the text alone, as ever.
+fn control_cells(buf: &mut Buffer, at: Cells, text: &str, pen: Pen, wide: bool) {
+    if wide {
+        cells::fill(buf, at, pen);
+    }
+    cells::put(buf, at.x, at.y, text, at.width.into(), pen);
 }
 
 /// Where a run of choices that scrolls stood as a pass painted it: the first of its rows it
@@ -2053,7 +2307,7 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
             let area = frame_cells.union(right).union(under);
             let mut buf = Buffer::empty(area.intersection(grid.all()));
             shadow(&mut buf, frame_cells);
-            frame(&mut buf, frame_cells, &layout.title);
+            frame(&mut buf, frame_cells, &layout.title, layout.wide);
             // The box's right border: a list's or a message field's scroll bar stands there.
             let border = frame_cells.right() - 1;
             let mut fields_at = vec![];
@@ -2219,12 +2473,12 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                         let on = on.unwrap_or(false);
                         let shown = format!("[{}] {label}", if on { "X" } else { " " });
                         let pen = control_pen(&ctx, *id, true);
-                        cells::put(&mut buf, cells.x, cells.y, &shown, cells.width.into(), pen);
+                        control_cells(&mut buf, *cells, &shown, pen, layout.wide);
                     }
                     Placed::Button(cells, b) => {
                         let pen = control_pen(&ctx, b.id, b.on);
                         let shown = format!("[ {} ]", b.label);
-                        cells::put(&mut buf, cells.x, cells.y, &shown, cells.width.into(), pen);
+                        control_cells(&mut buf, *cells, &shown, pen, layout.wide);
                     }
                     Placed::Scroll {
                         cells,
@@ -2248,16 +2502,28 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                             count(Work::Drawn, 1);
                             let y = cells.y + k as u16;
                             let pen = ink.pen();
-                            cells::put(&mut buf, cells.x, y, text, cells.width.into(), pen);
+                            // In an ambiguous-wide terminal as `text_cells` draws a text's row —
+                            // the blanks after it in its pen, which its letters laid in two cells
+                            // move into — the very draw `prints_whole` asks the printer of.
+                            let at = Position::new(cells.x, y);
+                            if layout.wide {
+                                text_cells(&mut buf, frame_cells, at, text, pen);
+                            } else {
+                                cells::put(&mut buf, at.x, y, text, cells.width.into(), pen);
+                            }
                         }
                         if max_top > 0 {
                             let at = first as f32 / max_top as f32;
                             cells::scroll_bar(&mut buf, border, cells.y, cells.height, Some(at));
                         }
                     }
-                    Placed::Choice { cells, .. } => {
-                        choice_cells(&ctx, &mut buf, (&by_id, &index), placed, *cells)
-                    }
+                    Placed::Choice { cells, .. } => choice_cells(
+                        &ctx,
+                        &mut buf,
+                        (&by_id, &index),
+                        placed,
+                        (*cells, layout.wide),
+                    ),
                     Placed::ChoiceRows {
                         cells, rows, items, ..
                     } => {
@@ -2277,7 +2543,8 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                                 }
                                 Placed::Choice { cells: c, .. } => {
                                     let c = Cells::new(c.x, y, c.width, c.height);
-                                    choice_cells(&ctx, &mut buf, (&by_id, &index), item, c);
+                                    let at = (c, layout.wide);
+                                    choice_cells(&ctx, &mut buf, (&by_id, &index), item, at);
                                 }
                                 _ => {}
                             }
@@ -2292,7 +2559,7 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                 }
             }
             for (cells, rows, bar) in lists_at {
-                list_cells(&mut buf, cells, rows.rows(), bar, border);
+                list_cells(&mut buf, cells, rows.rows(), bar, (border, layout.wide));
             }
             let mut caret = None;
             for (cells, fid) in fields_at {

@@ -17,7 +17,9 @@
 //!   when the same box opens again from outside — and a letter answers nothing. One opened from
 //!   outside (an exit, a Save's end) disarms a waiting `^K` or `^S`. The recovery row (§9.5,
 //!   ED-recover: Restore · Later · Discard for a journal an earlier session left, the binding's
-//!   at F4) is one of them, its keyboard on Later and Esc Later.
+//!   at F4) is one of them, its keyboard on Later and Esc Later — but while the Restore or
+//!   Discard it chose runs (ED-progress, [`Kept::busy`]) it stays up with its buttons off and
+//!   that line under them, and Esc, or a click outside it, is [`Recover::Stop`].
 //! - **The menus** (F10, or a click on a name in the title row): the bar on a name — ← →, a
 //!   name's letter, Enter or ↓ drops its items — then the items as a box under the name (the
 //!   kit's, laid on a grid of its own size there), the bar's row with the keyboard (↑ ↓; ← → the
@@ -34,10 +36,14 @@
 //!   runs [`EditView::dialogs_ui`] — so the dialogs read only the events after those: a dialog a
 //!   key opens reads the keys after that key, and no event is acted on twice (an F10 never
 //!   closes its own bar, an Enter typed before Ctrl+Q never presses the prompt it brings).
-//! - **No edits while a Save runs** (E24): [`EditView::press`], the menus, Replace and the
-//!   encoding question's Type refuse them, with §9.1's line; moves and Find still work.
+//! - **No edits while a Save runs** (E24) — or another job of the binding's, on its worker
+//!   (ED-progress: a read again, Restore, Discard; [`EditView::set_running`]): [`EditView::press`],
+//!   the menus, Replace and the encoding question's Type refuse them, with §9.1's line; moves and
+//!   Find still work.
 //! - **Exits** (§6.4, §9.6): the binding gives each to [`EditView::leave`]. With unsaved edits
-//!   the close prompt asks; a running Save holds the exit until it reports (07 §10). What was
+//!   the close prompt asks; a running Save holds the exit until it reports (07 §10) — a job that
+//!   is no Save until it ends, when the binding asks for it again ([`EditView::take_waiting`]).
+//!   What was
 //!   chosen comes back as [`Chosen`] — or, for Save, Save copy and Save As…, as the command
 //!   ([`EditView::take_commands`]), whose end [`EditView::landed`], [`EditView::elsewhere`],
 //!   [`EditView::not_saved`] or [`EditView::gave_up`] reports, the exit going once a Save lands
@@ -93,12 +99,15 @@ pub enum Chosen {
 }
 
 /// The recovery row's choices (07 §3): Restore rebuilds the edits from the journal
-/// (`edit::file::restore`), Later keeps it for the next F4, Discard removes it.
+/// (`edit::file::restore`), Later keeps it for the next F4, Discard removes it. `Stop`: Esc, or a
+/// click outside it, while the Restore or Discard it chose runs (ED-progress) — stopped where it
+/// still can be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recover {
     Restore,
     Later,
     Discard,
+    Stop,
 }
 
 /// The recovery row (§9.5, 07 §3; ED-recover): a journal an earlier session left, offered at F4
@@ -113,6 +122,9 @@ pub struct Kept {
     /// What else to read first: the file that cannot be read now, a cut-off Save, the journals
     /// still to come.
     pub notes: Vec<String>,
+    /// The Restore or Discard chosen runs (ED-progress): where it is. The row stays up with its
+    /// buttons off until it ends.
+    pub busy: Option<String>,
 }
 
 /// What the prompts say of the file and offer, from the binding's `Session`.
@@ -124,7 +136,8 @@ pub struct FileState {
     pub can_replace: bool,
     /// The journal's folder, once there is one: Discard's line names it (cells have no hover).
     pub journal: Option<PathBuf>,
-    /// A Save runs: an exit waits for it (07 §10).
+    /// A Save runs — or another job of the binding's: a read again, Restore or Discard
+    /// (ED-progress): no edit is made, and an exit waits for it (07 §10).
     pub running: bool,
 }
 
@@ -729,12 +742,52 @@ impl EditView {
         self.dialogs.copied = None;
     }
 
+    /// A job of the binding's starts or ends (ED-progress): a Save, Overwrite or Save copy, a read
+    /// again, a Restore or Discard. While it runs no edit is made (E24) and every exit waits for
+    /// it ([`EditView::leave`]).
+    pub fn set_running(&mut self, running: bool) {
+        self.dialogs.file.running = running;
+    }
+
+    /// The exit that waited for a job that ended — a read again, a Restore or Discard — taken,
+    /// for the binding to ask for again now that nothing runs (a Save's end lets its own go:
+    /// [`EditView::landed`]).
+    pub fn take_waiting(&mut self) -> Option<Exit> {
+        self.dialogs.pending.take()
+    }
+
+    /// The status row's words while a Save runs (§9.1): an exit waits for it, or editing does.
+    pub fn while_saving(&self) -> &'static str {
+        match self.dialogs.pending {
+            Some(_) => WAITS,
+            None => SAVING,
+        }
+    }
+
     /// The recovery row over the editor (§9.5, ED-recover): the binding's, at F4 on a file whose
     /// journal an earlier session left. It opens with the keyboard on Later — E6's rule, Later
     /// being the choice that changes nothing — and Esc, or a click outside it, is Later. What it
-    /// chose comes back as [`Chosen::Recover`].
+    /// chose comes back as [`Chosen::Recover`]. While the Restore or Discard it chose runs
+    /// ([`Kept::busy`]) its buttons are off, and Esc or a click outside it is
+    /// [`Recover::Stop`].
     pub fn recover(&mut self, kept: Kept) {
         self.prompt(Up::Recover(kept));
+    }
+
+    /// Where the Restore or Discard the recovery row chose is (ED-progress), on the row up: its
+    /// line, each pass.
+    pub fn recover_busy(&mut self, line: String) {
+        if let Up::Recover(kept) = &mut self.dialogs.up {
+            kept.busy = Some(line);
+        }
+    }
+
+    /// The recovery row goes: the Restore or Discard it chose has ended, and nothing more is
+    /// offered.
+    pub fn recover_done(&mut self) {
+        if matches!(self.dialogs.up, Up::Recover(_)) {
+            self.dialogs.open(Up::None);
+        }
     }
 
     /// The dialog a command opens: F10's bar, Find's or Go to's field, Find again; and the
@@ -1575,11 +1628,37 @@ impl EditView {
                     buttons.push(("Restore", Choice::Restore));
                 }
                 buttons.extend([("Later", Choice::Later), ("Discard", Choice::Discard)]);
-                // Cells have no hover: what Later and Discard do is a row under the buttons.
-                let after = vec![Part::Text(RECOVER_HINT.to_string(), Ink::Weak)];
-                let mut b = prompt("recover", RECOVER_TITLE, parts, buttons, after);
-                b.first = Some(Choice::Later);
-                b
+                let Some(line) = &kept.busy else {
+                    // Cells have no hover: what Later and Discard do is a row under the buttons.
+                    let after = vec![Part::Text(RECOVER_HINT.to_string(), Ink::Weak)];
+                    let mut b = prompt("recover", RECOVER_TITLE, parts, buttons, after);
+                    b.first = Some(Choice::Later);
+                    return Some(b);
+                };
+                // The choice runs (ED-progress): the row stays, inert — its buttons off, so none
+                // takes a click or the keyboard — and says where it is.
+                let id = id("recover");
+                let off: Vec<Button> = (buttons.iter())
+                    .map(|(label, _)| Button {
+                        on: false,
+                        ..Button::new(label, id.with(*label))
+                    })
+                    .collect();
+                parts.extend([
+                    Part::Blank,
+                    Part::Buttons(off),
+                    Part::Text(line.clone(), Ink::Text),
+                ]);
+                Boxed {
+                    id,
+                    layout: dialog::layout(area, RECOVER_TITLE, WIDE, &parts),
+                    at,
+                    buttons: (buttons.iter())
+                        .map(|(label, c)| (id.with(*label), *c, false))
+                        .collect(),
+                    menu: false,
+                    first: None,
+                }
             }
             Up::None => {
                 let ask = self.ed.question()?;
@@ -1743,6 +1822,14 @@ impl EditView {
     /// What a box's button (or Esc, or a click outside it: `closed`) chose.
     fn answer(&mut self, choice: Option<Choice>, closed: bool) {
         let up = std::mem::take(&mut self.dialogs.up);
+        if let Up::Recover(Kept { busy: Some(_), .. }) = up {
+            // While its choice runs the row stays: Esc, or a click outside it, asks to stop that.
+            self.dialogs.up = up;
+            if closed {
+                self.dialogs.chosen.push(Chosen::Recover(Recover::Stop));
+            }
+            return;
+        }
         if let Up::Recover(_) = up {
             let answer = match choice {
                 None if !closed => {

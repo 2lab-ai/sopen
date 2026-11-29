@@ -9,7 +9,8 @@
 
 use super::planner::{self, EditPlanner, QuickDialog, QuickEnd, QuickOpened};
 use super::tests_s4::repo;
-use crate::git::actions::{Confirmation, Plan, Refused, Repo};
+use super::tests_x4_dialogs::{printed_inside, printed_wide};
+use crate::git::actions::{Confirmation, Need, Plan, Refused, Repo};
 use crate::git::model::{CommitRow, Oid};
 use crate::git::rebase::{Author, Commit, CommitterDate, Date, Edit, EditId, Quick, Split};
 use crate::gui::browser::ops::dialog::choice_id;
@@ -266,7 +267,7 @@ impl Window for Host {
         let hidden = self.skip > 0;
         self.skip = self.skip.saturating_sub(1);
         self.covers = match (&self.dialog, hidden) {
-            (Some(d), false) => d.covers(&grid),
+            (Some(d), false) => d.covers(&grid, cells::ambiguous_wide(&ctx)),
             _ => Vec::new(),
         };
         for c in &self.covers {
@@ -1721,4 +1722,320 @@ fn x4q_a_long_plan_copies_no_rows_a_pass() {
     assert!(done.drawn > 0 && done.drawn <= 10 * 30, "{done:?}");
     let shown = fx.shown("Fake reword");
     assert!(shown.contains("  refs/heads/b000: 11111111"), "{shown}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-cut: in an ambiguous-wide terminal the line of what is lost prints whole, or the dialog
+// does not run.
+
+/// Drop's line of what is lost for two commits with Cyrillic subjects (`describe`'s form in
+/// git/rebase.rs): at 60 columns (52 cells inside) its first row is 45 cells, 15 of them Cyrillic
+/// letters — one cell each on the grid, two in a terminal that draws a glyph of ambiguous width
+/// in two cells.
+const CYRILLIC_DROPPED: &str =
+    "2 commits dropped: cccccccc Исправить разбор, bbbbbbbb Ещё одна правка";
+
+/// [`fake`]'s plan, its line of what is lost [`CYRILLIC_DROPPED`].
+fn cyrillic_dropped(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(edit, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(CYRILLIC_DROPPED.into());
+    }
+    Ok(p)
+}
+
+/// `d` on a `cols`×`rows` grid shown in an ambiguous-wide terminal from its first pass, laid out
+/// twice.
+fn wide(d: QuickDialog, planner: EditPlanner, cols: u16, rows: u16) -> Fx {
+    let mut fx = Fx::unseen(d, planner, cols, rows);
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle(2);
+    fx
+}
+
+/// F-wide-cut, a quick edit's: in a terminal that draws a glyph of ambiguous width in two cells,
+/// Drop of two commits with Cyrillic subjects at 60 columns prints its line of what is lost whole —
+/// the Cyrillic letters laid in two cells each never cut a row with `~` — or does not run. Wrapped
+/// by the cells that terminal lays it in, it stands whole there, and runs.
+#[test]
+fn x4q_a_cyrillic_lost_line_prints_whole_in_an_ambiguous_wide_terminal() {
+    let mut fx = wide(
+        open(EditId::Drop, cyrillic_dropped),
+        cyrillic_dropped,
+        60,
+        30,
+    );
+    let l = fx.boxed("Fake drop");
+    let frame = fx.host.covers[0];
+    let printed = printed_inside(&fx.drv, frame);
+    let runs = pen_of(&l, "[ Run ]") == text_pen();
+    assert!(
+        printed.contains(CYRILLIC_DROPPED) || !runs,
+        "cut while Run is on:\n{:#?}",
+        printed_wide(&fx.drv, frame)
+    );
+    assert!(runs, "Run is off:\n{:#?}", rows(&l));
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-wide-cut, F-dialog-wrap: in an ambiguous-wide terminal too, a quick edit's plan of 500 rows
+/// is kept, wrapped and judged once: ten idle passes — each laying the box out for its covers and
+/// its painting, and asking whether the printer cuts a row of the plan — copy and measure none of
+/// its rows (a pass measures a few hundred glyphs of the rest of the box, never the plan's 30,000),
+/// and the box still runs.
+#[test]
+fn x4q_a_long_plan_measures_no_rows_a_pass_in_an_ambiguous_wide_terminal() {
+    use crate::gui::browser::ops::dialog::work;
+    fn long(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+        let mut p = fake(edit, repo)?;
+        if let Some(c) = &mut p.confirm {
+            c.changes = (0..500)
+                .map(|k| format!("refs/heads/ветка{k:03}: 11111111 → 22222222, a line that wraps"))
+                .collect();
+        }
+        Ok(p)
+    }
+    let mut fx = Fx::unseen(open(EditId::Reword, long), long, 100, 30);
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle(2);
+    work::take();
+    cells::measured::take();
+    fx.idle(10);
+    let (done, glyphs) = (work::take(), cells::measured::take());
+    assert_eq!((done.copied, done.measured), (0, 0), "{done:?}");
+    assert!(
+        glyphs < 10 * 2_000,
+        "{glyphs} glyphs measured in ten passes"
+    );
+    let shown = fx.shown("Fake reword");
+    assert!(shown.contains("  refs/heads/ветка000: 11111111"), "{shown}");
+    assert_eq!(pen_of(&fx.boxed("Fake reword"), "[ Run ]"), text_pen());
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-box-jump: a row there only while the plan's reads are on their way (`not read yet: …`) is cut
+// to the plan's width, never past the box, and never widens it: a box keeps the width its plan's
+// rows that last gave it while it waits and as its reads land.
+
+/// The first read [`two_reads`] waits for, as `rebase::plan` says a read not in: a line wider than
+/// the widest box.
+fn first_unread() -> String {
+    let format = "%H%x00%P%x00%an%x00%ae%x00%at%x00%ct%x00%B";
+    format!(
+        "not read yet: git log -z --format={format} -n 2 {}",
+        oid('c').as_str()
+    )
+}
+
+/// The second: 74 cells.
+fn second_unread() -> String {
+    format!("not read yet: git cat-file commit {}", oid('c').as_str())
+}
+
+/// A planner that waits for two reads, as the real one waits for its own (`rebase::needs`): it
+/// refuses with the first's line until a read is in, then with the second's, then plans as
+/// [`plain`] — whose box is the nominal width.
+fn two_reads(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    match repo.seen.reads.len() {
+        0 => Err(Refused(first_unread())),
+        1 => Err(Refused(second_unread())),
+        _ => plain(edit, repo),
+    }
+}
+
+/// [`repo`] holding `n` reads.
+fn read_in(n: usize) -> Repo {
+    let mut r = repo();
+    for k in 0..n {
+        r.seen.put(Need(vec![format!("read-{k}")]), Vec::new());
+    }
+    r
+}
+
+/// F-box-jump: Reword of a long message whose plan's reads land after it opens — `not read yet:`
+/// a line wider than the widest box, then one of 74 cells, each cut to the plan's width, never
+/// past the box, then the plan — keeps its box's width all the while (it was 80, 78, then 76
+/// cells, and each change cut and laid the whole message again: 1.4 s a change for a mebibyte in a
+/// debug build), and the passes the reads land in cut, lay and measure none of the message. Once
+/// the plan has settled, idle passes lay none of it either: each draws the field's six rows alone
+/// (a message field counts the graphemes it draws as cut too) and lays no glyph of it.
+#[test]
+fn f_box_jump_a_reword_keeps_its_width_as_its_reads_land() {
+    use crate::gui::browser::ops::dialog::work;
+    let mut long = third();
+    long.message = format!("third\n\n{}", "0123456789abcde\n".repeat(1 << 14));
+    let graphemes = long.message.len();
+    let opened = QuickDialog::open(EditId::Reword, &long, Some(&second()), &repo(), two_reads);
+    let mut fx = Fx::new(dialog(opened), two_reads, 100, 30);
+    let shown = fx.shown("Reword");
+    assert!(shown.contains("not read yet: git log"), "{shown}");
+    let mut widths = vec![fx.host.covers[0].width];
+    work::take();
+    cells::measured::take();
+    for n in 1..=2 {
+        fx.dialog_mut().set_repo(read_in(n));
+        fx.idle(2);
+        widths.push(fx.host.covers[0].width);
+    }
+    let (done, measured) = (work::take(), cells::measured::take());
+    let shown = fx.shown("Plain reword");
+    assert!(shown.contains("git reword"), "the plan landed: {shown}");
+    let most = graphemes / 10;
+    assert!(
+        done.cut < most && done.glyphs < most,
+        "{done:?} for a message of {graphemes}"
+    );
+    assert!(measured < most, "{measured} graphemes measured");
+    assert_eq!(widths, [76; 3], "the box as its reads land");
+    // Settled: an idle pass draws the six rows the field shows, 73 cells' glyphs each at most.
+    work::take();
+    fx.idle(1);
+    let one = work::take();
+    fx.idle(10);
+    let ten = work::take();
+    assert!(one.cut <= 6 * 73, "{one:?}");
+    assert_eq!((ten.cut, ten.glyphs), (10 * one.cut, 0), "{ten:?}");
+}
+
+/// [`plain`]'s plan once a read is in, its command line `command`; until then `not read yet: …` of
+/// 74 cells (a refresh's snapshot holds no read).
+fn once_read(edit: &Edit, repo: &Repo, command: String) -> Result<Plan, Refused> {
+    if repo.seen.reads.is_empty() {
+        return Err(Refused(second_unread()));
+    }
+    let mut p = plain(edit, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.commands = vec![command];
+    }
+    Ok(p)
+}
+
+/// [`once_read`] with a command line wider than the widest box and no blank to break it at: cut
+/// over two rows, its first 76 cells, the box's widest.
+fn path_once_read(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let branch = "feature/".repeat(10);
+    once_read(
+        edit,
+        repo,
+        format!("git {} refs/heads/{branch}", what(edit)),
+    )
+}
+
+/// [`once_read`] with a command line of 90 cells in words: it wants the widest box, but broken at
+/// its blanks its rows take 72 cells, so its box is the nominal one.
+fn words_once_read(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let words = "word ".repeat(16);
+    once_read(
+        edit,
+        repo,
+        format!("git {} {}", what(edit), words.trim_end()),
+    )
+}
+
+/// F-box-jump: a box keeps the width its plan's rows gave it while a refresh's snapshot waits for
+/// the plan's read again (`not read yet: …` of 74 cells, cut to the plan's width, never past the
+/// box) and once it lands — 76 cells inside for a path cut over two rows, the nominal 72 for words
+/// that want more but wrap within it: never 72 and back, never 74 and back — and those passes cut,
+/// lay and measure none of the message.
+#[test]
+fn f_box_jump_a_plan_s_width_holds_while_its_reads_land_again() {
+    use crate::gui::browser::ops::dialog::work;
+    let mut long = third();
+    long.message = format!("third\n\n{}", "0123456789abcde\n".repeat(1 << 14));
+    let graphemes = long.message.len();
+    let cases: [(EditPlanner, &str, u16); 2] = [
+        (path_once_read, "  refs/heads/feature/feature/", 80),
+        (words_once_read, "  git reword word word", 76),
+    ];
+    for (planner, run, width) in cases {
+        let opened =
+            QuickDialog::open(EditId::Reword, &long, Some(&second()), &read_in(1), planner);
+        let mut fx = Fx::new(dialog(opened), planner, 100, 30);
+        assert!(fx.shown("Plain reword").contains(run));
+        let mut widths = vec![fx.host.covers[0].width];
+        work::take();
+        cells::measured::take();
+        fx.dialog_mut().set_repo(repo());
+        fx.idle(2);
+        let waiting = fx.shown("Reword");
+        assert!(waiting.contains("not read yet: git cat-file"), "{waiting}");
+        widths.push(fx.host.covers[0].width);
+        fx.dialog_mut().set_repo(read_in(1));
+        fx.idle(2);
+        assert!(fx.shown("Plain reword").contains(run));
+        widths.push(fx.host.covers[0].width);
+        let (done, measured) = (work::take(), cells::measured::take());
+        let most = graphemes / 10;
+        assert!(
+            done.cut < most && done.glyphs < most,
+            "{done:?} for a message of {graphemes}"
+        );
+        assert!(measured < most, "{measured} graphemes measured");
+        assert_eq!(widths, [width; 3], "the box as it waits again:\n{waiting}");
+    }
+}
+
+/// The line of a read that never lands ([`unread`]): Cyrillic in its first 72 cells — one cell each
+/// on the grid, two in an ambiguous-wide terminal — and far longer than the widest box.
+const UNREAD: &str = "not read yet: git ls-tree -r -z --name-only --full-tree \
+    cccccccc -- Документы/отчёты/2026/ноябрь/итоги-квартала/черновик-первый-второй-третий.txt \
+    and the rest of the read's words, which no box shows";
+
+/// A planner that waits for a read that never lands: [`UNREAD`].
+fn unread(_: &Edit, _: &Repo) -> Result<Plan, Refused> {
+    Err(Refused(UNREAD.into()))
+}
+
+/// The inside of the dialog's row that holds `text`, its frame and margins left out.
+fn inside_row(shown: &str, text: &str) -> String {
+    let row = (shown.lines().find(|r| r.contains(text)))
+        .unwrap_or_else(|| panic!("no row with {text:?} in {shown}"));
+    row.trim().trim_matches('║').trim().to_string()
+}
+
+/// F-box-jump: a plan's `not read yet: …` longer than the box is cut to the plan's width, never
+/// past the box — the kit's cut, `…` its last cell, one row — and never widens it: the box is as
+/// wide as the rest of it wants, the nominal 72 cells inside. In an ambiguous-wide terminal it is
+/// cut by the cells that terminal lays it in, so it prints whole there. Run is off, and Enter runs
+/// nothing.
+#[test]
+fn f_box_jump_a_long_unread_row_is_cut_and_never_widens_the_box() {
+    use crate::gui::browser::ops::dialog as kit;
+    let mut cut = vec![];
+    for wide in [false, true] {
+        let mut fx = Fx::unseen(open(EditId::Reword, unread), unread, 100, 30);
+        cells::set_ambiguous_wide(&fx.drv.ctx, wide);
+        fx.idle(2);
+        let frame = fx.host.covers[0];
+        let shown = fx.shown("Reword");
+        assert_eq!(frame.width, 76, "wide {wide}: {shown}");
+        assert!(
+            !shown.contains("which no box shows"),
+            "wide {wide}: {shown}"
+        );
+        let row = inside_row(&shown, "not read yet: ");
+        assert!(row.ends_with('…'), "wide {wide}: {row:?}");
+        assert!(kit::width_in(&row, wide) <= 72, "wide {wide}: {row:?}");
+        assert!(kit::width_in(&row, wide) >= 70, "cut at the width: {row:?}");
+        if wide {
+            let printed = printed_inside(&fx.drv, frame);
+            let start = row.trim_end_matches('…');
+            assert!(printed.contains(start), "{start:?} cut in {printed}");
+        }
+        assert_eq!(pen_of(&fx.boxed("Reword"), "[ Run ]"), weak_pen());
+        fx.press(Key::Enter);
+        fx.idle(1);
+        assert!(fx.host.ends.is_empty(), "wide {wide}: {:?}", fx.host.ends);
+        assert!(fx.host.dialog.is_some(), "still open");
+        cut.push(row);
+    }
+    assert!(
+        cut[1].len() < cut[0].len(),
+        "fewer letters where each takes two: {cut:?}"
+    );
 }

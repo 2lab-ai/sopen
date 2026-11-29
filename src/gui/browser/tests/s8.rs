@@ -102,6 +102,13 @@ impl Fx {
         let screen = self.rc_screen();
         screen.contains("[ Later ]") && screen.contains("[ Discard ]")
     }
+
+    /// Passes until what the row chose — Restore or Discard, on the editor's worker — has ended,
+    /// and what it set off: the browser ready again.
+    fn rc_quiet(&mut self) {
+        self.settle();
+        self.drv.idle(&mut self.b, 2);
+    }
 }
 
 /// A journal's size on the local disk: every file in it.
@@ -146,7 +153,7 @@ fn es3_kill_while_typing_f4_offers_the_row_and_restore_is_byte_for_byte() {
     assert!(fx.rc().view.asking(), "the row holds the keys");
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!fx.rc_row_up(), "{}", fx.rc_screen());
     assert_eq!(fx.rc_bytes(), "한글 plain notes\n".as_bytes());
     assert!(!fx.rc_saved(), "the edits stay unsaved");
@@ -170,7 +177,7 @@ fn es3_undo_past_a_save_then_kill_and_restore() {
     fx.typed("A");
     fx.rc_kept();
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(std::fs::read(&path).unwrap(), b"Aplain notes\n");
     fx.drv.frame(
         &mut fx.b,
@@ -186,7 +193,7 @@ fn es3_undo_past_a_save_then_kill_and_restore() {
     assert!(fx.rc_row_up(), "{}", fx.rc_screen());
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), NOTES);
     assert!(!fx.rc_saved(), "unsaved against the saved file");
     assert!(
@@ -195,7 +202,7 @@ fn es3_undo_past_a_save_then_kill_and_restore() {
         fx.rc_said()
     );
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(std::fs::read(&path).unwrap(), NOTES, "{}", fx.rc_said());
     assert!(fx.rc_saved());
 }
@@ -216,7 +223,7 @@ fn es3_a_replaced_file_restores_from_the_journal_and_save_asks() {
     assert_eq!(fx.rc_bytes(), b"replaced meanwhile\n", "behind the row");
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), b"Aplain notes\n", "rebuilt from the journal");
     assert!(
         fx.rc_said().contains("changed since these edits were made"),
@@ -224,7 +231,7 @@ fn es3_a_replaced_file_restores_from_the_journal_and_save_asks() {
         fx.rc_said()
     );
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(std::fs::read(&path).unwrap(), b"replaced meanwhile\n");
     assert!(fx.rc().view.asking(), "the conflict dialog");
     assert!(
@@ -253,7 +260,7 @@ fn es3_a_deleted_file_restores_and_save_offers_save_as_and_save_copy() {
     assert!(screen.contains("cannot be read now"), "{screen}");
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), b"Aplain notes\n");
     assert!(
         fx.rc_said().contains("changed since these edits were made"),
@@ -261,7 +268,7 @@ fn es3_a_deleted_file_restores_and_save_offers_save_as_and_save_copy() {
         fx.rc_said()
     );
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(fx.rc().view.asking(), "the conflict dialog");
     let screen = fx.rc_screen();
     assert!(!screen.contains("[ Overwrite ]"), "{screen}");
@@ -273,7 +280,7 @@ fn es3_a_deleted_file_restores_and_save_offers_save_as_and_save_copy() {
     fx.key(Key::F10);
     fx.key(Key::F);
     fx.key(Key::C);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     let copy = fx.rc_path("notes.edited.txt");
     assert_eq!(
         std::fs::read(&copy).ok(),
@@ -293,7 +300,7 @@ fn es3_later_keeps_it_and_the_next_f4_offers_it_again() {
     fx.rc_open("notes.txt");
     assert!(fx.rc_row_up(), "{}", fx.rc_screen());
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!fx.rc_row_up(), "{}", fx.rc_screen());
     assert_eq!(fx.rc_bytes(), NOTES, "the file as it is now");
     assert!(dir.exists(), "Later keeps it");
@@ -353,7 +360,7 @@ fn es3_discard_removes_it() {
     assert!(dir.exists(), "not before the owner chose");
     fx.key(Key::ArrowRight);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!fx.rc_row_up(), "{}", fx.rc_screen());
     assert!(!dir.exists(), "Discard removed it");
     assert_eq!(fx.rc_bytes(), NOTES);
@@ -375,7 +382,7 @@ fn es3_a_refused_journal_is_shown_never_applied_and_kept() {
     fx.typed("A");
     fx.rc_kept();
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(fx.rc_saved());
     let dir = fx
         .rc()
@@ -391,6 +398,8 @@ fn es3_a_refused_journal_is_shown_never_applied_and_kept() {
     let ctx = fx.drv.ctx.clone();
     let root = fx.root.clone();
     fx.b.editor_looks(&ctx, &root, false);
+    // On the editor's worker (ED-progress).
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), b"checked out\n", "{}", fx.rc_said());
     let t0 = Instant::now();
     while std::fs::read(dir.join("original")).ok().as_deref() != Some(b"checked out\n") {
@@ -409,7 +418,7 @@ fn es3_a_refused_journal_is_shown_never_applied_and_kept() {
         assert_eq!(fx.rc_bytes(), b"checked out\n");
         // Enter: Later.
         fx.key(Key::Enter);
-        fx.drv.idle(&mut fx.b, 2);
+        fx.rc_quiet();
         assert!(!fx.rc_row_up());
         assert!(dir.exists(), "kept");
         fx.key(Key::Escape);
@@ -418,7 +427,7 @@ fn es3_a_refused_journal_is_shown_never_applied_and_kept() {
     fx.rc_open("notes.txt");
     fx.key(Key::ArrowRight);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!dir.exists(), "Discard, chosen, removes it");
 }
 
@@ -439,7 +448,7 @@ fn a_corrupt_journal_is_shown_and_kept() {
     assert!(!screen.contains("[ Restore ]"), "{screen}");
     assert!(screen.contains("not restored"), "{screen}");
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(dir.exists(), "never silently deleted");
 }
 
@@ -452,7 +461,7 @@ fn a_journal_at_its_saved_state_is_offered_saying_so() {
     fx.typed("A");
     fx.rc_kept();
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(fx.rc_saved(), "{}", fx.rc_said());
     let dir = (fx.rc().session.as_ref())
         .and_then(|s| s.journal_dir())
@@ -467,7 +476,7 @@ fn a_journal_at_its_saved_state_is_offered_saying_so() {
     assert!(dir.exists(), "not before the owner chose");
     fx.key(Key::ArrowRight);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!dir.exists(), "Discard removed it");
 }
 
@@ -480,7 +489,7 @@ fn two_journals_are_offered_one_after_the_other() {
     fx.rc_open("notes.txt");
     assert!(fx.rc_row_up());
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     fx.typed("B");
     fx.rc_kept();
     fx.rc_kill();
@@ -491,12 +500,12 @@ fn two_journals_are_offered_one_after_the_other() {
     assert!(fx.rc_row_up(), "{screen}");
     assert!(screen.contains("1 more kept"), "{screen}");
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     let screen = fx.rc_screen();
     assert!(fx.rc_row_up(), "the other's row: {screen}");
     assert!(!screen.contains("more kept"), "{screen}");
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!fx.rc_row_up());
     assert_eq!(fx.rc_bytes(), NOTES);
     assert!(first.exists() && both.iter().all(|d| d.exists()));
@@ -512,19 +521,229 @@ fn es3_a_remote_file_restores_from_its_journal() {
     assert!(fx.rc_row_up(), "{}", fx.rc_screen());
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), "한글 plain notes\n".as_bytes());
     assert_eq!(
         fx.rc().session.as_ref().and_then(|s| s.journal_dir()),
         Some(dir.as_path())
     );
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     let path = fx.rc_path("notes.txt");
     assert_eq!(
         std::fs::read(&path).unwrap(),
         "한글 plain notes\n".as_bytes()
     );
+}
+
+/// ED-progress (12 §9.5): Restore over a remote file whose whole read the server holds (its
+/// size and time are the journal's, so Restore hashes it) runs on the editor's worker — the
+/// window's passes go on and the row stays up, inert (Enter answers nothing), saying where it
+/// is and that Esc stops it. Esc during the hash stops it before anything changed: the row
+/// offered again with its buttons, the journal byte for byte as it was. Restore again, not held,
+/// brings the edits back.
+#[test]
+fn ep5_esc_stops_a_held_restore_hash_and_the_journal_is_as_it_was() {
+    use super::s7::{ep_until, odd_fs, Odd};
+    let (connect, odd) = odd_fs("notes.txt", Odd::Held);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    fx.drv.resize(1600.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.settle();
+    let dir = killed_while_typing(&mut fx, "notes.txt");
+    let before = journal_files(&dir);
+    fx.rc_open("notes.txt");
+    assert!(fx.rc_row_up(), "{}", fx.rc_screen());
+    odd.armed.store(true, Ordering::Relaxed);
+    odd.held.store(true, Ordering::Relaxed);
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Restore's pass waited for the held read"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "Restore hashes the file over the editor's Origin, held"
+    );
+    for _ in 0..10 {
+        fx.drv.idle(&mut fx.b, 1);
+    }
+    let screen = fx.rc_screen();
+    assert!(fx.rc_row_up(), "the row stays: {screen}");
+    assert!(
+        screen.contains("restoring — checking the file") && screen.contains("Esc stops it"),
+        "{screen}"
+    );
+    assert!(fx.rc().view.asking(), "the row holds the keys");
+    fx.key(Key::Enter);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(
+        fx.rc_screen().contains("restoring — "),
+        "inert: Enter answers nothing"
+    );
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    // The read goes on to its next chunk, where it stops.
+    odd.held.store(false, Ordering::Relaxed);
+    fx.rc_quiet();
+    let screen = fx.rc_screen();
+    assert!(
+        fx.rc_row_up() && screen.contains("[ Restore ]"),
+        "offered again: {screen}"
+    );
+    let said = fx.rc_said();
+    assert!(
+        said.contains("stopped: nothing was changed; the edits stay at"),
+        "{said}"
+    );
+    assert_eq!(fx.rc_bytes(), NOTES, "nothing restored");
+    assert_eq!(journal_files(&dir), before, "the journal byte for byte");
+    assert!(!odd.gave_up.load(Ordering::Relaxed));
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    fx.rc_quiet();
+    assert!(!fx.rc_row_up(), "{}", fx.rc_screen());
+    assert_eq!(fx.rc_bytes(), "한글 plain notes\n".as_bytes());
+    assert_eq!(
+        fx.rc().session.as_ref().and_then(|s| s.journal_dir()),
+        Some(dir.as_path()),
+        "the session took the journal over"
+    );
+}
+
+/// ED-progress (12 §9.5): Discard of a journal whose Save was cut off reconciles it from fresh
+/// reads first; Esc during those reads (the server holding them) stops it before anything
+/// changed — the row offered again, the journal byte for byte, the cut-off Save's temp and link
+/// still beside the file.
+#[test]
+fn ep18_esc_stops_a_discard_while_it_reconciles() {
+    use super::s7::{ep_until, odd_fs, Odd, HOLD_LINKS, HOLD_READS};
+    let (connect, odd) = odd_fs("notes.txt", Odd::Held);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    fx.drv.resize(1600.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.settle();
+    let path = fx.rc_path("notes.txt");
+    crate::edit::file::tests::cut_off_remote_save(Path::new(&path), &fx.cache, "box");
+    let beside = |fx: &Fx| -> Vec<String> {
+        let mut out: Vec<String> = (std::fs::read_dir(&fx.root).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".sopen-"))
+            .collect();
+        out.sort();
+        out
+    };
+    let left = beside(&fx);
+    assert_eq!(left.len(), 2, "the cut-off Save's temp and link: {left:?}");
+    let dir = fx.rc_journals("notes.txt").remove(0);
+    let before = journal_files(&dir);
+    fx.rc_open("notes.txt");
+    let screen = fx.rc_screen();
+    assert!(
+        fx.rc_row_up() && screen.contains("a save of these edits was cut off"),
+        "{screen}"
+    );
+    odd.what.store(HOLD_READS | HOLD_LINKS, Ordering::SeqCst);
+    odd.armed.store(true, Ordering::Relaxed);
+    odd.held.store(true, Ordering::Relaxed);
+    fx.key(Key::ArrowRight);
+    fx.key(Key::Enter);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "Discard's reconcile reads, held"
+    );
+    fx.drv.idle(&mut fx.b, 3);
+    let screen = fx.rc_screen();
+    assert!(
+        screen.contains("discarding — ") && screen.contains("Esc stops it"),
+        "{screen}"
+    );
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    odd.held.store(false, Ordering::Relaxed);
+    fx.rc_quiet();
+    let screen = fx.rc_screen();
+    assert!(
+        fx.rc_row_up() && screen.contains("[ Discard ]"),
+        "offered again: {screen}"
+    );
+    let said = fx.rc_said();
+    assert!(
+        said.contains("stopped: nothing was changed; the edits stay at"),
+        "{said}"
+    );
+    assert_eq!(journal_files(&dir), before, "the journal byte for byte");
+    assert_eq!(beside(&fx), left, "the temp and the link as they were");
+}
+
+/// A journal's files and their bytes, by name.
+fn journal_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = (std::fs::read_dir(dir).unwrap().flatten())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// ED-progress (12 §9.5): Esc on the recovery row while its Restore's connection is still being
+/// made (the editor's `Origin` connects at its first use, E14) stops it there, nothing changed —
+/// the row offered again with its buttons, the journal as it was, the line saying so; Restore
+/// pressed again then goes.
+#[test]
+fn ep7_esc_stops_a_restore_while_it_connects() {
+    use super::s7::{ep_until, odd_fs, Odd};
+    let (connect, odd) = odd_fs("notes.txt", Odd::Held);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    fx.drv.resize(1600.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.settle();
+    let dir = killed_while_typing(&mut fx, "notes.txt");
+    let before = journal_files(&dir);
+    fx.rc_open("notes.txt");
+    assert!(fx.rc_row_up(), "{}", fx.rc_screen());
+    odd.armed.store(true, Ordering::Relaxed);
+    odd.connects_held.store(true, Ordering::Relaxed);
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Restore's pass waited for the held connect"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.connect_holds.load(Ordering::Relaxed) > 0),
+        "Restore's first use connects the editor's Origin, held"
+    );
+    fx.drv.idle(&mut fx.b, 2);
+    let screen = fx.rc_screen();
+    assert!(
+        screen.contains("restoring — connecting… · Esc stops it"),
+        "{screen}"
+    );
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    odd.connects_held.store(false, Ordering::Relaxed);
+    fx.rc_quiet();
+    let screen = fx.rc_screen();
+    assert!(
+        fx.rc_row_up() && screen.contains("[ Restore ]"),
+        "offered again: {screen}"
+    );
+    let said = fx.rc_said();
+    assert!(
+        said.contains("stopped: nothing was changed; the edits stay at"),
+        "{said}"
+    );
+    assert_eq!(fx.rc_bytes(), NOTES, "nothing restored");
+    assert_eq!(journal_files(&dir), before, "the journal as it was");
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    fx.rc_quiet();
+    assert!(!fx.rc_row_up(), "{}", fx.rc_screen());
+    assert_eq!(fx.rc_bytes(), "한글 plain notes\n".as_bytes());
 }
 
 /// The row comes up through a v4 switch's editor too (10 §7.4): the state's file opened as F4
@@ -559,7 +778,7 @@ fn a_deleted_file_later_or_discard_closes_the_editor() {
             fx.key(Key::ArrowRight);
         }
         fx.key(Key::Enter);
-        fx.drv.idle(&mut fx.b, 2);
+        fx.rc_quiet();
         assert!(fx.b.editing.is_none(), "{discard}: closed");
         let said = fx.b.status.text.clone();
         assert!(fx.b.status.error, "{said}");
@@ -590,7 +809,7 @@ fn a_failed_read_from_a_viewer_gives_the_viewer_back() {
             fx.key(Key::ArrowRight);
         }
         fx.key(Key::Enter);
-        fx.drv.idle(&mut fx.b, 2);
+        fx.rc_quiet();
         fx.settle();
         assert!(fx.b.editing.is_none(), "{discard}: closed");
         assert_eq!(
@@ -672,7 +891,7 @@ fn discard_on_the_row_settles_a_cut_off_save() {
     );
     fx.key(Key::ArrowRight);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(!dir.exists(), "the journal removed");
     assert_eq!(temps(&fx), Vec::<String>::new(), "nothing of the Save left");
 }
@@ -700,7 +919,7 @@ fn restore_refused_when_pressed_is_offered_again_refused() {
     };
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     let screen = fx.rc_screen();
     assert!(fx.rc_row_up(), "{screen}");
     assert!(!screen.contains("[ Restore ]"), "{screen}");
@@ -731,10 +950,10 @@ fn a_failed_remote_read_with_a_journal_restores() {
     assert!(screen.contains("cannot be read now"), "{screen}");
     fx.key(Key::ArrowLeft);
     fx.key(Key::Enter);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert_eq!(fx.rc_bytes(), "한글 plain notes\n".as_bytes());
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.rc_quiet();
     assert!(fx.rc().view.asking(), "the conflict dialog");
     assert!(!fx.rc_screen().contains("[ Overwrite ]"));
 }

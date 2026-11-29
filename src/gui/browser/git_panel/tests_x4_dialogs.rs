@@ -221,7 +221,8 @@ impl Window for Host {
         for y in 0..grid.rows {
             cells::put(&mut under, 0, y, &words, usize::from(grid.cols), body);
         }
-        self.covers = (self.dialog.as_ref()).map_or(Vec::new(), |d| d.covers(&grid));
+        let wide = cells::ambiguous_wide(&ctx);
+        self.covers = (self.dialog.as_ref()).map_or(Vec::new(), |d| d.covers(&grid, wide));
         for c in &self.covers {
             cells::fill(&mut under, *c, body);
         }
@@ -247,6 +248,18 @@ struct Fx {
 impl Fx {
     /// `d` on a `cols`×`rows` grid, laid out twice (a new modal is laid out unseen first).
     fn new(d: ActionDialog, planner: Planner, cols: u16, rows: u16) -> Fx {
+        Fx::shown_in(d, planner, cols, rows, false)
+    }
+
+    /// `d` on a `cols`×`rows` grid shown in an ambiguous-wide terminal from its first pass
+    /// (F-wide-cut), laid out twice.
+    fn wide(d: ActionDialog, planner: Planner, cols: u16, rows: u16) -> Fx {
+        Fx::shown_in(d, planner, cols, rows, true)
+    }
+
+    /// `d` on a `cols`×`rows` grid, shown in an ambiguous-wide terminal or not (`wide`), laid out
+    /// twice.
+    fn shown_in(d: ActionDialog, planner: Planner, cols: u16, rows: u16, wide: bool) -> Fx {
         let mut fx = Fx {
             drv: Driver::new(f32::from(cols) * CELL.x, f32::from(rows) * CELL.y),
             host: Host {
@@ -256,6 +269,7 @@ impl Fx {
                 covers: Vec::new(),
             },
         };
+        cells::set_ambiguous_wide(&fx.drv.ctx, wide);
         fx.idle(2);
         fx
     }
@@ -2770,4 +2784,619 @@ fn x4d_a_resize_and_enter_in_one_pass_run_nothing() {
     fx.idle(1);
     fx.press(Key::Enter);
     assert!(fx.host.ends.is_empty(), "Run is off: {:?}", fx.host.ends);
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-cut: in an ambiguous-wide terminal the line of what is lost prints whole, or the dialog
+// does not run.
+
+/// A line of what is lost one full row long at 60 columns (52 cells inside), 16 of them Cyrillic
+/// letters — one cell each on the grid, two in a terminal that draws a glyph of ambiguous width in
+/// two cells.
+const CYRILLIC_LOST: &str = "`ветка-исправления` has 2 commits on no other branch";
+
+/// [`fake`]'s plan, its line of what is lost [`CYRILLIC_LOST`].
+fn cyrillic_lost(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(CYRILLIC_LOST.into());
+    }
+    Ok(p)
+}
+
+/// Delete of the branch `ветка-исправления`, its line of what is lost [`CYRILLIC_LOST`].
+fn cyrillic_delete() -> ActionDialog {
+    let branch = Target::Label(local("ветка-исправления"));
+    open(A::DeleteBranch, branch, &repo(), cyrillic_lost)
+}
+
+/// The rows of the box `frame` as an ambiguous-wide terminal is sent them: the pass composed for
+/// a terminal (`term::compose`) and printed by the real printer (`term::Term`, its `wide` on), a
+/// letter it lays in two cells read once — its second cell sends nothing.
+pub(super) fn printed_wide(drv: &Driver, frame: Cells) -> Vec<String> {
+    let screen = same_in_a_terminal(drv);
+    let mut t = term::Term::new(std::io::sink(), true);
+    t.wide = true;
+    t.draw(&screen).expect("printed");
+    let buf = t.shown().expect("printed");
+    (frame.top()..frame.bottom())
+        .map(|y| {
+            (frame.left()..frame.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
+/// [`printed_wide`]'s inside, one line, as [`inside`] reads a layer's: a text wrapped over rows
+/// reads as it was written.
+pub(super) fn printed_inside(drv: &Driver, frame: Cells) -> String {
+    (printed_wide(drv, frame).iter())
+        .map(|r| r.trim().trim_matches('|').trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// F-wide-cut: in a terminal that draws a glyph of ambiguous width in two cells, Delete of a
+/// branch named in Cyrillic at 60 columns prints its line of what is lost whole — its 16 Cyrillic
+/// letters laid in two cells each never cut the row with `~` — or does not run. Wrapped by the
+/// cells that terminal lays it in, it stands whole on two rows there, and runs.
+#[test]
+fn x4d_a_cyrillic_lost_line_prints_whole_in_an_ambiguous_wide_terminal() {
+    assert_eq!(cells::width(CYRILLIC_LOST), 52, "one full row");
+    let mut fx = Fx::wide(cyrillic_delete(), cyrillic_lost, 60, 30);
+    let l = fx.boxed("Fake delete-branch");
+    let frame = fx.host.covers[0];
+    let printed = printed_inside(&fx.drv, frame);
+    let runs = pen_of(&l, "[ Run ]") == text_pen();
+    assert!(
+        printed.contains(CYRILLIC_LOST) || !runs,
+        "cut while Run is on:\n{:#?}",
+        printed_wide(&fx.drv, frame)
+    );
+    assert!(runs, "Run is off:\n{:#?}", rows(&l));
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// A line of what is lost two rows long at 100 columns (76 cells inside) as an ambiguous-wide
+/// terminal draws it, one as the grid has it: 96 cells, 29 of them Cyrillic letters.
+const LONG_CYRILLIC_LOST: &str = "`ветка-исправления-ошибок-разбора` has 12 commits on no other \
+                                  branch; 3 files lose their changes";
+
+/// [`fake`]'s plan, its line of what is lost [`LONG_CYRILLIC_LOST`].
+fn long_cyrillic_lost(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(LONG_CYRILLIC_LOST.into());
+    }
+    Ok(p)
+}
+
+/// F-wide-cut: a long line of what is lost full of Cyrillic letters still runs in an
+/// ambiguous-wide terminal once the grid holds it: on 40×12 it cannot stand whole and Run is off;
+/// grown to 100×30 it wraps by the cells that terminal draws it in, prints whole, Run is on and
+/// Enter runs.
+#[test]
+fn x4d_a_long_cyrillic_lost_line_runs_in_an_ambiguous_wide_terminal_once_it_fits() {
+    assert_eq!(cells::width(LONG_CYRILLIC_LOST), 96);
+    let d = || {
+        let branch = Target::Label(local("ветка-исправления-ошибок-разбора"));
+        open(A::DeleteBranch, branch, &repo(), long_cyrillic_lost)
+    };
+    let mut fx = Fx::wide(d(), long_cyrillic_lost, 40, 12);
+    let l = fx.boxed("Fake delete-branch");
+    let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+    let runs = pen_of(&l, "[ Run ]") == text_pen();
+    assert!(
+        printed.contains(LONG_CYRILLIC_LOST) || !runs,
+        "cut while Run is on:\n{:#?}",
+        printed_wide(&fx.drv, fx.host.covers[0])
+    );
+    fx.drv.resize(100.0 * CELL.x, 30.0 * CELL.y);
+    fx.idle(2);
+    let l = fx.boxed("Fake delete-branch");
+    let frame = fx.host.covers[0];
+    assert_eq!(frame.width, 80, "76 cells inside");
+    let printed = printed_inside(&fx.drv, frame);
+    assert!(
+        printed.contains(LONG_CYRILLIC_LOST),
+        "{:#?}",
+        printed_wide(&fx.drv, frame)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-wide-cut: in the window, and in a terminal that draws a glyph of ambiguous width in one
+/// cell, the same Delete stands exactly as before — a pin: the box 56×18 at (1, 5) on 60×30, its
+/// line of what is lost the one full row of 52 cells, Run on — and the terminal shows the
+/// window's cells.
+#[test]
+fn x4d_a_cyrillic_lost_line_is_laid_as_before_outside_an_ambiguous_wide_terminal() {
+    let mut fx = Fx::new(cyrillic_delete(), cyrillic_lost, 60, 30);
+    let l = fx.boxed("Fake delete-branch");
+    assert_eq!(fx.host.covers[0], Cells::new(1, 5, 56, 18));
+    let all = rows(&l);
+    assert_eq!(all[2], format!("║ {CYRILLIC_LOST} ║  "), "{all:#?}");
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-wide-cut: a box laid out for one terminal is not the one for the other. The same dialog,
+/// shown first in a terminal that draws a glyph of ambiguous width in one cell (its line of what
+/// is lost one row), then in one that draws it in two: the box is laid out again — what it says it
+/// covers is where it stands, a row taller, the line printed whole and Run on — and back in the
+/// first, it is the first box again.
+#[test]
+fn x4d_a_box_laid_for_one_terminal_is_not_kept_for_the_other() {
+    let mut fx = Fx::new(cyrillic_delete(), cyrillic_lost, 60, 30);
+    let narrow = fx.host.covers.clone();
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle(1);
+    let l = fx.boxed("Fake delete-branch");
+    let frame = fx.host.covers[0];
+    assert_eq!(
+        l.buf.area,
+        frame.union(fx.host.covers[1]).union(fx.host.covers[2])
+    );
+    let printed = printed_inside(&fx.drv, frame);
+    assert!(
+        printed.contains(CYRILLIC_LOST),
+        "{:#?}",
+        printed_wide(&fx.drv, frame)
+    );
+    assert_eq!(frame.height, narrow[0].height + 1, "the line on two rows");
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    cells::set_ambiguous_wide(&fx.drv.ctx, false);
+    fx.idle(1);
+    assert_eq!(fx.host.covers, narrow);
+}
+
+/// [`fake`]'s plan, its line of what is lost naming a branch with two box lines in a row, which a
+/// terminal's printer takes for sopen's own frame and so ends the run of letters before them
+/// (`term::chrome`).
+fn box_line_lost(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some("`ветка──исправления` has 2 commits on no other branch".into());
+    }
+    Ok(p)
+}
+
+/// F-wide-cut: Run follows the printer, not a count of cells. A branch named `ветка──исправления`
+/// in an ambiguous-wide terminal: the printer ends a run at the box lines, so `ветка` has no blank
+/// to move into and is cut, however the line is wrapped — the dialog does not run there, on any
+/// grid (two rows at 60×30, one at 100×40), and says so first, whole and in the error colour:
+/// [`dialogs::CUT_HERE`], never that the window is too small or too short. In a window it runs.
+#[test]
+fn x4d_a_lost_line_the_printer_cuts_never_runs_in_an_ambiguous_wide_terminal() {
+    let d = || {
+        let branch = Target::Label(local("ветка──исправления"));
+        open(A::DeleteBranch, branch, &repo(), box_line_lost)
+    };
+    for (cols, rows) in [(60, 30), (100, 40)] {
+        let mut fx = Fx::wide(d(), box_line_lost, cols, rows);
+        let l = fx.boxed("Fake delete-branch");
+        let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+        assert!(!printed.contains("ветка"), "the printer cuts it: {printed}");
+        let all = inside(&l);
+        let first = |text: &str| all.find(text).unwrap_or(usize::MAX);
+        assert!(
+            first(dialogs::CUT_HERE) < first("has 2 commits"),
+            "{cols}×{rows}, said first: {all}"
+        );
+        assert!(
+            printed.contains(dialogs::CUT_HERE),
+            "printed whole: {printed}"
+        );
+        assert_eq!(pen_of(&l, "this terminal cuts"), error_pen());
+        assert!(!all.contains(dialogs::TOO_SHORT), "{all}");
+        assert!(!all.contains(dialogs::LOST_UNSHOWN), "{all}");
+        assert_eq!(
+            pen_of(&l, "[ Run ]"),
+            weak_pen(),
+            "Run is off on {cols}×{rows}"
+        );
+        fx.press(Key::Enter);
+        fx.frame(vec![down(Key::Enter)]);
+        assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    }
+    let mut fx = Fx::new(d(), box_line_lost, 60, 30);
+    assert_eq!(
+        pen_of(&fx.boxed("Fake delete-branch"), "[ Run ]"),
+        text_pen()
+    );
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// The panel showing Delete of `ветка-исправления` ([`cyrillic_delete`]) on a 60-column grid, in
+/// an ambiguous-wide terminal or not (`wide`), after two passes: what the panel says its dialog
+/// covers ([`GitView::covered`]) and the box's layer of cells.
+fn panel_with_cyrillic_delete(wide: bool) -> (super::tests::Fx, Vec<Cells>, Arc<Layer>) {
+    let mut view = super::tests::fixture_view();
+    view.set_repo(repo());
+    let mut fx = super::tests::Fx::new(60.0 * CELL.x, 600.0, view);
+    cells::set_ambiguous_wide(&fx.drv.ctx, wide);
+    let target = Target::Label(local("ветка-исправления"));
+    let opened = Opened::Dialog(Box::new(cyrillic_delete()));
+    assert!(fx.host.view.opened(opened, target).is_empty());
+    fx.idle();
+    fx.idle();
+    let covered = fx.host.view.covered(&Grid::over(fx.host.rect));
+    assert_eq!(covered.len(), 3, "the box and its shadow");
+    let l = boxed(&fx.drv, "Fake delete-branch").expect("the dialog in cells");
+    (fx, covered, l)
+}
+
+/// F-wide-cut: in the panel, what it says its open dialog covers (`GitView::covered`, which the
+/// panel and the other side blank first) is the box the terminal it is shown in lays out — in an
+/// ambiguous-wide one a row taller than in the window, its line of what is lost on two rows — and
+/// the panel is blank under all of it.
+#[test]
+fn x4d_the_panel_blanks_under_its_dialog_as_the_terminal_lays_it() {
+    let (_, narrow, _) = panel_with_cyrillic_delete(false);
+    let (fx, covered, l) = panel_with_cyrillic_delete(true);
+    assert_eq!(l.buf.area, covered[0].union(covered[1]).union(covered[2]));
+    assert_eq!(
+        covered[0].height,
+        narrow[0].height + 1,
+        "the line on two rows"
+    );
+    let panel = super::tests_x4_graph::panel(&fx);
+    let seen = panel.seen();
+    for r in &covered {
+        for y in r.top()..r.bottom() {
+            for x in r.left()..r.right() {
+                let s = &seen[usize::from(y)][usize::from(x)];
+                assert_eq!(
+                    (s.symbol.as_str(), s.bg),
+                    (" ", Some(PALETTE.back)),
+                    "({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+/// [`cyrillic_lost`]'s plan as the real Delete of `ветка-исправления` words it (03 §8.1): its
+/// title, what changes, the backup and the command lines name the branch.
+fn cyrillic_plan(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = cyrillic_lost(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.title = "Delete branch ветка-исправления".into();
+        c.changes = vec!["ветка-исправления: b4fb4eed → deleted".into()];
+        c.backups = vec!["heads/ветка-исправления".into()];
+        c.commands = vec![
+            "backup heads/ветка-исправления, manifest under refs/sopen-backup/<stamp>/".into(),
+            "git branch -d 'ветка-исправления'".into(),
+        ];
+    }
+    Ok(p)
+}
+
+/// F-wide-cut: in an ambiguous-wide terminal the plan's rows — what Run does — and the box's
+/// title print whole too. Delete of `ветка-исправления` at 60 columns, its plan worded as the real
+/// one: the Changes row, the backup and both command lines print every word, the title prints
+/// without the printer's `~`, and Run is on.
+#[test]
+fn x4d_the_plan_and_the_title_print_whole_in_an_ambiguous_wide_terminal() {
+    let branch = Target::Label(local("ветка-исправления"));
+    let d = open(A::DeleteBranch, branch, &repo(), cyrillic_plan);
+    let fx = Fx::wide(d, cyrillic_plan, 60, 30);
+    let l = fx.boxed("Delete branch");
+    let frame = fx.host.covers[0];
+    let printed = printed_wide(&fx.drv, frame);
+    let all = printed_inside(&fx.drv, frame);
+    for line in [
+        "ветка-исправления: b4fb4eed → deleted",
+        "heads/ветка-исправления",
+        "backup heads/ветка-исправления, manifest under refs/sopen-backup/<stamp>/",
+        "git branch -d 'ветка-исправления'",
+    ] {
+        assert!(all.contains(line), "{line:?} cut:\n{printed:#?}");
+    }
+    assert!(
+        printed[0].contains(" Delete branch ветка-исправления ") && !printed[0].contains('~'),
+        "the title: {:?}",
+        printed[0]
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+}
+
+/// [`fake`]'s plan whose line of what is lost names no branch, and whose Changes row names one
+/// with two box lines in a row, which a terminal's printer takes for sopen's own frame.
+fn box_line_plan(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some("2 commits on no other branch".into());
+        c.changes = vec!["ветка──исправления: b4fb4eed → deleted".into()];
+    }
+    Ok(p)
+}
+
+/// F-wide-cut: a row of the plan — what Run does — is held to the printer as the line of what is
+/// lost is. Its Changes row naming `ветка──исправления` is cut in an ambiguous-wide terminal
+/// however it wraps, so the box does not run there and says so first; in the window it runs.
+#[test]
+fn x4d_a_plan_row_the_printer_cuts_never_runs_in_an_ambiguous_wide_terminal() {
+    let d = || {
+        let branch = Target::Label(local("ветка──исправления"));
+        open(A::DeleteBranch, branch, &repo(), box_line_plan)
+    };
+    let mut fx = Fx::wide(d(), box_line_plan, 60, 30);
+    let l = fx.boxed("Fake delete-branch");
+    let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+    assert!(
+        !printed.contains("ветка──"),
+        "the printer cuts it: {printed}"
+    );
+    assert!(printed.contains(dialogs::CUT_HERE), "{printed}");
+    assert_eq!(pen_of(&l, "this terminal cuts"), error_pen());
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+
+    let mut fx = Fx::new(d(), box_line_plan, 60, 30);
+    assert_eq!(
+        pen_of(&fx.boxed("Fake delete-branch"), "[ Run ]"),
+        text_pen()
+    );
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// [`overwrite`]'s plan, deleting `refname` on origin: its §8.4 warning in the error colour names
+/// it.
+fn remote_delete_of(refname: &'static str) -> Planner {
+    fn plan_for(action: &Action, repo: &Repo, refname: &str) -> Result<Plan, Refused> {
+        let mut p = overwrite(action, repo)?;
+        if let Step::Remote(change) = &mut p.steps[0] {
+            change.refname = refname.into();
+        }
+        Ok(p)
+    }
+    match refname {
+        "refs/heads/ветка-исправления" => {
+            |a, r| plan_for(a, r, "refs/heads/ветка-исправления")
+        }
+        _ => |a, r| plan_for(a, r, "refs/heads/ветка──исправления"),
+    }
+}
+
+/// F-wide-cut: a row of the plan outside the text's colour — Delete on a remote's §8.4 warning,
+/// in the error colour — is drawn in an ambiguous-wide terminal as a text's row is, its blanks
+/// in its own colour, so its letters laid in two cells move into them: for
+/// `origin/ветка-исправления` the warning prints whole, red, and Run is on. Its `──` variant is
+/// cut by the printer however it wraps: the box says [`dialogs::CUT_HERE`] first and does not
+/// run.
+#[test]
+fn x4d_a_red_plan_row_prints_whole_in_an_ambiguous_wide_terminal() {
+    let warning = "deletes refs/heads/ветка-исправления on origin, with a lease on the value read \
+                   at Run";
+    let planner = remote_delete_of("refs/heads/ветка-исправления");
+    let target = Target::Label(remote_label("origin/ветка-исправления"));
+    let d = open(A::DeleteRemoteBranch, target, &repo(), planner);
+    let fx = Fx::wide(d, planner, 60, 30);
+    let l = fx.boxed("Fake delete-remote-branch");
+    let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+    assert!(
+        printed.contains(warning),
+        "cut:\n{:#?}",
+        printed_wide(&fx.drv, fx.host.covers[0])
+    );
+    assert_eq!(pen_of(&l, "deletes refs/heads/"), error_pen());
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    assert!(!printed.contains(dialogs::CUT_HERE), "{printed}");
+
+    let planner = remote_delete_of("refs/heads/ветка──исправления");
+    let target = Target::Label(remote_label("origin/ветка──исправления"));
+    let d = open(A::DeleteRemoteBranch, target, &repo(), planner);
+    let mut fx = Fx::wide(d, planner, 60, 30);
+    let l = fx.boxed("Fake delete-remote-branch");
+    let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+    assert!(printed.contains(dialogs::CUT_HERE), "{printed}");
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    fx.press(Key::Enter);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+}
+
+/// A Changes row one word long — no blank in it before `ветка──исправления` — 28 cells before
+/// `ветка`: wrapped two cells in, it is split hard after `ветка` on a row of 38 or 39 cells, and
+/// after `ветка─` on one of 40.
+fn hard_split(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        let word = format!("refs/heads/{}ветка──исправления", "a".repeat(17));
+        c.changes = vec![format!("{word}: b4fb4eed → deleted")];
+    }
+    Ok(p)
+}
+
+/// F-wide-cut: Run follows the width a plan row is wrapped at. In an ambiguous-wide terminal the
+/// Changes row of [`hard_split`] is split hard after `ветка` at 48 columns (40 inside), where
+/// every row prints whole and the box runs, and after `ветка─` at 50 (42 inside), where the box
+/// line ends the run of `ветка`, which the printer cuts: [`dialogs::CUT_HERE`], Run off. Resized
+/// back and forth, Run follows each time.
+#[test]
+fn x4d_run_follows_the_width_a_plan_row_is_split_at() {
+    let d = open(
+        A::DeleteBranch,
+        Target::Label(local("x")),
+        &repo(),
+        hard_split,
+    );
+    let mut fx = Fx::wide(d, hard_split, 48, 40);
+    for (cols, runs) in [(48u16, true), (50, false), (48, true), (50, false)] {
+        fx.drv.resize(f32::from(cols) * CELL.x, 40.0 * CELL.y);
+        fx.idle(2);
+        let l = fx.boxed("Fake delete-branch");
+        let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+        let pen = if runs { text_pen() } else { weak_pen() };
+        assert_eq!(pen_of(&l, "[ Run ]"), pen, "{cols} columns:\n{printed}");
+        assert_eq!(printed.contains(dialogs::CUT_HERE), !runs, "{printed}");
+        assert_eq!(printed.contains("ветка"), runs, "{printed}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-box-jump: a row there only while the plan's reads are on their way (`not read yet: …`) is cut
+// to the plan's width, never past the box, and never widens it: a box keeps the width its plan's
+// rows that last gave it while it waits and as its reads land; every other row widens it as before.
+
+/// The end of [`unread_clean`]'s line, which no box shows.
+const UNREAD_END: &str = "and the rest of the read's words";
+
+/// [`reads`], its refusal far wider than the widest box: `not read yet:` and a line of Clean's read
+/// with paths after it.
+fn unread_clean(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    match repo.seen.get(&ls_files()) {
+        None => Err(Refused(format!(
+            "not read yet: git ls-files -z --others --exclude-standard --directory -- {} {UNREAD_END}",
+            "build/output/".repeat(4)
+        ))),
+        Some(_) => reads(action, repo),
+    }
+}
+
+/// F-box-jump: Clean's box while its read is on its way — `not read yet: …` far wider than the
+/// widest box, cut to the plan's width, never past the box, on one row — is as wide as once the
+/// read lands and the plan shows, the nominal 72 cells inside (it was 76, then 72).
+#[test]
+fn f_box_jump_an_action_s_box_keeps_its_width_as_its_reads_land() {
+    let d = open(A::Clean, Target::Uncommitted, &dirty(), unread_clean);
+    let mut fx = Fx::new(d, unread_clean, 100, 30);
+    let waiting = rows(&fx.boxed("Remove untracked files")).join("\n");
+    assert!(waiting.contains("not read yet: git ls-files"), "{waiting}");
+    assert!(!waiting.contains(UNREAD_END), "cut: {waiting}");
+    let before = fx.host.covers[0].width;
+    fx.dialog_mut().set_repo(with_read("a.txt"));
+    fx.idle(2);
+    let shown = rows(&fx.boxed("Fake clean")).join("\n");
+    assert!(shown.contains("removes a.txt"), "{shown}");
+    assert_eq!(
+        [before, fx.host.covers[0].width],
+        [76, 76],
+        "{waiting}\n{shown}"
+    );
+}
+
+/// [`long`]'s plan — a command line far longer than a row — except Clean without its folders, which
+/// waits for a read of its own: an option that adds a read, as Reset's `hard` adds `ls-tree`.
+fn long_unless_files(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let files = matches!(action, Action::Clean { folders: false });
+    match repo.seen.get(&ls_files()) {
+        None if files => Err(Refused("not read yet: git ls-files --others".into())),
+        _ => long(action, repo),
+    }
+}
+
+/// F-box-jump: a box whose plan wants more than the nominal width — 76 cells inside — keeps it
+/// when an option makes the plan wait for a read (`not read yet: …`, shorter than the box: the
+/// rows that wait want what the plan's rows that last wanted) and once that lands: it never
+/// narrows to the nominal 72 and back.
+#[test]
+fn f_box_jump_an_option_that_waits_keeps_a_wide_box_s_width() {
+    let planner = long_unless_files;
+    let d = open(A::Clean, Target::Uncommitted, &dirty(), planner);
+    let mut fx = Fx::new(d, planner, 100, 30);
+    let mut widths = vec![fx.host.covers[0].width];
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    fx.frame(space());
+    assert_eq!(fx.draft(), Action::Clean { folders: false });
+    fx.idle(2);
+    let waiting = rows(&fx.boxed("Remove untracked files")).join("\n");
+    assert!(waiting.contains("not read yet: git ls-files"), "{waiting}");
+    widths.push(fx.host.covers[0].width);
+    fx.dialog_mut().set_repo(with_read("a.txt"));
+    fx.idle(2);
+    let shown = rows(&fx.boxed("Long clean")).join("\n");
+    widths.push(fx.host.covers[0].width);
+    assert_eq!(widths, [80; 3], "{waiting}\n{shown}");
+}
+
+/// F-box-jump: a box whose plan waits for no read is laid out as before — a refusal that lasts and
+/// a command line, each wider than the nominal width, widen it to the widest box (76 cells inside
+/// on a grid of 100) and wrap there, whole.
+#[test]
+fn f_box_jump_a_row_that_lasts_still_widens_the_box() {
+    const END: &str = "the end of the path";
+    fn in_the_way(_: &Action, _: &Repo) -> Result<Plan, Refused> {
+        let path = "build/output/".repeat(6);
+        Err(Refused(format!(
+            "an ignored file is in the way: {path}{END}"
+        )))
+    }
+    let cases: [(Planner, &str, &str); 2] = [
+        (in_the_way, "Remove untracked files", END),
+        (long, "Long clean", "word word"),
+    ];
+    for (planner, title, end) in cases {
+        let d = open(A::Clean, Target::Uncommitted, &dirty(), planner);
+        let fx = Fx::new(d, planner, 100, 30);
+        let shown = rows(&fx.boxed(title)).join("\n");
+        assert_eq!(fx.host.covers[0].width, 80, "{shown}");
+        assert!(shown.contains(end), "whole: {shown}");
+    }
+}
+
+/// F-box-jump: the real planners refuse a plan whose read is not in yet in the words the dialogs
+/// cut (`not read yet: …`, [`dialogs::plan_rows`]): `actions::plan`'s Clean and `rebase::plan`'s
+/// Reword on a repository that holds no read; a refusal that lasts is not cut.
+#[test]
+fn f_box_jump_the_real_planners_wait_in_the_words_the_dialogs_cut() {
+    use crate::git::rebase::{self, Edit, Quick};
+    let clean = crate::git::actions::plan(&Action::Clean { folders: false }, &dirty());
+    let reword = Edit::Quick(Quick::Reword {
+        commit: oid('c'),
+        message: "third".into(),
+    });
+    let reword = rebase::plan(&reword, &repo());
+    for planned in [clean, reword] {
+        let rows = dialogs::plan_rows(None, Some(&planned));
+        assert!(
+            matches!(&rows[..], [row] if row.text.starts_with("not read yet: git ") && row.transient),
+            "{rows:?}"
+        );
+    }
+    let lasting = dialogs::plan_rows(
+        None,
+        Some(&refuse(
+            &Action::Fetch {
+                prune: false,
+                prune_tags: false,
+            },
+            &repo(),
+        )),
+    );
+    assert!(
+        matches!(&lasting[..], [row] if !row.transient),
+        "{lasting:?}"
+    );
 }
