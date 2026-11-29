@@ -23,11 +23,14 @@
 //! - **In cells** (X4-dialogs, X4-dialogs2, 10 §17): every action's dialog is `ops::dialog`'s
 //!   box on the panels' grid — the lost line, the options as the kit's fields, message fields and
 //!   choices, the plan in rows that scroll (at most three fifths of the grid, eight at least, the
-//!   kit giving them way first on a short grid), `[ Run ]` (off until the plan is in and nothing
-//!   refuses it, and while the grid holds less than all of the box — the lost line whole among
-//!   it, never cut to `…`, F-lost-line: [`to_run`]; in an ambiguous-wide terminal the box is
-//!   laid out by the cells it draws its glyphs in, and the lost line and the plan's rows must
-//!   print whole there too, F-wide-cut), `[ Cancel ]`, Rebase's
+//!   kit giving them way first on a short grid; its `not read yet: …`, there while its reads are
+//!   on their way — and, a read that failed, until the next refresh — cut to the plan's width,
+//!   never past the box, and never widening it: the box keeps the width the plan's rows that last
+//!   had while it waits and as the reads land, F-box-jump), `[ Run ]` (off until the plan is in
+//!   and nothing refuses it, and while the grid holds less than all of the box — the lost line
+//!   whole among it, never cut to `…`, F-lost-line: [`to_run`]; in an ambiguous-wide terminal the
+//!   box is laid out by the cells it draws its glyphs in, and the lost line and the plan's rows
+//!   must print whole there too, F-wide-cut), `[ Cancel ]`, Rebase's
 //!   `[ Plan the commits first… ]` and the hint — and [`ActionDialog::covers`] says its cells; so
 //!   are the result ([`ResultDialog::covers`]) and "Stop git?" ([`stop_question`]). The keyboard
 //!   opens on the form's first text field, or on nothing; Enter runs (03 §8.1), but each Enter of
@@ -1489,12 +1492,18 @@ fn copying(draft: &Action) {
 #[inline(always)]
 fn copying(_: &Action) {}
 
-/// A row of a plan's part: its text, its ink, and whether it is a line under a heading.
+/// A row of a plan's part: its text, its ink, whether it is a line under a heading, and whether
+/// it is there only while the plan's reads are on their way ([`actions::NOT_READ`], F-box-jump; a
+/// read that failed keeps it until the next refresh): such a row is cut to the plan's width, never
+/// past the box, and never widens it — the box keeps the width the plan's rows that last had
+/// ([`KeptPlan`]) — so the box keeps its width as the reads land and its message is not laid out
+/// again at each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PlanRow {
     pub(super) text: String,
     pub(super) ink: Ink,
     pub(super) under: bool,
+    pub(super) transient: bool,
 }
 
 impl PlanRow {
@@ -1503,6 +1512,15 @@ impl PlanRow {
             text: text.to_string(),
             ink,
             under,
+            transient: false,
+        }
+    }
+
+    /// The plan's refusal `why`: transient where it waits for a read ([`actions::NOT_READ`]).
+    fn refused(why: &str) -> Self {
+        Self {
+            transient: why.starts_with(actions::NOT_READ),
+            ..Self::new(why, Ink::Error, false)
         }
     }
 }
@@ -1510,8 +1528,9 @@ impl PlanRow {
 /// A plan's rows (03 §8.1, §8.4), or the refusal — `own`, the dialog's, else the plan's: what
 /// changes, the backups written first and the exact command lines, each under its heading in the
 /// weak colour, then the notes and §8.4's warning of each overwrite or delete on a remote in the
-/// error colour. Nothing while no plan is in. An action's dialog's, and a quick edit's to come
-/// (X4-quick).
+/// error colour. Nothing while no plan is in. The plan's refusal of a read not in yet is
+/// transient ([`PlanRow::refused`]); the dialog's own refusal never is. An action's dialog's, and
+/// a quick edit's (X4-quick).
 pub(super) fn plan_rows(
     own: Option<String>,
     planned: Option<&Result<Plan, Refused>>,
@@ -1521,7 +1540,7 @@ pub(super) fn plan_rows(
     }
     let plan = match planned {
         None => return Vec::new(),
-        Some(Err(Refused(why))) => return vec![PlanRow::new(why, Ink::Error, false)],
+        Some(Err(Refused(why))) => return vec![PlanRow::refused(why)],
         Some(Ok(plan)) => plan,
     };
     let mut out = Vec::new();
@@ -1551,34 +1570,47 @@ pub(super) fn plan_rows(
 
 /// How many cells a box wants inside for `rows` to stand whole, a heading's lines two cells in,
 /// measured for an ambiguous-wide terminal or not (`wide`, [`kit::width_in`]): a box at least
-/// this wide ([`kit::inside_width`]) holds [`plan_part`]'s rows.
+/// this wide ([`kit::inside_width`]) holds [`plan_part`]'s rows. A transient row wants none: it
+/// is cut to the plan's width, never past the box (F-box-jump).
 fn plan_wants(rows: &[PlanRow], wide: bool) -> usize {
     (rows.iter())
+        .filter(|r| !r.transient)
         .map(|r| kit::width_in(&r.text, wide) + if r.under { 2 } else { 0 })
         .max()
         .unwrap_or(0)
 }
 
 /// `rows` as the kit's rows that scroll in a box `width` cells inside: a heading's lines two cells
-/// in, wrapped there (a long line goes on two cells in) by the cells of an ambiguous-wide terminal
-/// or not (`wide`, [`kit::wrap_in`]); none for no rows.
-fn plan_part(rows: &[PlanRow], width: usize, wide: bool) -> Option<Arc<kit::Wrapped>> {
+/// in, wrapped there (a long line goes on two cells in), and a transient row cut there to end in
+/// `…` (F-box-jump), by the cells of an ambiguous-wide terminal or not (`wide`, [`kit::wrap_in`],
+/// [`kit::fit_start_in`]); the box wanting at least `floor` cells inside for them
+/// ([`kit::Wrapped::at_least`]); none for no rows.
+fn plan_part(
+    rows: &[PlanRow],
+    width: usize,
+    wide: bool,
+    floor: usize,
+) -> Option<Arc<kit::Wrapped>> {
     let rows: Vec<(String, Ink)> = (rows.iter())
-        .flat_map(|r| match r.under {
-            true => (kit::wrap_in(&r.text, width.saturating_sub(2), wide).into_iter())
+        .flat_map(|r| match (r.under, r.transient) {
+            (true, _) => (kit::wrap_in(&r.text, width.saturating_sub(2), wide).into_iter())
                 .map(|row| (format!("  {row}"), r.ink))
                 .collect(),
-            false => vec![(r.text.clone(), r.ink)],
+            (false, true) => vec![(kit::fit_start_in(&r.text, width, wide), r.ink)],
+            (false, false) => vec![(r.text.clone(), r.ink)],
         })
         .collect();
-    (!rows.is_empty()).then(|| kit::Wrapped::new(rows))
+    (!rows.is_empty()).then(|| kit::Wrapped::at_least(rows, floor))
 }
 
 /// A plan's rows as its dialog keeps them between passes (F-dialog-wrap): what its box wants for
 /// them ([`plan_wants`]) and the kit's rows that scroll made of them ([`plan_part`]) for the width
 /// and the terminal (ambiguous-wide or not, F-wide-cut) they were made for — made again only when
 /// what the rows are made of (the dialog's `K`), that width or that terminal changes, so a pass
-/// that changes nothing copies, wraps and measures none of them.
+/// that changes nothing copies, wraps and measures none of them. Rows that are all transient — a
+/// plan waiting for its reads, after a refresh or an option that asks for another read — want
+/// what the last rows that lasted wanted of the box (none before any), so the box keeps that
+/// width while it waits and once the reads land (F-box-jump).
 #[derive(Debug)]
 pub(super) struct KeptPlan<K>(std::cell::RefCell<Option<Kept<K>>>);
 
@@ -1593,6 +1625,11 @@ struct Kept<K> {
     key: K,
     /// What the rows want, and whether measured for an ambiguous-wide terminal.
     wants: (usize, bool),
+    /// The rows are all transient: they wait for the plan's reads.
+    waits: bool,
+    /// The cells the last rows that lasted wanted of the box as the kit's rows (their widest), and
+    /// the terminal measured for: what rows that wait want ([`kit::Wrapped::at_least`]).
+    lasting: Option<(usize, bool)>,
     /// The rows as the kit's, and the width and the terminal they were made for: none for no rows.
     made: Option<(usize, bool, Option<Arc<kit::Wrapped>>)>,
 }
@@ -1616,10 +1653,19 @@ impl<K: PartialEq> KeptPlan<K> {
         let stale = |k: &Kept<K>| k.key != key || k.wants.1 != wide;
         if kept.as_ref().is_none_or(stale) {
             let rows = make.take().map(|f| f());
-            let wants = rows.as_ref().map_or(0, |r| plan_wants(r.as_ref(), wide));
+            let all: &[PlanRow] = rows.as_ref().map_or(&[], |r| r.as_ref());
+            let waits = !all.is_empty() && all.iter().all(|r| r.transient);
+            // Kept across the rows, for the terminal it was measured for.
+            let lasting = (kept.as_ref().and_then(|k| k.lasting)).filter(|l| l.1 == wide);
+            let wants = match waits {
+                true => lasting.map_or(0, |l| l.0),
+                false => plan_wants(all, wide),
+            };
             *kept = Some(Kept {
                 key,
                 wants: (wants, wide),
+                waits,
+                lasting,
                 made: None,
             });
             made = rows;
@@ -1628,7 +1674,11 @@ impl<K: PartialEq> KeptPlan<K> {
         let width = width_for(kept.wants.0);
         if (kept.made.as_ref()).is_none_or(|(at, was, _)| (*at, *was) != (width, wide)) {
             let rows = made.or_else(|| make.take().map(|f| f()));
-            let part = rows.and_then(|r| plan_part(r.as_ref(), width, wide));
+            let floor = if kept.waits { kept.wants.0 } else { 0 };
+            let part = rows.and_then(|r| plan_part(r.as_ref(), width, wide, floor));
+            if let (false, Some(part)) = (kept.waits, &part) {
+                kept.lasting = Some((part.widest_in(wide), wide));
+            }
             kept.made = Some((width, wide, part));
         }
         let rows = kept.made.as_ref().and_then(|(_, _, rows)| rows.clone())?;
