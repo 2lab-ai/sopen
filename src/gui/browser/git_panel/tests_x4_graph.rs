@@ -1106,3 +1106,122 @@ fn a_long_joined_label_costs_its_room_only() {
     let (out, _) = copied(&|| graph_view::label_text(&short, 3, true));
     assert_eq!(out, "►mai", "a joiner past the room: not built");
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-rest (10 §10): the panel's own rows in an ambiguous-wide terminal.
+
+/// The pass as an ambiguous-wide terminal shows it: the window's layers composed
+/// (`term::compose`), and, row by row, as that terminal's printer lays them (`term::Term` with its
+/// `wide` on), a letter laid in two cells read once.
+fn printed_wide(fx: &Fx) -> (crate::gui::term::Screen, Vec<String>) {
+    use crate::gui::chrome::CELL;
+    use crate::gui::term;
+    let r = fx.drv.ctx.content_rect();
+    let (cols, rows) = ((r.width() / CELL.x) as u16, (r.height() / CELL.y) as u16);
+    let screen = term::compose(&fx.drv.ctx, &cells::layers(&fx.drv.ctx), cols, rows);
+    let mut t = term::Term::new(std::io::sink(), true);
+    t.wide = true;
+    t.draw(&screen).expect("printed");
+    let buf = t.shown().expect("printed");
+    let shown = (0..rows)
+        .map(|y| (0..cols).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
+    (screen, shown)
+}
+
+/// A repository whose top level, checked-out branch, its upstream, the one commit's subject and
+/// author are Cyrillic: a subject too long for the description, the author whole in 14 cells as
+/// an ambiguous-wide terminal lays it (13).
+fn cyrillic_view() -> (GitView, String) {
+    let subject = "Исправить разбор путей ".repeat(5);
+    let mut view = GitView::new("box:/srv/ветка-исправления");
+    let branch = "refs/heads/ветка-исправления";
+    view.set_refs(vec![label(branch, 1, None)], HeadRef::Branch(branch.into()));
+    let commits = vec![commit(1, &[], "Анна Ли", day(1), &subject)];
+    let mut stream = RowStream::new(None, false, Vec::new(), true);
+    view.set_rows(stream.page(commits), false, 0);
+    view.set_paging(Paging::AllLoaded);
+    view.tracking = Some(Tracking {
+        branch: "ветка-исправления".into(),
+        upstream: "origin/ветка-исправления".into(),
+        ahead: 2,
+        behind: 1,
+    });
+    (view, subject)
+}
+
+/// F-wide-rest 1, 2 and 3: in an ambiguous-wide terminal the panel's frame title, a row's
+/// description — the checked-out branch's label, in its own colours, and the subject after it —
+/// its author, and the foot — the paging line with its `·` and the tracking at the right end —
+/// are laid out by the cells that terminal lays them in: the printer cuts none of them (the
+/// subject ends in sopen's own `…`, which it sends as `~`), nor the Date, Author and Commit after
+/// it. Not wide, every one stands where it always stood.
+#[test]
+fn f_wide_rest_the_title_a_rows_description_and_the_foot_print_whole() {
+    let (view, subject) = cyrillic_view();
+    let mut fx = Fx::new(1000.0, 400.0, view);
+    let cols = columns(&fx);
+    let y = y_of(&fx, 0);
+    let foot = grid_of(&fx).rows - 2;
+    let w = grid_of(&fx).cols;
+    let x = |c: usize| 1 + c as u16;
+
+    // Not wide: as before, every width the grid's.
+    let title = "box:/srv/ветка-исправления";
+    assert_eq!(at(&fx, 0, title), Some((w - 26) / 2), "{}", line(&fx, 0));
+    let label = "►ветка-исправления";
+    assert_eq!(at(&fx, y, label), Some(x(cols.desc)), "{}", line(&fx, y));
+    let room = cols.desc_w - 19;
+    let shown = cells::fit_start(&subject, room);
+    assert_eq!(
+        at(&fx, y, &shown),
+        Some(x(cols.desc) + 19),
+        "{}",
+        line(&fx, y)
+    );
+    assert_eq!(at(&fx, y, "Анна Ли"), cols.author.map(x));
+    let commit = cols.commit.map(x).expect("the Commit column");
+    let hash = text(&fx, y, commit, commit + 8);
+    let right = "ветка-исправления ↑2 ↓1 origin/ветка-исправления";
+    assert_eq!(
+        at(&fx, foot, right),
+        Some(w - 1 - 48),
+        "{}",
+        line(&fx, foot)
+    );
+
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle();
+    fx.idle();
+    let (screen, printed) = printed_wide(&fx);
+    for row in [0, y, foot] {
+        assert!(
+            crate::gui::term::prints_whole(&screen.buf, row),
+            "row {row}: {:?}",
+            printed[usize::from(row)]
+        );
+    }
+    assert!(
+        printed[0].contains(&format!(" {title} ")),
+        "{:?}",
+        printed[0]
+    );
+    let row = &printed[usize::from(y)];
+    for whole in [label, "Анна Ли", &hash] {
+        assert!(row.contains(whole), "{whole:?}: {row:?}");
+    }
+    assert_eq!(
+        row.matches('~').count(),
+        1,
+        "the subject's own cut: {row:?}"
+    );
+    let kept = row.split(label).nth(1).and_then(|r| r.split('~').next());
+    let kept = kept.unwrap_or_default().trim_start();
+    assert!(subject.starts_with(kept) && kept.len() > 20, "{row:?}");
+    assert!(row.contains(&super::tests::date_of(day(1))), "{row:?}");
+    let foot_row = &printed[usize::from(foot)];
+    assert!(foot_row.contains("1 commits · all loaded"), "{foot_row:?}");
+    let right_wide = "ветка-исправления ^2 v1 origin/ветка-исправления";
+    assert!(foot_row.contains(right_wide), "{foot_row:?}");
+    cells::set_ambiguous_wide(&fx.drv.ctx, false);
+}

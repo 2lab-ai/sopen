@@ -304,15 +304,16 @@ fn hint() -> String {
 }
 
 /// The keys' hint in `room` cells: as many of its keys as fit, whole and in order — none rather
-/// than one cut short (`En…` on an 80-column terminal's side).
-fn hint_in(room: usize) -> String {
+/// than one cut short (`En…` on an 80-column terminal's side). In an ambiguous-wide terminal
+/// (`wide`) by the cells it lays them in, each `·` two, so its printer cuts none (F-wide-rest).
+pub(super) fn hint_in(room: usize, wide: bool) -> String {
     let mut shown = String::new();
     for key in hint().split(" · ") {
         let more = match shown.is_empty() {
             true => key.to_string(),
             false => format!("{shown} · {key}"),
         };
-        if cells::width(&more) > room {
+        if cells::width_in(&more, wide) > room {
             break;
         }
         shown = more;
@@ -507,7 +508,7 @@ pub fn draw(
             c += w + 2;
         }
         if all && c < width {
-            let shown = hint_in(width - c);
+            let shown = hint_in(width - c, cells::ambiguous_wide(&ctx));
             cells::fill(buf, Cells::new(x(c), y, (width - c) as u16, 1), dim);
             cells::put(buf, x(c), y, &shown, width - c, dim);
         }

@@ -3652,20 +3652,22 @@ pub fn draw(
         }
         let colour = if error { look.error } else { look.foot };
         let room = usize::from(inner.width);
-        let shown = cells::fit_start(&foot, room);
-        let used = cells::put(
-            &mut buf,
-            inner.x,
-            at.foot,
-            &shown,
-            room,
-            Pen::new(colour, p.back),
-        );
+        // In an ambiguous-wide terminal both are laid out by the cells it lays them in, each a
+        // run of its own in the foot's colour with the blanks its letters take: the tracking at
+        // the right end too, whose last letter has the frame after it (F-wide-rest).
+        let wide = cells::ambiguous_wide(&ctx);
+        let foot = cells::shown_in(&foot, wide);
+        let shown = cells::fit_start_in(&foot, room, wide);
+        let pen = Pen::new(colour, p.back);
+        let used = cells::put_in(&mut buf, inner.x, at.foot, &shown, room, pen, wide);
         if let Some(t) = &view.tracking {
-            let right = graph_view::tracking_text(t, cells::ambiguous_wide(&ctx));
-            if used + 2 + cells::width(&right) <= room {
+            let right = graph_view::tracking_text(t, wide);
+            let right = cells::shown_in(&right, wide);
+            let w = cells::width_in(&right, wide);
+            if used + 2 + w <= room {
                 let pen = Pen::new(look.foot, p.back);
-                cells::put_right(&mut buf, inner.right(), at.foot, &right, pen);
+                let x = inner.right() - w as u16;
+                cells::put_in(&mut buf, x, at.foot, &right, w, pen, wide);
             }
         }
         // A click on the paging line reads more (03 §4.5; the bar never stands on it, ↓ on the
