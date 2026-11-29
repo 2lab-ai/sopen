@@ -278,6 +278,8 @@ pub struct Wrapped {
     /// The cells the widest takes as an ambiguous-wide terminal lays it ([`width_in`]), measured
     /// the first time a box for such a terminal asks (F-wide-cut).
     widest_wide: std::sync::OnceLock<usize>,
+    /// The cells a box wants inside for them however narrow they are ([`Wrapped::at_least`]).
+    floor: usize,
     laid: Mutex<Option<(usize, bool, ScrollRows)>>,
     /// Whether every row, wrapped at a width for an ambiguous-wide terminal, prints whole there
     /// ([`Wrapped::whole_at`]), and that width: asked once a width (F-wide-cut).
@@ -289,12 +291,20 @@ type ScrollRows = Arc<Vec<(String, Ink)>>;
 
 impl Wrapped {
     pub fn new(all: Vec<(String, Ink)>) -> Arc<Self> {
+        Self::at_least(all, 0)
+    }
+
+    /// [`Wrapped::new`], a box wanting at least `floor` cells inside for them however narrow they
+    /// are ([`wants`]): a git dialog's plan waiting for its reads keeps the width its rows that
+    /// last had (F-box-jump). They are wrapped as [`Wrapped::new`]'s are.
+    pub fn at_least(all: Vec<(String, Ink)>, floor: usize) -> Arc<Self> {
         count(Work::Measured, all.len());
         let widest = all.iter().map(|(t, _)| cells::width(t)).max().unwrap_or(0);
         Arc::new(Self {
             all: Arc::new(all),
             widest,
             widest_wide: std::sync::OnceLock::new(),
+            floor,
             laid: Mutex::default(),
             whole: Mutex::default(),
         })
@@ -320,7 +330,7 @@ impl Wrapped {
     }
 
     /// How many cells the widest wants, as [`width_in`] measures it, `wide` or not.
-    fn widest_in(&self, wide: bool) -> usize {
+    pub fn widest_in(&self, wide: bool) -> usize {
         match wide {
             false => self.widest,
             true => *(self.widest_wide).get_or_init(|| {
@@ -639,7 +649,7 @@ fn wants(part: &Part, wide: bool) -> usize {
             let each: usize = all.iter().map(|b| w(&b.label) + 4).sum();
             each + 2 * all.len().saturating_sub(1)
         }
-        Part::Wrapped { rows, .. } => rows.widest_in(wide),
+        Part::Wrapped { rows, .. } => rows.widest_in(wide).max(rows.floor),
         Part::Choices { label, choices, .. } => {
             let each: usize = choices.iter().map(|c| w(c) + 4).sum();
             lead(label, wide) + each + 2 * choices.len().saturating_sub(1)
@@ -726,8 +736,10 @@ fn cut_short(row: &str, room: usize, wide: bool) -> String {
 }
 
 /// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
-/// longest start before "…" ([`cells::fit_start`], a name's cut).
-fn fit_start_in(text: &str, room: usize, wide: bool) -> String {
+/// longest start before "…" ([`cells::fit_start`], a name's cut). The git panel's dialogs cut so,
+/// to the plan's width and never past the box, a plan's row there only while its reads are on
+/// their way, so it never widens the box (F-box-jump).
+pub fn fit_start_in(text: &str, room: usize, wide: bool) -> String {
     if !wide {
         return cells::fit_start(text, room);
     }

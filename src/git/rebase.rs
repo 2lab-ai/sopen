@@ -1280,7 +1280,7 @@ pub fn plan(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
     let drafted = draft(edit, repo, &reads);
     let missing = reads.missing.into_inner();
     if let Some(first) = missing.first() {
-        return refused(format!("not read yet: {}", first.line()));
+        return refused(format!("{}{}", actions::NOT_READ, first.line()));
     }
     drafted
 }
@@ -1302,7 +1302,7 @@ pub fn open(base: &Base, repo: &Repo) -> Result<Model, Refused> {
     let opened = open_in(base, repo, &reads);
     let missing = reads.missing.into_inner();
     if let Some(first) = missing.first() {
-        return refused(format!("not read yet: {}", first.line()));
+        return refused(format!("{}{}", actions::NOT_READ, first.line()));
     }
     opened
 }

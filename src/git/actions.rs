@@ -886,15 +886,20 @@ impl Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 
+/// How [`plan`], `rebase::plan` and `rebase::open` begin the refusal of a read not in yet:
+/// `not read yet: <the read's command line>`. The git panel's dialogs show it only while the read
+/// is on its way, so it never widens their box (F-box-jump).
+pub const NOT_READ: &str = "not read yet: ";
+
 /// The plan of `action` on `repo` (03 §7, §8): pure — it reads and runs nothing, so a dialog
 /// asks again as its options change. A read it needs that [`Repo::seen`] lacks refuses it with
-/// `not read yet: …` ([`needs`] lists them).
+/// `not read yet: …` ([`NOT_READ`]; [`needs`] lists them).
 pub fn plan(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
     let reads = Reads::new(&repo.seen);
     let drafted = draft(action, repo, &reads);
     let missing = reads.missing.into_inner();
     if let Some(first) = missing.first() {
-        return Err(Refused(format!("not read yet: {}", first.line())));
+        return Err(Refused(format!("{NOT_READ}{}", first.line())));
     }
     drafted
 }
