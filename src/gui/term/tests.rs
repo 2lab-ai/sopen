@@ -26,7 +26,7 @@
 
 use super::*;
 use crate::gui::browser::{Connect, Launch, Start};
-use crate::gui::testkit::Driver;
+use crate::gui::testkit::{Driver, HANG};
 use crate::remote::{LocalFs, RemoteFs};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use eframe::egui::epaint::ClippedShape;
@@ -512,6 +512,12 @@ fn differences_but(
 // ---------------------------------------------------------------------------------------------
 // A scripted terminal.
 
+/// How many looks at the input may give nothing in a row — each sleeps at least 1 ms, so at least
+/// 60 s — before a script is taken for one that never ends: a hang guard only, never what a test
+/// checks. The switch's tests wait on HOST's stand-in through it, and their whole runs took up to
+/// 15.7 s on a loaded machine (F-timing), near the 20 s that 20 000 looks were.
+const IDLE_LOOKS: usize = 60_000;
+
 #[derive(Default)]
 pub(super) struct Script {
     size: (u16, u16),
@@ -537,7 +543,7 @@ pub(super) struct Script {
     stop_with_last: bool,
     /// The signal comes at this time, whatever the events.
     stop_at: Option<Instant>,
-    /// Waits for input since the last event, to fail a script that never ends.
+    /// Waits for input since the last event, to fail a script that never ends: [`IDLE_LOOKS`].
     idle: usize,
     /// Lines told from outside the passes ([`Tty::told`]), one a look.
     told: VecDeque<String>,
@@ -602,7 +608,7 @@ impl Tty for Tape {
             }
         }
         s.idle += 1;
-        assert!(s.idle < 20_000, "the script ran out without an end");
+        assert!(s.idle < IDLE_LOOKS, "the script ran out without an end");
         drop(s);
         std::thread::sleep(Duration::from_millis(1));
         Ok(None)
@@ -3381,7 +3387,9 @@ impl super::Window for Unsettled {
 }
 
 /// A receipt whose screen never settles ends the run once its time is up — an error, the terminal
-/// restored, nothing written — never a hang, even with no pass asked for meanwhile.
+/// restored, nothing written — never a hang, even with no pass asked for meanwhile. "Never a hang"
+/// is the scripted terminal's guard ([`IDLE_LOOKS`]), no clock of this test's (F-timing): the
+/// error says the receipt's own time ended it.
 #[test]
 fn a_receipt_that_never_settles_ends_the_run_with_an_error() {
     let tape = Tape::default();
@@ -3392,10 +3400,8 @@ fn a_receipt_that_never_settles_ends_the_run_with_an_error() {
     let path = dir.path().join("cells.txt");
     b.receipt = Some(Receipt::new(path.clone(), Duration::from_millis(300)));
     let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> { Ok(None) };
-    let at = Instant::now();
     let e = b.run(&mut Unsettled, &mut no_switch).unwrap_err();
     assert!(e.to_string().contains("stalled"), "{e}");
-    assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
     left_as_found(&bytes, &tape);
     assert!(!path.exists());
 }
@@ -3458,6 +3464,16 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
             libc::cfmakeraw(&mut t);
             assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &t), 0);
         }
+        // The report alone ends nothing: it must be there before the short wait is over, so it
+        // is written before the probe starts, as a terminal that answered at once would have it
+        // (`ts6_the_probe_takes_the_last_report_before_the_attributes`), never raced against
+        // the 400 ms (F-timing). `─` at the top left, wide: column 3.
+        let before = matches!(answer, Answer::Cursor { alone: true, .. }).then_some("\x1b[1;3R");
+        if let Some(reply) = before {
+            // SAFETY: writes a live buffer to the master this test opened (read once the probe
+            // asks).
+            unsafe { libc::write(master, reply.as_ptr().cast(), reply.len()) };
+        }
         let terminal = std::thread::spawn(move || {
             let mut got = Vec::new();
             let until = Instant::now() + Duration::from_secs(5);
@@ -3493,17 +3509,28 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
                 Answer::Attributes => "\x1b[?62;22c".to_string(),
                 Answer::Nothing => String::new(),
             };
-            // SAFETY: writes a live buffer to the master this test opened.
-            unsafe { libc::write(master, reply.as_ptr().cast(), reply.len()) };
+            match before {
+                Some(written) => {
+                    assert_eq!(reply, written, "{answer:?}: the report written before")
+                }
+                // SAFETY: writes a live buffer to the master this test opened.
+                None => unsafe {
+                    libc::write(master, reply.as_ptr().cast(), reply.len());
+                },
+            }
             vt.cell(0, 0).symbol.clone()
         });
-        // A long wait where the answers end it, a short one where nothing does.
+        // A wait past the hang guard where the answers end it — so its end in time is theirs,
+        // at once, no clock deciding it (F-timing) — and a short one where nothing does.
         let silent = matches!(answer, Answer::Nothing | Answer::Cursor { alone: true, .. });
-        let wait = Duration::from_millis(if silent { 400 } else { 10_000 });
+        let wait = match silent {
+            true => Duration::from_millis(400),
+            false => HANG * 2,
+        };
         let at = Instant::now();
-        let probed = probe(slave, slave, wait).unwrap();
+        let probed = probed(slave, wait);
         let took = at.elapsed();
-        let drawn = terminal.join().unwrap();
+        let drawn = joined(terminal);
         // SAFETY: closes the two ends this test opened.
         unsafe {
             libc::close(slave);
@@ -3520,14 +3547,36 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
         );
         assert_eq!(probed.kitty, kitty, "{answer:?}: the kitty flags");
         if silent {
-            assert!(
-                took >= wait && took < wait + Duration::from_secs(2),
-                "{took:?}"
-            );
-        } else {
-            assert!(took < wait / 2, "{answer:?}: at once, {took:?}");
+            // Waited out whole: a floor, which a loaded machine only clears more easily; that
+            // it ends then, never a hang, is [`probed`]'s guard.
+            assert!(took >= wait, "{answer:?}: {took:?}");
         }
     }
+}
+
+/// `thread`'s result once it has ended, at most [`HANG`] — a ceiling for a hang only; a panic
+/// there is this test's.
+fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
+    let at = Instant::now();
+    while !thread.is_finished() {
+        assert!(at.elapsed() < HANG, "a thread did not end within {HANG:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// [`probe`] on `fd` (the terminal's input and output) with `wait`, on a thread of its own: what
+/// it read, once it returns — at most [`HANG`], a ceiling for a hang only (F-timing).
+fn probed(fd: libc::c_int, wait: Duration) -> Probed {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe(fd, fd, wait));
+    });
+    let read = rx.recv_timeout(HANG);
+    read.unwrap_or_else(|_| panic!("the probe did not return within {HANG:?}"))
+        .unwrap()
 }
 
 /// The stand-in an ambiguous-wide terminal is sent for the cell (`x`, `y`) of `grid`: §10's,
@@ -4253,7 +4302,9 @@ fn a_terminal_that_hangs_up_during_the_probe_is_asked_nothing_more() {
 }
 
 /// Ctrl+C ends a receipt run whose screen never settles at once — the terminal restored, exit
-/// 130 — instead of holding the terminal until the watchdog.
+/// 130 — instead of holding the terminal until the watchdog. The receipt's own time is past the
+/// scripted terminal's guard ([`IDLE_LOOKS`]), so an end by Ctrl+C is Ctrl+C's, no clock deciding
+/// it (F-timing): its time up first would be an error, not the signal.
 #[test]
 fn ctrl_c_ends_a_receipt_run() {
     let tape = Tape::default();
@@ -4266,15 +4317,10 @@ fn ctrl_c_ends_a_receipt_run() {
     let bytes = Bytes::default();
     let mut b = Backend::new(tape.clone(), bytes.clone(), skin(), true);
     let dir = tempfile::tempdir().unwrap();
-    b.receipt = Some(Receipt::new(
-        dir.path().join("cells.txt"),
-        Duration::from_secs(2),
-    ));
+    b.receipt = Some(Receipt::new(dir.path().join("cells.txt"), HANG * 10));
     let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> { Ok(None) };
-    let at = Instant::now();
     let end = b.run(&mut Unsettled, &mut no_switch);
     assert_eq!(end.unwrap(), End::Signal(libc::SIGINT));
-    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
     left_as_found(&bytes, &tape);
     assert_eq!(Signalled(libc::SIGINT).exit_code(), 130);
 }
@@ -4357,6 +4403,10 @@ fn ts6_a_click_on_the_mode_button_moved_for_a_wide_letter_is_the_switch() {
 /// Set in the child [`receipt_watchdog_child`] runs.
 const WATCHDOG_CHILD: &str = "SOPEN_TEST_RECEIPT_WATCHDOG_CHILD";
 
+/// The child's line once its receipt is written: what the watchdog then ends is a window that
+/// stalls after its dump.
+const DUMPED: &str = "sopen-test-dumped";
+
 /// Not a test of its own (it returns at once): the child of
 /// [`a_window_receipt_that_stalls_after_its_dump_ends_at_the_deadline`] — a window run with
 /// `SOPEN_CELLS` as the runner arms it (a 1 s watchdog), its receipt written, then the window
@@ -4367,7 +4417,6 @@ fn receipt_watchdog_child() {
         return;
     }
     let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    crate::gui::arm_watchdog(1, "cells", returned);
     let dir = tempfile::tempdir().unwrap();
     let fx = fixture(0);
     let (mut drv, _) = window(&fx, 100, 30);
@@ -4383,33 +4432,85 @@ fn receipt_watchdog_child() {
             result: Arc::default(),
         }),
     };
+    // Armed once the window is made, as a run arms it before its window's passes: its 1 s is the
+    // dump's, not the fixture's.
+    crate::gui::arm_watchdog(1, "cells", returned);
     drv.until(&mut win, 20, |w| w.dump.as_ref().is_some_and(|d| d.written));
-    // The stall: the window never closes.
-    std::thread::sleep(Duration::from_secs(20));
+    eprintln!("{DUMPED}");
+    // The stall: the window never closes — not before twice the hang guard, so the watchdog's
+    // end (1 s) is the only one a run of the test sees.
+    std::thread::sleep(HANG * 2);
 }
 
 /// A window's receipt run whose window stalls after the receipt is written still ends at the
 /// watchdog's deadline (exit 1, its line): the watchdog stays armed until the window's runner
-/// returns, not until the receipt is written.
+/// returns, not until the receipt is written. The code and the line say which end it was, no
+/// clock (F-timing): the stall's own end would be the child's test passing, exit 0. The child's
+/// [`DUMPED`] line says its dump came first — a watchdog that fired before it tested nothing of
+/// "after the dump".
 #[test]
 fn a_window_receipt_that_stalls_after_its_dump_ends_at_the_deadline() {
-    let at = Instant::now();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "gui::term::tests::receipt_watchdog_child",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(WATCHDOG_CHILD, "1")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    let took = at.elapsed();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "gui::term::tests::receipt_watchdog_child",
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(WATCHDOG_CHILD, "1");
+    let out = output_within(cmd);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(DUMPED),
+        "the watchdog fired before the dump: {err}"
+    );
     assert!(err.contains("the cells hook stalled for 1 s"), "{err}");
-    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// `cmd`'s output (no input) once it has ended, at most [`HANG`] — a ceiling for a hang only: a
+/// child still there then is killed and reaped (it is this test's, never reaped before), and the
+/// test fails.
+fn output_within(mut cmd: std::process::Command) -> std::process::Output {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = (cmd.stdin(Stdio::null()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<_>));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<_>));
+    let at = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if at.elapsed() >= HANG {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end within {HANG:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let end =
+        |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(HANG).expect("its output ended");
+    std::process::Output {
+        status,
+        stdout: end(stdout),
+        stderr: end(stderr),
+    }
 }
 
 /// The probe reads every answer that came with the device attributes: a terminal that sends them
@@ -4427,8 +4528,8 @@ fn ts6_the_probe_reads_the_answers_after_the_attributes_in_the_same_read() {
     let reply = "\x1b[?1;2c\x1b[1;3R\x1b[?0u";
     // SAFETY: writes a live buffer to the master this test opened (read once the probe asks).
     unsafe { libc::write(master, reply.as_ptr().cast(), reply.len()) };
-    let at = Instant::now();
-    let probed = probe(slave, slave, Duration::from_secs(5)).unwrap();
+    // A wait past the hang guard: only the attributes end it in time.
+    let probed = probed(slave, HANG * 2);
     // SAFETY: closes the two ends this test opened.
     unsafe {
         libc::close(slave);
@@ -4436,7 +4537,6 @@ fn ts6_the_probe_reads_the_answers_after_the_attributes_in_the_same_read() {
     }
     assert!(probed.ambiguous, "the report after the attributes");
     assert!(probed.kitty, "the kitty flags after the attributes");
-    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
 }
 
 /// A name's box line between a wide glyph and a letter (`한─b`, `b─한`) is content: the glyphs on

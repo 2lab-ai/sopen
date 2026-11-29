@@ -579,16 +579,27 @@ fn tw2_each_end_of_hosts_half_is_its_line_and_the_terminal_stays() {
 /// HOST's stderr line on the status row; a key typed then is not read (F7's dialog never opens);
 /// Ctrl+C closes HOST's input, and HOST's kept cue brings the terminal back as it was before the
 /// switch, with the kept line. Ctrl+C with the link cut instead: the lost-link line.
+///
+/// "Back once HOST says kept, not when its window ends" is told by the window, not by a clock
+/// (F-timing): the window is held by a file ([`Held`]), so it ends only once the test lets it
+/// go, and it has not ended when the terminal is back.
 #[test]
 fn tw2_ctrl_c_ends_hosts_input_and_the_terminal_comes_back_as_before() {
-    // As HOST's window does: kept, it lives on, and the forward's script holds the session.
-    let body = "echo 'opening the window there' >&2; cat > /dev/null; echo sopen-xtools-kept; \
-                exec sleep 30";
+    // As HOST's window does: kept, it lives on and lets the session go (its relays close its
+    // outputs, 10 §7.3), while the forward's script holds the session, so ssh never ends by
+    // itself. Once the switch has ended ssh, nothing holds ssh's output, as with a real client:
+    // `SwitchRun::ended` waits for no reader.
     let fx = fixture_with(0, &[]);
     dual(&fx);
     let before = state_of(&fx);
     let tmp = tempfile::tempdir().unwrap();
-    stand_in(tmp.path(), body);
+    let body = format!(
+        "echo 'opening the window there' >&2; cat > /dev/null; echo sopen-xtools-kept; \
+         exec >/dev/null 2>&1; {}",
+        held_body(tmp.path())
+    );
+    stand_in(tmp.path(), &body);
+    let window = Held::new(tmp.path());
     let remote = remote_for(tmp.path(), &tmp.path().join("sopen"), &fx.root);
     let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
     let ran = Rc::new(Ran::default());
@@ -613,14 +624,12 @@ fn tw2_ctrl_c_ends_hosts_input_and_the_terminal_comes_back_as_before() {
         (ctrl_q(), Some(after(&ran, &fx, &bytes, 1))),
     ];
     script(&tape, &fx, events);
-    let started = std::time::Instant::now();
     assert_eq!(run(&mut b, &fx, &remote, &ran), End::Closed);
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "back once HOST says kept, not when its window ends: {:?}",
-        started.elapsed()
+        window.holding(),
+        "back once HOST says kept, not when its window ends"
     );
-    kill_recorded(tmp.path(), "sopen-pid");
+    drop(window);
     assert_eq!(
         *ran.said.borrow(),
         [Some(
@@ -681,13 +690,18 @@ fn tw2_ctrl_c_ends_hosts_input_and_the_terminal_comes_back_as_before() {
 }
 
 /// A HOST that never answers its input's end: the box says Ctrl+C closed it, and a second Ctrl+C
-/// ends this run's ssh client (its pid alone) — the link lost, the terminal back.
+/// ends this run's ssh client (its pid alone) — the link lost, the terminal back. HOST is held by
+/// a file ([`Held`]) and has not ended when the terminal is back: the second Ctrl+C ended the
+/// run, not HOST's own end (F-timing; no clock decides it).
 #[test]
 fn a_second_ctrl_c_ends_this_runs_ssh() {
     let fx = fixture_with(0, &[]);
     dual(&fx);
     let tmp = tempfile::tempdir().unwrap();
-    stand_in(tmp.path(), "exec sleep 30");
+    // The stand-in HOST sopen outlives the ssh client killed under it, as HOST's would. It keeps
+    // the session's output open, so `SwitchRun::ended` still waits out its 2 s for the readers.
+    stand_in(tmp.path(), &held_body(tmp.path()));
+    let host = Held::new(tmp.path());
     let remote = remote_for(tmp.path(), &tmp.path().join("sopen"), &fx.root);
     let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
     let ran = Rc::new(Ran::default());
@@ -698,34 +712,48 @@ fn a_second_ctrl_c_ends_this_runs_ssh() {
         (ctrl_q(), Some(after(&ran, &fx, &bytes, 1))),
     ];
     script(&tape, &fx, events);
-    let started = std::time::Instant::now();
     assert_eq!(run(&mut b, &fx, &remote, &ran), End::Closed);
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "not ssh's 30 s"
-    );
+    assert!(host.holding(), "back by the second Ctrl+C, not HOST's end");
     assert_eq!(
         *ran.said.borrow(),
         [Some(
             "lost the link to box; a window there with unsaved edits stays open".into()
         )]
     );
-    // The stand-in HOST sopen (`sleep`) outlives the ssh client killed under it, as HOST's would.
-    if let Some(pid) = lines(tmp.path(), "sopen-pid")
-        .first()
-        .and_then(|p| p.parse().ok())
-    {
-        // SAFETY: the pid this test's stand-in recorded.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+/// A stand-in HOST sopen's body that holds — no clock, no signal — while `alive` in `dir` exists
+/// ([`Held`]), then leaves `ended` there as it goes.
+fn held_body(dir: &Path) -> String {
+    let file = |name: &str| forward::quote(dir.join(name).to_str().unwrap());
+    format!(
+        "while [ -e {alive} ]; do sleep 1; done; : > {ended}",
+        alive = file("alive"),
+        ended = file("ended")
+    )
+}
+
+/// The `alive` file a [`held_body`] holds while it exists: made here, removed when this goes —
+/// however the test leaves, a panic included — so the stand-in ends within a second, signalled
+/// by nobody (a pid it recorded may be another process's by then).
+struct Held(PathBuf);
+
+impl Held {
+    fn new(dir: &Path) -> Held {
+        std::fs::write(dir.join("alive"), b"").unwrap();
+        Held(dir.to_path_buf())
+    }
+
+    /// Whether the stand-in has not left its hold: it has not passed its loop (`ended`), which
+    /// it does only once this has gone. A pid's existence would not say so — a zombie has one.
+    fn holding(&self) -> bool {
+        !self.0.join("ended").exists()
     }
 }
 
-/// The process whose pid the stand-in recorded in `name` (`sopen-pid`: a HOST sopen that outlives
-/// the ssh client), ended.
-fn kill_recorded(dir: &Path, name: &str) {
-    if let Some(pid) = lines(dir, name).first().and_then(|p| p.parse().ok()) {
-        // SAFETY: a pid this test's stand-in recorded.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("alive"));
     }
 }
 
@@ -1630,13 +1658,16 @@ fn the_browsers_a_switch_made_are_finished_after_the_run() {
 }
 
 /// A signal that ends the terminal's run while the window is on HOST: the run ends by it, and
-/// this run's ssh client is ended and reaped with it (never left behind).
+/// this run's ssh client is ended and reaped with it (never left behind). HOST is held by a file
+/// ([`Held`]) and has not ended when the run has: the signal ended it, not HOST's own end, which
+/// would end the run with the signal's code all the same (F-timing; no clock decides it).
 #[test]
 fn a_signal_while_away_ends_the_run_and_its_ssh() {
     let fx = fixture_with(0, &[]);
     dual(&fx);
     let tmp = tempfile::tempdir().unwrap();
-    stand_in(tmp.path(), "exec sleep 30");
+    stand_in(tmp.path(), &held_body(tmp.path()));
+    let host = Held::new(tmp.path());
     let remote = remote_for(tmp.path(), &tmp.path().join("sopen"), &fx.root);
     let (mut b, tape, _bytes) = backend(&fx, 100, 30, false);
     let ran = Rc::new(Ran::default());
@@ -1647,16 +1678,13 @@ fn a_signal_while_away_ends_the_run_and_its_ssh() {
     ];
     script(&tape, &fx, events);
     tape.0.borrow_mut().stop = Some(libc::SIGTERM);
-    let started = std::time::Instant::now();
     assert_eq!(run(&mut b, &fx, &remote, &ran), End::Signal(libc::SIGTERM));
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
+        host.holding(),
+        "the run ended by the signal, not HOST's end"
     );
     let ssh: i32 = lines(tmp.path(), "ssh-pid")[0].parse().unwrap();
     assert!(gone(ssh), "the ssh client ended and reaped");
-    kill_recorded(tmp.path(), "sopen-pid");
 }
 
 /// HOST's state past the bound for it (64 MiB): dropped whole, never read cut — the terminal
