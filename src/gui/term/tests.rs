@@ -4488,6 +4488,8 @@ fn ew1_the_editors_unsaved_edit_crosses_the_switch_and_back() {
             let cmd = crate::gui::testkit::command(false);
             drv.key(&mut switched, Key::S, cmd);
             drv.idle(&mut switched, 2);
+            // The Save runs on the editor's worker (ED-progress): waited for.
+            drv.until(&mut switched, 20, |w| w.ready());
             assert_eq!(
                 std::fs::read(&file).unwrap(),
                 b"abx\n",

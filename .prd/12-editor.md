@@ -390,7 +390,10 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 
 ### 6.4 Leaving
 
-- **Esc or F3** leaves the editor for where F4 was pressed (§6.2's last column).
+- **Esc or F3** leaves the editor for where F4 was pressed (§6.2's last column). While a job of the
+  editor's runs (a Save, a read again, Restore or Discard; §9.1, §9.4, §9.5) Esc stops that job
+  instead, where it can still be stopped, and the editor stays; F3 and every other exit wait for
+  the job.
 - **F4** leaves it for the Enter viewer on this file, Text view, at the caret (08 §5's place rule). So
   F4 moves between viewing and editing a file.
 - **Shift+F4** leaves it and then opens the file in VS Code / Zed (E3). One editor at a time, so the
@@ -399,8 +402,10 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
   other key after F9 — Esc among them — ends the waiting and goes with its text, typing nothing
   (08 D4).
 - **Every exit asks first when there are unsaved edits** (§9.6): Esc, F3, F4, Shift+F4, F9 then
-  another view, F3 / F4 / Enter on another file in the column, Ctrl/⌘+R, the window's close
-  (Ctrl/⌘+Q and +W among them) and the switch (10 §7.4, T30).
+  another view, F3 / F4 / Enter on another file in the column, the window's close (Ctrl/⌘+Q and
+  +W among them) and the switch (10 §7.4, T30).
+- **Ctrl/⌘+R is no exit**: it reads the file again in place, the editor open (§9.4), and asks the
+  same four choices first when there are unsaved edits.
 - **Started as the editor** (E33, §11), Esc and F3 end xtools once the editor has closed.
 
 ## 7. The buffer (E11–E17, E35–E37)
@@ -712,15 +717,55 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
 5. `replace_guarded`, the journal recording each step (07 §3.1).
 6. Once it has landed: §9.3.
 
-- **While it runs**: progress and Cancel, as the image window's `Saving` shows them.
+- **While it runs**: progress and Cancel, as the image window's `Saving` shows them
+  (ED-progress, `gui/browser/editing/job.rs`).
+  - **On a worker.** Save, Overwrite and Save copy run on the editor's worker, the connect of the
+    editor's `Origin` at its first use (E14) and its probe among them, so no request holds the
+    window's pass. The worker saves a copy of the document (`Buffer::restore` over the same
+    original, add buffer and pieces); once that copy is marked saved, the editor is too, its
+    pieces being the ones the copy was made of.
+  - **The status row** says where the Save is and whether Esc still stops it:
+    `saving — uploading 52.4 MB… · Esc stops it · editing resumes when the save is done`, then
+    `re-reading the file 37 % (19.4 of 52.4 MB)`, `replacing the file… · it can no longer be
+    stopped`, `checking what it replaced 37 % (…)`; with an exit waiting, its tail is `the editor
+    goes on when the save is done`. The upload says its size, not its bytes so far:
+    `RemoteFs::create_from` takes the staged file's path and reads it itself
+    (`remote/mod.rs:542`), so no reader the editor hands it could count the bytes, and it tells
+    no count. A reconcile's reads say `checking an interrupted save`, Overwrite's read `reading
+    the file as it is now 37 % (…)`.
+  - **Esc stops it** where nothing has changed yet: at the temp's name, between the upload's
+    chunks, after the upload, during today's re-read before the rename, and during Overwrite's
+    read. The replace is decided once, at the step where it is next (on the link route, at the
+    rename, after the re-read). A stop that won leaves the file as it was, with no temp or link
+    of the Save left beside it and its staged copy gone from `.edits` (the edits are in the
+    editor and the journal), and the edits unsaved: `stopped: nothing was written; editor.rs is
+    as it was` — said only for a stop known to be clean: one that panicked says its panic, and
+    one that left anything says what. Where the server refuses to remove a temp or a link of
+    it, the line names each (`stopped, but <path> is left beside the file — remove it by hand`);
+    every file a Save makes beside the file is tracked for that (`edit::file::NotSaved::left`),
+    Save copy's temp too, and a Save that fails names them as well, before its own line. A
+    staged copy that cannot be removed is named too (`its staged copy stays at <path>`).
+    Past that point Esc is refused and the Save runs to its end, its line saying `it can no
+    longer be stopped`. A reconcile's reads are never cut short: a read cut short there would
+    look like an unknown outcome.
+  - **A worker that panics** hands the session and the `Origin` back all the same: the Save is a
+    failure that says whether it had begun to replace the file, its record (if one was begun) an
+    unknown outcome that the next Save reconciles first, its staged copy removed. Save copy, which
+    keeps no record and replaces nothing, says that the file was not touched and that a part-made
+    copy or its temporary file may be left beside it.
+  - **A Save that writes is a running Save** for the window (07 §10): the switch to another machine
+    waits for it, and the window's close and every exit of §6.4 wait for it. A window that goes
+    away meanwhile hands it to the run's end, as a closed viewer's Save is handed. A played key
+    (`SOPEN_KEYS`) waits for it too.
   - A remote Save moves the file three times: the upload, today's re-read before the rename and the
     link check after it — 1 MB in 0.9–2.1 s, 100 MB in 87–225 s at 07's rates [S *editor* §5.1,
     tripled].
   - A streamed hex Save's server copy (07 §4.2) does not fit here: its temp must keep the size as
     opened, and a text edit changes the size.
-- **No edits while a Save runs** (E24), as in 07 §10's hex and image windows. The status row says
-  `saving — editing resumes when the save is done`; the view still scrolls. The baseline after it is
-  the bytes staged.
+- **No edits while a Save runs** (E24), as in 07 §10's hex and image windows. No edit, undo or
+  redo is made, and no second Save, Save copy or Save As… starts. The status row says `saving —
+  editing resumes when the save is done`, the Save's progress between its two halves; the view
+  still scrolls and Find still works. The baseline after it is the bytes staged.
 - **The result**: `saved host:/abs · backup <path>` (07 §10).
 
 ### 9.2 A file changed since it was read (E22, E23)
@@ -746,8 +791,10 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
   - The file is read again as it is now (with progress, up to 256 MiB).
   - That version is written to the backup folder beside the session's first backup, and its path is
     printed. The version Overwrite replaces is never lost.
-  - Its stat, SHA-256 and (local) device and inode become the baseline, so a change between that read
-    and the replace is caught again (E32).
+  - Its stat, SHA-256 and (local) device and inode are the baseline of the replace that follows, so
+    a change between that read and the replace is caught again (E32). They become the session's
+    baseline only once that replace lands: an Overwrite stopped or failed leaves it as it was, and
+    the next Save asks again.
   - A file that is gone, a link or not a regular file gets no Overwrite: there is no version to back
     up, and `check_target` replaces only a regular file. Save As… and the menu's Save copy remain.
 - **Two editors on one file** — two xtools windows, or the editor and VS Code — meet here: the second
@@ -780,13 +827,21 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
     file's stat alone, so neither re-reads or warns.
   - A clean local editor reads the file again at its place and says §7.3's `undo history cleared —
     the file was read again`; when that read fails it keeps its text and says `editor.rs changed on
-    disk; reading it again failed: <why> — Save will ask`. A clean remote editor reads nothing on
-    the window's thread: it says `editor.rs changed on disk — Ctrl+R reads it again` and keeps its
-    text (Ctrl/⌘+R reads it on a worker). Reload, which the owner asks for, still reads on the
-    window's thread, bounded by the SFTP stall timeout; ED-progress moves both remote reads to a
-    worker. One with unsaved edits reads nothing and says `editor.rs changed on disk — Save will
-    ask` (a `FilesChanged` does not say which write it was). Each change is acted on once: the
-    same stat at a later event says and reads nothing again.
+    disk; reading it again failed: <why> — Save will ask`. A clean remote editor reads nothing by
+    itself: it says `editor.rs changed on disk — Ctrl+R reads it again` and keeps its text. One with
+    unsaved edits reads nothing and says `editor.rs changed on disk — Save will ask` (a
+    `FilesChanged` does not say which write it was). Each change is acted on once: the same stat at
+    a later event says and reads nothing again.
+  - **Every read again runs on the editor's worker** (ED-progress): this re-read, Ctrl/⌘+R and
+    §9.2's Reload. A remote one goes over the editor's `Origin`, its connect included; a local one
+    reads the disk. Ctrl/⌘+R reads the file in place: the editor stays open, and with unsaved edits
+    the close prompt asks first. Its Discard drops them only once the file read again lands. While
+    the read runs, no edit is made, every exit waits for it, and the status row says `reading
+    editor.rs again — 37 % (…) · Esc stops it`. Esc stops it between its chunks: the text, its edits
+    and its journal are then as they were, and the row says `stopped: editor.rs was not read again —
+    the text is as it was`. A read that lands takes the caret's place. Under §9.5's recovery row a
+    clean local editor reads nothing by itself either: the text there is the one Restore would
+    replace. It says `Ctrl+R reads it again`.
 - **A deleted file never closes the editor.** The buffer stays, and the status row says `editor.rs was
   deleted on disk — Save copy or F7 keeps your text`. Save then opens §9.2's dialog without Overwrite.
 - **A delete in the column whose selection holds the edited file** — F8, Del, Shift+F8 or Shift+Del
@@ -860,10 +915,19 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
     Discard's first use. A read cancelled meanwhile offers nothing. Later and Discard over
     nothing read close the editor and give back the viewer F4 was pressed in, as a failed read
     does — with none kept (F4 waited for that viewer's prompt), they open nothing.
-  - Restore and Discard run on the window's thread, as Save and Reload do here: Restore hashes
-    the file whole when the size and mtime are the baseline's, and both reconcile a cut-off Save
-    from fresh reads — on a remote, content hashed up to 256 MiB. ED-progress moves them to a
-    worker.
+  - Restore and Discard run on the editor's worker, as Save and Reload do (ED-progress). Restore
+    hashes the file whole when the size and mtime are the baseline's, and both reconcile a
+    cut-off Save from fresh reads — on a remote, content hashed up to 256 MiB. The row stays up
+    meanwhile, inert (its buttons off), and says where they are: `restoring — checking the
+    file 37 % (…) · Esc stops it`. Esc, or a click outside it, stops them before anything
+    changes: while the `Origin`'s connection is made, and during every read before the first
+    change — the reconcile of a cut-off Save, and Restore's hash of the file when no Save was cut
+    off — each read ending at its next chunk (`file::Stop`; the listing's `check_text` stops the
+    same way when the read is cancelled). The Recovery is then handed back as a refusal hands it,
+    its lock held: the journal byte for byte as it was, its row offered again, and the row says
+    `stopped: nothing was changed; the edits stay at <journal>`. Once the settle has begun (its
+    first change) they run to the end, and the row says `it runs to the end`: a reconcile cut
+    short then would read as an unknown outcome.
   - **Known limit (F-recover-deleted)**: a deleted file's journal is offered only while its entry
     is still listed — F4 on a listing made before the delete opens the editor on nothing, the row
     over it, and Restore rebuilds from the journal. After a re-list nothing reaches it: no window
@@ -1354,7 +1418,7 @@ they wait on.
 | ED-layout | §6, §5's binding and §9.3–§9.4: rule 1a before `git_wide`; the column and every key of §6.3; F4 and Shift+F4 in every context; every exit through §9.6; §9.3 after a Save; §9.4's stat and the delete dialog's line; the editor's rows under `Context::Editor`; the hook's E5 rule and Shift known (E31); the translator's Ctrl+V (E9) — carried from ED-ops: while `^K` waits, Ctrl+C arrives as `Copy` (Ctrl+K C) and the window's Ctrl/⌘+V as `Paste` (Ctrl+K V), but the terminal drops Ctrl+V (`term_input.rs:236`) and the window sends no event for Ctrl/⌘+V with an empty clipboard, so `^K` stays armed there until the next key; carried from ED-dialogs: each pass gives its inputs to `EditView::press` in order until `EditView::asking`, removes every event it gave from the pass, then calls `EditView::dialogs_ui`, which reads only the rest; the switch state's `editor` fields; the editor in `close_requested`; F1's terminal lines; the receipt hooks, `exit=editor` among them. EK-2–EK-6, EL-1–EL-6, EW-1, EW-2, ES-1's view half, ES-4, ES-7. Its first cut (X5's) leaves §9.1's progress and Cancel on a worker to ED-progress, §9.5's recovery row at F4 to ED-recover, and E14/E15's read on the preview's stream (ES-6) to ED-stream. Texts: 01 §9, A11, A2's F4 sentence; 02 §3.1, §4.4; 03 §6.2, §9.1; 04 §2 row 4, §6.1; 07 §1, §2, §3, §10; 08 §7.5; AGENTS.md; the README's F4 lines | `src/gui/browser/view.rs` (rule 1a and its table test); `src/gui/browser.rs` (`panels_ui`'s editor branch, `edit`, `close_requested`, the receipt hooks); `src/gui/browser/keys.rs` (the F4 rows `:456, 496, 503`, `Context::Editor` and its rows); `src/gui/browser/ops.rs` (the delete dialog's edited-file line); `src/gui/mod.rs` (the E5 rule and Shift known in the hook only); `src/gui/term_input.rs` and `src/gui/term_input/tests.rs` (the Ctrl+V branch, `:236`, and its rows); `src/gui/browser/switch_state.rs` and `src/gui/browser/switch_state/tests.rs` (the `editor` fields and `v`); `src/gui/help.rs` (the editor's terminal lines); `src/gui/browser/tests/s7.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈550 | XW-grid, XW-list, XW-dialogs (`ops.rs`), XW-shell and 04's KL-W4 (`gui/mod.rs`), VM-7's input half (`keys.rs`, `gui/mod.rs`), X2's units (`switch_state.rs`), X4-graph (the Git tab is the git panel in cells: EL-4, EG-1) and X4-state, X4's last unit (it hands over `switch_state.rs`, whose `v` ED-layout bumps again for the editor's fields: 10 §17), VM-D0 and KL-W6 (04, the README, AGENTS.md), ED-dialogs | **X5**: F4 edits in place |
 | ED-stream | E14/E15 and ES-6: F4 reads a remote file on the opening's stream — the preview's on screen, or the Enter viewer's F4 was pressed in, lent and never taken, while it reads the file as it is — so the whole read fetches only what that stream has not cached, a file that changes under it is refused, and a remote file over 256 MiB is refused with nothing read; with none, a stream opened as an opening opens one, closed with the read. The editor's Saves go over an `Origin` that connects at its first use and closes with the editor. Text: §7.4 only | `src/gui/browser/editing.rs`'s read functions (`read_whole`, `read_streamed`, `open_stream`, `Bulk`, `Remote`, `read_remote`, `read_again`), `start_editor_on` and the editor's `Origin` (its Saves, Save copy and Reload); `src/gui/browser/preview.rs` and `src/gui/browser/view_set.rs` (the stream lent), `src/gui/browser/prepare.rs` (`Host::stream`), `src/gui/browser.rs` (no preview prepared while the read is on its way); their tests in `s7.rs`. `editing.rs` is shared with ED-recover by function — its opening path and listing are ED-recover's — and whichever merges second rebases (10 §17's rule) | ≈300 (#198) | ED-layout; beside ED-recover | F4 on a previewed remote file reads only what the preview did not |
 | ED-recover | §9.5's recovery row at F4: the file's text journals listed on the read's worker after the read (the session's key; a gone file by its folder's real path), a text journal's lock tried again for 500 ms and another kind's never, a cancelled read offered nothing; the row in cells under §9.6's focus rule with Later as its Cancel; Restore · Later · Discard, several journals in turn, a refused journal shown and kept, a journal at its saved state offered; a failed read's row over an editor on nothing; `restore`'s refusals before any change. ES-3's rows that need the screen. Texts: §9.5, §9.6's E6 list, ES-3's refused note, this table, Tensions; AGENTS.md's editor row; `docs/tui.md`'s editor line | `src/gui/browser/editing/recover.rs`, `src/gui/browser/editing/recover/tests.rs` (new); `src/gui/browser/editing.rs` (the opening path: `start_editor`'s worker, `poll_reading`, `open_editor`, and `Chosen::Recover` in `editing_after`); `src/gui/edit/dialogs.rs` (`Up::Recover`, `Kept`, `Recover`, a box's first focus) and `src/gui/edit.rs` (their re-export); `src/edit/file.rs` (`restore`'s checks first and its Recovery handed back, its record's end, `discard`) and `src/edit/file/tests.rs` (their rows, `cut_off_save` for the screen's tests); `src/journal.rs` (`kind_of`, `Orphan::check_text`, `Fs::sha256`); `src/gui/browser/git_host.rs` (`git_stop_on_esc` yielding to the editor's dialogs); `src/cache.rs` (`host_key`) and its callers `src/gui/mod.rs` (`Origin::host`), `src/gui/binary.rs` (`host`), `src/main.rs` (`host_label`); `src/gui/browser/tests/s8.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈700 (measured) | ED-layout, ED-dialogs, ED-save; beside ED-stream | a crash's or a kill's edits come back at the file's next F4 |
-| ED-progress | §9.1's progress and Cancel: Save, Reload and the remote re-read (§9.4, Ctrl/⌘+R) on a worker with progress and Cancel, so no remote request holds the frame; Restore's remote hash and the reconcile Restore and Discard run on a cut-off Save, with them. Texts: §9.1's "While it runs", §9.4's re-read lines | `src/gui/browser/editing.rs` (`editor_save`, `editor_reload`, the re-read in `editor_looked`) and `src/gui/browser/editing/recover.rs` (Restore's call); `src/gui/edit/dialogs.rs` (where its progress and Cancel are drawn [추정]); their tests in `s7.rs` and `s8.rs` | ≈300 [추정] | ED-stream and ED-recover (it moves calls both of them touch) | a remote Save shows its progress and Esc stops it; the window never waits on the network |
+| ED-progress | §9.1's progress and Cancel: Save, Overwrite, Save copy, Reload and the reads again (§9.4's re-read, Ctrl/⌘+R now in place) on the editor's worker with progress and Esc, so no request holds the window's pass; Restore and Discard — their hash and the reconcile they run on a cut-off Save — with them, the recovery row up and inert meanwhile, Esc stopping them before their first change (`file::Stop`, the Recovery handed back). A job that writes is a running Save for the window: the switch and every exit wait for it, and a played key too. A Save that did not land is a typed `file::NotSaved`, the temp it left named. Texts: §6.4, §9.1's "While it runs", §9.4's re-read lines, §9.5's note; AGENTS.md's editor row | `src/gui/browser/editing/job.rs` and `job/tests.rs` (new); `src/gui/browser/editing.rs` (the Save and the reads moved to `job`, `editor_go`, `editor_hold`, `editor_writing`, `Editing::quiet`); `src/gui/browser/editing/recover.rs` (Restore's and Discard's jobs); `src/gui/edit/dialogs.rs` (`set_running`, `take_waiting`, `while_saving`, the inert row, `Recover::Stop`); `src/gui/browser.rs` (`settled`, `viewer_hold`, `writing_here`: a line each); `src/edit/file.rs` (`Stop`, `Restoring::Stopped`, `Discarding`, `NotSaved` and `Tracked`, `Look`'s stop, the stop of `save_with`, `overwrite_with` and `save_copy`, Overwrite's baseline after the landing, `save_interrupted`) and `src/edit/file/tests.rs` (the new signatures, `cut_off_remote_save`); `src/journal.rs` (`Fs::sha256`'s and `Orphan::check_text`'s stop); their tests in `s7.rs` and `s8.rs`, and the waits for a Save in `term_input/tests.rs` and `term/tests.rs` | ≈1,850 product lines net, `job.rs` 1,179 of them; ≈1,680 of tests (measured) | ED-stream and ED-recover (it moves calls both of them touch) | a remote Save shows its progress and Esc stops it; the window never waits on the network |
 | ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`). ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5 and T39 for text; the README's `sopen file.txt` and `EDITOR=sopen` lines | `src/main.rs` (the text route, `main.rs:678-684`), `tests/cli.rs` (its rows), the texts above | ≈100 | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there); before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor |
 

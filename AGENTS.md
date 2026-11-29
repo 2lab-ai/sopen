@@ -179,7 +179,7 @@ summary. Viewing a remote file as a stream and editing it (06, 07) live in:
 | `journal` (`src/journal.rs`) | the edit journal of the hex, image and media windows, the save intent and its reconciliation |
 | `gui::save_as` (`src/gui/save_as.rs`) | the Save As modal and writer the three windows share |
 | `gui::{hex,image,media}::file` | each window's write side: Save, Save copy, Save As's producer, recovery |
-| `edit` (`src/edit/`), `gui::edit`, `gui::browser::editing` | xtools's text editor (`.prd/12-editor.md`): the piece table, keys and armings, the whole read, the guarded Save and the `text` journal; its screen and dialogs in cells; F4 in the browser — rule 1a's column with its Dir and Git tabs, the binding of the keys, every exit through the close prompt, the recovery row at F4 of a journal an earlier session left (Restore · Later · Discard, `editing::recover`) |
+| `edit` (`src/edit/`), `gui::edit`, `gui::browser::editing` | xtools's text editor (`.prd/12-editor.md`): the piece table, keys and armings, the whole read, the guarded Save and the `text` journal; its screen and dialogs in cells; F4 in the browser — rule 1a's column with its Dir and Git tabs, the binding of the keys, every exit through the close prompt, the recovery row at F4 of a journal an earlier session left (Restore · Later · Discard, `editing::recover`), and the Save, the reads again, Restore and Discard on the editor's worker with their progress and Esc (`editing::job`) |
 | `gui::image::probe` | an image's header walk, the memory its decode needs, the thumbnail, partial pictures |
 
 The git panel (03) lives in:
