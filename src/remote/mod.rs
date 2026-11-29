@@ -20,10 +20,10 @@ pub(crate) use ranged::{
 };
 pub use ranged::{Asked, Completion, Ranged, Refused, Reply, Ticket, Wake};
 use sftp::refusal_row;
+pub(crate) use sftp::terminal_latched;
 #[cfg(test)]
 pub(crate) use sftp::unasked_refusal;
 pub use sftp::{connection_args, latch_terminal, take_refusals, SftpRemote};
-pub(crate) use sftp::{own_session, terminal_latched};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};

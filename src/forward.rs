@@ -842,7 +842,7 @@ pub(crate) struct Switch<'a> {
 /// HOST's half running ([`Switch::start`]): ssh, the way to end its input, what HOST said so
 /// far, and its two readers' ends.
 pub(crate) struct SwitchRun {
-    child: std::process::Child,
+    child: crate::spawn::Child,
     /// Dropped, ssh's input closes — after the state's line, whenever it is written.
     input: Option<std::sync::mpsc::Sender<()>>,
     heard: std::sync::Arc<std::sync::Mutex<SwitchHeard>>,
@@ -964,25 +964,24 @@ impl Switch<'_> {
     /// Starts HOST's half: ssh with [`switch_args`], `SSH_ASKPASS_REQUIRE=never` in its
     /// environment (as the ssh layer's commands and git's runner run it) and in a session of its
     /// own (the TUI holds the terminal: nothing ssh starts — a jump host's ssh, a `ProxyCommand`,
-    /// which BatchMode does not reach — may ask on it; `remote::own_session`), `state` and a
+    /// which BatchMode does not reach — may ask on it; [`crate::spawn`]), `state` and a
     /// newline on its input — written on a thread of its own, so a full pipe never holds the
     /// terminal — which then stays open; its output read for the cues, its standard error line by
     /// line.
     pub(crate) fn start(&self, state: &str) -> Result<SwitchRun> {
+        use crate::spawn::{Stream, Streams};
         use std::io::Write as _;
-        use std::process::Stdio;
         let words = switch_words(self.host, self.folder, self.env, self.install_paths);
         let args = switch_args(self.connection.clone(), self.host, words);
         crate::debug!("{}", crate::render_command(self.ssh, &args));
         let mut cmd = Command::new(self.ssh);
-        cmd.args(&args)
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::remote::own_session(&mut cmd);
-        let mut child = cmd
-            .spawn()
+        cmd.args(&args).env("SSH_ASKPASS_REQUIRE", "never");
+        let streams = Streams {
+            stdin: Stream::Piped,
+            stdout: Stream::Piped,
+            stderr: Stream::Piped,
+        };
+        let mut child = crate::spawn::start(cmd, streams, true)
             .context("cannot run ssh (is OpenSSH installed?)")?;
         let (input, closed) = std::sync::mpsc::channel::<()>();
         let mut stdin = child.stdin.take();

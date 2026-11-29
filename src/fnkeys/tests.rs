@@ -7,6 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::io::BufRead;
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -642,6 +643,33 @@ fn a_killed_process_does_not_run_zombie_or_reaped() {
 
 // ---------------------------------------------------------------------------------------------
 // The watchdog, in this process.
+
+/// The watchdog's first act ignores SIGTERM, SIGINT and SIGHUP, which its start (`posix_spawn` on
+/// macOS) cannot: a `killall sopen` leaves it to restore. Alone in a child process: a
+/// disposition is the whole process's.
+#[test]
+fn the_watchdog_ignores_the_stop_signals_itself() {
+    let test = "fnkeys::tests::the_watchdog_ignores_the_stop_signals_itself";
+    if crate::testutil::rerun_alone(test) {
+        return;
+    }
+    let ignored = |signal| {
+        // SAFETY: a null new action only reads the current one.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    for signal in signals {
+        // SAFETY: this process runs this test alone.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    assert!(!signals.into_iter().any(ignored));
+    deafen();
+    assert!(signals.into_iter().all(ignored));
+}
 
 /// The watchdog ends at the end of its input, and also — the pipe still open, as when another
 /// child kept a copy of its write end — once its holder no longer runs; either way it releases.

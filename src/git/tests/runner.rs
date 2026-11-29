@@ -636,6 +636,28 @@ fn a_snippet_runs_in_the_folder_with_its_arguments() {
     }
 }
 
+/// F-git-kill: a command starts without a fork of sopen. On macOS a fork runs libSystem's fork
+/// handlers in the child, and one waits for libnotify's one-time setup: begun by another thread
+/// (the TUI's first `localtime_r`, for its clock) the child waits for a thread it does not have,
+/// traps, and the kernel ends it with SIGKILL before its exec — `git version · signal 9 · 0.0 s`
+/// on a TUI's start. A fork handler on this thread counts the forks; `posix_spawn` runs none.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_starts_without_a_fork_of_sopen() {
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("r");
+    for (lane, runner) in fx.lanes() {
+        let before = crate::testutil::forks_here();
+        let done = runner.run(&read(&repo, &["version"]), &Handle::new());
+        ok(&lane, &done);
+        assert_eq!(
+            crate::testutil::forks_here(),
+            before,
+            "{lane}: git version was started through a fork of this process"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // G-R2: never a prompt
 

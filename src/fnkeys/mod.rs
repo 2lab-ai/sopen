@@ -36,9 +36,8 @@ use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -590,7 +589,7 @@ struct Running {
     _input: ChildStdin,
     /// Polled (`try_wait`) before each acquisition; never waited for otherwise: the watchdog
     /// ends after this process.
-    child: Child,
+    child: crate::spawn::Child,
 }
 
 impl Watchdog {
@@ -633,29 +632,22 @@ impl Watchdog {
             crate::debug!("F-key switch: its watchdog has ended; starting another");
             self.running = None;
         }
-        let mut cmd = command(dir, me)?;
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        if crate::debug_enabled() {
-            cmd.stderr(Stdio::inherit());
-        } else {
-            cmd.stderr(Stdio::null());
-        }
-        // SAFETY: setsid and signal are async-signal-safe, as `pre_exec` requires. A session of
-        // its own: a terminal's Ctrl-C or hangup does not reach it. SIGTERM, SIGINT and SIGHUP
-        // ignored: a `killall sopen` that ends this process leaves the watchdog to restore. It
-        // ends by itself once this process has.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                    libc::signal(signal, libc::SIG_IGN);
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn()?;
+        let cmd = command(dir, me)?;
+        use crate::spawn::{Stream, Streams};
+        let streams = Streams {
+            stdin: Stream::Piped,
+            stdout: Stream::Piped,
+            stderr: if crate::debug_enabled() {
+                Stream::Inherit
+            } else {
+                Stream::Null
+            },
+        };
+        // A session of its own: a terminal's Ctrl-C or hangup does not reach it; it ignores
+        // SIGTERM, SIGINT and SIGHUP itself ([`watchdog_main`]). It ends by itself once this
+        // process has. Never a fork of this process, which a thread of it can kill before its
+        // exec on macOS (`crate::spawn`, F-git-kill).
+        let mut child = crate::spawn::start(cmd, streams, true)?;
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -915,14 +907,27 @@ impl<S: Switch> Drop for Fkeys<S> {
 // ---------------------------------------------------------------------------------------------
 // The watchdog.
 
+/// The watchdog ignores SIGTERM, SIGINT and SIGHUP: a `killall sopen` that ends its holder
+/// leaves it to restore. Done by the watchdog itself, first thing (its start, `posix_spawn` on
+/// macOS, cannot ignore a signal for it); a signal before then ends it before it says it is
+/// ready, and its holder makes no acquisition.
+pub(crate) fn deafen() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a plain disposition change of this process.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+}
+
 /// `sopen --fkeys-watchdog <pid>:<start> --fkeys-dir <dir>` (hidden): says [`READY`] once it can
 /// read the switch and waits on its input, then waits for the end of that input — the pipe whose
 /// write end only the holder has — or for the holder to stop running, and releases for it
 /// (§6.3), retrying until the restore reads back or a live holder has the switch (at most
 /// [`Pace::DEFAULT`]'s total; then the state stays for the next start). Opens no window and prints
 /// nothing else (`SOPEN_LOG=debug` lines aside). Returns the exit code: 0, 1 when it gave up or
-/// could not start, 2 for an argument it cannot read.
+/// could not start, 2 for an argument it cannot read. First of all it ignores SIGTERM, SIGINT and
+/// SIGHUP ([`deafen`]).
 pub fn watchdog_main(holder: &str, dir: &Path) -> u8 {
+    deafen();
     let Some(holder) = Holder::parse(holder) else {
         crate::debug!("F-key watchdog: not a holder: {holder:?}");
         return 2;

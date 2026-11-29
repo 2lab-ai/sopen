@@ -14,9 +14,10 @@
 //! (F10): its root, the folders that open by themselves, each row's counts and growing size, read
 //! through [`remote::treefs`]'s worker — locally behind a watchdog, remotely on a connection of its
 //! own (`.prd/05-directory-tree.md`), [`scheme`] is the contract between a page view's web
-//! engine and the page server behind its `sopen-page` scheme (`.prd/09-web-view.md` §3.1), and
+//! engine and the page server behind its `sopen-page` scheme (`.prd/09-web-view.md` §3.1),
 //! [`channel`] reports and switches the release channel and updates sopen through Homebrew
-//! (`.prd/01-spec.md` §4b).
+//! (`.prd/01-spec.md` §4b), and [`spawn`] starts a child in a session of its own — git's commands,
+//! ssh's masters, the remote switch, the F-key watchdog — without a fork of sopen on macOS.
 
 // Under `sopen --tui` the standard output is the screen: a print there draws over it
 // (F-backup-stdout). The standard error is held while the terminal is, so it stays allowed; a
@@ -41,6 +42,7 @@ pub mod kind;
 pub mod raise;
 pub mod remote;
 pub mod scheme;
+pub mod spawn;
 pub mod stems;
 pub mod stream;
 pub mod target;
