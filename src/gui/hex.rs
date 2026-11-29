@@ -77,6 +77,17 @@ use {
 
 /// Bytes per row.
 pub const ROW: u64 = 16;
+
+/// Restore refused (07 §3): the window has edits of its own; its journal keeps a Save's record
+/// that tells later whether it landed; a question about an interrupted save's file waits; a
+/// write to its journal is on its way.
+const OWN_EDITS: &str = "not restored: this window has edits of its own — undo or save them first";
+const KEEPS_A_SAVE: &str =
+    "not restored: this window's journal keeps the record of a save whose outcome is unknown";
+const ANSWER_FIRST: &str =
+    "not restored: first answer the question about the interrupted save's file";
+const BEING_WRITTEN: &str =
+    "not restored: this window's journal is still being written — Restore again in a moment";
 /// The page cache: pages of this many bytes, at most [`PAGES`] of them held.
 const PAGE: u64 = 4096;
 const PAGES: usize = 64;
@@ -1770,6 +1781,11 @@ pub(super) struct HexWindow {
     pub(super) generation_gate: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     pub(super) before_drain: Option<Box<dyn FnMut() + Send>>,
+    /// Tests: while set, the journal's tick writes no generation that came due — the schedule
+    /// still takes every change — so a state a test builds over several passes is not cut by
+    /// 250 ms of wall clock.
+    #[cfg(test)]
+    pub(super) tick_held: bool,
     /// When the next generation is due, and whether the latest edit is kept.
     schedule: Schedule,
     /// The document revision last given to the schedule.
@@ -2348,6 +2364,8 @@ impl HexWindow {
             generation_gate: None,
             #[cfg(test)]
             before_drain: None,
+            #[cfg(test)]
+            tick_held: false,
             schedule: Schedule::default(),
             journal_rev: 0,
             writing: None,
@@ -3118,6 +3136,62 @@ impl HexWindow {
         self.journal_rev = self.doc.rev();
     }
 
+    /// Whether the window's own journal stands in the way of a Restore (07 §3: one window keeps
+    /// one journal): `Ok` once there is none — none was made, or the one its edits were kept in
+    /// before they were undone (the tick comes 250 ms after a change) is retired here. Retired
+    /// only while it holds nothing the window still needs: nothing unsaved, no generation on its
+    /// way to it, no Save running, no restored bytes still landing (it is then the journal an
+    /// earlier Restore took over, and holds them), no record of a Save whose outcome is unknown
+    /// and no question about an interrupted save's file, or answer to one, open — else the
+    /// refusal to say, and nothing changed. Removed as after a Save that landed (a removal that
+    /// fails is said, as there): the epoch moved first, so a generation begun before writes
+    /// nothing, and nothing is due.
+    fn retire_spent_journal(&mut self) -> std::result::Result<(), &'static str> {
+        if self.journal_dir.is_none() {
+            return Ok(());
+        }
+        if self.doc.unsaved() {
+            return Err(OWN_EDITS);
+        }
+        if self.cut_off.is_some() {
+            return Err(KEEPS_A_SAVE);
+        }
+        if self.left.is_some() {
+            return Err(ANSWER_FIRST);
+        }
+        if self.writing.is_some()
+            || self.job.is_some()
+            || !self.state_patches.is_empty()
+            || self.answering.is_some()
+            || self.removing.is_some()
+        {
+            return Err(BEING_WRITTEN);
+        }
+        let journal = self.journal.clone();
+        // Never waited for on the frame: whoever holds it is still writing.
+        let mut slot = match journal.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(BEING_WRITTEN),
+        };
+        if slot.as_ref().is_some_and(|j| j.pending_save().is_some()) {
+            return Err(KEEPS_A_SAVE);
+        }
+        self.journal_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(journal) = slot.take() {
+            if let Err(e) = journal.remove() {
+                self.opened.push(format!(
+                    "this window's journal of its undone edits could not be removed ({e:#})"
+                ));
+            }
+        }
+        drop(slot);
+        self.journal_dir = None;
+        self.schedule = Schedule::default();
+        self.journal_rev = self.doc.rev();
+        Ok(())
+    }
+
     /// Each pass: a change schedules the next generation at most 250 ms later; one that is due
     /// is written in the background, one at a time; a written one is taken.
     fn tick_journal(&mut self, ctx: &egui::Context) {
@@ -3148,7 +3222,11 @@ impl HexWindow {
         }
         let now = Instant::now();
         self.note_revision(now);
-        if self.job.is_none() && self.writing.is_none() && self.schedule.is_due(now) {
+        #[cfg(test)]
+        let held = self.tick_held;
+        #[cfg(not(test))]
+        let held = false;
+        if !held && self.job.is_none() && self.writing.is_none() && self.schedule.is_due(now) {
             self.write_generation(false);
         }
         if let Some(due) = self.schedule.due() {
@@ -3543,14 +3621,30 @@ impl HexWindow {
             _ => {}
         }
         // One window keeps one journal: with edits of its own, Restore is refused and the row
-        // stays.
-        if action == RowAction::Restore
-            && (self.doc.changed_count() > 0 || self.journal_dir.is_some())
-        {
-            self.status = Status::error(
-                "not restored: this window has edits of its own — undo or save them first",
+        // stays. Undone, they are its own no more and Restore goes ahead (07 §3), the journal
+        // they were kept in retired first — only for a Restore its row's checks let go ahead
+        // (below), so a refused one removes nothing.
+        if action == RowAction::Restore {
+            let goes = matches!(
+                &self.rows[i],
+                Row::Edits {
+                    check: journal::Restore::Apply { .. } | journal::Restore::Ask,
+                    ..
+                }
             );
-            return;
+            let refused = if self.doc.changed_count() > 0 {
+                Err(OWN_EDITS)
+            } else if goes {
+                self.retire_spent_journal()
+            } else if self.journal_dir.is_some() {
+                Err(OWN_EDITS)
+            } else {
+                Ok(())
+            };
+            if let Err(why) = refused {
+                self.status = Status::error(why);
+                return;
+            }
         }
         let row = self.rows.remove(i);
         match (row, action) {

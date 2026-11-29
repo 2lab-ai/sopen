@@ -7968,35 +7968,179 @@ mod stream {
     }
 
     /// Restore pressed while the window has edits of its own is refused — and the row stays,
-    /// its journal untouched; undone, Restore goes ahead.
+    /// its journal untouched; undone, Restore goes ahead (07 §3). In both orders the journal's
+    /// tick can take: the window's own edit kept in a journal of its own before the undo (the
+    /// tick comes 250 ms after a change: what a person's undo finds), that journal then going
+    /// with the undone edit; and never kept (the tick held). Either way the row's journal is the
+    /// one left, holding the restored edits.
     #[test]
     fn a_refused_restore_keeps_its_row() {
+        for kept in [true, false] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            let dir = ed.journals().pop().unwrap();
+            ed.reopen();
+            let rows = ed.rows();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            ed.win.tick_held = !kept;
+            ed.win.place(0x10, Pane::Hex);
+            ed.typed("CD");
+            if kept {
+                ed.kept();
+            }
+            assert_eq!(
+                ed.journals().len(),
+                if kept { 2 } else { 1 },
+                "kept={kept}: {:?}",
+                ed.journals()
+            );
+            ed.press_row("unsaved edits", RowAction::Restore);
+            assert_eq!(ed.rows(), rows, "kept={kept}: the row went");
+            assert_eq!(
+                ed.win.status.text,
+                "not restored: this window has edits of its own — undo or save them first",
+                "kept={kept}"
+            );
+            assert_eq!(
+                kept_in(&dir).0,
+                ["0x0: AB was 00"],
+                "kept={kept}: the journal changed"
+            );
+            ed.key(Key::Z, command(false));
+            ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+            ed.press_row("unsaved edits", RowAction::Restore);
+            ed.ready();
+            assert_eq!(ed.win.doc.byte(0), Some(0xAB), "kept={kept}");
+            assert_eq!(
+                ed.win.doc.byte(0x10),
+                Some(bytes_at(&ed.remote, 0x10, 1)[0]),
+                "kept={kept}: its own edit undone"
+            );
+            ed.win.tick_held = false;
+            ed.kept();
+            assert_eq!(ed.journals(), std::slice::from_ref(&dir), "kept={kept}");
+            assert_eq!(kept_in(&dir).0, ["0x0: AB was 00"], "kept={kept}");
+        }
+    }
+
+    /// A window with an earlier session's row ("AB" at 0, kept), its own edit "CD" at 0x10 kept
+    /// in a journal of its own: that journal's folder and the row's.
+    fn own_journal_beside_a_row() -> (Ed, PathBuf, PathBuf) {
         let mut ed = ed(&body());
         ed.typed("AB");
         ed.kept();
-        let dir = ed.journals().pop().unwrap();
+        let row = ed.journals().pop().unwrap();
         ed.reopen();
-        let rows = ed.rows();
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(ed.rows().len(), 1, "{:?}", ed.rows());
         ed.win.place(0x10, Pane::Hex);
         ed.typed("CD");
+        ed.kept();
+        let own = ed
+            .win
+            .journal_dir
+            .clone()
+            .expect("the window's own journal");
+        assert_ne!(own, row);
+        (ed, row, own)
+    }
+
+    /// 07 §3.1: the window's own journal keeps the record of a Save cut off with its outcome
+    /// unknown. Its edit undone, a Restore removes neither the journal nor the record: the
+    /// refusal says why, and the row stays.
+    #[test]
+    fn a_restore_keeps_the_record_of_a_save_whose_outcome_is_unknown() {
+        let (mut ed, _row, _) = own_journal_beside_a_row();
+        ed.hook(|s| {
+            if s == patch::Step::Rename {
+                patch::At::LoseReply
+            } else {
+                patch::At::Go
+            }
+        });
+        ed.save();
+        assert_eq!(ed.win.status.text, "save cut off: outcome unknown");
+        ed.win.file.lock().unwrap().step_hook = None;
+        let own = ed
+            .win
+            .journal_dir
+            .clone()
+            .expect("the journal the Save recorded in");
+        assert!(own.join("save").exists(), "its record");
+        ed.key(Key::Z, command(false));
+        ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+        assert_eq!(ed.win.doc.changed_count(), 0, "undone");
+        let rows = ed.rows();
         ed.press_row("unsaved edits", RowAction::Restore);
-        assert_eq!(ed.rows(), rows, "the row went");
         assert_eq!(
             ed.win.status.text,
-            "not restored: this window has edits of its own — undo or save them first"
+            "not restored: this window's journal keeps the record of a save whose outcome is \
+             unknown"
         );
-        assert_eq!(kept_in(&dir).0, ["0x0: AB was 00"], "the journal changed");
+        assert_eq!(ed.rows(), rows, "the row went");
+        assert!(own.join("save").exists(), "the record went");
+        assert_eq!(ed.win.journal_dir.as_ref(), Some(&own));
+    }
+
+    /// 07 §3: a generation of the window's own on its way (held at its gate) when Restore is
+    /// pressed, its edit undone: nothing is removed under it — the refusal says to wait — and
+    /// once it is in, Restore goes ahead and the row's journal is the one left.
+    #[test]
+    fn a_restore_waits_for_a_generation_on_its_way() {
+        let (mut ed, row, own) = own_journal_beside_a_row();
+        let gate = Arc::new(AtomicBool::new(true));
+        // Let go if the test fails first: the window's end waits for the write.
+        let _open = Opens(gate.clone());
+        ed.win.generation_gate = Some(gate.clone());
         ed.key(Key::Z, command(false));
+        ed.drv.until(&mut ed.win, 60, |w| w.writing.is_some());
+        let rows = ed.rows();
+        ed.press_row("unsaved edits", RowAction::Restore);
+        assert_eq!(
+            ed.win.status.text,
+            "not restored: this window's journal is still being written — Restore again in a \
+             moment"
+        );
+        assert_eq!(ed.rows(), rows, "the row went");
+        assert!(own.exists(), "the journal went under its write");
+        gate.store(false, Ordering::SeqCst);
         ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
         ed.press_row("unsaved edits", RowAction::Restore);
         ed.ready();
-        assert_eq!(ed.win.doc.byte(0), Some(0xAB));
-        assert_eq!(
-            ed.win.doc.byte(0x10),
-            Some(bytes_at(&ed.remote, 0x10, 1)[0]),
-            "its own edit undone"
-        );
+        assert_eq!(ed.win.doc.byte(0), Some(0xAB), "restored");
+        ed.kept();
+        assert_eq!(ed.journals(), std::slice::from_ref(&row));
+    }
+
+    /// A Restore its row's checks refuse (the bytes under the edits changed) removes nothing:
+    /// the window's own journal of an undone edit stays, as the row does.
+    #[test]
+    fn a_restore_its_checks_refuse_removes_nothing() {
+        let mut ed = ed(&body());
+        ed.goto(0x2005);
+        ed.typed("AB");
+        ed.kept();
+        ed.reopen();
+        write_back(&ed.remote, 0x2010, b"!");
+        ed.reopen();
+        assert!(ed.rows()[0].contains("— not restored: "), "{:?}", ed.rows());
+        ed.win.place(0x10, Pane::Hex);
+        ed.typed("CD");
+        ed.kept();
+        let own = ed
+            .win
+            .journal_dir
+            .clone()
+            .expect("the window's own journal");
+        ed.key(Key::Z, command(false));
+        ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+        assert_eq!(ed.win.doc.changed_count(), 0, "undone");
+        ed.win.row_action(0, RowAction::Restore);
+        ed.frames(3);
+        assert_eq!(ed.win.doc.changed_count(), 0, "applied");
+        assert!(own.exists(), "the window's own journal went");
+        assert_eq!(ed.win.journal_dir.as_ref(), Some(&own));
+        assert_eq!(ed.journals().len(), 2, "{:?}", ed.journals());
     }
 
     /// 07 E18, killed mid-copy: the temp grew, so nothing proves it is sopen's. It is kept and

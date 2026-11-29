@@ -1095,6 +1095,19 @@ fn the_stand_ins_say_ready_as_sopen_does() {
     assert_eq!(READY_LINE, READY);
 }
 
+/// Whether this process's child `pid` has ended and waits to be reaped — the end `Child::try_wait`
+/// takes — looked at without reaping it (`WNOWAIT`: its owner still reaps it), as
+/// `stems::child`'s `has_exited` does.
+fn reapable(pid: u32) -> bool {
+    // SAFETY: zeroed is a valid siginfo_t; waitid fills it in or leaves it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: a plain syscall on our own child.
+    let got = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+    // With WNOHANG and nothing to report, waitid returns 0 and leaves it zeroed.
+    got == 0 && info.si_signo != 0
+}
+
 /// A stand-in watchdog: `sh -c <script>`.
 fn stand_in(script: &'static str) -> WatchdogCommand {
     Box::new(move |_, _| {
@@ -1380,8 +1393,10 @@ fn r3_a_dead_watchdog_is_replaced_before_the_next_acquisition() {
     a.focus(false);
     assert_eq!(hid.value(), OFF);
     let pid = a.watchdog_pid().unwrap();
+    // Ended as `ensure` sees an end (`try_wait`): `process::start` reads a process in the middle of
+    // its exit as gone already — on macOS every time — while `try_wait` still finds it running.
     assert!(
-        wait_until(Duration::from_secs(10), || process::start(pid).is_none()),
+        wait_until(Duration::from_secs(60), || reapable(pid)),
         "the first watchdog did not end"
     );
 

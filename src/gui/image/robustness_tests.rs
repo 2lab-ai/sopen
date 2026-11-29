@@ -15,9 +15,9 @@ use super::stream_tests::{baseline, exif, png as raw_png, progressive, with_segm
 use super::*;
 use image::Rgb;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Longest a single malformed case may take.
+/// Longest a single malformed case may take, in its thread's CPU time ([`cpu_time`]).
 const CASE_LIMIT: Duration = Duration::from_secs(2);
 /// Longest a whole fixture's sweep may take before the test fails as a hang.
 const SWEEP_LIMIT: Duration = Duration::from_secs(120);
@@ -133,9 +133,10 @@ fn tiffs() -> [Vec<u8>; 2] {
     [real, tagged]
 }
 
-/// Runs scanner + decode on one malformed input; `Err(reason)` on a panic or a slow case.
+/// Runs scanner + decode on one malformed input; `Err(reason)` on a panic or a slow case — slow
+/// by the work it did, its thread's CPU time ([`cpu_time`]), never by the wall clock.
 fn one(bytes: &[u8], format: ImageFormat) -> Result<(), String> {
-    let started = Instant::now();
+    let started = cpu_time();
     let result = catch_unwind(AssertUnwindSafe(|| {
         let _ = foreign_metadata(bytes, format);
         let _ = tiff_pages(bytes, 1000);
@@ -147,9 +148,9 @@ fn one(bytes: &[u8], format: ImageFormat) -> Result<(), String> {
         Ok(Err(why)) => return Err(why),
         Ok(Ok(more)) => more,
     };
-    let took = started.elapsed();
+    let took = cpu_time() - started;
     if took > CASE_LIMIT + more {
-        return Err(format!("took {took:?}"));
+        return Err(format!("took {took:?} of CPU"));
     }
     Ok(())
 }
@@ -292,20 +293,33 @@ fn malformed_tiff_never_panics() {
     sweep("tiff-tags", tagged, ImageFormat::Tiff);
 }
 
+/// The CPU time this thread has used so far: what a case costs, whatever else a loaded machine
+/// runs meanwhile — its wall clock also counts the time it waited to be run (an interlaced
+/// PNG's case, milliseconds of work, once took 2.86 s at load 12).
+fn cpu_time() -> Duration {
+    // SAFETY: `timespec` is plain data; `clock_gettime` writes one into it.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(got, 0, "this thread's CPU clock");
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 /// [`sweep`] for the header read and the picture of the first bytes alone, on fixtures the
 /// metadata sweeps do not cover: `flips` bytes from the start are flipped, and the file is cut
-/// at every length up to `cuts` and at 64 lengths spread over the rest.
+/// at every length up to `cuts` and at 64 lengths spread over the rest. A case is bounded by the
+/// work it does — its thread's CPU time — not by the wall clock; [`SWEEP_LIMIT`] stays the hang
+/// guard, as in [`sweep`].
 fn header_sweep(name: &'static str, bytes: Vec<u8>, flips: usize, cuts: usize) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut failures = Vec::new();
         let mut case = |what: String, bytes: &[u8]| {
-            let started = Instant::now();
+            let started = cpu_time();
             match catch_unwind(AssertUnwindSafe(|| header_case(bytes, None))) {
                 Err(_) => failures.push(format!("{what}: panicked")),
                 Ok(Err(why)) => failures.push(format!("{what}: {why}")),
-                Ok(Ok(more)) if started.elapsed() > CASE_LIMIT + more => {
-                    failures.push(format!("{what}: took {:?}", started.elapsed()))
+                Ok(Ok(more)) if cpu_time() - started > CASE_LIMIT + more => {
+                    failures.push(format!("{what}: took {:?} of CPU", cpu_time() - started))
                 }
                 Ok(Ok(_)) => {}
             }
@@ -359,14 +373,21 @@ fn malformed_headers_never_panic_the_header_read() {
 fn a_hostile_exif_gives_no_thumbnail_and_costs_nothing() {
     let thumb_of = |exif: Vec<u8>| -> Option<(u32, u32)> {
         let file = with_segments(&baseline(48, 32), &[(0xE1, exif)]);
-        let started = Instant::now();
-        let found = std::thread::spawn(move || {
+        // Its cost is the CPU time of the thread that reads it, not the wall clock; a read that
+        // never ends fails at the sweeps' hang guard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = cpu_time();
             let found = probe::probe(&mut Head::of(&file)).unwrap();
-            (found, probe::largest_reserved())
-        })
-        .join()
-        .expect("the header read panicked");
-        assert!(started.elapsed() < CASE_LIMIT);
+            let _ = tx.send(((found, probe::largest_reserved()), cpu_time() - started));
+        });
+        let (found, took) = rx.recv_timeout(SWEEP_LIMIT).unwrap_or_else(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                panic!("the header read did not end in {SWEEP_LIMIT:?} (a hang)")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => panic!("the header read panicked"),
+        });
+        assert!(took < CASE_LIMIT, "{took:?} of CPU");
         match found {
             (Probe::Header(header), reserved) => {
                 assert_eq!(
