@@ -88,6 +88,16 @@ const ANSWER_FIRST: &str =
     "not restored: first answer the question about the interrupted save's file";
 const BEING_WRITTEN: &str =
     "not restored: this window's journal is still being written — Restore again in a moment";
+/// A Restore that could not put every byte in gave its journal back ([`HexWindow::give_back`]).
+const GIVEN_BACK: &str = "the restore's journal stays on disk for the next open";
+/// Why a restored or loaded byte is not put in: the file ends before it.
+const PAST_END: &str = "past the end of the file";
+/// Restored bytes still landing (07 §3): nothing is edited, saved, reloaded or loaded until
+/// they are in.
+const PUTTING_BACK: &str = "your edits are still being put back";
+/// Why a restored or loaded byte at a new offset is not put in past 07 §11's bound. (A typed
+/// one says [`EDITS_FULL`]: a Save makes room for it.)
+const TOO_MANY: &str = "too many changes for one save";
 /// The page cache: pages of this many bytes, at most [`PAGES`] of them held.
 const PAGE: u64 = 4096;
 const PAGES: usize = 64;
@@ -1746,6 +1756,15 @@ struct Layout {
     ascii_x: f32,
 }
 
+/// A Restore under way (07 §3): until every byte that can go in is in.
+struct Restoring {
+    /// Bytes it puts in.
+    put: usize,
+    /// Bytes it cannot put in so far, and why the first could not.
+    left: usize,
+    why: Option<String>,
+}
+
 pub(super) struct HexWindow {
     /// `host:/abs`.
     title: String,
@@ -1850,8 +1869,11 @@ pub(super) struct HexWindow {
     /// A file at an interrupted Save's temp path being removed, after the owner's answer: the
     /// journal whose question it answers, and how it went.
     removing: Option<Receiver<Removed>>,
-    /// A Restore whose bytes are landing: how many it puts back.
-    restoring: Option<usize>,
+    /// A Restore whose bytes are landing over a stream, as their pages arrive.
+    restoring: Option<Restoring>,
+    /// The journals Restores gave back (07 §3): how many of each one's bytes were not put in,
+    /// and where it stays — each a line under the grid.
+    given_back: Vec<(usize, PathBuf)>,
     /// Tests: what a crash leaves (the journal is dropped unwritten, its lock freed).
     #[cfg(test)]
     pub(super) crashed: bool,
@@ -2400,6 +2422,7 @@ impl HexWindow {
             scripted: false,
             removing: None,
             restoring: None,
+            given_back: Vec::new(),
             #[cfg(test)]
             crashed: false,
             cursor,
@@ -2489,6 +2512,11 @@ impl HexWindow {
         }
         if self.reloading.is_some() {
             return;
+        }
+        // Restored bytes still landing: a version of another size would leave one that never
+        // lands.
+        if !self.state_patches.is_empty() {
+            return self.status = Status::info(format!("not reloaded: {PUTTING_BACK}"));
         }
         if self.doc.unsaved() {
             return self.status = Status::error(
@@ -2582,22 +2610,58 @@ impl HexWindow {
         // come once the patches are in.
         if let Some(&(at, _)) = self.state_patches.front() {
             self.doc.view(at, 1, ask);
+            let mut past = 0;
             while let Some(&(at, b)) = self.state_patches.front() {
+                // Past the end of the file (a version of another size open since it was
+                // queued): it never lands, so it is not put in, and the window says so.
+                if at >= self.doc.size() {
+                    self.state_patches.pop_front();
+                    match self.restoring.as_mut() {
+                        Some(restoring) => {
+                            restoring.left += 1;
+                            restoring.why.get_or_insert_with(|| PAST_END.to_string());
+                        }
+                        None => past += 1,
+                    }
+                    continue;
+                }
                 if self.doc.full_at(at) {
-                    // Past 07 §11's bound: the rest are not put in, and the window says so.
+                    // Past 07 §11's bound: the rest are not put in, and the window says so — a
+                    // Restore's journal given back whole (07 §3).
                     let left = self.state_patches.len();
                     self.state_patches.clear();
-                    self.restoring = None;
-                    self.status = Status::error(format!(
-                        "{EDITS_FULL}; {} not put in",
-                        plural_bytes(left as u64)
-                    ));
+                    match self.restoring.take() {
+                        Some(mut restoring) => {
+                            restoring.left += left;
+                            restoring.why = Some(TOO_MANY.to_string());
+                            self.restore_done(restoring);
+                        }
+                        None => {
+                            self.status = Status::error(format!(
+                                "{TOO_MANY}; {} not put in",
+                                plural_bytes(left as u64)
+                            ))
+                        }
+                    }
                     break;
                 }
                 if !self.doc.set(at, b, Cursor::default()) {
                     break;
                 }
                 self.state_patches.pop_front();
+            }
+            if past > 0 {
+                self.status = Status::error(format!(
+                    "{PAST_END}; {} not put in",
+                    plural_bytes(past as u64)
+                ));
+            }
+            // The last of a Restore's bytes in: it ends here, before anything else this frame
+            // can write to the journal it took over.
+            if self.state_patches.is_empty() {
+                if let Some(restoring) = self.restoring.take() {
+                    self.restore_done(restoring);
+                }
             }
         }
         if self.state_patches.is_empty() {
@@ -2738,7 +2802,7 @@ impl HexWindow {
         }
         // Restored bytes still landing are not all in yet.
         if !self.state_patches.is_empty() {
-            return self.status = Status::info("your edits are still being put back");
+            return self.status = Status::info(PUTTING_BACK);
         }
         // An earlier save's question (07 §3.1) is answered first.
         if self.left.is_some() || self.answering.is_some() {
@@ -3145,8 +3209,13 @@ impl HexWindow {
     /// and no question about an interrupted save's file, or answer to one, open — else the
     /// refusal to say, and nothing changed. Removed as after a Save that landed (a removal that
     /// fails is said, as there): the epoch moved first, so a generation begun before writes
-    /// nothing, and nothing is due.
+    /// nothing, and nothing is due. A first generation on its way, before the journal it makes
+    /// is known, is waited for too: it writes into whatever journal the window then holds, and
+    /// that would be the one Restore takes over.
     fn retire_spent_journal(&mut self) -> std::result::Result<(), &'static str> {
+        if self.writing.is_some() {
+            return Err(BEING_WRITTEN);
+        }
         if self.journal_dir.is_none() {
             return Ok(());
         }
@@ -3159,8 +3228,7 @@ impl HexWindow {
         if self.left.is_some() {
             return Err(ANSWER_FIRST);
         }
-        if self.writing.is_some()
-            || self.job.is_some()
+        if self.job.is_some()
             || !self.state_patches.is_empty()
             || self.answering.is_some()
             || self.removing.is_some()
@@ -3217,8 +3285,8 @@ impl HexWindow {
         if !self.state_patches.is_empty() {
             return;
         }
-        if let Some(n) = self.restoring.take() {
-            self.status = Status::info(format!("restored {}", plural_bytes(n as u64)));
+        if let Some(restoring) = self.restoring.take() {
+            self.restore_done(restoring);
         }
         let now = Instant::now();
         self.note_revision(now);
@@ -3344,7 +3412,9 @@ impl HexWindow {
     }
 
     /// The window is going (07 §3): with edits written nowhere, they are written once more and
-    /// the journal is kept for the next open; otherwise — or after Discard — it is removed.
+    /// the journal is kept for the next open; otherwise — or after Discard — it is removed,
+    /// unless it holds what the window cannot answer for: restored bytes still landing, or a
+    /// Save's record (07 §3.1).
     fn settle_journal(&mut self) {
         // A file at a revision kept nothing; nothing an earlier session left is its to remove.
         if self.at_revision {
@@ -3364,14 +3434,27 @@ impl HexWindow {
                 self.left = None;
             }
         }
-        // Restored bytes not all in: the journal they came from stays exactly as it is.
-        if !self.discard && !self.state_patches.is_empty() {
+        // Restored bytes not all in: the journal they came from is not the window's yet (07
+        // §3), so it stays exactly as it is — after Discard too, which drops only the bytes put
+        // back so far.
+        if !self.state_patches.is_empty() {
             return;
         }
-        // A question about an interrupted save's file still open (07 §3.1): its record stays
-        // for the next open to ask again — without the edits, when they were discarded or
-        // nothing is unsaved.
-        if self.left.is_some() {
+        // The record of a Save whose outcome is unknown (07 §3.1) is what tells the next open
+        // whether that Save landed. A journal that cannot be looked at now is taken to hold one:
+        // nothing is removed under whoever holds it.
+        let recorded = match self.journal.try_lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|j| j.pending_save().is_some()),
+            Err(std::sync::TryLockError::Poisoned(p)) => p
+                .into_inner()
+                .as_ref()
+                .is_some_and(|j| j.pending_save().is_some()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        };
+        // Such a record, or a question about an interrupted save's file still open: the record
+        // stays for the next open to reconcile, or to ask again — without the edits, when they
+        // were discarded or nothing is unsaved.
+        if self.left.is_some() || recorded {
             if self.discard || self.scripted || !self.doc.unsaved() {
                 let empty = journal::Snapshot {
                     baseline: self.baseline,
@@ -3384,7 +3467,7 @@ impl HexWindow {
                     Err(_) => None,
                 };
                 if let Some(Err(e)) = kept {
-                    eprintln!("sopen: the interrupted save's question could not be kept: {e:#}");
+                    eprintln!("sopen: the interrupted save's record could not be kept: {e:#}");
                 }
             } else {
                 self.write_generation(true);
@@ -3507,16 +3590,76 @@ impl HexWindow {
     }
 
     /// Bytes to put in as edits (Restore, Load as edits): each one an undo step, its page's
-    /// evidence taken as it lands. Over a stream they land as their pages arrive.
-    fn land(&mut self, bytes: impl IntoIterator<Item = (u64, u8)>) {
+    /// evidence taken as it lands. Over a stream they land as their pages arrive (07 §11's
+    /// bound is met there). Returns how many cannot be put in — past the file's end, and on a
+    /// local file where it cannot be read or past the bound — and why the first could not.
+    fn land(&mut self, bytes: impl IntoIterator<Item = (u64, u8)>) -> (usize, Option<String>) {
         let size = self.doc.size();
-        for (at, b) in bytes.into_iter().filter(|(at, _)| *at < size) {
-            if self.stream.is_some() {
+        let (mut left, mut why) = (0, None);
+        for (at, b) in bytes {
+            let refused = if at >= size {
+                Some(PAST_END.to_string())
+            } else if self.stream.is_some() {
                 self.state_patches.push_back((at, b));
+                None
+            } else if self.doc.set(at, b, self.cursor) {
+                None
+            } else if self.doc.full_at(at) {
+                Some(TOO_MANY.to_string())
             } else {
-                self.doc.set(at, b, self.cursor);
+                Some(format!("cannot read the file at 0x{at:X}"))
+            };
+            if let Some(refused) = refused {
+                left += 1;
+                why.get_or_insert(refused);
             }
         }
+        (left, why)
+    }
+
+    /// A Restore's end (07 §3): every byte of it that can go in is in. All of them: it says how
+    /// many, and a Save its session left cut off ends here (§3.1) — the row named what to
+    /// check, and the edits are this window's now. Not all: the journal it took over is given
+    /// back ([`HexWindow::give_back`]) and the window says how many were not put in.
+    fn restore_done(&mut self, restoring: Restoring) {
+        let Some(why) = restoring.why else {
+            self.status = Status::info(format!("restored {}", plural_bytes(restoring.put as u64)));
+            let ended = {
+                let mut slot = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+                slot.as_mut()
+                    .filter(|j| j.pending_save().is_some())
+                    .map(|j| j.clear_save())
+            };
+            if let Some(Err(e)) = ended {
+                self.opened.push(format!("{e:#}"));
+            }
+            return;
+        };
+        self.give_back(restoring.left);
+        self.status = Status::error(format!(
+            "{why}; {} not put in — {GIVEN_BACK}",
+            plural_bytes(restoring.left as u64)
+        ));
+    }
+
+    /// 07 §3: a Restore that cannot put every byte in keeps none of the journal it took over —
+    /// one window keeps one journal, and that one holds bytes the window does not. It goes back
+    /// exactly as it was: nothing wrote it while the bytes landed (no generation, no Save, and
+    /// its record ends only with a whole Restore), so it is dropped — its lock freed, nothing
+    /// written or removed — and stays on disk for the next open, whose row checks it again. The
+    /// bytes that did go in are the window's own edits from now on, kept in a journal of its
+    /// own from its next generation, as any edit is.
+    fn give_back(&mut self, left: usize) {
+        let taken = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(journal) = taken {
+            self.given_back.push((left, journal.dir().to_path_buf()));
+        }
+        self.journal_dir = None;
+        self.schedule = Schedule::default();
     }
 
     /// The question about a temp of uncertain ownership, kept in the journal at `dir`, was
@@ -3620,10 +3763,16 @@ impl HexWindow {
             }
             _ => {}
         }
+        // Restored bytes still landing: another Restore or a Load waits for them — their bytes
+        // would join the same queue, counted as that Restore's.
+        if matches!(action, RowAction::Restore | RowAction::Load) && !self.state_patches.is_empty()
+        {
+            return self.status = Status::info(PUTTING_BACK);
+        }
         // One window keeps one journal: with edits of its own, Restore is refused and the row
         // stays. Undone, they are its own no more and Restore goes ahead (07 §3), the journal
-        // they were kept in retired first — only for a Restore its row's checks let go ahead
-        // (below), so a refused one removes nothing.
+        // they were kept in retired first — only for a Restore its row's checks let go ahead,
+        // so a refused one removes nothing, and says the row's own refusal (below).
         if action == RowAction::Restore {
             let goes = matches!(
                 &self.rows[i],
@@ -3632,14 +3781,12 @@ impl HexWindow {
                     ..
                 }
             );
-            let refused = if self.doc.changed_count() > 0 {
-                Err(OWN_EDITS)
-            } else if goes {
-                self.retire_spent_journal()
-            } else if self.journal_dir.is_some() {
+            let refused = if !goes {
+                Ok(())
+            } else if self.doc.changed_count() > 0 {
                 Err(OWN_EDITS)
             } else {
-                Ok(())
+                self.retire_spent_journal()
             };
             if let Err(why) = refused {
                 self.status = Status::error(why);
@@ -3663,7 +3810,13 @@ impl HexWindow {
             ) =>
             {
                 // Restore's checks decide (07 §3): edits whose file changed under them are
-                // never applied, whatever asks.
+                // never applied, whatever asks — and the row's refusal is what is said.
+                self.status = Status::error(match &check {
+                    journal::Restore::Refuse { why } | journal::Restore::Unchecked { why } => {
+                        format!("not restored: {why}")
+                    }
+                    _ => "not restored: these edits are not the hex window's".to_string(),
+                });
                 self.rows.insert(
                     i,
                     Row::Edits {
@@ -3677,27 +3830,34 @@ impl HexWindow {
             }
             (Row::Edits { orphan, edits, .. }, RowAction::Restore) => {
                 match orphan.adopt() {
-                    Ok(mut taken) => {
-                        // A Save its session left cut off is ended here: the row named what to
-                        // check, and these edits are now this window's.
-                        if taken.pending_save().is_some() {
-                            if let Err(e) = taken.clear_save() {
-                                self.opened.push(format!("{e:#}"));
-                            }
-                        }
+                    Ok(taken) => {
+                        // Taken over, its lock and its folder — but written to in no way until
+                        // every byte is in (`restore_done`), so a Restore that cannot put them
+                        // all in gives it back as it was.
                         self.journal_dir = Some(taken.dir().to_path_buf());
                         *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = Some(taken);
                         let n: usize = edits.iter().map(|(_, b)| b.len()).sum();
-                        self.land(edits.into_iter().flat_map(|(at, bytes)| {
+                        let (left, why) = self.land(edits.into_iter().flat_map(|(at, bytes)| {
                             bytes
                                 .into_iter()
                                 .enumerate()
                                 .map(move |(i, b)| (at + i as u64, b))
                         }));
-                        // Said once every byte is in (over a stream, as its page arrives).
-                        self.restoring = Some(n);
-                        self.status =
-                            Status::info(format!("putting back {}…", plural_bytes(n as u64)));
+                        let restoring = Restoring {
+                            put: n - left,
+                            left,
+                            why,
+                        };
+                        if self.state_patches.is_empty() {
+                            self.restore_done(restoring);
+                        } else {
+                            // Over a stream, the end comes as the last page arrives.
+                            self.status = Status::info(format!(
+                                "putting back {}…",
+                                plural_bytes(restoring.put as u64)
+                            ));
+                            self.restoring = Some(restoring);
+                        }
                     }
                     Err(e) => self.status = Status::error(format!("not restored: {e:#}")),
                 }
@@ -3718,14 +3878,20 @@ impl HexWindow {
                     return;
                 }
                 let n: usize = runs.iter().map(|r| r.bytes.len()).sum();
-                self.land(runs.into_iter().flat_map(|r| {
+                let short = self.land(runs.into_iter().flat_map(|r| {
                     let at = r.offset;
                     r.bytes
                         .into_iter()
                         .enumerate()
                         .map(move |(i, b)| (at + i as u64, b))
                 }));
-                self.status = Status::info(format!("loaded {} as edits", plural_bytes(n as u64)));
+                // The undo file stays where it is: bytes not put in are only said.
+                self.status = match short {
+                    (left, Some(why)) => {
+                        Status::error(format!("{why}; {} not put in", plural_bytes(left as u64)))
+                    }
+                    _ => Status::info(format!("loaded {} as edits", plural_bytes(n as u64))),
+                };
             }
             (Row::Temp { path, line, seen }, RowAction::Remove) => self.remove_temp(
                 LeftTempRef {
@@ -3767,10 +3933,20 @@ impl HexWindow {
             }
         };
         let warning = self.stream_warning();
+        let given: Vec<String> = (self.given_back.iter())
+            .map(|(left, dir)| {
+                format!(
+                    "{} not put in — the restore's journal stays on disk at {} for the next open",
+                    plural_bytes(*left as u64),
+                    super::binary::tilde(dir)
+                )
+            })
+            .collect();
         let lines = (warning.iter())
             .chain(&self.opened)
             .chain(&self.read_only)
-            .chain(&self.notices);
+            .chain(&self.notices)
+            .chain(&given);
         for line in lines {
             text(&mut out, line, error);
         }
@@ -4169,6 +4345,9 @@ impl HexWindow {
         if self.save_as.is_some() || self.job.is_some() {
             return;
         }
+        if !self.state_patches.is_empty() {
+            return self.status = Status::info(PUTTING_BACK);
+        }
         if self.at_revision {
             return self.status = Status::error(format!("cannot save: {AT_A_REVISION}"));
         }
@@ -4406,19 +4585,25 @@ impl HexWindow {
             self.start(ctx, JobKind::Save { close_after: false });
         }
         // No edit, undo or redo while a Save runs (07 §10): what it writes is the edits at its
-        // start, and the journal's last generation stays the one it records.
+        // start, and the journal's last generation stays the one it records. Nor while
+        // restored bytes land (07 §3): no generation keeps anything until they are in.
         let saving = self.job.is_some();
+        let landing = !self.state_patches.is_empty();
         if self.reloading.is_some() {
             // Nothing is edited until the reload has landed; the cursor still moves.
         } else if command_key(ctx, Key::Z, true) {
             if saving {
                 self.edit_blocked = true;
+            } else if landing {
+                self.status = Status::info(PUTTING_BACK);
             } else {
                 self.redo();
             }
         } else if command_key(ctx, Key::Z, false) {
             if saving {
                 self.edit_blocked = true;
+            } else if landing {
+                self.status = Status::info(PUTTING_BACK);
             } else {
                 self.undo();
             }
@@ -4494,6 +4679,10 @@ impl HexWindow {
             }
             if saving {
                 self.edit_blocked = true;
+                break;
+            }
+            if !self.state_patches.is_empty() {
+                self.status = Status::info(PUTTING_BACK);
                 break;
             }
             if self.doc.full_at(self.cursor.at.min(last)) {
@@ -5197,7 +5386,16 @@ impl HexWindow {
             format!("Discard deletes the kept edits at {tilde}")
         };
         if let Some(dir) = &self.journal_dir {
-            parts.push(Part::Text(deletes(dir), Ink::Weak));
+            // A Restore's bytes still landing: the journal is not the window's yet, and goes
+            // back as it was (07 §3).
+            let line = match self.restoring {
+                Some(_) => format!(
+                    "the restore's journal stays on disk at {} for the next open",
+                    super::binary::tilde(dir)
+                ),
+                None => deletes(dir),
+            };
+            parts.push(Part::Text(line, Ink::Weak));
             return Some(dialog::layout(grid, PROMPT_TITLE, PROMPT_WIDE, &parts));
         }
         let keep = self.schedule.status();
@@ -5646,7 +5844,17 @@ impl super::Window for HexWindow {
     fn set_read_only(&mut self, read_only: bool) {
         self.at_revision = read_only;
         if read_only {
+            // A Restore's bytes still to land are not put in: said, and the journal it took
+            // over given back whole (07 §3).
+            let dropped = self.state_patches.len();
             self.state_patches.clear();
+            if dropped > 0 {
+                if let Some(mut restoring) = self.restoring.take() {
+                    restoring.left += dropped;
+                    restoring.why = Some(format!("cannot edit: {AT_A_REVISION}"));
+                    self.restore_done(restoring);
+                }
+            }
             // Told late (its opener says so before the first pass): an earlier session's rows
             // go unanswered — their Restore, Discard and Remove all write — and so do the
             // close prompt, the questions before a Save (its size, Write in place), the
