@@ -574,17 +574,13 @@ mod tests {
     /// not complete and an error saying what it said; one that cannot start says that.
     #[test]
     fn a_failing_decode_is_shown_as_a_failure_not_a_flat_waveform() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("ffmpeg");
-        std::fs::write(
+        crate::testutil::write_stub(
             &fake,
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\nhead -c 8000 /dev/zero\n\
              echo 'Invalid data found when processing input' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::testutil::run_fresh(std::process::Command::new(&fake).arg("-version"));
+        );
         let wait = |tools: Tools| -> Source {
             let (tx, rx) = std::sync::mpsc::channel();
             let shared = start(&tools, &Input::path(tmp.path()), 1, 1.0, move || {
@@ -620,18 +616,14 @@ mod tests {
     /// bounded ([`crate::ffmpeg::ErrorTail`]).
     #[test]
     fn a_noisy_decoder_s_failure_says_its_last_words_bounded() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("ffmpeg");
-        std::fs::write(
+        crate::testutil::write_stub(
             &fake,
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\nhead -c 8000 /dev/zero\n\
              i=0; while [ $i -lt 2000 ]; do echo \"noise $i\" >&2; i=$((i+1)); done\n\
              head -c 3000000 /dev/zero | tr '\\0' x >&2\nprintf '\\nthe end' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::testutil::run_fresh(std::process::Command::new(&fake).arg("-version"));
+        );
         let tools = Tools {
             ffmpeg: fake.clone(),
             ffprobe: fake,

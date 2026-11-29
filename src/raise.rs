@@ -560,7 +560,6 @@ mod tests {
     }
 
     fn fake(dir: &Path, busctl: bool, replies: &Replies) -> Fake {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(if busctl { "busctl" } else { "qdbus6" });
         let calls = dir.join("calls");
         let script = dir.join("script");
@@ -583,11 +582,10 @@ mod tests {
             run = replies.run,
             unload = replies.unload,
         );
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_stub(&path, body);
         // Run once first: the first start of a new executable can be slow (macOS checks it), and
         // a call has a deadline.
-        crate::testutil::run_fresh(Command::new(&path).arg("warm"));
+        Command::new(&path).arg("warm").output().unwrap();
         std::fs::remove_file(&calls).unwrap();
         Fake {
             tool: Tool { path, busctl },
