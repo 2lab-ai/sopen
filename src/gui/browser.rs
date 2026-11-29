@@ -653,8 +653,9 @@ struct TreeSide {
     /// Set when the tree goes: its connect, if still running, builds nothing.
     closed: Closed,
     /// What the tree says on its status row (a link whose target does not resolve, a switch's bar
-    /// not found here) until a key of the tree's asks something of the model or Esc stops the
-    /// owner's listing; bar keys and clicks leave it.
+    /// not found here, what of a switch's part of the tree was not put back at 05 §6.2's cap)
+    /// until a key of the tree's asks something of the model or Esc stops the owner's listing; bar
+    /// keys and clicks leave it.
     said: Option<Status>,
     /// The filesystem figure each boundary row showed last (the status row keeps it once a
     /// scan replaces the size, 05 §6.1).
@@ -684,14 +685,38 @@ impl TreeSide {
     /// is taken saying so. `SOPEN_WATCHDOG` caps
     /// the wait.
     fn settled(&self, whole: bool) -> bool {
+        self.settled_under(whole, false)
+    }
+
+    /// [`TreeSide::settled`]; `covered`: a viewer stands over the tree, which is not drawn under
+    /// it — so never told its screen, and its rows are not on screen to wait for: they need only
+    /// have come. Else a tree whose first rows came under a viewer (a git diff that lands before
+    /// them, the cap over after a switch's put-back) would keep the window unsettled, and drawn
+    /// again every 100 ms, until the viewer left. (The editor never stands over an open tree: it
+    /// puts the tree away, `Editing::tree_was`, where nothing waits for it.)
+    fn settled_under(&self, whole: bool, covered: bool) -> bool {
         match &self.model {
             TreeModel::Connecting(_) => false,
             TreeModel::Open(model) => {
+                let rows = self.told.is_some() || covered && self.rows_given;
                 self.target.is_none()
                     && (model.error().is_some()
-                        || model.built() && self.told.is_some() && !(whole && model.in_flight()))
+                        || model.built() && rows && !(whole && model.in_flight()))
             }
         }
+    }
+
+    /// What a switch's put-back waits for before a viewer or the editor stands over the tree (10
+    /// §7.4): [`TreeSide::settled`] — its rows have been on screen, so the editor puts away a
+    /// tree with rows, where it is not read on (12 §6.1) — or it says why it has no rows: it
+    /// failed, or 05 §6.2's cap holds its reads, which may never return.
+    fn may_be_covered(&self) -> bool {
+        self.settled(false) || self.held()
+    }
+
+    /// The tree says why it has no rows yet: it failed, or 05 §6.2's cap holds its reads.
+    fn held(&self) -> bool {
+        matches!(&self.model, TreeModel::Open(model) if model.status().is_some())
     }
 }
 
@@ -2261,7 +2286,8 @@ impl Browser {
     /// those is on its way, the bar on its folder's row (or that folder's `· N hidden folders`
     /// one), as far down the screen as it was. `true` once that is done; a folder no listing
     /// brings is left as the tree has it; a bar that finds no row here is said on the tree's own
-    /// row (`TreeSide::said`).
+    /// row (`TreeSide::said`) — and so is a part given up at 05 §6.2's cap
+    /// ([`Browser::tree_part_held`]).
     pub(super) fn give_tree_part(&mut self, part: &mut switch_state::TreeState) -> bool {
         let Some(t) = self.tree.as_mut() else {
             return true;
@@ -2270,7 +2296,7 @@ impl Browser {
             return false;
         };
         if !t.rows_given {
-            return false;
+            return self.tree_part_held(part);
         }
         let before = part.folders.len();
         let wanted: Vec<(&str, bool)> = (part.folders.iter())
@@ -2279,7 +2305,7 @@ impl Browser {
         let mut applied = model.touch(&wanted).into_iter();
         part.folders.retain(|_| !applied.next().unwrap_or(false));
         if part.folders.len() < before || !model.built() || !t.built_seen || model.owner_busy() {
-            return false;
+            return self.tree_part_held(part);
         }
         part.folders.clear();
         let Some(path) = &part.bar else {
@@ -2305,6 +2331,54 @@ impl Browser {
         // the tree, put away under the editor too, so it is said when the tree shows.
         if let Some(line) = line {
             t.said = Some(Status::error(line));
+        }
+        true
+    }
+
+    /// `part` not back yet: `false` (it is waited for) while the tree reads; `true` once the tree
+    /// says why it reads nothing — 05 §6.2's cap holds its reads, which may never return, or it
+    /// failed — so the put-back goes on without the rest of it, as it goes on without a part
+    /// (`TreeSide::may_be_covered`). What is back stays: the folders already opened or closed,
+    /// and the bar goes on its row if that row is there; the tree's own row says what was not put
+    /// back — the bar, and how many of the folders (`part.folders`: those not back yet).
+    fn tree_part_held(&mut self, part: &switch_state::TreeState) -> bool {
+        let Some(t) = self.tree.as_mut().filter(|t| t.held()) else {
+            return false;
+        };
+        let TreeModel::Open(model) = &t.model else {
+            return false;
+        };
+        let row = (part.bar.as_ref()).and_then(|path| {
+            let rows = model.rows();
+            (rows.into_iter()).find(|r| r.path == *path && hidden_row(&r.kind) == part.hidden)
+        });
+        let placed = match row.filter(|_| t.rows_given) {
+            Some(row) => {
+                t.view.put_bar(tree::view_id(row.id));
+                t.view.top = t.view.bar.saturating_sub(part.at);
+                true
+            }
+            None => false,
+        };
+        let bar = (part.bar.as_ref()).filter(|_| !placed);
+        let n = part.folders.len();
+        let line = match (bar, n) {
+            (Some(path), 0) => Some(format!(
+                "the tree's bar was not put back on {}",
+                show(self.label.as_deref(), path)
+            )),
+            (Some(path), n) => Some(format!(
+                "the tree's bar was not put back on {}, nor {n} of its folders",
+                show(self.label.as_deref(), path)
+            )),
+            (None, 0) => None,
+            (None, 1) => Some("1 of the tree's folders was not put back".to_string()),
+            (None, n) => Some(format!("{n} of the tree's folders were not put back")),
+        };
+        if let Some(line) = line {
+            t.said = Some(Status::error(format!(
+                "{line}: the tree could not read then"
+            )));
         }
         true
     }
@@ -2982,8 +3056,9 @@ impl Browser {
     /// question, else the switch's line, else the viewer's result, else its keys.
     ///
     /// The tree open (F-tree-status): what the tree said (a link whose target does not resolve, a
-    /// switch's bar not found here — until a key of the tree's asks something of the model or Esc
-    /// stops the owner's listing), else a link being resolved, else a running file operation, else
+    /// switch's bar not found here, what of a switch's part of the tree was not put back at 05
+    /// §6.2's cap — until a key of the tree's asks something of the model or Esc stops the owner's
+    /// listing), else a link being resolved, else a running file operation, else
     /// 05 §6.2's cap line while it applies (before the tree has rows too: at the cap none of its
     /// reads starts), else its reading, else the F-key switch's line, as on the list's row; then
     /// the last result — one set while the tree is open, as Esc's `cancelled; …`, a file
@@ -3128,11 +3203,32 @@ impl Browser {
             && (!self.ops.busy() || self.ops.waiting().is_some())
             // The delete dialog is settled once it says where things go.
             && !self.ops.checking_trash()
-            && (self.tree.as_ref()).is_none_or(|t| t.settled(self.whole_sizes))
+            && self.tree_settled()
             && self.git.settled(
                 &self.panels[self.active].dir,
                 self.shown.as_ref().map_or(&[], |s| s.as_slice()),
             )
+    }
+
+    /// The tree open, if it is, has nothing on its way a receipt waits for
+    /// ([`TreeSide::settled_under`]: under a viewer its rows need only have come). The tree's part
+    /// of [`Browser::working`] as well: the window is drawn again for it while this is not so.
+    fn tree_settled(&self) -> bool {
+        let covered = self.viewer.is_some();
+        (self.tree.as_ref()).is_none_or(|t| t.settled_under(self.whole_sizes, covered))
+    }
+
+    /// Something runs that the window is drawn again for, every 100 ms, while it does.
+    fn working(&self) -> bool {
+        !self.listing.is_empty()
+            || self.opening.is_some()
+            || self.ed.reading.is_some()
+            || !self.launches.is_empty()
+            || self.preview.busy()
+            || self.ops.busy()
+            || self.trash_wait.is_some()
+            || !self.tree_settled()
+            || self.git_busy()
     }
 
     /// What the window would lose if it closed unasked (10 §7.3, HOST's input ending; X2-host):
@@ -3693,19 +3789,7 @@ impl Window for Browser {
         }
         // The question before a switch to another machine, over everything (10 §7.4).
         self.switch_question(&ctx, area, switch_keys);
-        let working = !self.listing.is_empty()
-            || self.opening.is_some()
-            || self.ed.reading.is_some()
-            || !self.launches.is_empty()
-            || self.preview.busy()
-            || self.ops.busy()
-            || self.trash_wait.is_some()
-            || self
-                .tree
-                .as_ref()
-                .is_some_and(|t| !t.settled(self.whole_sizes))
-            || self.git_busy();
-        if working {
+        if self.working() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.focused_before = ctx.text_edit_focused();

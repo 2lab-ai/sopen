@@ -30,8 +30,11 @@ pub const START_OF_A_MINUTE: i64 = 1_794_389_040;
 
 /// The least a wait for an event waits before it takes the event for one that never comes
 /// ([`Driver::until`]): a ceiling for a hang only, never what a test checks (F-timing: bound the
-/// work, not the wall clock). A loaded full run took more than a wait's old 20 s
-/// (`f_tree_viewer_esc::f1_in_a_viewer_over_the_tree_lists_the_viewers_keys`).
+/// work, not the wall clock). The sighting that raised it from 20 s — a loaded full run's
+/// `f_tree_viewer_esc::f1_in_a_viewer_over_the_tree_lists_the_viewers_keys` — was not slowness
+/// but a wait that never ends: a switch's put-back opened the viewer over a tree before its rows
+/// came, which then never settled (F-timing-tree; `f_tree_viewer_esc`'s `…_waits_for_its_rows`
+/// tests). No floor saves such a wait; this one is a hang's ceiling.
 pub const HANG: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct Driver {

@@ -34,14 +34,16 @@
 //!   committed — the selection and the scroll, the pin once the active folder's detection has
 //!   answered, each git panel's part at its own pace ([`Browser::give_git`]: its commits looked
 //!   up on this host first, its dialog or plan opened as their keys open them, on this host's own,
-//!   unseen), the tree and its folders, the dialog (opened as its key opens it, then its text,
-//!   caret and refusal), the viewer (opened at its place, in its encoding and wrap, then its
-//!   view). The browser has not settled until the last step ran; a listing it did not ask for
-//!   ends it. The tree, the dialog and the viewer are opened only on the side and folder they
-//!   were taken on, a dialog that acts on entries only on those entries — else the status row
-//!   says why, as it says what of a git panel's part this host lacks. A folder that does not list
-//!   here (gone, unreadable) shows its nearest parent that does, and the status row says so (§7.3
-//!   does not say: X2-state's choice).
+//!   unseen), the tree and its folders (its rows on screen before anything stands over it, its
+//!   part carried or not — unless it says why it has none, 05 §6.2's cap: then what of its part
+//!   is not back is given up, and the tree's own row says so), the dialog (opened as
+//!   its key opens it, then its text, caret and refusal), the viewer (opened at its place, in its
+//!   encoding and wrap, then its view). The browser has not settled until the last step ran; a
+//!   listing it did not ask for ends it. The tree, the dialog and the viewer are opened only on
+//!   the side and folder they were taken on, a dialog that acts on entries only on those entries
+//!   — else the status row says why, as it says what of a git panel's part this host lacks. A
+//!   folder that does not list here (gone, unreadable) shows its nearest parent that does, and
+//!   the status row says so (§7.3 does not say: X2-state's choice).
 
 use super::keys::Command;
 use super::{show, view, Browser, GitAction, GitView, Paging, Status};
@@ -1660,6 +1662,12 @@ impl Browser {
                         given.tree = Some(part);
                         return Some(Step::TreeRows);
                     }
+                }
+                // Nothing stands over the tree before its rows have been on screen — a state
+                // without its part too (the sender's tree had none yet, or
+                // [`SwitchState::fit`] left it out).
+                if !self.tree.as_ref().is_none_or(|t| t.may_be_covered()) {
+                    return Some(Step::TreeRows);
                 }
                 Step::Dialog
             }

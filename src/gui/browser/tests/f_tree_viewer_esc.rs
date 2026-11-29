@@ -3,12 +3,14 @@
 //! bar where it was, ready for its own keys again; an arrow, a letter, Enter, F10 and F1 are the
 //! viewer's, never the tree's underneath, and the status row is the viewer's. A viewer stands over
 //! the tree when a switch's state carries both (10 §7.4: the tree, then the viewer, opened on the
-//! receiving side), when the editor over the tree shows its file (F4, 12 §6.4), which puts the tree
-//! back first, or when a git panel's diff asked for before F10 lands after it. The editor over the
-//! tree holds the tree put away (12 §6.1): none of its keys reach the tree either, and its Esc
-//! leaves it for the tree. While a viewer or the editor is still on its way over the tree (F4's
-//! opening, the editor's whole read) the tree takes no key either, as the list takes none
-//! (`Browser::run`): Esc stops what is on its way, and the tree stays.
+//! receiving side once the tree's rows have been on screen, its part carried or not), when the
+//! editor over the tree shows its file (F4, 12 §6.4), which puts the tree back first, or when a
+//! git panel's diff asked for before F10 lands after it. The editor over the tree holds the tree
+//! put away (12 §6.1): none of its keys reach the tree either, and its Esc leaves it for the tree.
+//! While a viewer or the editor is still on its way over the tree (F4's opening, the editor's
+//! whole read) the tree takes no key either, as the list takes none (`Browser::run`): Esc stops
+//! what is on its way, and the tree stays. The tree's worker held at its connect stands for a
+//! loaded machine, where the tree's first reads take longer than the put-back's next steps.
 //!
 //! One thing of the tree's still acts under a viewer, on purpose: an Enter on a link row whose
 //! target resolves once a viewer is up lists that target and closes the tree (`tree_pass`). It is
@@ -30,9 +32,10 @@ use super::*;
 use crate::git::history::fixture;
 use crate::gui::browser::ops::Changed;
 use crate::gui::browser::switch_state::{
-    EditorFocus, EditorState, SwitchState, TreeState, ViewerState,
+    EditorFocus, EditorState, SwitchState, TreeFolder, TreeState, ViewerState,
 };
-use crate::tree::watchdog::{Job, Pool, Then, MAX_CALLS};
+use crate::remote::treefs::{Budget, Disk, FsStat, Listing, Live, Mounts, Resolved};
+use crate::tree::watchdog::{Job, Pool, Then, Timing, MAX_CALLS};
 
 /// The status row's words, anywhere on screen.
 fn on_screen(fx: &Fx, words: &str) -> bool {
@@ -69,6 +72,15 @@ fn given(fx: &mut Fx, state: SwitchState) -> Tree5 {
 
 /// [`given`], its viewers' connections made by `connect`.
 fn given_on(fx: &mut Fx, state: SwitchState, connect: Connect) -> Tree5 {
+    let t5 = not_drawn_on(fx, connect);
+    fx.b.give_state(state).expect("the state is this machine's");
+    fx.settle();
+    t5
+}
+
+/// A browser not drawn yet on `fx`'s folder, its tree read by [`with_tree`], its viewers'
+/// connections made by `connect`.
+fn not_drawn_on(fx: &mut Fx, connect: Connect) -> Tree5 {
     fx.drv = Driver::new(1000.0, 700.0);
     fx.b = Browser::new(Start {
         fs: Box::new(LocalFs::new()),
@@ -82,17 +94,57 @@ fn given_on(fx: &mut Fx, state: SwitchState, connect: Connect) -> Tree5 {
         git: None,
     });
     let root = fx.root.clone();
-    let t5 = with_tree(fx, &root);
-    fx.b.give_state(state).expect("the state is this machine's");
-    fx.settle();
-    t5
+    with_tree(fx, &root)
 }
 
-/// The tree open on the left and `notes.txt`'s viewer over it, as a switch's state gives both.
-fn viewer_over_the_tree() -> (Fx, Tree5) {
-    let mut fx = fixture();
+/// The tree's worker held at its connect, so the tree has no rows, until this goes — as a
+/// loaded machine leaves it for longer than the put-back's next steps take.
+struct NoRowsYet(Gate);
+
+impl Drop for NoRowsYet {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// The worker of every tree `fx`'s browser opens from now on held ([`NoRowsYet`]).
+fn no_rows_yet(fx: &mut Fx) -> NoRowsYet {
+    let gate = Gate::default();
+    let (made, at) = (fx.b.tree_connect.clone(), gate.clone());
+    fx.b.tree_connect = Arc::new(move |closed: &AtomicBool| {
+        at.hold();
+        made(closed)
+    });
+    NoRowsYet(gate)
+}
+
+/// The tree's rows have come — given to its view, 05 §5 done — whether or not they were drawn.
+fn rows_came(b: &Browser) -> bool {
+    b.tree.as_ref().is_some_and(|t| {
+        t.rows_given && matches!(&t.model, super::super::TreeModel::Open(m) if m.built())
+    })
+}
+
+/// The viewer on screen is ready.
+fn viewer_ready(b: &Browser) -> bool {
+    (b.viewer.as_ref()).is_some_and(|v| v.embedded.window.ready() && v.views.settled())
+}
+
+/// [`given`] with the tree's worker held ([`NoRowsYet`]): passes until the put-back has opened
+/// the tree, then many more than its later steps take (a pass each).
+fn given_no_rows_yet(fx: &mut Fx, state: SwitchState) -> (Tree5, NoRowsYet) {
+    let t5 = not_drawn_on(fx, local_connect());
+    let held = no_rows_yet(fx);
+    fx.b.give_state(state).expect("the state is this machine's");
+    held.0.reached_running(fx);
+    fx.drv.idle(&mut fx.b, 20);
+    (t5, held)
+}
+
+/// The fixture's state with the tree open and `notes.txt`'s viewer over it.
+fn notes_over_the_tree(fx: &Fx) -> SwitchState {
     let file = format!("{}/notes.txt", fx.root);
-    let state = with_the_tree(&fx, |s| {
+    with_the_tree(fx, |s| {
         s.viewer = Some(ViewerState {
             file,
             view: 1,
@@ -101,7 +153,13 @@ fn viewer_over_the_tree() -> (Fx, Tree5) {
             wrap: None,
             revision: false,
         })
-    });
+    })
+}
+
+/// The tree open on the left and `notes.txt`'s viewer over it, as a switch's state gives both.
+fn viewer_over_the_tree() -> (Fx, Tree5) {
+    let mut fx = fixture();
+    let state = notes_over_the_tree(&fx);
     let t5 = given(&mut fx, state);
     assert!(fx.b.tree.is_some(), "the tree is open");
     assert!(fx.b.viewer.is_some(), "the viewer is over it");
@@ -206,6 +264,31 @@ fn the_status_row_of_a_viewer_over_the_tree_is_the_viewers() {
     assert!(on_screen(&fx, TREE_HINT));
 }
 
+/// The put-back opens the tree, then what stands over it (10 §7.4) — for a state without the
+/// tree's part too (its sender's tree had no rows yet, or the part was left out to fit): no
+/// viewer over a tree whose rows were never on screen, which under it would never be told its
+/// screen, so the window would never settle. The rows come: the viewer opens over them, and the
+/// window settles.
+#[test]
+fn a_viewer_given_over_the_tree_waits_for_its_rows() {
+    let mut fx = fixture();
+    let state = notes_over_the_tree(&fx);
+    let (_t5, held) = given_no_rows_yet(&mut fx, state);
+    assert!(fx.b.tree.is_some(), "the tree is open");
+    assert!(
+        fx.b.opening.is_none() && fx.b.viewer.is_none(),
+        "no viewer on its way over a tree without rows"
+    );
+    drop(held);
+    fx.settle();
+    assert!(fx.b.viewer.is_some(), "the viewer is over the tree");
+    assert!(fx.drv.find_text("plain notes").is_some(), "the file shows");
+    let bar = tree_bar(&fx);
+    fx.key(Key::Escape);
+    assert!(fx.b.viewer.is_none() && fx.b.tree.is_some());
+    assert_eq!(tree_bar(&fx), bar, "its bar where it was");
+}
+
 /// The switch's state of xtools's editor on `file`, the caret at its start.
 fn editor_on(file: String) -> EditorState {
     EditorState {
@@ -281,6 +364,29 @@ fn the_editor_over_the_tree_keeps_every_key_from_it() {
         said.starts_with(TREE_HINT),
         "nothing of the editor's left: {said}"
     );
+}
+
+/// The editor given over the tree waits for the tree's rows as a viewer does: it puts the tree
+/// away (12 §6.1), where nothing of it is read on, so a tree put away before its rows came would
+/// have none — nor a bar — until the editor left.
+#[test]
+fn the_editor_given_over_the_tree_waits_for_its_rows() {
+    let mut fx = fixture();
+    let file = format!("{}/notes.txt", fx.root);
+    let state = with_the_tree(&fx, |s| s.editor = Some(editor_on(file)));
+    let (_t5, held) = given_no_rows_yet(&mut fx, state);
+    assert!(
+        fx.b.ed.reading.is_none() && fx.b.editing.is_none(),
+        "no editor on its way over a tree without rows"
+    );
+    assert!(fx.b.tree.is_some(), "the tree is open, not put away");
+    drop(held);
+    fx.settle();
+    assert!(fx.b.editing.is_some(), "the editor is open");
+    let bar = put_away_bar(&fx);
+    fx.key(Key::Escape);
+    assert!(fx.b.editing.is_none() && fx.b.tree.is_some());
+    assert_eq!(tree_bar(&fx), bar, "the tree back, its bar where it was");
 }
 
 /// Esc in the editor over the tree (nothing unsaved) leaves the editor for where F4 was (12
@@ -465,8 +571,14 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// the pool's clock moves past the watchdog (`Pool::advance`), which abandons them. The tree's
 /// reads keep the real 2 s. Dropping what this gives lets the calls return: the cap is over.
 fn at_the_cap(pool: &Pool) -> Vec<mpsc::Sender<()>> {
+    fill_the_cap(pool, MAX_CALLS)
+}
+
+/// [`at_the_cap`] beside calls of the tree's already running that no longer beat: `n` calls of
+/// the test's own take the slots left, and the watchdog abandons them all.
+fn fill_the_cap(pool: &Pool, n: usize) -> Vec<mpsc::Sender<()>> {
     let (started, began) = mpsc::channel::<()>();
-    let held: Vec<mpsc::Sender<()>> = (0..MAX_CALLS)
+    let held: Vec<mpsc::Sender<()>> = (0..n)
         .map(|_| {
             let (tx, rx) = mpsc::channel::<()>();
             let started = started.clone();
@@ -483,7 +595,7 @@ fn at_the_cap(pool: &Pool) -> Vec<mpsc::Sender<()>> {
             tx
         })
         .collect();
-    for _ in 0..MAX_CALLS {
+    for _ in 0..n {
         began
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("every slot is the test's");
@@ -555,6 +667,249 @@ fn the_tree_opened_at_the_cap_says_so_on_the_status_row() {
     drop(held);
     fx.settle();
     assert!(fx.b.tree.as_ref().is_some_and(|t| t.rows_given), "it read");
+}
+
+/// `state` given to a browser not drawn yet while the cap lets none of the tree's reads start:
+/// passes until the put-back has opened the tree and its model, made on a thread (`open_tree`),
+/// says the cap; then many more than the put-back's later steps take — by then it has gone on
+/// past the tree, and its viewer is on its way or up — then until the viewer is up. Dropping
+/// what this gives ends the cap.
+fn given_at_the_cap(fx: &mut Fx, state: SwitchState) -> (Tree5, Vec<mpsc::Sender<()>>) {
+    let t5 = not_drawn_on(fx, local_connect());
+    let held = at_the_cap(t5.pool());
+    fx.b.give_state(state).expect("the state is this machine's");
+    fx.drv
+        .until(&mut fx.b, 10, |b| b.tree.as_ref().is_some_and(|t| t.held()));
+    fx.drv.idle(&mut fx.b, 20);
+    assert!(
+        fx.b.opening.is_some() || fx.b.viewer.is_some(),
+        "the put-back went on past the tree at the cap"
+    );
+    fx.drv.until(&mut fx.b, 10, |b| b.viewer.is_some());
+    (t5, held)
+}
+
+/// A switch's state given while the cap lets none of the tree's reads start — which may never
+/// end (05 §6.2) — is not held back for rows that may never come: the viewer is put back over
+/// the tree, which says why it has none.
+#[test]
+fn a_viewer_given_over_the_tree_at_the_cap_is_not_held_back() {
+    let mut fx = fixture();
+    let state = notes_over_the_tree(&fx);
+    let (_t5, held) = given_at_the_cap(&mut fx, state);
+    let t = fx.b.tree.as_ref().expect("the tree is open");
+    assert!(!t.rows_given, "none of its reads started");
+    assert_eq!(t.view.status.as_ref().map(|s| s.text.as_str()), Some(CAP));
+    drop(held);
+}
+
+/// The cap over under the viewer put back at it: the tree reads under the viewer, its rows never
+/// drawn, and the window settles with the viewer still up — under a viewer the tree's rows need
+/// only have come (`TreeSide::settled`) — and is not drawn again every 100 ms for the tree (the
+/// tree's part of `Browser::working` is `!Browser::tree_settled`).
+#[test]
+fn the_cap_over_under_a_viewer_lets_the_window_settle_with_it_up() {
+    let mut fx = fixture();
+    let state = notes_over_the_tree(&fx);
+    let (_t5, held) = given_at_the_cap(&mut fx, state);
+    drop(held);
+    fx.drv
+        .until(&mut fx.b, 10, |b| rows_came(b) && viewer_ready(b));
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.b.tree_settled(), "the tree under the viewer has settled");
+    fx.settle();
+    assert!(fx.b.viewer.is_some(), "settled with the viewer up");
+    assert!(fx.b.tree_settled(), "nothing drawn again for the tree");
+}
+
+/// The switch's open folder at `path`.
+fn opened(path: String) -> TreeFolder {
+    TreeFolder { path, open: true }
+}
+
+/// A state that carries the tree's part, given at the cap: the part is not waited for either —
+/// its rows may never come — so the viewer is put back over the tree, and the tree's own row
+/// says what was not put back: the bar, and the folder no listing brought.
+#[test]
+fn a_state_with_the_trees_part_given_at_the_cap_is_not_held_back() {
+    let mut fx = fixture();
+    let alpha = format!("{}/alpha", fx.root);
+    let mut state = notes_over_the_tree(&fx);
+    state.tree = Some(TreeState {
+        bar: Some(alpha.clone()),
+        hidden: false,
+        at: 0,
+        folders: vec![opened(format!("{}/beta", fx.root))],
+    });
+    let (_t5, held) = given_at_the_cap(&mut fx, state);
+    drop(held);
+    fx.settle();
+    fx.key(Key::Escape);
+    assert!(
+        fx.b.viewer.is_none() && fx.b.tree.is_some(),
+        "back to the tree"
+    );
+    assert_eq!(
+        fx.b.status_line().text,
+        format!(
+            "the tree's bar was not put back on {alpha}, nor 1 of its folders: the tree could \
+             not read then"
+        )
+    );
+}
+
+/// The real disk, the home at the fixture's folder, the listing of `stall` held — beating until
+/// [`Stall::quiet`], so the real 2 s never abandon it, then not: a call that no longer answers,
+/// which the cap counts once abandoned — until [`Stall::release`] or the tree closes.
+struct Stall {
+    real: Arc<dyn Disk>,
+    home: String,
+    stall: String,
+    /// The listing still held, and whether it beats.
+    held: Mutex<(bool, bool)>,
+    moved: std::sync::Condvar,
+    reached: AtomicBool,
+}
+
+impl Stall {
+    fn quiet(&self) {
+        self.held.lock().unwrap().1 = false;
+    }
+
+    fn release(&self) {
+        self.held.lock().unwrap().0 = false;
+        self.moved.notify_all();
+    }
+}
+
+impl Disk for Stall {
+    fn list(
+        &self,
+        path: &str,
+        budget: Option<Budget>,
+        full: bool,
+        guard: &[String],
+        live: &Live,
+    ) -> std::io::Result<Listing> {
+        if path == self.stall {
+            self.reached.store(true, Ordering::SeqCst);
+            let mut held = self.held.lock().unwrap();
+            while held.0 && !(live.stop)() {
+                if held.1 {
+                    (live.beat)();
+                }
+                held = (self.moved)
+                    .wait_timeout(held, std::time::Duration::from_millis(20))
+                    .unwrap()
+                    .0;
+            }
+        }
+        self.real.list(path, budget, full, guard, live)
+    }
+
+    fn resolve(&self, path: &str) -> std::io::Result<Resolved> {
+        self.real.resolve(path)
+    }
+
+    fn home(&self) -> std::io::Result<Resolved> {
+        self.real.resolve(&self.home)
+    }
+
+    fn mounts(&self) -> std::io::Result<Mounts> {
+        self.real.mounts()
+    }
+
+    fn statvfs(&self, path: &str) -> std::io::Result<FsStat> {
+        self.real.statvfs(path)
+    }
+}
+
+/// What a test's [`Stall`] and pool leave behind, let go when it ends.
+struct Unstall(Arc<Stall>, Pool);
+
+impl Drop for Unstall {
+    fn drop(&mut self) {
+        self.0.release();
+        self.1.shutdown();
+    }
+}
+
+/// A state that carries the tree's part, the cap reached once the tree has rows: what is back
+/// stays back — the folders opened, the bar on its row, which is there — and only the rest is
+/// given up, the tree's row counting it: `alpha/sub`, which `alpha`'s listing (held, then
+/// abandoned) never brought.
+#[test]
+fn a_part_cut_short_by_the_cap_keeps_what_is_back() {
+    let mut fx = fixture();
+    let (alpha, beta) = (format!("{}/alpha", fx.root), format!("{}/beta", fx.root));
+    std::fs::create_dir(format!("{alpha}/sub")).unwrap();
+    let mut state = notes_over_the_tree(&fx);
+    state.tree = Some(TreeState {
+        bar: Some(alpha.clone()),
+        hidden: false,
+        at: 0,
+        folders: vec![
+            opened(beta.clone()),
+            opened(alpha.clone()),
+            opened(format!("{alpha}/sub")),
+        ],
+    });
+    let _t5 = not_drawn_on(&mut fx, local_connect());
+    let disk = Arc::new(Stall {
+        real: LocalFs::disk(),
+        home: fx.root.clone(),
+        stall: alpha.clone(),
+        held: Mutex::new((true, true)),
+        moved: std::sync::Condvar::new(),
+        reached: AtomicBool::new(false),
+    });
+    let pool = Pool::new(Timing::default());
+    let _unstall = Unstall(disk.clone(), pool.clone());
+    let (d, p) = (disk.clone(), pool.clone());
+    let connect: TreeConnect = Arc::new(move |_: &AtomicBool| {
+        Ok((
+            LocalFs::tree_with(d.clone() as Arc<dyn Disk>, p.clone()),
+            None,
+        ))
+    });
+    fx.b.set_tree_connect(connect, "f-tree-part-cut-short");
+    fx.b.give_state(state).expect("the state is this machine's");
+    // Passes until `beta` and `alpha` are put back and nothing of the tree's is on its way but
+    // `alpha`'s listing.
+    let opened_now = |b: &Browser| {
+        b.tree.as_ref().is_some_and(|t| {
+            matches!(&t.model, super::super::TreeModel::Open(m)
+                if m.touched() == [(alpha.clone(), true), (beta.clone(), true)])
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(opened_now(&fx.b)
+        && disk.reached.load(Ordering::SeqCst)
+        && pool.outstanding() == (1, 0))
+    {
+        assert!(std::time::Instant::now() < deadline, "the tree read");
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    disk.quiet();
+    let held = fill_the_cap(&pool, MAX_CALLS - 1);
+    fx.drv.until(&mut fx.b, 10, viewer_ready);
+    fx.key(Key::Escape);
+    assert!(
+        fx.b.viewer.is_none() && fx.b.tree.is_some(),
+        "back to the tree"
+    );
+    let t = fx.b.tree.as_ref().expect("the tree is open");
+    assert_eq!(
+        t.view.bar_row().map(|r| r.name.as_str()),
+        Some("alpha"),
+        "the bar put back on its row"
+    );
+    assert_eq!(
+        fx.b.status_line().text,
+        "1 of the tree's folders was not put back: the tree could not read then"
+    );
+    drop(held);
 }
 
 /// A key of the tree's in the pass the cap line goes (its calls returned since the last pass
@@ -851,4 +1206,56 @@ fn a_git_diff_that_lands_after_f10_stands_over_the_tree_and_esc_leaves_only_it()
     assert!(g.b().viewer.is_none(), "Esc left the viewer");
     assert!(g.b().tree.is_some(), "the tree is still open");
     assert_eq!(tree_bar(&g.fx), bar, "its bar where it was");
+}
+
+/// The same route, the diff landing before the tree's first rows (its worker held): the viewer
+/// stands over a tree never drawn with rows; they come under it, and the window settles with the
+/// viewer still up — under a viewer the tree's rows need only have come (`TreeSide::settled`).
+#[test]
+fn a_git_diff_that_lands_before_the_trees_rows_lets_the_window_settle() {
+    let Some(git) = fixture::git() else {
+        eprintln!("skipped: no git");
+        return;
+    };
+    let mut g = Gx::new(small(&git));
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    let file = g.repo.tmp.path().join("early.diff");
+    std::fs::write(&file, "+early\n").unwrap();
+    let (tx, rx) = mpsc::channel();
+    g.panel_mut().reveal = Some(Pending {
+        rx,
+        handle: Handle::new(),
+    });
+    g.key(Key::Tab);
+    let top = g.top();
+    let _t5 = with_tree(&mut g.fx, &top);
+    let held = no_rows_yet(&mut g.fx);
+    g.key(Key::F10);
+    held.0.reached_running(&mut g.fx);
+    tx.send(Revealed::File {
+        file,
+        title: "early".into(),
+        edit: format!("{top}/a.txt"),
+    })
+    .unwrap();
+    g.until("the diff's viewer", |b| b.viewer.is_some());
+    assert!(
+        (g.b().tree.as_ref()).is_some_and(|t| !t.rows_given),
+        "over a tree without rows"
+    );
+    drop(held);
+    g.until("the tree's rows, unseen, and the viewer ready", |b| {
+        rows_came(b) && viewer_ready(b)
+    });
+    g.idle(2);
+    assert!(
+        g.b().tree_settled(),
+        "the tree under the viewer has settled"
+    );
+    g.settle();
+    assert!(g.b().viewer.is_some(), "settled with the viewer up");
+    assert!(g.painted("+early"), "the diff shows");
+    // The tree's part of `Browser::working`: nothing drawn again every 100 ms for it.
+    assert!(g.b().tree_settled(), "nothing drawn again for the tree");
 }
