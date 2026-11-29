@@ -24,7 +24,8 @@
 //!   box on the panels' grid — the lost line, the options as the kit's fields, message fields and
 //!   choices, the plan in rows that scroll (at most three fifths of the grid, eight at least, the
 //!   kit giving them way first on a short grid), `[ Run ]` (off until the plan is in and nothing
-//!   refuses it, and while the grid holds less than all of the box), `[ Cancel ]`, Rebase's
+//!   refuses it, and while the grid holds less than all of the box — the lost line whole among
+//!   it, never cut to `…`, F-lost-line: [`to_run`]), `[ Cancel ]`, Rebase's
 //!   `[ Plan the commits first… ]` and the hint — and [`ActionDialog::covers`] says its cells; so
 //!   are the result ([`ResultDialog::covers`]) and "Stop git?" ([`stop_question`]). The keyboard
 //!   opens on the form's first text field, or on nothing; Enter runs (03 §8.1), but each Enter of
@@ -801,9 +802,82 @@ pub(super) const CHANGED: &str = "the plan changed — Enter runs it · Esc canc
 /// The box's first line when the grid holds less than it: its parts that never give way — its
 /// fields and buttons, and one row each of the plan's and its entries' or options' choices, which
 /// scroll (F-restore-scroll) — stand past the grid's foot, so it does not run until all of it
-/// shows (X4-dialogs).
+/// shows (X4-dialogs). Never cut, wrapped over as many rows as it needs (F-lost-line).
 pub(super) const TOO_SHORT: &str =
     "the window is too short for all of it: make it taller to run it";
+
+/// The box's first line when the grid holds less than it and its line of what is lost wraps: that
+/// line is then cut to `…` with the rest, which never runs (F-lost-line). Never cut itself, nor is
+/// [`TOO_SHORT`].
+pub(super) const LOST_UNSHOWN: &str = "the window is too small to show what is lost";
+
+/// How an action's or a quick edit's box is laid out on its grid ([`to_run`], F-lost-line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Laid {
+    /// To run: its line of what is lost shown whole ([`Part::Whole`]), never cut to `…`.
+    Runs,
+    /// Not to run, the grid holding less than it: [`TOO_SHORT`] first.
+    TooShort,
+    /// Not to run, the grid holding less than it and its line of what is lost wrapped, so cut:
+    /// [`LOST_UNSHOWN`] first.
+    LostUnshown,
+}
+
+impl Laid {
+    /// Whether a box laid so runs (while its plan is ready): its Run on, and its hint [`CHANGED`]
+    /// where a Run or an Enter met a plan that changed. A box that does not run keeps Run off and
+    /// the plain hint, `Enter runs · Esc cancels`, in the weak colour.
+    pub(super) fn runs(self) -> bool {
+        self == Laid::Runs
+    }
+
+    /// What the box says first, in the error colour and shown whole ([`Part::Whole`], never cut:
+    /// it is the one reason Run is off): why it does not run (none: it runs).
+    pub(super) fn first(self) -> Option<Part> {
+        let why = match self {
+            Laid::TooShort => TOO_SHORT,
+            Laid::LostUnshown => LOST_UNSHOWN,
+            Laid::Runs => return None,
+        };
+        Some(Part::Whole(why.into(), Ink::Error))
+    }
+
+    /// The line of what is lost, `lost`, and the blank row after it: shown whole in a box that
+    /// runs, else cut as any text may be — Run is off.
+    pub(super) fn lost(self, lost: String) -> [Part; 2] {
+        let part = match self {
+            Laid::Runs => Part::Whole(lost, Ink::Text),
+            _ => Part::Text(lost, Ink::Text),
+        };
+        [part, Part::Blank]
+    }
+}
+
+/// The box `laid` lays out as [`Laid::Runs`] where it stands whole on its grid, its line of what is
+/// lost (`lost`) whole too — every glyph of it drawn; else the one that does not run, saying first
+/// why — [`LOST_UNSHOWN`] where that line wraps at the box's width, else [`TOO_SHORT`] — and
+/// whether it runs. The kit cuts a box's texts before it lets it stand past the grid's foot, so in
+/// a box that does not stand whole a line that wraps shows cut. A box that stands whole costs one
+/// layout, one that does not two.
+pub(super) fn to_run(
+    laid: impl Fn(Laid) -> kit::Layout,
+    lost: Option<&str>,
+) -> (kit::Layout, bool) {
+    let whole = laid(Laid::Runs);
+    let width = whole.width();
+    let rows = lost.map(|lost| kit::wrap(lost, width));
+    // A glyph wider than the box's inside — two cells (a Hangul branch name's) where a grid of
+    // nine columns or fewer leaves one — stands alone on a row it is not drawn in.
+    let drawn = (rows.iter().flatten()).all(|row| cells::width(row) <= width);
+    if whole.fits() && drawn {
+        return (whole, true);
+    }
+    let why = match rows.is_some_and(|rows| rows.len() > 1) {
+        true => Laid::LostUnshown,
+        false => Laid::TooShort,
+    };
+    (laid(why), false)
+}
 
 impl ActionDialog {
     /// The dialog of `id` on `target` — the menu's choice, or an F-key's action — at its
@@ -1114,10 +1188,11 @@ impl ActionDialog {
     // In cells.
 
     /// The box on `grid` with the form's controls ([`controls`]: `controls`, else made for an
-    /// ambiguous-wide terminal or not, `wide`), and whether it stands whole there: if not, it says
-    /// so first ([`TOO_SHORT`]) and its Run is off. The one kept ([`KeptBox`]) while what it is
-    /// laid out from stays — for either terminal where `wide` is `None` (`covers`: where it stands
-    /// is the same) — else laid out and kept.
+    /// ambiguous-wide terminal or not, `wide`), and whether it stands whole there, its line of what
+    /// is lost whole too: if not, it says why first ([`to_run`]: [`LOST_UNSHOWN`] or
+    /// [`TOO_SHORT`]) and its Run is off. The one kept ([`KeptBox`]) while what it is laid out from
+    /// stays — for either terminal where `wide` is `None` (`covers`: where it stands is the same) —
+    /// else laid out and kept.
     fn layout(
         &self,
         grid: Grid,
@@ -1147,11 +1222,8 @@ impl ActionDialog {
                 &made
             }
         };
-        let whole = self.laid(grid, controls, true);
-        let (layout, fits) = match whole.fits() {
-            true => (whole, true),
-            false => (self.laid(grid, controls, false), false),
-        };
+        let lost = self.confirmation().and_then(|c| c.loses.as_deref());
+        let (layout, fits) = to_run(|how| self.laid(grid, controls, how), lost);
         let layout = Arc::new(layout);
         let kept = KeptBox {
             key,
@@ -1163,10 +1235,11 @@ impl ActionDialog {
         (layout, fits)
     }
 
-    /// The box on `grid` with `controls`: the lost line first, then the options, the plan in rows
-    /// that scroll (kept, [`KeptPlan`]), the buttons and the hint; as wide as its widest text by
-    /// 10 §6's rule. Not `fits`: [`TOO_SHORT`] before all of it, Run off.
-    fn laid(&self, grid: Grid, controls: &[Control], fits: bool) -> kit::Layout {
+    /// The box on `grid` with `controls`, laid out as `how` says ([`Laid`]): the lost line first,
+    /// then the options, the plan in rows that scroll (kept, [`KeptPlan`]), the buttons and the
+    /// hint; as wide as its widest text by 10 §6's rule. One that does not run says why before all
+    /// of it, Run off.
+    fn laid(&self, grid: Grid, controls: &[Control], how: Laid) -> kit::Layout {
         let title = self.title();
         let lost = self.confirmation().and_then(|c| c.loses.clone());
         let others = lost.as_deref().map_or(0, cells::width);
@@ -1174,12 +1247,9 @@ impl ActionDialog {
         let key = (self.plans, self.form.refusal());
         let width_for = |wants: usize| kit::inside_width(grid.cols, NOMINAL, wants.max(others));
         let plan = (self.kept).part(key, || self.plan_lines(), width_for, grid, self.plan_top);
-        let mut parts = Vec::new();
-        if !fits {
-            parts.push(Part::Text(TOO_SHORT.to_string(), Ink::Error));
-        }
+        let mut parts: Vec<Part> = how.first().into_iter().collect();
         if let Some(lost) = lost {
-            parts.extend([Part::Text(lost, Ink::Text), Part::Blank]);
+            parts.extend(how.lost(lost));
         }
         if !controls.is_empty() {
             parts.extend(controls.iter().map(Control::part));
@@ -1188,8 +1258,9 @@ impl ActionDialog {
         if let Some(part) = plan {
             parts.extend([part, Part::Blank]);
         }
+        let runs = how.runs() && self.ready();
         let mut run = Button::new("Run", run_id());
-        run.on = fits && self.ready();
+        run.on = runs;
         let mut buttons = vec![run, Button::new("Cancel", cancel_id())];
         // 03 §7.1: Rebase offers the planner, which names the merges it would flatten.
         if matches!(self.form.draft, Action::Rebase { .. }) {
@@ -1197,7 +1268,7 @@ impl ActionDialog {
         }
         parts.push(Part::Buttons(buttons));
         // Said only while what shows can run.
-        parts.push(match self.changed && fits && self.ready() {
+        parts.push(match self.changed && runs {
             true => Part::Text(CHANGED.to_string(), Ink::Text),
             false => Part::Text(HINT.to_string(), Ink::Weak),
         });

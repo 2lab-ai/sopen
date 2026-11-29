@@ -46,6 +46,13 @@
 //! one they show, and only a choice the screen shows takes a press or a click — the last pass
 //! that reached it ([`cells::OnScreen`]): the terminal prints none while input waits. A box that
 //! stands whole without it is laid out exactly as before.
+//!
+//! A text shown whole ([`Part::Whole`], F-lost-line) — a destructive action's line of what is
+//! lost, which its owner reads in full before Run — wraps over as many rows as it needs and never
+//! loses one: the rows that scroll, the lists, the message fields and the runs of choices give way
+//! first, the other texts are cut, and a grid that still cannot hold it leaves the box standing
+//! past its foot ([`Layout::fits`]), which the git panel's dialogs never run. A box where no such
+//! text would have been cut is laid out exactly as with a plain text.
 
 use crate::gui::browser::keys::Mods;
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
@@ -101,6 +108,13 @@ impl Button {
 pub enum Part {
     /// A text in its ink, wrapped at the dialog's width.
     Text(String, Ink),
+    /// A text the box shows whole (F-lost-line: a destructive action's line of what is lost,
+    /// which its owner reads in full before Run): wrapped at the dialog's width as a
+    /// [`Part::Text`], but it never loses a row to a short grid — the rows that scroll, the
+    /// lists, the message fields and the runs of choices give way before it, and the other texts
+    /// lose their last rows — so a box that cannot hold all of it stands past the grid's foot
+    /// ([`Layout::fits`]). It ends a run of choices, so it never scrolls out of sight.
+    Whole(String, Ink),
     /// A text that holds the keyboard for a dialog without a field (the delete dialog's
     /// question): an egui focus holder over its cells.
     Held(String, Ink, egui::Id),
@@ -504,7 +518,7 @@ pub fn wrap_measured(text: &str, room: usize) -> (Vec<String>, usize) {
 fn wants(part: &Part) -> usize {
     let w = cells::width;
     match part {
-        Part::Text(text, _) | Part::Held(text, _, _) => w(text),
+        Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => w(text),
         Part::Named { value, at, .. } => at + w(value),
         Part::Blank => 0,
         Part::Field { label, .. } if label.is_empty() => FIELD,
@@ -623,10 +637,12 @@ pub fn shadow(buf: &mut Buffer, frame: Cells) {
 
 /// The dialog titled `title` with `parts`, on `grid`: as wide as its widest part wants, by
 /// [`inside_width`]'s rule, and as tall as its parts; where the grid is too short, the rows that
-/// scroll give way first, then the tallest text loses its last rows ("…"). Where that box would
-/// still stand past the grid's foot, it is laid again with its runs of choices among what gives
-/// way first ([`choice_runs`], F-restore-scroll): a box that stands whole without them keeps every
-/// choice where it was. Centred with its shadow ([`centred`]).
+/// scroll give way first, then the tallest text loses its last rows ("…") — never a text shown
+/// whole ([`Part::Whole`], F-lost-line). Where that box would still stand past the grid's foot,
+/// it is laid again with its runs of choices among what gives way first ([`choice_runs`],
+/// F-restore-scroll): a box that stands whole without them keeps every choice where it was. A
+/// text shown whole that the grid cannot hold beside one row of each part that gives way leaves
+/// the box standing past its foot. Centred with its shadow ([`centred`]).
 pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout {
     count(Work::Laid, 1);
     let wanted = (parts.iter().map(wants))
@@ -644,7 +660,9 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
     // Each part's rows: texts wrapped, rows that scroll as many as they may show.
     let mut texts: Vec<Vec<String>> = (parts.iter())
         .map(|part| match part {
-            Part::Text(text, _) | Part::Held(text, _, _) => wrap(text, width),
+            Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => {
+                wrap(text, width)
+            }
             Part::Named { value, .. } => match room_of(part) {
                 0 => vec![],
                 room => wrap(value, room),
@@ -682,7 +700,7 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
     // A part's own rows: none for the rows that scroll, a list's and a message field's (`give`).
     let tall = |i: usize, texts: &[Vec<String>]| -> usize {
         match &parts[i] {
-            Part::Text(..) | Part::Held(..) => texts[i].len(),
+            Part::Text(..) | Part::Whole(..) | Part::Held(..) => texts[i].len(),
             part @ Part::Named { .. } => texts[i].len() + usize::from(under(part)),
             Part::Wrapped { .. } | Part::List { .. } => 0,
             Part::Message { label, .. } => usize::from(!label.is_empty()),
@@ -708,10 +726,12 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
         for r in runs {
             give[r.start] = r.clone().map(|i| tall(i, texts)).sum();
         }
-        // What gives way, and the texts that may lose rows: a few parts, whatever the rest.
+        // What gives way, and the texts that may lose rows — never one shown whole: a few parts,
+        // whatever the rest.
         let gives: Vec<usize> = (0..give.len()).filter(|&i| give[i] > 0).collect();
+        let whole = |i: usize| matches!(parts[i], Part::Whole(..));
         let cuts: Vec<usize> = (0..texts.len())
-            .filter(|&i| texts[i].len() > 1 && !in_run(i))
+            .filter(|&i| texts[i].len() > 1 && !in_run(i) && !whole(i))
             .collect();
         let (mut shown, mut given) = (scrolled.len().min(most), give.iter().sum::<usize>());
         loop {
@@ -851,7 +871,7 @@ pub fn layout(grid: Grid, title: &str, nominal: usize, parts: &[Part]) -> Layout
             open = Some((r.end, (placed.len(), y, *all, *shows, id)));
         }
         match part {
-            Part::Text(_, ink) | Part::Held(_, ink, _) => {
+            Part::Text(_, ink) | Part::Whole(_, ink) | Part::Held(_, ink, _) => {
                 if let Part::Held(_, _, id) = part {
                     let cells = Cells::new(x0, cell(y), width, cell(rows.len()));
                     placed.push((y, Placed::Held(cells, *id)));
@@ -1000,8 +1020,9 @@ fn on_row(item: Placed, y: u16) -> Placed {
 /// The runs of rows of choices in `parts`, each with the texts among and after its rows (a
 /// restore's entries and the notes under them): from a row of choices to the last row of choices
 /// or text that follows it unbroken — but a text in the error colour (a quick edit's failing
-/// check: why Run is off) ends it, so it never scrolls out of sight. Each scrolls as one part
-/// where the box would not stand whole otherwise ([`layout`], F-restore-scroll).
+/// check: why Run is off) or one shown whole ([`Part::Whole`]) ends it, so it never scrolls out
+/// of sight. Each scrolls as one part where the box would not stand whole otherwise
+/// ([`layout`], F-restore-scroll).
 fn choice_runs(parts: &[Part]) -> Vec<Range<usize>> {
     let mut out = vec![];
     let mut i = 0;
@@ -1034,10 +1055,15 @@ impl Layout {
     }
 
     /// Whether the box stands whole on its grid: one whose parts that never give way (fields,
-    /// check boxes, buttons, and one row of each part that does) are more than the grid holds
-    /// stands past its foot (X4-dialogs).
+    /// check boxes, buttons, the texts shown whole, and one row of each part that does) are more
+    /// than the grid holds stands past its foot (X4-dialogs, F-lost-line).
     pub fn fits(&self) -> bool {
         self.frame.intersection(self.grid.all()) == self.frame
+    }
+
+    /// How many cells wide its inside is: what its texts are wrapped at.
+    pub fn width(&self) -> usize {
+        usize::from(self.frame.width).saturating_sub(4)
     }
 
     /// The box and its shadow, cut to the grid.
