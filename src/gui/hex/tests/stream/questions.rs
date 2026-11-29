@@ -665,17 +665,20 @@ fn r1_buttons_that_do_not_fit_wrap_and_tab_reaches_them() {
 
 /// R1: an edit undone before the journal's tick leaves nothing to write: the generation due then
 /// is dropped — the window stops asking for repaints, and under the prompt (raised as in the pass
-/// of the undo) it settles.
+/// of the undo) it settles. The tick is held while the edit is made and undone (the passes of a
+/// loaded run can take its 250 ms), then let go once the generation is due.
 #[test]
 fn r1_nothing_to_write_is_not_due_for_ever() {
     let mut ed = ed(&body());
+    ed.win.tick_held = true;
     ed.typed("AB");
     ed.key(Key::Z, command(false));
     ed.key(Key::Z, command(false));
     assert_eq!(ed.win.doc.changed_count(), 0, "undone");
-    assert!(ed.win.schedule.due().is_some(), "a generation was due");
+    let due = ed.win.schedule.due().expect("a generation was due");
     ed.win.prompt = true;
-    std::thread::sleep(Duration::from_millis(300));
+    ed.win.tick_held = false;
+    std::thread::sleep(due.saturating_duration_since(Instant::now()));
     // What a tick asks of a context of its own (one that has asked for nothing yet).
     let ticked = |ed: &mut Ed| -> Vec<Duration> {
         let woken = egui::Context::default();

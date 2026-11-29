@@ -1705,6 +1705,12 @@ enum Held {
     Paste,
 }
 
+/// Restore refused (07 §3) while a write to the window's own journal is on its way, or while it
+/// keeps the record of a Save whose outcome is unknown.
+const BEING_KEPT: &str = "this window's edits are being kept: Restore once that is done";
+const KEEPS_A_SAVE: &str =
+    "this window's journal keeps the record of a save whose outcome is unknown: not restored";
+
 struct MediaWindow {
     media: Arc<Media>,
     file: Arc<Mutex<MediaFile>>,
@@ -1856,6 +1862,11 @@ struct MediaWindow {
     /// A generation is to be written at once (focus loss, closing), on a worker, as soon as
     /// none is on its way.
     write_soon: bool,
+    /// Tests: while set, the journal's tick writes no generation — the schedule still takes
+    /// every change — so a state a test builds over several passes is not cut by 250 ms of wall
+    /// clock.
+    #[cfg(test)]
+    tick_held: bool,
     /// Closing waits for that generation; it is asked again once it is written.
     close_after_kept: bool,
     /// What a generation holds besides the edits, the window's own copy (never the file's,
@@ -1952,6 +1963,8 @@ impl MediaWindow {
             save_off,
             at_revision: false,
             write_soon: false,
+            #[cfg(test)]
+            tick_held: false,
             close_after_kept: false,
             baseline,
             home,
@@ -2867,6 +2880,59 @@ impl MediaWindow {
         };
     }
 
+    /// Whether the window's own journal stands in the way of a Restore (07 §3: one window keeps
+    /// one journal): `Ok` once there is none — none was made, or the one its edits were kept in
+    /// before they were undone (the tick comes 250 ms after a change) is retired here. Retired
+    /// only while it holds nothing the window still needs: no edit, no generation on its way to
+    /// it or due at once, no Save running, no Restore being taken over, no record of a Save
+    /// whose outcome is unknown, no question about an interrupted save's file or answer to one
+    /// on its way — else the refusal to say, and nothing changed. The epoch moved first, so a
+    /// generation begun before writes nothing; nothing is due after; a removal that fails is
+    /// said in a note that stays.
+    fn retire_spent_journal(&mut self) -> std::result::Result<(), &'static str> {
+        if self.journal_dir.is_none() {
+            return Ok(());
+        }
+        if self.has_edits() {
+            return Err("undo or save them first");
+        }
+        if self.unknown {
+            return Err(KEEPS_A_SAVE);
+        }
+        if self.left.is_some() {
+            return Err("answer the question about the interrupted save's file first");
+        }
+        if !self.no_write_on_its_way()
+            || self.save.is_some()
+            || self.restoring.is_some()
+            || self.answering.is_some()
+        {
+            return Err(BEING_KEPT);
+        }
+        let journal = self.journal.clone();
+        // Never waited for on the frame: whoever holds it is still writing.
+        let mut slot = match journal.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(BEING_KEPT),
+        };
+        if slot.as_ref().is_some_and(|j| j.pending_save().is_some()) {
+            return Err(KEEPS_A_SAVE);
+        }
+        self.journal_epoch.fetch_add(1, SeqCst);
+        if let Some(journal) = slot.take() {
+            if let Err(e) = journal.remove() {
+                self.opened.push(format!(
+                    "this window's journal of its undone edits could not be removed ({e:#})"
+                ));
+            }
+        }
+        drop(slot);
+        self.journal_dir = None;
+        self.schedule = Schedule::default();
+        Ok(())
+    }
+
     /// After a Save that did not land: its worker kept the edits of revision `rev` in the
     /// journal before anything else (07 §3), so the window says where — unless keeping them is
     /// what failed (no journal, or none with a generation). What came after that revision (the
@@ -2928,7 +2994,15 @@ impl MediaWindow {
         let now = Instant::now();
         self.note_edits(now);
         let soon = std::mem::take(&mut self.write_soon);
-        if self.save.is_none() && self.writing.is_none() && (soon || self.schedule.is_due(now)) {
+        #[cfg(test)]
+        let held = self.tick_held;
+        #[cfg(not(test))]
+        let held = false;
+        if !held
+            && self.save.is_none()
+            && self.writing.is_none()
+            && (soon || self.schedule.is_due(now))
+        {
             self.write_generation(false);
         } else if soon {
             // Not now (a generation on its way, or a Save keeping them itself): next pass.
@@ -3303,12 +3377,11 @@ impl MediaWindow {
         if self.no_answer_here() {
             return;
         }
-        if self.has_edits() || self.journal_dir.is_some() {
+        if self.has_edits() {
             return self.status = Status::error("undo or save them first");
         }
         if !self.no_write_on_its_way() {
-            return self.status =
-                Status::error("this window's edits are being kept: Restore once that is done");
+            return self.status = Status::error(BEING_KEPT);
         }
         let Some(Row::Edits { edits, temp, .. }) = self.rows.get(i) else {
             return;
@@ -3322,6 +3395,12 @@ impl MediaWindow {
             return self.status = Status::error(
                 "these edits were made on another timeline than this file's; not restored",
             );
+        }
+        // Undone, the window's edits are its own no more and Restore goes ahead (07 §3), the
+        // journal they were kept in retired first — only now, past the row's own checks, so a
+        // refused Restore removes nothing.
+        if let Err(why) = self.retire_spent_journal() {
+            return self.status = Status::error(why);
         }
         let Row::Edits { orphan, edits, .. } = self.rows.remove(i) else {
             unreachable!("matched above")

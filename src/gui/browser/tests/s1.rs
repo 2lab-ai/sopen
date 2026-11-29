@@ -2655,6 +2655,10 @@ fn p4_a_sweep_over_fifty_files_leaves_no_ffmpeg_and_nothing_in_the_cache() {
         // Every child reads a file in the tree.
         let cache = root.clone();
         let census = Census::start(&cache);
+        // The previews' limits (02 §4.3) on a clock the test holds: P4 is not about them, and on
+        // the wall clock a loaded machine's ffprobe past its 5 s shows the info card instead of
+        // the frame.
+        previews_run(&mut fx, tools.clone(), &t.hand());
 
         // Down through all of them, each preview shown.
         fx.select(&files[0]);
