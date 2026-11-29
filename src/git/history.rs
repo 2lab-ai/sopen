@@ -31,6 +31,9 @@ pub struct Ran {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// With no exit code: the signal that ended it locally, when one did (one sopen did not
+    /// send: a stop sopen asked for is `RunError`'s), so what says why can name it (F-git-kill).
+    pub signal: Option<i32>,
 }
 
 /// Why a command gave no output to read.
@@ -472,8 +475,13 @@ pub fn path_now(git: &dyn Git, top: &str, rev: &Oid, then: &str) -> Result<Strin
 pub enum ReadError {
     /// The runner could not run it.
     Run(RunError),
-    /// git ran and failed: its exit (`None`: no exit status) and stderr's first line.
-    Exit { code: Option<i32>, message: String },
+    /// git ran and failed: its exit (`None`: no exit status), with none the signal that ended
+    /// it when one did ([`Ran::signal`]), and stderr's first line.
+    Exit {
+        code: Option<i32>,
+        signal: Option<i32>,
+        message: String,
+    },
     /// git's output did not parse.
     Parse(ParseError),
 }
@@ -482,9 +490,14 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Run(e) => write!(f, "{e}"),
-            ReadError::Exit { code, message } => match code {
-                Some(c) => write!(f, "git exited with {c}: {message}"),
-                None => write!(f, "git ended without an exit status: {message}"),
+            ReadError::Exit {
+                code,
+                signal,
+                message,
+            } => match (code, signal) {
+                (Some(c), _) => write!(f, "git exited with {c}: {message}"),
+                (None, Some(s)) => write!(f, "git ended by signal {s}: {message}"),
+                (None, None) => write!(f, "git ended without an exit status: {message}"),
             },
             ReadError::Parse(e) => write!(f, "cannot read git's output: {e}"),
         }
@@ -518,6 +531,7 @@ fn read(git: &dyn Git, top: &str, args: Vec<String>, ok: &[i32]) -> Result<Ran, 
         Some(c) if c == 0 || ok.contains(&c) => Ok(ran),
         code => Err(ReadError::Exit {
             code,
+            signal: ran.signal,
             message: first_line(&ran.stderr),
         }),
     }
@@ -931,7 +945,10 @@ impl LogStream {
                 "git log exited with {c}: {}",
                 first_line(&ran.stderr)
             )),
-            None => PageEnd::Error("git log ended without an exit status".into()),
+            None => PageEnd::Error(match ran.signal {
+                Some(s) => format!("git log ended by signal {s}"),
+                None => "git log ended without an exit status".into(),
+            }),
         }
     }
 
@@ -1019,15 +1036,16 @@ fn run_error(ending: &super::runner::Ending) -> RunError {
 /// A finished command as a [`Ran`]: its exit code (`None`: a signal), or why there is none.
 fn ran(done: super::runner::Done) -> Result<Ran, RunError> {
     use super::runner::Ending;
-    let code = match &done.ending {
-        Ending::Exit(code) => Some(*code),
-        Ending::Signal(_) => None,
+    let (code, signal) = match &done.ending {
+        Ending::Exit(code) => (Some(*code), None),
+        Ending::Signal(signal) => (None, Some(*signal)),
         other => return Err(run_error(other)),
     };
     Ok(Ran {
         code,
         stdout: done.stdout,
         stderr: done.stderr.into_bytes(),
+        signal,
     })
 }
 
@@ -1086,6 +1104,7 @@ impl Pipe for RunnerPipe {
                 code: None,
                 stdout: Vec::new(),
                 stderr: e.to_string().into_bytes(),
+                signal: None,
             },
         }
     }
@@ -1654,6 +1673,36 @@ mod runner_tests {
         );
         assert!(graph.width() >= 50, "wide: {} lanes", graph.width());
         assert!(per_row < 2.5, "{per_row:.2} segments per row");
+    }
+
+    /// F-git-kill: a `git version` ended by a signal sopen did not send is said with that signal
+    /// ("git version ended by signal 9", not "ended without an exit status"), so a sighting
+    /// says what ended it; the stand-in sends itself `SIGKILL`.
+    #[test]
+    fn a_git_version_a_signal_ended_names_it() {
+        let Some(git) = fixture::git() else {
+            return;
+        };
+        let repo = Repo::new(&git);
+        let stand_in = repo.tmp.path().join("git-killed");
+        crate::testutil::write_stub(
+            &stand_in,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" version\"*) kill -9 $$;; esac\nexec '{}' \"$@\"\n",
+                git.display()
+            ),
+        );
+        let runner = GitRunner::local(crate::git::runner::LocalGit::new(&stand_in));
+        let found = crate::git::detect::Detector::new().detect(
+            "",
+            repo.top(),
+            &RunnerGit::new(runner, Handle::new()),
+        );
+        assert_eq!(
+            found.reason("this machine").as_deref(),
+            Some("git panel: git version ended by signal 9"),
+            "{found:?}"
+        );
     }
 
     /// The adapter's one-shot reads: an exit is the exit, a missing program is `NoGit`, the

@@ -855,6 +855,7 @@ fn a_read_cut_short_is_an_error() {
     assert!(parse::refs(format!("{line}\n").as_bytes()).is_ok());
     let cut = parse::detection(
         Some(0),
+        None,
         b"false\nfalse\nfalse\n/r/.git\n.git\n/r",
         b"",
         "/r",

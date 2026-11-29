@@ -33,7 +33,7 @@ fn unavailable(e: RunError) -> Detection {
 pub fn run(git: &dyn Git, folder: &str) -> Detection {
     match git.run(folder, &argv::detection(), &[], Bound::Detection) {
         Ok(ran) if no_git(&ran) => Detection::Unavailable(Unavailable::NoGit),
-        Ok(ran) => parse::detection(ran.code, &ran.stdout, &ran.stderr, folder),
+        Ok(ran) => parse::detection(ran.code, ran.signal, &ran.stdout, &ran.stderr, folder),
         Err(e) => unavailable(e),
     }
 }
@@ -56,10 +56,11 @@ fn ask_version(git: &dyn Git, folder: &str) -> Result<HostGit, Detection> {
             .unwrap_or(HostGit::Unknown)),
         Ok(ran) => {
             let line = first_line(&ran.stderr);
-            let why = match (ran.code, line.is_empty()) {
-                (_, false) => line,
-                (Some(c), true) => format!("git version exited with {c}"),
-                (None, true) => "git version ended without an exit status".into(),
+            let why = match (ran.code, line.is_empty(), ran.signal) {
+                (_, false, _) => line,
+                (Some(c), true, _) => format!("git version exited with {c}"),
+                (None, true, Some(signal)) => format!("git version ended by signal {signal}"),
+                (None, true, None) => "git version ended without an exit status".into(),
             };
             Err(Detection::Unavailable(Unavailable::Failed(why)))
         }
