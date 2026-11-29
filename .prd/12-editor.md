@@ -341,7 +341,7 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 | F4 on a binary, an image or media | nothing. The status row says `<name> is not text — Enter opens its viewer (2 = Hex edits bytes), Shift+F4 opens VS Code / Zed` | — |
 | F4 on a text file above 256 MiB | nothing. The status row names the size, the limit and Shift+F4 | — |
 | F4 on a FIFO, a socket or a device (here, on a remote, or named by a switch's state) | nothing, before anything opens it (a FIFO's open would wait for a writer). The status row says `<name> is not a regular file — there is nothing to edit` | — |
-| A read that fails, or Esc while it is on its way | nothing; the status row says why. The viewer F4 was pressed in — the Enter viewer, a revision's or a diff's — is back as it was; one that closed through its own prompt first (Hex with unsaved edits) stays closed | — |
+| A read that fails, or Esc while it is on its way | nothing; the status row says why. The viewer F4 was pressed in — the Enter viewer, a revision's or a diff's — is back as it was; one that closed through its own prompt first (Hex with unsaved edits) stays closed. A preview the read was lent (E15) never left: it is as it was | — |
 | Shift+F4 anywhere F4 is | VS Code / Zed: today's F4 (`browser.rs:1758-1770`) | — |
 
 ### 6.3 The column (E39)
@@ -517,9 +517,13 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
   - Through a link, the read, the baseline and every Save are the file the link names (locally
     `canonicalize`, remotely `realpath`); the editor's own checks — §9.4's folder, the delete guard,
     Rename — keep the browser's name.
-  - A read takes at most the size its stat said: a byte more is a file that grew while it was read,
-    refused (`… grew past its N bytes while it was read; try again when it is quiet`). Esc stops it
-    at its next chunk, and nothing opens at once.
+  - A read takes at most the size its stat said. A remote read is a stream's (E14), which serves no
+    byte past the size of the version it opened; a file that changes under it — a fence that finds
+    another size or time (06 §5) — or that ends sooner is refused (`… changed while it was read;
+    try again when it is quiet`). Reload's read, over the editor's `Origin` (§9.2), refuses a byte
+    more as a file that grew (`… grew past its N bytes while it was read; try again when it is
+    quiet`). Esc stops it between its reads or while one waits (at most 100 ms, `CANCEL_CHECK`),
+    and nothing opens at once.
   - The limit is 256 MiB, `HASH_CHECK_MAX` (`remote/mod.rs:34`); up to it every Save checks the
     whole content.
   - Above it F4 opens nothing and says why (§6.2), and `sopen` on such a file opens the viewer
@@ -527,14 +531,29 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 - **A local file** is read from disk, with its SHA-256 taken on the way and its device and inode
   recorded for E32. Its text document reads it in place and holds no stream (`local_parts`,
   `prepare.rs:1235`).
-- **A remote file** (E14) is read by a `Bulk` reader (`stream/mod.rs:92-93`; `Source::reader`,
-  `stream/source.rs:1337`) on the opening's `Source`.
+- **A remote file** (E14) is read by a `Bulk` reader (`stream/mod.rs:93-94`; `Source::reader`,
+  `stream/source.rs:1337`) on the opening's `Source` (`read_streamed`, `gui/browser/editing.rs`).
   - Remote text of every size opens as a stream: `Parts::TextStream { source, … }`
-    (`prepare.rs:1122-1130`). That is the one stream the view set keeps for every view (08 D13), and
-    the text document holds it (`text.rs:222-225`).
-  - So the read runs on the viewer's `Ranged` channel, and the count stays 06 §6's "1; 2 from its
-    first Save". The editor's Save opens the `Origin` at its first use and gives it back when the
-    editor closes, as a hidden view gives its own back (08 D14).
+    (`prepare.rs:1154-1159`). That is the one stream the view set keeps for every view (08 D13), and
+    the text document holds it.
+  - The opening's `Source` is the preview's of the file on screen (E15) or the one the views of
+    the Enter viewer of the file share (`Views::stream`, `view_set.rs:608`) — never a viewer's of
+    another file (`SOPEN_STATE`'s `open=A;edit=B` edits B) — lent to the read while it reads the
+    file as it is (`Live`) and the file the name's link names now: the link is followed again at
+    F4 on the browser's listing connection (no session more), and a link retargeted since its
+    stream opened gets a stream of its own. With none — F4 on a file not previewed, before the bar has rested, from the git panel,
+    a v4 switch's `edit=`, or a lent stream that changed or failed — the read opens one as an
+    opening does (06 §2): a connection that follows the link, stats the file and sniffs its head,
+    refused before the stream opens for what is no regular file, over 256 MiB or not text; that
+    stream closes with the read.
+  - The editor keeps no stream: a lent one stays its preview's or its viewer's, which go once the
+    editor opens. Its Saves, Save copy and Reload go over its own `Origin`, which connects at its
+    first use (`Origin::fs`'s probe, so what the server can do is asked before Save reads it) and is
+    closed when the editor closes (`SaveSlot`, 08 D14). So the preview's and the editor's channels
+    never pass 2 beside the window's listing (06 §6): the stream during the read; then the window's
+    preview session, idle, and the `Origin` from the first Save. Nothing new is prepared as a
+    preview while the read is on its way (`browser.rs:2720`), so the Enter viewer F4 left is not
+    prepared again behind it on a session more.
   - A Bulk reader's blocks go to the cache's cold end and do not touch the cache's order
     (`stream/cache.rs:105, 122-123`; `source.rs:836`), so the viewer's own window stays cached.
   - Progress and Esc: the status row says `reading for the editor — 37 %`; Esc goes back to viewing
@@ -542,16 +561,24 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
   - At 07's rates (1.39–3.6 MB/s, *editor* §3.5): 1 MB takes 0.3–0.7 s, 16 MiB 4.7–12 s, 100 MB
     29–75 s.
 - **The preview's blocks survive F4** (E15).
-  - F4 on a previewed file takes the preview over as Enter does (`Host::take`, `preview.rs:326-351`).
-    A running preparation is taken over with its budget lifted (`Taken::Running`, `:342`).
-  - The hand-over moves the stream "with its cache, its readers and its session: no byte is read
-    twice" (`prepare.rs:886-890`).
+  - F4 on a previewed file lends the preview's stream to the read (`Host::stream`,
+    `preview.rs:490`): the read is a reader of the same `Source`, its cache and its session. The
+    preview is not taken as Enter takes it (`Host::take`, `preview.rs:457`): it stays on its side
+    until the editor opens, and goes then as any preview does, its session back to the window
+    (06 §13). A preparation still running at F4 is not waited for: it stops, and the read opens its
+    own stream.
   - The Bulk read is served from the cache wherever a block is already there (`serve`,
-    `source.rs:831-842`) [S].
-  - So the ≤ 4 MiB a text preview read (02 §4.3) is not fetched again: [추정] end to end until ES-6's
-    `fetched=` receipt.
-- **Memory**: the file plus what was typed, plus the stream's block cache of at most 64 MiB
-  (`cache.rs:13`) while the stream is open (§9.3 closes it after a Save).
+    `source.rs:831-842`).
+  - So the ≤ 4 MiB a text preview read (02 §4.3) is not fetched again [M, ES-6]: over `sftp-server`
+    a 6 MiB text's crossing grew by its size less the preview's read; live over `localhost` the
+    preview's stream said `idle … fetched=4194304`, then after F4 `close … fetched=6291456`, one
+    stream.
+  - Its blocks are the version the stream opened, checked by the fence that brought them: a change
+    since — before the stream's next poll says so (2 s, 06 §5), or one of the same size and second,
+    which none can see — is not in the editor, and Save's checks find it (§9.1, §9.2).
+- **Memory**: the file plus what was typed. The stream's block cache of at most 64 MiB
+  (`cache.rs:13`) is its preview's or its viewer's, which goes once the editor opens; a stream the
+  read opened closes with it.
 - **The baseline**: the opening's stat and the SHA-256 of the bytes read. A file that changed after
   the opening's stat fails Save's checks (§9.1, §9.2); it is never written over silently.
 
@@ -909,8 +936,8 @@ Every decision is reversible; the owner may change any of them.
 | E11 | A piece table over the file's bytes, pieces in a `Vec` first (orchestrator) | lossless in 7 of 7 fixtures, 1.0× memory, every operation within a frame [M *editor* §3.1–§3.2] |
 | E12 | The file keeps its encoding (the one on screen at F4), BOM and line endings. An encoder per encoding, sopen's own for the Unicode ones; a character the encoding cannot hold is refused (orchestrator) | 08 §7; encoding_rs writes no UTF-16 [M]; replacing a character would change text the owner typed |
 | E13 | 256 MiB, read whole at F4 (orchestrator) | `HASH_CHECK_MAX`: up to it every Save checks the whole content (`remote/mod.rs:34`) |
-| E14 | A remote whole read is a `Bulk` reader on the opening's `Source`: the viewer's `Ranged` channel. Save uses the `Origin`, opened at the first Save and given back on close | 06 §6's count holds (1; 2 from the first Save); a Bulk reader goes to the cache's cold end (`cache.rs:122-123`) and the view set already keeps one stream (08 D13) |
-| E15 | F4 takes the preview over as Enter does, so its cached blocks serve the whole read | the hand-over moves the stream with its cache (`prepare.rs:886-890`) and `serve` reads cached blocks (`source.rs:831-842`); receipt ES-6 |
+| E14 | A remote whole read is a `Bulk` reader on the opening's `Source`: the preview's or the Enter viewer's stream, lent; with none, one opened for the read as an opening opens one, closed with it. The editor keeps no stream. Save, Save copy and Reload use its `Origin`, connected at its first use and closed when the editor closes (ED-stream) | 06 §6's count holds: beside the listing, the preview's and the editor's channels never pass 2 — the stream during the read, then the window's preview session and the `Origin` from the first Save; a Bulk reader goes to the cache's cold end (`cache.rs:122-123`) and the view set already keeps one stream (08 D13); a stream kept after the read would serve nothing (an exit to a view opens anew) and hold its 64 MiB cache and its polls |
+| E15 | F4 lends the preview's stream to the whole read, so its cached blocks serve it; the preview stays as it is until the editor opens, and nothing new is prepared while the read is on its way (ED-stream) | `Host::take` (`preview.rs:457`) would empty the side, and `sync` would prepare the same file again on a new session while the display still shows it (rule 1a keys on the open editor, not the read); a taken preview has no way back for a read that fails (§6.2's last row); `serve` reads cached blocks (`source.rs:831-842`); receipt ES-6 |
 | E16 | No word wrap while editing; one row per line | Turbo C had none (TC2-UG p. 91); a caret over wrapped rows needs wrap's layout in the edit model; Options can add it later |
 | E17 | Undo steps hold pieces; groups as Turbo C++'s; at most 100,000 steps. The buffers keep their identity for the session: a Save does not rebase the piece list, so undo crosses a Save with no copy; a re-read clears the stack | a 200 MB delete costs nothing; 07 §11's bound; the memory held is the original plus the session's typing, and nothing more after a Save |
 | E18 | syntect, the viewer's (orchestrator) | one colour mapping, so F4 changes no colour; 0 bytes added; 3–13 ms a keystroke on a worker [M *editor* §4] |
@@ -949,7 +976,7 @@ text view lands there and none before it.
 | 01 A11; 01 A2's F4 sentence | F4 = VS Code / Zed | F4 = xtools's editor for a text file; Shift+F4 = VS Code / Zed; a folder keeps F4 = VS Code / Zed | ED-layout |
 | 01 A2's CLI part, 01 §3 | text → VS Code / Zed | with terminals, xtools with the editor, ending with it (§11) | ED-route |
 | 02 §3.1 | rules 1–4 | plus rule 1a before `git_wide` (§6.1) | ED-layout |
-| 02 §4.4; `preview.rs:16-19` | "F4 changes nothing" for a preview | F4 hands the preview over to the editor | ED-layout |
+| 02 §4.4; `preview.rs:16-19` | "F4 changes nothing" for a preview | F4 hands the side to the editor; its read is lent the preview's stream (E15, ED-stream) | ED-layout |
 | 03 §6.2 (`03-git-panel.md:613`), §9.1 slot 4, the editor row (`:713`) | F4 = VS Code / Zed | a file → xtools's editor; the top level → VS Code / Zed; Shift+F4 = VS Code / Zed | ED-layout |
 | 04 §2 row 4; 04 §6.1 | F4 = VS Code / Zed; Cmd/Ctrl+1…0 = F1…F10 in every window | the editor; Shift+F4; no digit makes F2 or F5 while the editor has the keyboard (E5) | ED-layout, after VM-D0 and KL-W6, which own 04's other lines |
 | 07 §1 (`07-streaming-edit.md:54`), §2, §3, §10 | "The text viewer stays read-only"; three editors and journal kinds; the windows table | the Text view's editing state; a Text row (size changes; guarded whole-file replace); kind `text` with `original` and `add-<n>`; the editor's conflict dialog with Overwrite | ED-layout |
@@ -1187,8 +1214,11 @@ sends (10 §15).
   the journal; a running Save makes the exit wait. The close prompt, the conflict dialog, Ctrl/⌘+R's
   question and the encoding question each open on Cancel: Enter → Cancel; every letter → nothing.
 - ES-6 [ED-stream] **The remote read.** A remote 6 MiB text, previewed, then F4 → `SOPEN_STREAM_STATS`
-  `fetched=` grows by the file's size less what the preview read, within one 64 KiB block, and the
-  window's channels never pass 2. A 300 MiB remote text → F4 refused with the line, nothing read.
+  `fetched=` grows by the file's size less what the preview read, within one 64 KiB block (the
+  preview's stream's `close` line; the tests count what crossed below the `Source`), and the
+  preview's and the editor's channels never pass 2, beside the listing's, a Save included. A 300 MiB remote text → F4
+  refused with the line, nothing read. Esc on the read, or a read that fails → the preview as it
+  was.
 - ES-7 [ED-layout] **Two editors on one file**: two xtools windows edit it; the first Save lands; the
   second → the conflict dialog; Overwrite there → the first window's version in the backup folder.
 
@@ -1276,7 +1306,7 @@ they wait on.
 | ED-save | §7.4 and §9 without a screen. The whole read takes a local path or any byte reader (the stream's `Bulk` reader in the product, the `Ranged` Fake in tests) and records the baseline; Save by §9.1's steps; `replace_guarded` (E32) with its intent phases (`exchanging`, `swapped back`, `linked`, `committed`, `verified`, `kept`, beside `Step`, `remote/mod.rs:83-104`) and their reconcile; Save As, Save copy, the backup; the conflict outcomes and Overwrite; `journal::Kind::Text`, self-contained, with `original` (durable before any generation, replaced per re-read generation `k`), `add-<n>`, the recovery row's size and Restore's rebuild. A Save's result says what landed; ED-layout turns it into §9.3. ES-1's model half, ES-2, ES-3 | `src/edit/file.rs`, `src/edit/file/tests.rs` (new); `src/edit.rs` (its `mod file;` line); `src/journal.rs` (`Kind::Text`, `journal.rs:233-237`, and its format), `src/journal/tests.rs` (its tests); `src/remote/mod.rs` (`replace_guarded` and its default: the link guard, else `write_atomic_with`), `src/remote/local.rs` (the exchange), `src/remote/tests.rs` (their rows). No other open unit owns these files | ≈850 | ED-buf | no change — **starts now** (its tests run against `sftp-server`, as the hex and image Saves' do) |
 | ED-screen | §4 in cells: frame, gutter, rows with syntect's runs through a line source that both the text document and the buffer give, caret, block, scroll bar, the status row's fields and armings, the title row's menu names, the F-key row. Also: the 64-line kept states and EH-3; the window's IME output and preedit (E10, E20); the text document handing out a `Bulk` reader of its `Source`. EH-1–EH-3 | `src/gui/edit.rs`, `src/gui/edit/tests.rs` (new); `src/gui/text.rs` (only `Highlight`'s line-source seam and the document's Bulk reader: VM-2's file, then X3's, passing here after them); `src/gui/mod.rs` (its `mod edit;` line) | ≈900 | X3-text (#145; the text view in cells), XW-list (the title, status and F-key rows in cells), ED-ops | no change: nothing opens it yet |
 | ED-dialogs | In cells, with E6's focus rule: Find / Replace's confirmation, Go to line, the F10 menus, the close prompt (§9.6), the conflict dialog (§9.2), Ctrl/⌘+R's question and the encoding question (§7.2). ES-5 | `src/gui/edit/dialogs.rs`, `src/gui/edit/dialogs/tests.rs` (new); `src/gui/edit.rs` (its `mod dialogs;` line, after ED-screen) | ≈500 | XW-dialogs, ED-screen, ED-save | no change |
-| ED-layout | §6, §5's binding and §9.3–§9.4: rule 1a before `git_wide`; the column and every key of §6.3; F4 and Shift+F4 in every context; every exit through §9.6; §9.3 after a Save; §9.4's stat and the delete dialog's line; the editor's rows under `Context::Editor`; the hook's E5 rule and Shift known (E31); the translator's Ctrl+V (E9) — carried from ED-ops: while `^K` waits, Ctrl+C arrives as `Copy` (Ctrl+K C) and the window's Ctrl/⌘+V as `Paste` (Ctrl+K V), but the terminal drops Ctrl+V (`term_input.rs:236`) and the window sends no event for Ctrl/⌘+V with an empty clipboard, so `^K` stays armed there until the next key; carried from ED-dialogs: each pass gives its inputs to `EditView::press` in order until `EditView::asking`, removes every event it gave from the pass, then calls `EditView::dialogs_ui`, which reads only the rest; the switch state's `editor` fields; the editor in `close_requested`; F1's terminal lines; the receipt hooks, `exit=editor` among them. EK-2–EK-6, EL-1–EL-6, EW-1, EW-2, ES-1's view half, ES-4, ES-7. Its first cut (X5's) leaves §9.1's progress and Cancel on a worker to ED-progress, §9.5's recovery row at F4 to ED-recover, and E14/E15's takeover of the preview's stream (ES-6) to ED-stream. Texts: 01 §9, A11, A2's F4 sentence; 02 §3.1, §4.4; 03 §6.2, §9.1; 04 §2 row 4, §6.1; 07 §1, §2, §3, §10; 08 §7.5; AGENTS.md; the README's F4 lines | `src/gui/browser/view.rs` (rule 1a and its table test); `src/gui/browser.rs` (`panels_ui`'s editor branch, `edit`, `close_requested`, the receipt hooks); `src/gui/browser/keys.rs` (the F4 rows `:456, 496, 503`, `Context::Editor` and its rows); `src/gui/browser/ops.rs` (the delete dialog's edited-file line); `src/gui/mod.rs` (the E5 rule and Shift known in the hook only); `src/gui/term_input.rs` and `src/gui/term_input/tests.rs` (the Ctrl+V branch, `:236`, and its rows); `src/gui/browser/switch_state.rs` and `src/gui/browser/switch_state/tests.rs` (the `editor` fields and `v`); `src/gui/help.rs` (the editor's terminal lines); `src/gui/browser/tests/s7.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈550 | XW-grid, XW-list, XW-dialogs (`ops.rs`), XW-shell and 04's KL-W4 (`gui/mod.rs`), VM-7's input half (`keys.rs`, `gui/mod.rs`), X2's units (`switch_state.rs`), X4-graph (the Git tab is the git panel in cells: EL-4, EG-1) and X4-state, X4's last unit (it hands over `switch_state.rs`, whose `v` ED-layout bumps again for the editor's fields: 10 §17), VM-D0 and KL-W6 (04, the README, AGENTS.md), ED-dialogs | **X5**: F4 edits in place |
+| ED-layout | §6, §5's binding and §9.3–§9.4: rule 1a before `git_wide`; the column and every key of §6.3; F4 and Shift+F4 in every context; every exit through §9.6; §9.3 after a Save; §9.4's stat and the delete dialog's line; the editor's rows under `Context::Editor`; the hook's E5 rule and Shift known (E31); the translator's Ctrl+V (E9) — carried from ED-ops: while `^K` waits, Ctrl+C arrives as `Copy` (Ctrl+K C) and the window's Ctrl/⌘+V as `Paste` (Ctrl+K V), but the terminal drops Ctrl+V (`term_input.rs:236`) and the window sends no event for Ctrl/⌘+V with an empty clipboard, so `^K` stays armed there until the next key; carried from ED-dialogs: each pass gives its inputs to `EditView::press` in order until `EditView::asking`, removes every event it gave from the pass, then calls `EditView::dialogs_ui`, which reads only the rest; the switch state's `editor` fields; the editor in `close_requested`; F1's terminal lines; the receipt hooks, `exit=editor` among them. EK-2–EK-6, EL-1–EL-6, EW-1, EW-2, ES-1's view half, ES-4, ES-7. Its first cut (X5's) leaves §9.1's progress and Cancel on a worker to ED-progress, §9.5's recovery row at F4 to ED-recover, and E14/E15's read on the preview's stream (ES-6) to ED-stream. Texts: 01 §9, A11, A2's F4 sentence; 02 §3.1, §4.4; 03 §6.2, §9.1; 04 §2 row 4, §6.1; 07 §1, §2, §3, §10; 08 §7.5; AGENTS.md; the README's F4 lines | `src/gui/browser/view.rs` (rule 1a and its table test); `src/gui/browser.rs` (`panels_ui`'s editor branch, `edit`, `close_requested`, the receipt hooks); `src/gui/browser/keys.rs` (the F4 rows `:456, 496, 503`, `Context::Editor` and its rows); `src/gui/browser/ops.rs` (the delete dialog's edited-file line); `src/gui/mod.rs` (the E5 rule and Shift known in the hook only); `src/gui/term_input.rs` and `src/gui/term_input/tests.rs` (the Ctrl+V branch, `:236`, and its rows); `src/gui/browser/switch_state.rs` and `src/gui/browser/switch_state/tests.rs` (the `editor` fields and `v`); `src/gui/help.rs` (the editor's terminal lines); `src/gui/browser/tests/s7.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈550 | XW-grid, XW-list, XW-dialogs (`ops.rs`), XW-shell and 04's KL-W4 (`gui/mod.rs`), VM-7's input half (`keys.rs`, `gui/mod.rs`), X2's units (`switch_state.rs`), X4-graph (the Git tab is the git panel in cells: EL-4, EG-1) and X4-state, X4's last unit (it hands over `switch_state.rs`, whose `v` ED-layout bumps again for the editor's fields: 10 §17), VM-D0 and KL-W6 (04, the README, AGENTS.md), ED-dialogs | **X5**: F4 edits in place |
 | ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`). ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5 and T39 for text; the README's `sopen file.txt` and `EDITOR=sopen` lines | `src/main.rs` (the text route, `main.rs:678-684`), `tests/cli.rs` (its rows), the texts above | ≈100 | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there); before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor |
 
@@ -1307,7 +1337,8 @@ they wait on.
   theirs to decide.
 - **04 row 4 and `keys.rs:456, 496, 503` vs "디폴트로 로컬 에디터".** F4 = VS Code / Zed in the list,
   the viewer and the git panel. F4 becomes the built-in editor and Shift+F4 the old route. 02 §4.4's
-  "F4 changes nothing" for a preview (`preview.rs:16-19`) becomes "F4 hands the preview over".
+  "F4 changes nothing" for a preview (`preview.rs:16-19`) becomes "F4 hands the side to the
+  editor", its read lent the preview's stream (E15).
 - **10 §11 row 5 and T39 vs §11.** Text routes as its folder does, except where row 6 keeps today's
   routes; and `--tui <text file>` opens the editor and ends with it (E33), where T39 opens the viewer
   and returns to the list.

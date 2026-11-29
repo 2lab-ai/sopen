@@ -603,6 +603,13 @@ impl Views {
         self.stream.as_ref().is_some_and(|k| k.behind)
     }
 
+    /// The stream the views of a remote file share (D13), unless it is behind the file: what
+    /// F4's whole read runs on (12 E14).
+    pub(super) fn stream(&self) -> Option<prepare::Stream> {
+        let kept = self.stream.as_ref().filter(|k| !k.behind);
+        kept.map(|k| k.stream.clone())
+    }
+
     /// Tests: the stream the views share.
     #[cfg(test)]
     pub(super) fn kept_source(&self) -> Option<crate::stream::Source> {
