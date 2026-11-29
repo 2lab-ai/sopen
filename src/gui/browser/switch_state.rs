@@ -1656,7 +1656,7 @@ impl Browser {
             }
             Step::TreeRows => {
                 if let Some(mut part) = given.tree.take() {
-                    if !self.give_tree_part(&mut part, &mut given.said) {
+                    if !self.give_tree_part(&mut part) {
                         given.tree = Some(part);
                         return Some(Step::TreeRows);
                     }
