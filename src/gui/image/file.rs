@@ -753,6 +753,31 @@ pub(super) struct Keeper {
     schedule: Schedule,
     /// The journal's directory, once made (`kept at <journal>`, Discard's words).
     dir: Option<PathBuf>,
+    /// The file as the last generation asked for knew it: what a generation that holds no edit
+    /// is published on, when the journal's edits go and a Save's record stays ([`end_journal`]).
+    basis: Option<Basis>,
+}
+
+/// Ends the journal in `slot` (Discard, nothing unsaved): removed — unless it holds the record
+/// of a Save whose outcome is unknown (07 §3.1), which is what tells the next open whether that
+/// Save landed: then the edits go — a generation that holds none is published on `basis` — and
+/// the record stays, as the hex window keeps it. With no `basis` to publish on, such a journal
+/// stays as it is. Returns whether the journal stays.
+fn end_journal(slot: &Slot, basis: Option<&Basis>) -> Result<bool> {
+    let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+    match slot.as_mut() {
+        Some(journal) if journal.pending_save().is_some() => {
+            if let Some(basis) = basis {
+                journal.publish(&snapshot(basis, &[])?)?;
+            }
+            Ok(true)
+        }
+        Some(_) => {
+            slot.take().expect("matched above").remove()?;
+            Ok(false)
+        }
+        None => Ok(false),
+    }
 }
 
 impl Keeper {
@@ -777,6 +802,7 @@ impl Keeper {
             wake: None,
             schedule: Schedule::default(),
             dir: None,
+            basis: None,
         }
     }
 
@@ -875,23 +901,20 @@ impl Keeper {
     }
 
     /// The window goes while the journal waits on a generation to be removed (Discard came
-    /// during a write): a thread of its own waits for it and removes the journal, so the
-    /// window's last pass does not.
+    /// during a write): a thread of its own waits for it and removes the journal — or ends its
+    /// edits, a Save's record kept ([`end_journal`]) — so the window's last pass does not.
     pub(super) fn remove_when_written(&mut self) {
         let Some(rx) = self.writing.take() else {
             return;
         };
         self.remove_after = false;
-        let slot = self.slot.clone();
+        let (slot, basis) = (self.slot.clone(), self.basis.clone());
         let _ = std::thread::Builder::new()
             .name("image-journal-discard".into())
             .spawn(move || {
                 let _ = rx.recv();
-                let journal = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-                if let Some(journal) = journal {
-                    if let Err(e) = journal.remove() {
-                        eprintln!("sopen: {e:#}");
-                    }
+                if let Err(e) = end_journal(&slot, basis.as_ref()) {
+                    eprintln!("sopen: {e:#}");
                 }
             });
     }
@@ -971,6 +994,7 @@ impl Keeper {
     }
 
     fn spawn(&mut self, take: Take) {
+        self.basis = Some(take.basis.clone());
         let (tx, rx) = mpsc::channel();
         let (place, slot, wake) = (self.place.clone(), self.slot.clone(), self.wake.clone());
         let spawned = std::thread::Builder::new()
@@ -1005,7 +1029,9 @@ impl Keeper {
 
     /// Nothing is unsaved, or Discard: the journal goes, and the schedule starts over — once
     /// the generation being written is in (it is not waited for here: [`Keeper::poll`] removes
-    /// it then, unless a newer generation was asked for meanwhile and this is not a Discard).
+    /// it then, unless a newer generation was asked for meanwhile and this is not a Discard). A
+    /// journal holding the record of a Save whose outcome is unknown keeps the record, without
+    /// the edits ([`end_journal`]).
     pub(super) fn remove(&mut self) -> Result<()> {
         if self.writing.is_some() {
             self.remove_after = true;
@@ -1013,14 +1039,13 @@ impl Keeper {
             return Ok(());
         }
         self.schedule = Schedule::default();
-        self.dir = None;
         // Removed: a window that lives on keeps its later edits again.
         self.discarding = false;
-        let journal = self.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-        match journal {
-            Some(journal) => journal.remove(),
-            None => Ok(()),
+        let stays = end_journal(&self.slot, self.basis.as_ref())?;
+        if !stays {
+            self.dir = None;
         }
+        Ok(())
     }
 
     /// Whether there is anything to remove or settle.
@@ -1298,6 +1323,8 @@ fn recover_one(
                     }
                     _ => {}
                 }
+                // What recovery worked around (`orphan.notes`) comes first, as `row_line` puts
+                // it on every row: in a note said without a row too.
                 match r.outcome {
                     // Landed: its edits are in the file. With a temp asked about, the journal —
                     // and its record — stay until the question is answered.
@@ -1305,22 +1332,28 @@ fn recover_one(
                         landed = true;
                         said.push(format!("{}: nothing was written again", r.line));
                     }
-                    journal::Outcome::Landed => match orphan.landed() {
-                        Ok(None) => {
-                            out.notes
-                                .push(format!("{}: nothing was written again", r.line));
-                            return None;
+                    journal::Outcome::Landed => {
+                        let mut words = orphan.notes.clone();
+                        match orphan.landed() {
+                            Ok(None) => {
+                                words.push(format!("{}: nothing was written again", r.line));
+                                out.notes.push(words.join("; "));
+                                return None;
+                            }
+                            // The note `landed` adds repeats `r.line`: the row says it once, in
+                            // the words of the note above.
+                            Ok(Some(later)) => {
+                                orphan = later;
+                                orphan.notes = words;
+                                said.push(format!("{}: nothing was written again", r.line));
+                            }
+                            Err(e) => {
+                                words.push(format!("{} — its journal stays ({e:#})", r.line));
+                                out.notes.push(words.join("; "));
+                                return None;
+                            }
                         }
-                        Ok(Some(later)) => {
-                            orphan = later;
-                            said.push(r.line);
-                        }
-                        Err(e) => {
-                            out.notes
-                                .push(format!("{} — its journal stays ({e:#})", r.line));
-                            return None;
-                        }
-                    },
+                    }
                     journal::Outcome::NotLanded => {
                         // The record ends here — unless it holds the question about a temp sopen
                         // cannot prove its own, which stays until it is answered.
@@ -1340,14 +1373,57 @@ fn recover_one(
             )),
         }
     }
+    if orphan.holds_no_edit() {
+        // No edit here, whichever window wrote it (Discarded, or in a copy, after a cut-off
+        // Save): one that did not land left none to keep, and there is nothing to restore.
+        said = said.iter().map(|line| journal::none_left(line)).collect();
+        // Nothing to offer and nothing to ask: removed, and what was said of it stays said.
+        if matches!(orphan.save, journal::SaveFile::None) && temp.is_none() && !unchecked {
+            let words = [&orphan.notes[..], &said[..]].concat();
+            if let Err(e) = orphan.remove() {
+                crate::debug!("journal: an empty one stays: {e:#}");
+            }
+            if !words.is_empty() {
+                out.notes.push(words.join("; "));
+            }
+            return None;
+        }
+    }
+    Some(offered(orphan, said, temp, landed, basis))
+}
+
+/// A row of `orphan`: its edits checked against the file as `basis` knows it.
+fn offered(
+    orphan: Orphan,
+    said: Vec<String>,
+    temp: Option<LeftTemp>,
+    landed: bool,
+    basis: &Basis,
+) -> Found {
     let restore = check(basis, &orphan);
-    Some(Found {
+    Found {
         orphan,
         restore,
         said,
         temp,
         landed,
-    })
+    }
+}
+
+/// The row of a journal whose Save landed once the question about its temp is answered: the
+/// edits made after that Save (`later`, what [`Orphan::landed`] kept), offered under Restore's
+/// checks as an open with nothing to ask offers them — the row's words what it said. `None`:
+/// `later` holds no edit, and is removed.
+pub(super) fn after_the_answer(
+    later: Orphan,
+    said: Vec<String>,
+    basis: &Basis,
+) -> Result<Option<Found>> {
+    if later.holds_no_edit() {
+        later.remove()?;
+        return Ok(None);
+    }
+    Ok(Some(offered(later, said, None, false, basis)))
 }
 
 /// Restore's check (07 §3): the journal's evidence against the file as `basis` knows it.

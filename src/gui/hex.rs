@@ -3663,15 +3663,29 @@ impl HexWindow {
     }
 
     /// The question about a temp of uncertain ownership, kept in the journal at `dir`, was
-    /// answered (Remove it, Keep it): its `save` record ends, and its row asks no more.
+    /// answered (Remove it, Keep it): its `save` record ends, and its row asks no more — and a
+    /// journal that held only the record and the question (no edit) goes, with its row.
     fn temp_answered(&mut self, dir: &Path) {
-        for row in &mut self.rows {
+        let mut emptied = None;
+        for (i, row) in self.rows.iter_mut().enumerate() {
             if let Row::Edits { orphan, temp, .. } | Row::Kept { orphan, temp, .. } = row {
                 if orphan.dir() == dir && temp.is_some() {
                     match orphan.clear_save() {
-                        Ok(()) => *temp = None,
+                        Ok(()) => {
+                            *temp = None;
+                            if orphan.holds_no_edit() {
+                                emptied = Some(i);
+                            }
+                        }
                         Err(e) => self.status = Status::error(format!("{e:#}")),
                     }
+                }
+            }
+        }
+        if let Some(i) = emptied {
+            if let Row::Edits { orphan, .. } | Row::Kept { orphan, .. } = self.rows.remove(i) {
+                if let Err(e) = orphan.remove() {
+                    self.status = Status::error(format!("{e:#}"));
                 }
             }
         }

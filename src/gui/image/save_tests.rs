@@ -1173,6 +1173,502 @@ fn a_landed_saves_journal_stays_until_a_file_at_its_temp_is_answered() {
     }
 }
 
+/// A crop saved with its rename's reply lost (the outcome unknown), the journal's `CURRENT`
+/// then torn: the next open reads the newest whole generation — the one the Save recorded —
+/// instead, and says so beside what that Save came to, what recovery worked around first. With
+/// `temp`, a file is at the Save's temp name, and the row asking about it says both; without,
+/// the journal goes and the note says both.
+#[test]
+fn a_landed_saves_words_say_what_recovery_worked_around() {
+    for side in sides() {
+        for temp in [true, false] {
+            let mut rig = rig(side).unwrap();
+            rig.crop();
+            rig.cut(Cut::RenameReplyLost);
+            rig.save();
+            rig.cut(Cut::None);
+            let left = left_by(&rig);
+            if temp {
+                std::fs::write(left.temp.unwrap(), b"a file of another program").unwrap();
+            }
+            let dir = rig.journals()[0].clone();
+            std::fs::write(dir.join("CURRENT"), b"torn").unwrap();
+            rig.reopen();
+            // The landed line names a file at the temp's name, when there is one, before its end.
+            let said = |words: &str| {
+                words.starts_with("CURRENT cannot be read")
+                    && words.contains("the newest whole generation; the save at ")
+                    && words.contains(" landed (found on reopen)")
+                    && words.contains(": nothing was written again")
+            };
+            if temp {
+                assert_eq!(rig.win.rows.len(), 1, "{side:?}");
+                let line = row_line(&rig.win.rows[0]);
+                assert!(said(&line), "{side:?}: {line}");
+                assert_eq!(rig.journals(), [dir], "{side:?}: kept for the question");
+            } else {
+                assert!(rig.win.rows.is_empty(), "{side:?}");
+                let notes: Vec<&String> = rig
+                    .win
+                    .opened
+                    .iter()
+                    .filter(|n| n.contains("landed"))
+                    .collect();
+                assert!(
+                    notes.len() == 1 && said(notes[0]),
+                    "{side:?}: {:?}",
+                    rig.win.opened
+                );
+                assert!(rig.journals().is_empty(), "{side:?}: retired");
+            }
+        }
+    }
+}
+
+/// A pixelize after a Save cut off with its outcome unknown, kept at once (the focus lost): a
+/// generation later than the one the Save recorded.
+fn pixelize_after_the_save(rig: &mut Rig) {
+    let saved = journal::parse_save(&std::fs::read(rig.journals()[0].join("save")).unwrap())
+        .unwrap()
+        .saved
+        .n;
+    rig.win.sel.set([0, 0, 10, 10]);
+    rig.drv.idle(&mut rig.win, 1);
+    rig.key(Key::P, Modifiers::NONE);
+    let lost = vec![Event::WindowFocused(false)];
+    rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+    rig.drv.until(&mut rig.win, 10, |w| w.quiet());
+    assert!(
+        current(&rig.journals()[0]).at.n > saved,
+        "{:?}: a later generation",
+        rig.side
+    );
+}
+
+/// The window gone as closing it leaves it (its drop), and a window on the same file in its
+/// place that has made no pass yet: what the close left on disk is as it left it.
+fn close_window(rig: &mut Rig) {
+    let fs = Box::new(Cutting {
+        inner: connection(rig.side).unwrap(),
+        control: Arc::new(Control::default()),
+    });
+    let next = window_through(&rig.path, &rig.cache, fs);
+    drop(std::mem::replace(&mut rig.win, next));
+}
+
+/// `2026-11-20 11:42 UTC`: when the Save the journal at `dir` records started.
+fn save_started(dir: &Path) -> String {
+    let intent = journal::parse_save(&std::fs::read(dir.join("save")).unwrap()).unwrap();
+    let r = crate::cache::rfc3339(intent.started);
+    format!("{} {} UTC", &r[..10], &r[11..16])
+}
+
+/// A crop saved with its rename's reply lost, then another edit kept after it — a generation
+/// later than the one the Save recorded. The next open finds that Save landed and offers the
+/// later edits; the row says the Save landed once, in the words of a note for a journal with
+/// nothing after the Save.
+#[test]
+fn a_landed_save_with_later_edits_is_said_once() {
+    for side in sides() {
+        let mut rig = rig(side).unwrap();
+        rig.crop();
+        rig.cut(Cut::RenameReplyLost);
+        rig.save();
+        rig.cut(Cut::None);
+        pixelize_after_the_save(&mut rig);
+        let dir = rig.journals()[0].clone();
+        let at = save_started(&dir);
+        assert_eq!(
+            words(&current(&dir)),
+            ["crop", "pixelize"],
+            "{side:?}: kept"
+        );
+        rig.reopen();
+        assert_eq!(rig.win.rows.len(), 1, "{side:?}: {:?}", rig.texts());
+        assert_eq!(
+            row_edits(&rig.win.rows[0]),
+            ["crop", "pixelize"],
+            "{side:?}: offered"
+        );
+        assert_eq!(
+            words(&current(&dir)),
+            ["crop", "pixelize"],
+            "{side:?}: still kept"
+        );
+        let line = row_line(&rig.win.rows[0]);
+        assert_eq!(
+            line.matches(" landed (found on reopen)").count(),
+            1,
+            "{side:?}: {line}"
+        );
+        assert!(
+            line.ends_with(&format!(
+                "; the save at {at} landed (found on reopen): nothing was written again"
+            )),
+            "{side:?}: {line}"
+        );
+    }
+}
+
+/// 07 §3.1: a Save cut off with its outcome unknown — its rename landed with the reply lost, or
+/// its create got no reply and nothing was made — then its edits Discarded, or saved in a copy
+/// and the window closed (nothing unsaved: it does not ask). The record outlives the window, as
+/// the hex window keeps it, and the edits do not: the journal's newest generation holds none.
+/// The next open reconciles the record — the Save landed, or did not and no edits were left to
+/// keep — says so, and the journal goes, offering nothing.
+#[test]
+fn a_cut_off_saves_record_outlives_discard_and_a_copy() {
+    for side in sides() {
+        for (cut, lands) in [(Cut::RenameReplyLost, true), (Cut::CreateNoReply, false)] {
+            for discard in [true, false] {
+                let case = format!("{side:?} {cut:?} discard={discard}");
+                let mut rig = rig(side).unwrap();
+                let original = std::fs::read(&rig.path).unwrap();
+                rig.crop();
+                rig.cut(cut);
+                rig.save();
+                rig.cut(Cut::None);
+                assert!(rig.win.doc.unsaved(), "{case}: the outcome is unknown");
+                assert!(rig.phase().is_some(), "{case}: its record");
+                if discard {
+                    assert!(!crate::gui::Window::close_requested(&mut rig.win), "{case}");
+                    // Closing writes a generation at once: in before Discard is pressed.
+                    rig.drv.until(&mut rig.win, 10, |w| w.keeper.settled());
+                    rig.drv.idle(&mut rig.win, 1);
+                    rig.drv.click_text(&mut rig.win, "Discard");
+                    assert!(rig.win.close_ok, "{case}: closes");
+                } else {
+                    rig.key(Key::S, command(true));
+                    rig.drv.until(&mut rig.win, 10, |w| w.quiet());
+                    assert!(
+                        rig.dir.join("shot.edited.png").exists(),
+                        "{case}: {}",
+                        rig.win.status.text
+                    );
+                    assert!(!rig.win.doc.unsaved(), "{case}: in a copy");
+                    assert!(
+                        crate::gui::Window::close_requested(&mut rig.win),
+                        "{case}: closes without asking"
+                    );
+                }
+                close_window(&mut rig);
+                let dirs = rig.journals();
+                assert_eq!(dirs.len(), 1, "{case}: the journal went");
+                assert!(rig.phase().is_some(), "{case}: the record went");
+                assert!(
+                    words(&current(&dirs[0])).is_empty(),
+                    "{case}: the edits stayed"
+                );
+                let at = save_started(&dirs[0]);
+                let said = if lands {
+                    format!("the save at {at} landed (found on reopen): nothing was written again")
+                } else {
+                    format!("the save at {at} did not land; no edits were left to keep")
+                };
+                rig.reopen();
+                assert!(rig.win.rows.is_empty(), "{case}: {:?}", rig.texts());
+                assert!(
+                    rig.win.opened.contains(&said),
+                    "{case}: {:?}",
+                    rig.win.opened
+                );
+                assert!(rig.journals().is_empty(), "{case}: {:?}", rig.journals());
+                if !lands {
+                    assert_eq!(std::fs::read(&rig.path).unwrap(), original, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Discard while a generation is being written (held on its disk), a Save's outcome unknown:
+/// the click does not wait for the write — the window goes at once — and once the write is in,
+/// off the window, the journal keeps that Save's record and drops the edits.
+#[test]
+fn discard_during_a_write_keeps_the_record_without_waiting() {
+    let mut rig = rig(Side::Local).unwrap();
+    let gates = Arc::new(GatedDisk::default());
+    rig.win.keeper = file::Keeper::at(gates.clone(), &rig.win.file.lock().unwrap());
+    rig.crop();
+    rig.cut(Cut::RenameReplyLost);
+    rig.save();
+    rig.cut(Cut::None);
+    assert!(rig.phase().is_some(), "its record");
+    gates.write_held.store(true, Ordering::SeqCst);
+    gates.write_reached.store(false, Ordering::SeqCst);
+    rig.win.sel.set([0, 0, 10, 10]);
+    rig.drv.idle(&mut rig.win, 1);
+    rig.key(Key::P, Modifiers::NONE);
+    let g = gates.clone();
+    rig.drv
+        .until(&mut rig.win, 5, |_| g.write_reached.load(Ordering::SeqCst));
+    // The test lets the write go, after the click. A supervisor only fails it, and lets the
+    // write go, should the click wait for it (it would never return otherwise).
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let hung = Arc::new(AtomicBool::new(false));
+    let supervisor = {
+        let (g, hung) = (gates.clone(), hung.clone());
+        std::thread::spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                hung.store(true, Ordering::SeqCst);
+                g.write_held.store(false, Ordering::SeqCst);
+            }
+        })
+    };
+    assert!(!crate::gui::Window::close_requested(&mut rig.win));
+    rig.drv.idle(&mut rig.win, 2);
+    rig.drv.click_text(&mut rig.win, "Discard");
+    assert!(
+        !hung.load(Ordering::SeqCst),
+        "the click waited for the write"
+    );
+    assert!(
+        gates.write_held.load(Ordering::SeqCst),
+        "the write is still held as the click returns"
+    );
+    assert!(rig.win.close_ok, "closes");
+    assert!(rig.win.keeper.removing(), "the journal waits on the write");
+    close_window(&mut rig);
+    gates.write_held.store(false, Ordering::SeqCst);
+    let _ = done.send(());
+    supervisor.join().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let dirs = rig.journals();
+        if dirs.len() == 1 && words(&current(&dirs[0])).is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edits stayed, or the journal went: {dirs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rig.phase().as_deref(), Some("Renaming"), "the record stays");
+}
+
+/// 07 §3.1: a journal whose cut-off Save left a file at its temp name, asked about first. A
+/// Save that landed with edits kept after it: the question's row says those edits are kept,
+/// and once it is answered they are offered — the row becomes theirs, as an open with nothing
+/// to ask makes it, the Save said landed once. A Save that landed, or did not, its edits then
+/// Discarded: the row says no edits are left, and the answer retires the journal.
+#[test]
+fn answering_about_a_temp_offers_what_the_journal_still_holds() {
+    for side in sides() {
+        for case in ["later edits", "discarded, landed", "discarded, not landed"] {
+            let case_of = format!("{side:?} {case}");
+            let mut rig = rig(side).unwrap();
+            rig.crop();
+            let cut = match case {
+                "discarded, not landed" => Cut::CreatedNoReply,
+                _ => Cut::RenameReplyLost,
+            };
+            rig.cut(cut);
+            rig.save();
+            rig.cut(Cut::None);
+            if cut == Cut::RenameReplyLost {
+                let temp = left_by(&rig).temp.unwrap();
+                std::fs::write(&temp, b"a file of another program").unwrap();
+            }
+            let dir = rig.journals()[0].clone();
+            let at = save_started(&dir);
+            if case == "later edits" {
+                pixelize_after_the_save(&mut rig);
+                assert_eq!(words(&current(&dir)), ["crop", "pixelize"], "{case_of}");
+            } else {
+                assert!(!crate::gui::Window::close_requested(&mut rig.win));
+                rig.drv.until(&mut rig.win, 10, |w| w.keeper.settled());
+                rig.drv.idle(&mut rig.win, 1);
+                rig.drv.click_text(&mut rig.win, "Discard");
+                assert!(rig.win.close_ok, "{case_of}: closes");
+                close_window(&mut rig);
+                assert!(
+                    words(&current(&dir)).is_empty(),
+                    "{case_of}: the edits stayed"
+                );
+            }
+            assert!(rig.phase().is_some(), "{case_of}: its record");
+            rig.reopen();
+            assert_eq!(rig.win.rows.len(), 1, "{case_of}: {:?}", rig.texts());
+            assert!(rig.win.rows[0].temp.is_some(), "{case_of}: asked");
+            let asked = row_line(&rig.win.rows[0]);
+            match case {
+                "later edits" => assert!(
+                    asked.contains(" — the edits made after it are kept at ")
+                        && !asked.contains("its journal is kept at"),
+                    "{case_of}: {asked}"
+                ),
+                "discarded, landed" => assert!(
+                    asked.contains(" — its journal is kept at "),
+                    "{case_of}: {asked}"
+                ),
+                _ => assert!(
+                    asked.starts_with("an interrupted save's record is kept at ")
+                        && asked.contains(&format!(
+                            "; the save at {at} did not land; no edits were left to keep"
+                        ))
+                        && !asked.contains("your edits are kept"),
+                    "{case_of}: {asked}"
+                ),
+            }
+            rig.drv.click_text(&mut rig.win, "Keep it");
+            rig.drv.until(&mut rig.win, 10, |w| w.quiet());
+            rig.drv.idle(&mut rig.win, 2);
+            if case == "later edits" {
+                assert_eq!(rig.win.rows.len(), 1, "{case_of}: {:?}", rig.texts());
+                let row = &rig.win.rows[0];
+                assert!(row.temp.is_none() && !row.landed, "{case_of}");
+                let line = row_line(row);
+                assert!(line.starts_with("unsaved edits from "), "{case_of}: {line}");
+                assert_eq!(
+                    line.matches(" landed (found on reopen)").count(),
+                    1,
+                    "{case_of}: {line}"
+                );
+                assert!(
+                    line.ends_with(": nothing was written again"),
+                    "{case_of}: {line}"
+                );
+                assert_eq!(
+                    rig.journals(),
+                    std::slice::from_ref(&dir),
+                    "{case_of}: kept"
+                );
+                assert_eq!(row_edits(row), ["crop", "pixelize"], "{case_of}: offered");
+                assert_eq!(
+                    words(&current(&dir)),
+                    ["crop", "pixelize"],
+                    "{case_of}: kept"
+                );
+                assert_eq!(rig.phase(), None, "{case_of}: the record ended");
+                assert!(rig.drv.find_text("Discard").is_some(), "{case_of}");
+            } else {
+                assert!(rig.win.rows.is_empty(), "{case_of}: {:?}", rig.texts());
+                assert!(rig.journals().is_empty(), "{case_of}: {:?}", rig.journals());
+            }
+        }
+    }
+}
+
+/// The operations a recovery row offers (its generation's words).
+fn row_edits(row: &file::Found) -> Vec<String> {
+    match &row.orphan.found {
+        journal::Found::Edits(gen) => words(gen),
+        journal::Found::Unusable { why, .. } => panic!("unusable: {why}"),
+    }
+}
+
+/// Discard, then a pass that loses the focus before the window goes (closing takes it): the
+/// discarded edits are not written again — with no Save's record the journal is gone; beside
+/// one, it holds the record and no edit.
+#[test]
+fn a_focus_loss_after_discard_keeps_nothing() {
+    for recorded in [false, true] {
+        let mut rig = rig(Side::Local).unwrap();
+        rig.crop();
+        if recorded {
+            rig.cut(Cut::RenameReplyLost);
+            rig.save();
+            rig.cut(Cut::None);
+        }
+        assert!(!crate::gui::Window::close_requested(&mut rig.win));
+        rig.drv.until(&mut rig.win, 10, |w| w.keeper.settled());
+        rig.drv.idle(&mut rig.win, 1);
+        rig.drv.click_text(&mut rig.win, "Discard");
+        assert!(rig.win.close_ok, "recorded={recorded}: closes");
+        let lost = vec![Event::WindowFocused(false)];
+        rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+        rig.drv.until(&mut rig.win, 10, |w| w.keeper.settled());
+        close_window(&mut rig);
+        let dirs = rig.journals();
+        if recorded {
+            assert_eq!(dirs.len(), 1, "the record went");
+            assert!(
+                words(&current(&dirs[0])).is_empty(),
+                "written again: {:?}",
+                words(&current(&dirs[0]))
+            );
+            assert!(rig.phase().is_some(), "its record");
+        } else {
+            assert!(dirs.is_empty(), "written again: {dirs:?}");
+        }
+    }
+}
+
+/// 07 §3.1: a journal that holds a Save's record and a generation without edits, how that Save
+/// went not known — the hex window's of this file, its edits Discarded, or the image window's
+/// own, the file changed by another writer since. The row says the record is kept (not `hex
+/// edits from …`, not `(0 operations)`) and offers no Restore.
+#[test]
+fn a_record_without_edits_offers_nothing_to_restore() {
+    for own in [true, false] {
+        let mut rig = rig(Side::Local).unwrap();
+        if own {
+            rig.crop();
+            rig.cut(Cut::RenameReplyLost);
+            rig.save();
+            rig.cut(Cut::None);
+            assert!(!crate::gui::Window::close_requested(&mut rig.win));
+            rig.drv.until(&mut rig.win, 10, |w| w.keeper.settled());
+            rig.drv.idle(&mut rig.win, 1);
+            rig.drv.click_text(&mut rig.win, "Discard");
+            close_window(&mut rig);
+            // Another writer: neither the saved picture nor the one before.
+            let mut bytes = std::fs::read(&rig.path).unwrap();
+            bytes.push(0);
+            std::fs::write(&rig.path, bytes).unwrap();
+        } else {
+            use journal::{Journal, Plan, Route, Seen, Snapshot};
+            let abs = rig.path.to_str().unwrap().to_string();
+            let mut at = LocalFs::new().stat(&abs).unwrap();
+            at.size += 1;
+            let snap = |edits: &str| Snapshot {
+                baseline: at.fingerprint(),
+                seen: Seen::pages([(0, [0; 32])]),
+                edits: edits.to_string(),
+                pastes: Vec::new(),
+            };
+            let mut j = Journal::create(
+                journal::disk(),
+                &rig.cache,
+                "host",
+                &abs,
+                journal::Kind::Hex,
+            )
+            .unwrap();
+            let plan = Plan::Temp {
+                route: Route::ServerCopy,
+                target: abs.clone(),
+                temp: format!("{}/.shot.png.sopen-0123456789abcdef", rig.dir.display()),
+            };
+            j.begin_save(&snap("0x0: AB was 00\n"), plan).unwrap();
+            j.save_unknown();
+            j.publish(&snap("")).unwrap();
+        }
+        rig.reopen();
+        assert_eq!(rig.win.rows.len(), 1, "own={own}: {:?}", rig.texts());
+        let line = row_line(&rig.win.rows[0]);
+        assert!(
+            line.starts_with("an interrupted save's record is kept at ")
+                && line.contains("; a save was cut off")
+                && !line.contains("edits from"),
+            "own={own}: {line}"
+        );
+        assert!(
+            rig.drv.find_text("Restore").is_none(),
+            "own={own}: {:?}",
+            rig.texts()
+        );
+        assert!(rig.phase().is_some(), "own={own}: its record");
+        let dirs = rig.journals();
+        assert_eq!(dirs.len(), 1, "own={own}");
+        assert!(
+            journal::edits_hold_none(current(&dirs[0]).head.kind, &current(&dirs[0]).edits),
+            "own={own}: without edits"
+        );
+    }
+}
+
 /// A file at a landed Save's temp name that cannot be read to be checked: it is kept, the row
 /// says why, and the journal and its record stay for the next open — not retired as if nothing
 /// were there. Through both sides.

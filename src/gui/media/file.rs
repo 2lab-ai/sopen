@@ -1636,12 +1636,6 @@ impl Edits {
         })
     }
 
-    /// Nothing is edited: the whole source, as it is, and no crop drawn (one is an edit the
-    /// journal keeps, 07 §2, though Save writes the edit list only).
-    pub fn is_identity(&self) -> bool {
-        !self.stereo && self.clips == [(0, self.source)] && self.crop.is_none()
-    }
-
     /// `3 pieces`, `1 piece, stereo`.
     pub fn summary(&self) -> String {
         let n = self.clips.len();
@@ -1847,9 +1841,11 @@ fn recover_one(mut orphan: journal::Orphan, host: &str, fs: Option<&mut dyn Remo
             _ => {}
         }
         match r.outcome {
+            // `said` keeps the notes from before `landed`: the one it adds repeats `r.line`.
             journal::Outcome::Landed => match orphan.landed() {
                 Ok(None) => {
-                    rows.push(Row::Note(r.line));
+                    said.push(r.line);
+                    rows.push(Row::Note(said.join("; ")));
                     return rows;
                 }
                 Ok(Some(later)) => {
@@ -1857,7 +1853,8 @@ fn recover_one(mut orphan: journal::Orphan, host: &str, fs: Option<&mut dyn Remo
                     said.push(r.line);
                 }
                 Err(e) => {
-                    rows.push(Row::Note(format!("{} — its journal stays ({e:#})", r.line)));
+                    said.push(format!("{} — its journal stays ({e:#})", r.line));
+                    rows.push(Row::Note(said.join("; ")));
                     return rows;
                 }
             },
@@ -1878,6 +1875,30 @@ fn recover_one(mut orphan: journal::Orphan, host: &str, fs: Option<&mut dyn Remo
         said.iter()
             .fold(line, |line, note| format!("{line}; {note}"))
     };
+    // A generation that holds no edit, whichever window wrote it (its edits Discarded after a
+    // cut-off Save): a Save that did not land left none to keep, and there is nothing to
+    // restore.
+    if orphan.holds_no_edit() {
+        said = said.iter().map(|line| journal::none_left(line)).collect();
+        // No record and no question: removed, and what was said of it stays said.
+        if matches!(orphan.save, journal::SaveFile::None) && left.is_none() {
+            if let Err(e) = orphan.remove() {
+                crate::debug!("journal: an empty one stays: {e:#}");
+            }
+            if !said.is_empty() {
+                rows.push(Row::Note(said.join("; ")));
+            }
+            return rows;
+        }
+        // The record, and any question about an interrupted save's file, is what is kept.
+        let line = format!("an interrupted save's record is kept at {dir}");
+        rows.push(Row::Kept {
+            line: tail(line, &said),
+            orphan,
+            temp: left,
+        });
+        return rows;
+    }
     match orphan.found.clone() {
         journal::Found::Edits(gen) if gen.head.kind == journal::Kind::Media => {
             let edits = match Edits::parse(&gen.edits) {
@@ -1892,21 +1913,6 @@ fn recover_one(mut orphan: journal::Orphan, host: &str, fs: Option<&mut dyn Remo
                     return rows;
                 }
             };
-            if edits.is_identity() && matches!(orphan.save, journal::SaveFile::None) {
-                if let Err(e) = orphan.remove() {
-                    crate::debug!("journal: an empty one stays: {e:#}");
-                }
-                return rows;
-            }
-            if edits.is_identity() && left.is_some() {
-                let line = format!("an interrupted save's record is kept at {dir}");
-                rows.push(Row::Kept {
-                    line: tail(line, &said),
-                    orphan,
-                    temp: left,
-                });
-                return rows;
-            }
             let check = match fs.and_then(|fs| fs.patcher()) {
                 Some(patcher) => journal::restore_check(
                     &gen,
