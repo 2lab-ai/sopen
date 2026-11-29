@@ -1254,8 +1254,15 @@ impl GitRunner {
             Ok(running) => running.finish(),
             Err(done) => return *done,
         };
-        if !matches!(first.ending, Ending::ConnectionLost { .. }) || self.master().is_err() {
+        if !matches!(first.ending, Ending::ConnectionLost { .. }) {
             return first;
+        }
+        // Not run again without its master; a refused reconnect is said with the loss.
+        if let Err(gone) = self.master() {
+            return match gone.refused() {
+                Some(why) => first.not_run_again(why),
+                None => first,
+            };
         }
         match self.start(cmd, handle) {
             Ok(running) => running.finish(),
@@ -1264,26 +1271,21 @@ impl GitRunner {
     }
 
     /// The master is there, or has been revived through the browser's `Connect` (03 §3.2).
-    fn master(&self) -> Result<(), String> {
+    fn master(&self) -> Result<(), Gone> {
         let via = &self.inner.via;
         if via.check() {
             return Ok(());
         }
-        let host = self.host();
         let Some(revive) = &self.inner.revive else {
-            return Err(format!("the ssh connection to {host} is gone"));
+            return Err(Gone::NoRevive);
         };
         if let Err(e) = revive() {
-            return Err(format!(
-                "the ssh connection to {host} is gone and could not be made again: {e:#}"
-            ));
+            return Err(Gone::Refused(e));
         }
         if via.check() {
             Ok(())
         } else {
-            Err(format!(
-                "the ssh connection to {host} is still gone after reconnecting"
-            ))
+            Err(Gone::Still)
         }
     }
 
@@ -1307,8 +1309,8 @@ impl GitRunner {
         // 03 §3.2: a command that may change something is sent only over a master that is
         // there, so a lost connection afterwards is the only way its outcome is unknown.
         if inner.via.remote() && cmd.class != Class::Read {
-            if let Err(why) = self.master() {
-                return not_sent(why);
+            if let Err(gone) = self.master() {
+                return not_sent(gone.said(self.host()));
             }
         }
         let mut c = inner.via.command(cmd);
@@ -1480,8 +1482,10 @@ pub enum Ending {
     /// A write or network command whose connection was lost after it was sent: it may or may
     /// not have run; never re-run (03 §3.2).
     OutcomeUnknown { host: String },
-    /// A read whose connection was lost; [`GitRunner::run`] runs it once more first.
-    ConnectionLost { host: String },
+    /// A read whose connection was lost; [`GitRunner::run`] runs it once more first. `why`: when
+    /// it was not run again because reconnecting its master was refused, that refusal as a status
+    /// row says it (F-window-refusal), said first.
+    ConnectionLost { host: String, why: Option<String> },
     /// Not sent: stopped before, the master gone and not revived, too many arguments, or the
     /// program could not start.
     NotSent(String),
@@ -1518,9 +1522,50 @@ impl fmt::Display for Ending {
                 f,
                 "outcome unknown: the connection to {host} was lost after the command was sent"
             ),
-            Ending::ConnectionLost { host } => write!(f, "the connection to {host} was lost"),
+            Ending::ConnectionLost { host, why: None } => {
+                write!(f, "the connection to {host} was lost")
+            }
+            Ending::ConnectionLost {
+                host,
+                why: Some(why),
+            } => write!(f, "{why} · the connection to {host} was lost"),
             Ending::NotSent(why) => write!(f, "not sent: {why}"),
             Ending::NoGit => f.write_str("no git"),
+        }
+    }
+}
+
+/// Why the master is not there and was not brought back ([`GitRunner::master`]).
+enum Gone {
+    /// No `Connect` to bring it back with.
+    NoRevive,
+    /// The browser's `Connect` failed: its error.
+    Refused(anyhow::Error),
+    /// Still not there after it connected.
+    Still,
+}
+
+impl Gone {
+    /// What a write not sent says ([`Ending::NotSent`], 03 §3.2): a refused reconnect's line
+    /// first ([`Gone::refused`]; the status row cuts its end), then that the master is gone.
+    fn said(&self, host: &str) -> String {
+        match self {
+            Gone::NoRevive => format!("the ssh connection to {host} is gone"),
+            Gone::Refused(e) => format!(
+                "{} · the ssh connection to {host} is gone and could not be made again",
+                crate::remote::refused_line(e)
+            ),
+            Gone::Still => format!("the ssh connection to {host} is still gone after reconnecting"),
+        }
+    }
+
+    /// What a lost read not run again says before its loss ([`Ending::ConnectionLost`]): a
+    /// refused reconnect's line ([`crate::remote::refused_line`]); nothing for a master merely
+    /// gone, which the loss already says.
+    fn refused(&self) -> Option<String> {
+        match self {
+            Gone::Refused(e) => Some(crate::remote::refused_line(e)),
+            Gone::NoRevive | Gone::Still => None,
         }
     }
 }
@@ -1544,6 +1589,17 @@ impl Done {
     /// Exit 0.
     pub fn ok(&self) -> bool {
         self.ending == Ending::Exit(0)
+    }
+
+    /// A lost read not run again ([`GitRunner::run`]): `why` said first by its ending and its
+    /// entry's, what the panel shows. The log keeps the entry as the command itself ended.
+    fn not_run_again(mut self, why: String) -> Done {
+        for ending in [&mut self.ending, &mut self.entry.ending] {
+            if let Ending::ConnectionLost { why: said, .. } = ending {
+                *said = Some(why.clone());
+            }
+        }
+        self
     }
 
     /// What an error dialog holds (03 §3.8): stderr, or stdout (masked) when stderr is empty,
@@ -2724,7 +2780,7 @@ impl Reading {
         // §3.2). `ShellGit` reports a login shell killed under it the same way.
         if via.remote() && matches!(status.code(), Some(255) | None) {
             return match shared.class {
-                Class::Read => Ending::ConnectionLost { host },
+                Class::Read => Ending::ConnectionLost { host, why: None },
                 Class::Network | Class::Write => Ending::OutcomeUnknown { host },
             };
         }

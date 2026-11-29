@@ -19,6 +19,9 @@ pub(crate) use ranged::{
     SentRecord, PIPE_REQUEST, STAT_REPLY,
 };
 pub use ranged::{Asked, Completion, Ranged, Refused, Reply, Ticket, Wake};
+use sftp::refusal_row;
+#[cfg(test)]
+pub(crate) use sftp::unasked_refusal;
 pub use sftp::{connection_args, latch_terminal, take_refusals, SftpRemote};
 pub(crate) use sftp::{own_session, terminal_latched};
 
@@ -37,6 +40,13 @@ pub const HASH_CHECK_MAX: u64 = 256 * 1024 * 1024;
 
 /// Highest `-N` suffix tried for a new sibling.
 const MAX_SUFFIX: u32 = 10_000;
+
+/// A refused connect's error `e` as a status row says it: what to do before ssh's words for a
+/// master's start that could not ask ([`refusal_row`], F-ssh-tty), a refused session's line
+/// ([`crate::stream::explain`]), else the error itself.
+pub(crate) fn refused_line(e: &anyhow::Error) -> String {
+    refusal_row(e).unwrap_or_else(|| crate::stream::explain(e))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stat {
