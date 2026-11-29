@@ -2060,8 +2060,10 @@ impl Browser {
             return;
         };
         let ran = run.handle.elapsed().unwrap_or_else(|| run.since.elapsed());
-        if !run.started.load(Ordering::Relaxed) || run.network_now() {
-            run.handle.stop();
+        // Asked and stopped under the handle's one lock: a write given the handle meanwhile is
+        // never stopped for the fetch before it (it is either the line read, or never sent).
+        let at_once = |line: Option<&str>| !run.started.load(Ordering::SeqCst) || run.network(line);
+        if run.handle.stop_if(at_once) {
             self.status = Status::info(format!("{}: stopping", run.title));
         } else if ran >= stop_after {
             p.view.ask_stop(run.title.clone(), run.id);
@@ -2891,13 +2893,14 @@ pub(super) struct Running {
 }
 
 impl Running {
-    /// The command running now is a network one (or a read): Esc stops it at once (03 §3.4).
-    pub(super) fn network_now(&self) -> bool {
-        let Some(line) = self.handle.command_line() else {
+    /// `line`, the command running now or on its way ([`Handle::command_line`]), is a network
+    /// one: Esc stops it at once (03 §3.4).
+    pub(super) fn network(&self, line: Option<&str>) -> bool {
+        let Some(line) = line else {
             return false;
         };
         let words = ["git fetch", "git push", "git ls-remote"];
-        self.network.contains(&line) || words.iter().any(|w| line.starts_with(w))
+        self.network.iter().any(|n| n == line) || words.iter().any(|w| line.starts_with(w))
     }
 }
 
