@@ -28,6 +28,12 @@ use std::sync::Arc;
 /// 2026-11-11 09:24:00 UTC: a whole minute (seconds since the epoch).
 pub const START_OF_A_MINUTE: i64 = 1_794_389_040;
 
+/// The least a wait for an event waits before it takes the event for one that never comes
+/// ([`Driver::until`]): a ceiling for a hang only, never what a test checks (F-timing: bound the
+/// work, not the wall clock). A loaded full run took more than a wait's old 20 s
+/// (`f_tree_viewer_esc::f1_in_a_viewer_over_the_tree_lists_the_viewers_keys`).
+pub const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct Driver {
     pub ctx: egui::Context,
     size: Vec2,
@@ -262,15 +268,25 @@ impl Driver {
     }
 
     /// Passes until `done` (sleeping between them: decoders and save workers run on threads),
-    /// or panics after `secs`.
+    /// or panics once `secs` — at least [`HANG`] — have gone by without it: a ceiling for a hang,
+    /// never a clock that decides what a test checks (F-timing). The panic names the call's
+    /// place, the passes run, the time taken and whether the window was ready.
+    #[track_caller]
     pub fn until<W: Window>(&mut self, win: &mut W, secs: u64, mut done: impl FnMut(&W) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let ceiling = std::time::Duration::from_secs(secs).max(HANG);
+        let (at, mut passes) = (std::time::Instant::now(), 0u64);
+        let place = std::panic::Location::caller();
         while !done(win) {
             assert!(
-                std::time::Instant::now() < deadline,
-                "condition not met in {secs} s"
+                at.elapsed() < ceiling,
+                "the condition of the wait at {place} was not met within {ceiling:?} ({passes} \
+                 passes, {:?}; the {} ready: {})",
+                at.elapsed(),
+                std::any::type_name::<W>(),
+                win.ready()
             );
             self.frame(win, Vec::new(), Modifiers::NONE);
+            passes += 1;
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

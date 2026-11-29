@@ -2541,7 +2541,7 @@ fn a_change_right_after_a_reread_lands_keeps_the_page() {
 }
 
 /// A log written every millisecond (real time), opened while it is written: a page is shown at
-/// once (through the index the opener built), and at its end the viewer shows the log growing —
+/// once (through the index the opener built, in the first passes), and at its end the viewer shows the log growing —
 /// each re-read installed though the file never stops growing — with no more passes than the
 /// throttle allows.
 #[test]
@@ -2566,13 +2566,18 @@ fn a_busy_log_shows_a_page_at_once_and_follows_it() {
     let mut win = TextWindow::new(doc, "busy".into(), "busy.log", vec![]);
     let opened = std::time::Instant::now();
     let mut drv = Driver::new(600.0, 400.0);
-    drv.until(&mut win, 1, |w| {
-        w.page.as_ref().is_some_and(|p| !p.is_blank())
-    });
+    // At once is in passes, not seconds (F-timing): a local file's page is read in the pass, from
+    // the opener's index — two passes show it, and no re-read was needed for it.
+    drv.idle(&mut win, 2);
+    assert!(
+        win.page.as_ref().is_some_and(|p| !p.is_blank()),
+        "a page in the first passes"
+    );
     assert!(
         drv.find_text("row 1").is_some(),
-        "a page within the first second"
+        "a page in the first passes"
     );
+    assert_eq!(win.reindexes, 0, "the first page waited for a re-read");
     drv.key(&mut win, Key::End, Modifiers::NONE);
     let mut installs = 0;
     let mut lines = win.doc.line_count();

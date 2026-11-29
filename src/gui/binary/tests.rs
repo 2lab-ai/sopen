@@ -2970,3 +2970,106 @@ mod x3 {
         assert_eq!(fx.calls(), (0, 1));
     }
 }
+
+/// Set in the child of [`the_save_watch_takes_one_signal_then_the_default_has_it`].
+const WATCH_CHILD: &str = "SOPEN_TEST_SAVE_WATCH_CHILD";
+
+/// The child's last line: all it checked held.
+const WATCH_HELD: &str = "sopen-test-the-watch-held";
+
+/// A windowless save's watch (`interrupt::Watch`) catches SIGTERM for one delivery
+/// (`SA_RESETHAND`): once one is taken the save is cancelled, and the same signal again has its
+/// default disposition — what `tests/cli.rs`' `a_second_signal…` needs of a stalled save. Pinned
+/// here, where a process reads its own disposition on every system; another process's is said on
+/// Linux alone, so there that test also watches sopen take its first. A child of this test binary
+/// does it, so no signal reaches the tests running beside it, and a watch that caught nothing
+/// would end the child, not the run.
+#[test]
+fn the_save_watch_takes_one_signal_then_the_default_has_it() {
+    if std::env::var_os(WATCH_CHILD).is_some() {
+        return watch_child();
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "gui::binary::tests::the_save_watch_takes_one_signal_then_the_default_has_it",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(WATCH_CHILD, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let read = |pipe: Box<dyn std::io::Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut { pipe }, &mut text);
+            let _ = tx.send(text);
+        });
+        rx
+    };
+    let said = read(Box::new(child.stdout.take().unwrap()));
+    let why = read(Box::new(child.stderr.take().unwrap()));
+    let hang = crate::gui::testkit::HANG;
+    let at = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if at.elapsed() >= hang {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end within {hang:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let said = said.recv_timeout(hang).expect("its output ended");
+    let why = why.recv_timeout(hang).expect("its output ended");
+    assert!(status.success(), "the child ended {status:?}: {why}");
+    // The test harness's `test … ... ` may stand before it on its line.
+    assert!(
+        said.lines().any(|l| l.ends_with(WATCH_HELD)),
+        "the child did not get through: {said}"
+    );
+}
+
+/// The child's half: SIGTERM's disposition before and after the watch takes one.
+fn watch_child() {
+    let disposition = || {
+        // SAFETY: a null new action only reads the current one into `old`.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut old),
+                0
+            );
+            old
+        }
+    };
+    // The default, whatever the runner handed on (an ignored one stays ignored by design).
+    // SAFETY: this child runs this test alone.
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+    let watch = super::interrupt::Watch::start();
+    let armed = disposition();
+    assert!(
+        armed.sa_sigaction != libc::SIG_DFL && armed.sa_sigaction != libc::SIG_IGN,
+        "the watch catches SIGTERM"
+    );
+    // Not its flags: macOS gives `SA_RESETHAND` back in none. What a delivery leaves is the test.
+    // SAFETY: the watch's handler only stores into atomics; delivered before `raise` returns.
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    assert_eq!(
+        disposition().sa_sigaction,
+        libc::SIG_DFL,
+        "one taken, the default has SIGTERM again"
+    );
+    assert!(watch.decision().cancelled(), "the save is cancelled");
+    assert_eq!(
+        watch.end(),
+        Some(super::interrupt::Interrupted(libc::SIGTERM))
+    );
+    println!("{WATCH_HELD}");
+}

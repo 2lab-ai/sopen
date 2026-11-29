@@ -4,12 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../src/testutil/signals.rs"]
+mod signals;
 #[path = "../src/testutil/stub.rs"]
 mod stub;
+use signals::default_signals;
 use stub::write_stub;
 
 /// The binary with cache, state and config under `home`, and nothing from the caller's
-/// environment that would forward the run (a default target) or change it (a receipt hook).
+/// environment that would forward the run (a default target) or change it (a receipt hook, a
+/// signal the caller ignores: [`default_signals`]).
 fn sopen_command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sopen"));
     cmd.env("SOPEN_CACHE_DIR", home.join("cache"))
@@ -23,12 +27,26 @@ fn sopen_command(home: &Path) -> Command {
     for key in sopen::forward::FORWARDED_ENV {
         cmd.env_remove(key);
     }
+    default_signals(&mut cmd, &SENT);
     cmd
 }
+
+/// The signals a test sends sopen to stop it. A test runner started in the background of a
+/// non-interactive shell ignores SIGINT and hands that on, and sopen keeps it ignored
+/// (`gui::binary::interrupt`, `forward::signals`): the five tests that send sopen a Ctrl-C each
+/// waited out its guard, together (F-timing) — so every sopen starts with their defaults
+/// ([`default_signals`]).
+const SENT: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
 /// How long a run that should end by itself may take — its exit and the end of its output
 /// together — before the test gives up on it.
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a wait for an event — a run's end after its signal, its first line, a stand-in's
+/// record, a pid gone — may take before the test gives up on it: a ceiling for a hang only, never
+/// what a test checks (F-timing: bound the work, not the wall clock). A stand-in whose end the
+/// test would take for sopen's doing outlives it.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A child that is killed and reaped when this goes, whatever way the test leaves (a panic
 /// included), unless its exit was already seen.
@@ -59,19 +77,24 @@ fn collected(
     rx
 }
 
-/// Runs sopen to its end and returns what it printed. One deadline, [`RUN_LIMIT`], covers the
-/// child's exit and the end of both its outputs: a run that is still there, or whose output
-/// never ends (a descendant holding a pipe open), fails the test within it instead of hanging
-/// the suite. The child is under a kill-and-reap guard from the moment it is spawned.
+/// Runs sopen to its end and returns what it printed ([`finished`]).
 fn sopen(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = sopen_command(home);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }
+    finished(cmd, &format!("sopen {args:?}"))
+}
+
+/// Runs `cmd` (no input) to its end and returns what it printed. One deadline, [`RUN_LIMIT`],
+/// covers the child's exit and the end of both its outputs: a run that is still there, or whose
+/// output never ends (a descendant holding a pipe open), fails the test within it instead of
+/// hanging the suite. The child is under a kill-and-reap guard from the moment it is spawned.
+fn finished(mut cmd: Command, what: &str) -> Output {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut guard = Reaped(Some(cmd.spawn().unwrap()));
     let child = guard.0.as_mut().unwrap();
     // Both pipes are read while it runs, so a run that prints a lot is never stuck on a full
@@ -85,16 +108,16 @@ fn sopen(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "sopen {args:?} did not end within {RUN_LIMIT:?}"
+            "{what} did not end within {RUN_LIMIT:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     // Exited and reaped: nothing is left for the guard to kill.
     guard.0 = None;
-    let until_end = |rx: std::sync::mpsc::Receiver<Vec<u8>>, what: &str| {
+    let until_end = |rx: std::sync::mpsc::Receiver<Vec<u8>>, pipe: &str| {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         rx.recv_timeout(left).unwrap_or_else(|_| {
-            panic!("sopen {args:?} exited, but its {what} did not end within {RUN_LIMIT:?}")
+            panic!("{what} exited, but its {pipe} did not end within {RUN_LIMIT:?}")
         })
     };
     Output {
@@ -234,11 +257,20 @@ fn other_files_save_to_a_path_or_cancel_and_log_usage() {
 struct HeldSave {
     child: Option<std::process::Child>,
     staging: PathBuf,
+    /// Its outputs, read while it runs ([`collected`]).
+    stdout: std::sync::mpsc::Receiver<Vec<u8>>,
+    stderr: std::sync::mpsc::Receiver<Vec<u8>>,
 }
+
+/// [`HeldSave::start`]'s hold, in milliseconds: longer than every wait of a test before and after
+/// its signal together — the part's [`HANG_GUARD`], another save's whole run ([`RUN_LIMIT`]), the
+/// signal's [`HANG_GUARD`] — so the hold never runs out within a test, and only a cancel ends the
+/// save (F-timing).
+const SAVE_HOLD_MS: &str = "300000";
 
 impl HeldSave {
     fn start(home: &Path, out: &Path) -> Self {
-        Self::start_held(home, out, "60000")
+        Self::start_held(home, out, SAVE_HOLD_MS)
     }
 
     /// [`HeldSave::start`] with `hold` for `SOPEN_SAVE_HOLD_MS` (`<ms>:stalled`: a hold that
@@ -255,11 +287,18 @@ impl HeldSave {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let (stdout, stderr) = (
+            collected(child.stdout.take()),
+            collected(child.stderr.take()),
+        );
         let mut held = Self {
-            child: Some(cmd.spawn().unwrap()),
+            child: Some(child),
             staging: PathBuf::new(),
+            stdout,
+            stderr,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         loop {
             let filling = staging_in(out)
                 .into_iter()
@@ -270,15 +309,20 @@ impl HeldSave {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the save did not start filling its part in 20 s"
+                "the save did not start filling its part in {HANG_GUARD:?}"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
-    /// Sends `signal` to the sopen alone (not its group).
-    fn signal(&self, signal: i32) {
-        let child = self.child.as_ref().unwrap();
+    /// Sends `signal` to the sopen alone (not its group) — never once it has been reaped, when
+    /// its pid may be another process's.
+    fn signal(&mut self, signal: i32) {
+        let child = self.child.as_mut().unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "sopen had ended before signal {signal}"
+        );
         // SAFETY: the child is ours and not reaped yet, so the id is still its own.
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
     }
@@ -288,22 +332,73 @@ impl HeldSave {
         self.child.as_mut().unwrap().try_wait().unwrap().is_none()
     }
 
-    /// Sends `signal` to the sopen alone (not its group) and waits at most 20 s for its end.
-    /// The child stays under this guard until its exit has been seen: a panic on the way
-    /// (the 20 s, a failed wait) still kills and reaps it.
+    /// Whether the sopen catches `signal` now, as the system says of another process: Linux's
+    /// `/proc/<pid>/status` (`SigCgt`). `None` elsewhere: macOS says it nowhere that follows a
+    /// delivery (its `kinfo_proc`'s catch mask still has a one-delivery handler after it ran).
+    fn catches(&self, signal: i32) -> Option<bool> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let pid = self.child.as_ref().unwrap().id();
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"))?;
+        let mask = u64::from_str_radix(mask.trim(), 16).ok()?;
+        Some(mask & (1 << (signal - 1)) != 0)
+    }
+
+    /// Its status once it has exited — the guard then has nothing left to kill — and its
+    /// outputs to their ends: each at most [`HANG_GUARD`], a ceiling for a hang only.
+    fn ended(mut self, why: &str) -> Output {
+        let deadline = std::time::Instant::now() + HANG_GUARD;
+        let status = loop {
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sopen did not end within {HANG_GUARD:?} {why}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        self.child = None;
+        let end = |rx: &std::sync::mpsc::Receiver<Vec<u8>>, pipe: &str| {
+            rx.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+                panic!("sopen ended {status}, but its {pipe} did not end within {HANG_GUARD:?}")
+            })
+        };
+        Output {
+            status,
+            stdout: end(&self.stdout, "stdout"),
+            stderr: end(&self.stderr, "stderr"),
+        }
+    }
+
+    /// Sends `signal` to the sopen alone (not its group) and waits for its end, at most
+    /// [`HANG_GUARD`] — a ceiling for a hang, never what a test checks: the hold
+    /// ([`SAVE_HOLD_MS`]) outlives it, so an end within it is the signal's doing, and the code and
+    /// lines the caller checks say how it ended (F-timing). The child stays under this guard
+    /// until its exit has been seen: a panic on the way (the guard, a failed wait) still kills
+    /// and reaps it.
     fn signalled(mut self, signal: i32) -> Output {
         self.signal(signal);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        self.ended(&format!("of signal {signal}"))
+    }
+
+    /// Where [`HeldSave::catches`] cannot say when a signal was taken: `signal` again and again —
+    /// every 50 ms until sopen has ended, at most [`HANG_GUARD`] — and its output. It proves only
+    /// that the signal, sent again, ends sopen, not after how many: the one delivery is
+    /// `gui::binary::tests::the_save_watch_takes_one_signal_then_the_default_has_it`'s.
+    fn signalled_until_it_ends(mut self, signal: i32) -> Output {
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         while self.running() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "sopen did not end within 20 s of signal {signal}"
+                "sopen did not end within {HANG_GUARD:?} of signal {signal} sent again and again"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.signal(signal);
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        // It has exited: only its output is left to collect.
-        let child = self.child.take().unwrap();
-        child.wait_with_output().unwrap()
+        self.ended("")
     }
 }
 
@@ -365,19 +460,43 @@ fn a_signal_cancels_a_windowless_save_and_leaves_nothing() {
 /// changes nothing that can be seen — and must not make sopen unkillable: the same signal again
 /// has its default disposition and ends sopen at once. What that leaves is what a SIGKILL
 /// leaves, and the next save into the folder removes it.
+///
+/// The second is sent once the first has been taken, never after a pause (F-timing): two sent
+/// before the first is delivered would be one, a cancel the stalled hold never looks at. Taken is
+/// what the system says of sopen ([`HeldSave::catches`]): SIGTERM no longer caught — its handler
+/// is for one delivery — and sopen still running; then exactly one more, and its end. Where that
+/// is not said (macOS), SIGTERM is sent until sopen ends, and the one delivery is
+/// `gui::binary::tests::the_save_watch_takes_one_signal_then_the_default_has_it`'s.
 #[test]
 fn a_second_signal_ends_a_stalled_windowless_save_and_the_next_save_sweeps_it() {
     use std::os::unix::process::ExitStatusExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let out_dir = tmp.path().join("out");
     std::fs::create_dir(&out_dir).unwrap();
-    let mut held = HeldSave::start_held(tmp.path(), &out_dir, "60000:stalled");
+    let stalled = format!("{SAVE_HOLD_MS}:stalled");
+    let mut held = HeldSave::start_held(tmp.path(), &out_dir, &stalled);
     let staging = held.staging.clone();
-    held.signal(libc::SIGTERM);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(held.running(), "the first signal only asks for a cancel");
-    assert!(staging.join("part").exists());
-    let out = held.signalled(libc::SIGTERM);
+    let out = match held.catches(libc::SIGTERM) {
+        Some(caught) => {
+            assert!(caught, "the save's watch catches SIGTERM");
+            held.signal(libc::SIGTERM);
+            let deadline = std::time::Instant::now() + HANG_GUARD;
+            while held.catches(libc::SIGTERM) == Some(true) && held.running() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the first SIGTERM was not taken within {HANG_GUARD:?}: still caught"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                held.running(),
+                "the first signal ended it: it only asks for a cancel"
+            );
+            assert!(staging.join("part").exists(), "the first changed nothing");
+            held.signalled(libc::SIGTERM)
+        }
+        None => held.signalled_until_it_ends(libc::SIGTERM),
+    };
     assert_eq!(
         (out.status.code(), out.status.signal()),
         (None, Some(libc::SIGTERM)),
@@ -511,7 +630,7 @@ fn other_files_without_a_display_print_their_path() {
     cmd.arg(&blob)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
-    let out = cmd.output().unwrap();
+    let out = finished(cmd, "sopen without a display");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let real = std::fs::canonicalize(&blob).unwrap();
     assert_eq!(text(&out.stdout).trim(), real.to_str().unwrap());
@@ -690,13 +809,7 @@ fn a_folder_opens_in_the_browser_not_the_editor() {
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let record = tmp.path().join("code-record");
-    write_stub(
-        &code,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-            record.display()
-        ),
-    );
+    write_stub(&code, recording_stub(&record));
     let dir = tmp.path().join("project");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("a.txt"), "text").unwrap();
@@ -748,13 +861,43 @@ fn a_folder_opens_in_the_browser_not_the_editor() {
         &[("SOPEN_CODE", code.to_str().unwrap())],
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
-    // The CLI is detached (and a new script's first run can be slow); give it a moment.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !record.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let seen = std::fs::read_to_string(&record).unwrap();
+    // The CLI is detached (and a new script's first run can be slow): what it wrote, once it has.
+    let seen = recorded(&record);
     assert_eq!(seen.trim(), real.join("a.txt").to_str().unwrap());
+}
+
+/// The line a [`recording_stub`] writes after its arguments: the record is whole.
+const RECORDED: &str = "sopen-test-recorded";
+
+/// A stand-in editor CLI that appends its arguments to `record`, a line each, then [`RECORDED`].
+fn recording_stub(record: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{{ printf '%s\\n' \"$@\"; echo {RECORDED}; }} >> '{}'\n",
+        record.display()
+    )
+}
+
+/// What a [`recording_stub`] wrote to `record`, once it has written it all — its arguments, a
+/// line each, up to its [`RECORDED`] line, which is left out. sopen may count the CLI as handed
+/// off before it has written — its wait for the CLI's exit is bounded (`SOPEN_EDITOR_WAIT`, 3 s)
+/// — and `>>` makes the file before anything is written into it, so neither the file nor a
+/// first line says the record is whole (F-timing: `left: []`). [`HANG_GUARD`] is a ceiling for a
+/// CLI that never writes.
+fn recorded(record: &Path) -> String {
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    let end = format!("{RECORDED}\n");
+    loop {
+        let seen = std::fs::read_to_string(record).unwrap_or_default();
+        if let Some(args) = seen.strip_suffix(&end) {
+            return args.to_string();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} is not whole within {HANG_GUARD:?}: {seen:?}",
+            record.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Runs sopen and waits at most 20 s for it: a run that is still there then (it opened a
@@ -829,13 +972,7 @@ fn a_folder_without_a_display_opens_in_the_editor() {
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let record = tmp.path().join("code-record");
-    write_stub(
-        &code,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-            record.display()
-        ),
-    );
+    write_stub(&code, recording_stub(&record));
     let dir = tmp.path().join("project");
     std::fs::create_dir(&dir).unwrap();
     let mut cmd = sopen_command(tmp.path());
@@ -843,18 +980,14 @@ fn a_folder_without_a_display_opens_in_the_editor() {
         .env("SOPEN_CODE", &code)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
-    let out = cmd.output().unwrap();
+    let out = finished(cmd, "sopen without a display");
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(
         text(&out.stderr).contains("no display"),
         "{}",
         text(&out.stderr)
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !record.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let seen = std::fs::read_to_string(&record).unwrap();
+    let seen = recorded(&record);
     assert_eq!(
         seen.trim(),
         std::fs::canonicalize(&dir).unwrap().to_str().unwrap()
@@ -869,13 +1002,7 @@ fn code_takes_priority_over_zed_for_text() {
     let code_record = tmp.path().join("code-record");
     let zed_record = tmp.path().join("zed-record");
     for (exe, record) in [(&code, &code_record), (&zed, &zed_record)] {
-        write_stub(
-            exe,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-                record.display()
-            ),
-        );
+        write_stub(exe, recording_stub(record));
     }
     let dir = tmp.path().join("project # % 한글");
     std::fs::create_dir(&dir).unwrap();
@@ -896,11 +1023,7 @@ fn code_takes_priority_over_zed_for_text() {
         "{}",
         text(&out.stdout)
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !code_record.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let seen = std::fs::read_to_string(&code_record).unwrap();
+    let seen = recorded(&code_record);
     assert_eq!(
         seen.lines().collect::<Vec<_>>(),
         [std::fs::canonicalize(&file)
@@ -941,6 +1064,9 @@ fn code_failure_does_not_open_zed() {
 
 /// `SOPEN_EDITOR_WAIT` is a number of seconds, at most 120: no value makes sopen wait for an
 /// editor CLI that never exits (`exit`, once "until it exits", is not a number: the usual 3 s).
+/// The stand-in runs until the test ends it, so sopen's end — within [`sopen`]'s run limit — is
+/// its own wait's end, whatever the machine's speed; which wait a value gives (3 s for `exit`)
+/// is `zed`'s `the_editor_wait_is_seconds_and_bounded`, no clock here (F-timing).
 #[test]
 fn an_editor_cli_that_never_exits_is_waited_for_a_bounded_time() {
     let tmp = tempfile::tempdir().unwrap();
@@ -958,7 +1084,6 @@ fn an_editor_cli_that_never_exits_is_waited_for_a_bounded_time() {
     );
     let file = tmp.path().join("notes.txt");
     std::fs::write(&file, "text").unwrap();
-    let begun = std::time::Instant::now();
     let out = sopen(
         tmp.path(),
         &[file.to_str().unwrap()],
@@ -967,10 +1092,8 @@ fn an_editor_cli_that_never_exits_is_waited_for_a_bounded_time() {
             ("SOPEN_EDITOR_WAIT", "exit"),
         ],
     );
-    let took = begun.elapsed();
     std::fs::remove_file(&alive).unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(took < std::time::Duration::from_secs(30), "{took:?}");
 }
 
 #[test]
@@ -979,13 +1102,7 @@ fn text_goes_to_the_editor_command() {
     // A stand-in Zed CLI that records its argument.
     let record = tmp.path().join("zed-args");
     let fake = tmp.path().join("fake-zed");
-    write_stub(
-        &fake,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
-            record.display()
-        ),
-    );
+    write_stub(&fake, recording_stub(&record));
     let dir = tmp.path().join("proj");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("Makefile"), "all:\n\ttrue\n").unwrap();
@@ -998,17 +1115,8 @@ fn text_goes_to_the_editor_command() {
         "{}",
         text(&out.stdout)
     );
-    // The CLI is detached; give it a moment to write (a new script's first run can take long on a
-    // loaded machine; the wait ends as soon as it has written).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut seen = String::new();
-    while std::time::Instant::now() < deadline {
-        seen = std::fs::read_to_string(&record).unwrap_or_default();
-        if seen.lines().count() >= 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    // The CLI is detached: what it wrote, once it has written it all.
+    let seen = recorded(&record);
     let real = std::fs::canonicalize(&dir).unwrap();
     assert_eq!(
         seen.lines().collect::<Vec<_>>(),
@@ -1484,6 +1592,10 @@ fn which(name: &str) -> Option<std::path::PathBuf> {
         })
 }
 
+/// A stand-in ssh in `<home>/fake-ssh`. With `FAKE_SSH_LINGER` it stays after HOST's command, as
+/// OpenSSH does for a browser's forwarded connections: while its `linger` file exists — made
+/// here, removed when this goes — so it never ends by itself within a test and nothing has to
+/// signal it there (the tunnel's watcher still ends it with SIGTERM).
 struct FakeSsh {
     dir: std::path::PathBuf,
     path: String,
@@ -1526,7 +1638,7 @@ impl FakeSsh {
                  mkdir -p '{dir}/target-home'\n\
                  if [ -n \"${{FAKE_SSH_LINGER:-}}\" ]; then \
                  HOME='{dir}/target-home' PATH='{dir}/target-path' DISPLAY=:99 /bin/sh -c \"$line\"; \
-                 exec >/dev/null; trap '' INT HUP; exec sleep 120; fi\n\
+                 exec >/dev/null; trap '' INT HUP; while [ -e '{dir}/linger' ]; do sleep 1; done; exit 0; fi\n\
                  HOME='{dir}/target-home' PATH='{dir}/target-path' DISPLAY=:99 exec /bin/sh -c \"$line\"\n",
                 dir = dir.display()
             ),
@@ -1565,6 +1677,7 @@ impl FakeSsh {
             dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        std::fs::write(dir.join("linger"), b"").unwrap();
         Self { dir, path, sopen }
     }
 
@@ -1601,6 +1714,13 @@ impl FakeSsh {
             args.extend(["-o".to_string(), opt.to_string()]);
         }
         args
+    }
+}
+
+impl Drop for FakeSsh {
+    /// A lingering stand-in ends within a second, signalled by nobody.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("linger"));
     }
 }
 
@@ -2101,7 +2221,7 @@ fn gui_with_no_display_here_is_its_line_and_exit_1() {
         .arg(&dir)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
-    let out = cmd.output().unwrap();
+    let out = finished(cmd, "sopen --gui without a display");
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stderr),
@@ -3906,7 +4026,7 @@ fn hold_until_eof_opens_then_waits_for_the_inputs_end() {
     let url = "http://127.0.0.1:50000/x?token=abc";
     let table = loopback_listener(tmp.path(), 50000);
     let (mut guard, stdout, stderr) = held(tmp.path(), &browser, url, &table);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while browser_calls(&calls).is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -3916,6 +4036,8 @@ fn hold_until_eof_opens_then_waits_for_the_inputs_end() {
     }
     assert_eq!(browser_calls(&calls), [[url]]);
     // Opened, input still open: it holds.
+    // A while, not a deadline (F-timing): nothing but time shows a run holding, and a run
+    // that holds never fails here — a longer while would only slow the test.
     std::thread::sleep(std::time::Duration::from_millis(300));
     let child = guard.0.as_mut().unwrap();
     assert!(child.try_wait().unwrap().is_none(), "it did not hold");
@@ -3931,10 +4053,10 @@ fn hold_until_eof_opens_then_waits_for_the_inputs_end() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     guard.0 = None;
-    let err = stderr.recv().unwrap();
+    let err = stderr.recv_timeout(HANG_GUARD).expect("its stderr ended");
     assert_eq!(status.code(), Some(0), "{}", text(&err));
     assert_eq!(
-        text(&stdout.recv().unwrap()),
+        text(&stdout.recv_timeout(HANG_GUARD).expect("its stdout ended")),
         format!("{}\n", sopen::url::TUNNEL_OPEN)
     );
 }
@@ -3956,7 +4078,7 @@ fn hold_until_eof_with_its_output_closed_still_holds_and_exits_0() {
     let mut guard = Reaped(Some(cmd.spawn().unwrap()));
     drop(cmd);
     let stderr = collected(guard.0.as_mut().unwrap().stderr.take());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while browser_calls(&calls).is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -3965,6 +4087,8 @@ fn hold_until_eof_with_its_output_closed_still_holds_and_exits_0() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     // Past the cue's write: it holds still.
+    // A while, not a deadline (F-timing): nothing but time shows a run holding, and a run
+    // that holds never fails here — a longer while would only slow the test.
     std::thread::sleep(std::time::Duration::from_millis(300));
     let child = guard.0.as_mut().unwrap();
     let early = child.try_wait().unwrap();
@@ -3980,7 +4104,7 @@ fn hold_until_eof_with_its_output_closed_still_holds_and_exits_0() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     guard.0 = None;
-    let err = text(&stderr.recv().unwrap());
+    let err = text(&stderr.recv_timeout(HANG_GUARD).expect("its stderr ended"));
     assert!(
         early.is_none(),
         "it ended before its input did ({early:?}): {err}"
@@ -4017,22 +4141,16 @@ fn hold_until_eof_refuses_a_port_open_to_the_network() {
         (&elsewhere, unseen),
     ] {
         let (mut guard, stdout, stderr) = held(tmp.path(), &browser, url, table);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
-                break status;
-            }
-            assert!(std::time::Instant::now() < deadline, "it did not refuse");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        guard.0 = None;
-        let err = text(&stderr.recv().unwrap());
+        // Its end, at most the hang guard: one that did not refuse would hold until its input
+        // ends, which this side holds (F-timing).
+        let (status, err) = end_of(&mut guard, &stderr);
         assert_eq!(status.code(), Some(1), "{err}");
         assert!(err.contains(says), "{err}");
         if says == unseen {
             assert!(err.contains("(no listener seen on port 50000)"), "{err}");
         }
-        assert_eq!(text(&stdout.recv().unwrap()), "", "the cue was said");
+        let said = stdout.recv_timeout(HANG_GUARD).expect("its stdout ended");
+        assert_eq!(text(&said), "", "the cue was said");
     }
     assert!(browser_calls(&calls).is_empty(), "the browser was called");
 }
@@ -4111,44 +4229,38 @@ impl Tunnelled {
         }
     }
 
-    /// The first stdout line, within 30 s.
+    /// The first stdout line, within [`HANG_GUARD`].
     fn first_line(&self) -> String {
-        self.lines
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .unwrap_or_else(|_| {
-                let err = self
-                    .stderr
-                    .recv_timeout(std::time::Duration::from_millis(100))
-                    .unwrap_or_default();
-                panic!("no line from sopen within 30 s; stderr: {}", text(&err))
-            })
+        self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+            let err = self
+                .stderr
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .unwrap_or_default();
+            panic!(
+                "no line from sopen within {HANG_GUARD:?}; stderr: {}",
+                text(&err)
+            )
+        })
     }
 
-    /// The stdout lines after the first, once sopen has ended.
-    fn rest(&self) -> Vec<String> {
-        self.lines.try_iter().collect()
-    }
-
-    /// Once sopen has ended: the stdout lines not taken yet, to the output's end — or until none
-    /// comes for 5 s (a child another test started at the wrong moment can hold the pipe open,
-    /// so its end may never come; what sopen wrote is in it all the same).
+    /// Once sopen has ended: the stdout lines not taken yet, to the output's end, at most
+    /// [`HANG_GUARD`] — a ceiling for a hang only. Not until a quiet while (5 s once): a line the
+    /// reader is slow to pass on would be missed, and a check that none is left would pass on
+    /// nothing read (F-timing). Only sopen holds the pipe: what it starts gets pipes of its own or
+    /// none, and a child another test forks holds a copy only until its exec (close-on-exec).
     fn to_end(&self) -> Vec<String> {
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         let mut lines = Vec::new();
-        while let Ok(line) = self.lines.recv_timeout(std::time::Duration::from_secs(5)) {
-            lines.push(line);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => lines.push(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return lines,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("sopen's stdout did not end within {HANG_GUARD:?}: {lines:?}")
+                }
+            }
         }
-        lines
-    }
-
-    /// How long from `since` until sopen exited (within 20 s); [`Tunnelled::ended`] then gives
-    /// its status. Its outputs' ends are not waited for.
-    fn exited_after(&mut self, since: std::time::Instant) -> std::time::Duration {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while self.guard.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline, "sopen did not end");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        since.elapsed()
     }
 
     fn signal(&self, signal: i32) {
@@ -4157,23 +4269,40 @@ impl Tunnelled {
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
 
-    /// Its exit status and stderr, within 20 s.
+    /// Its exit status and stderr ([`end_of`]).
     fn ended(&mut self) -> (std::process::ExitStatus, String) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = self.guard.0.as_mut().unwrap().try_wait().unwrap() {
-                break status;
-            }
-            assert!(std::time::Instant::now() < deadline, "sopen did not end");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        self.guard.0 = None;
-        let err = self
-            .stderr
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .unwrap_or_default();
-        (status, text(&err))
+        end_of(&mut self.guard, &self.stderr)
     }
+}
+
+/// The exit status of `guard`'s sopen once it has exited — the guard then has nothing left to
+/// kill — and `stderr` to its end; each waited for at most [`HANG_GUARD`], a ceiling for a hang
+/// only (F-timing). Where the test stops sopen (a signal), nothing else ends the run within it:
+/// HOST's half — the real one, or the stand-in with `FAKE_SOPEN_HOLD` — reads its input to its
+/// end, which only sopen's stop or its own end brings, and the lingering ssh stays until the test
+/// ends ([`FakeSsh`]). A
+/// stderr whose end does not come within it fails the test: taken as empty, it would let a check
+/// that a line is not there (`no_secrets`, no `panicked`) pass on nothing read.
+fn end_of(
+    guard: &mut Reaped,
+    stderr: &std::sync::mpsc::Receiver<Vec<u8>>,
+) -> (std::process::ExitStatus, String) {
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    let status = loop {
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sopen did not end within {HANG_GUARD:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    guard.0 = None;
+    let err = stderr.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+        panic!("sopen ended {status}, but its stderr did not end within {HANG_GUARD:?}")
+    });
+    (status, text(&err))
 }
 
 /// A pid that is gone: reaped, not even a zombie.
@@ -4218,20 +4347,19 @@ fn tunnel_pids(ssh: &FakeSsh) -> Vec<i32> {
     pids
 }
 
-/// Every one of `pids` is reaped within 10 s: no ssh, guard or watcher is left running or a
-/// zombie.
+/// Every one of `pids` is reaped within [`HANG_GUARD`]: no ssh, guard or watcher is left running
+/// or a zombie. The guard is a ceiling only: the lingering ssh, the one stand-in that would not
+/// end with its input, stays until the test ends ([`FakeSsh`]). Nothing is signalled here: a pid
+/// seen gone may already be another process's, and what outlived sopen ends with the test.
 fn all_gone(pids: &[i32]) {
     assert!(!pids.is_empty());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     for &pid in pids {
         while !reaped(pid) {
-            if std::time::Instant::now() >= deadline {
-                for &pid in pids {
-                    // SAFETY: stand-ins this test started; they must not outlive the test.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                panic!("{pid} of the tunnel outlived sopen (running, or a zombie)");
-            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{pid} of the tunnel outlived sopen (running, or a zombie)"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
@@ -4315,7 +4443,7 @@ fn a_loopback_address_on_a_target_goes_through_a_tunnel_that_ends_with_sopen() {
     // Nothing printed — HOST's debug lines and this side's included — holds the secrets.
     assert!(err.contains("sopen[debug]"), "{err}");
     no_secrets(&err);
-    no_secrets(&run.rest().join("\n"));
+    no_secrets(&run.to_end().join("\n"));
     assert!(pids.len() >= 3, "{pids:?}");
     all_gone(&pids);
 }
@@ -4392,7 +4520,9 @@ fn a_killed_sopen_leaves_no_tunnel() {
 
 /// HOST's sopen ends by itself (killed there, say) while ssh stays for the browser's
 /// connections (`FAKE_SSH_LINGER`, its output closed as OpenSSH's is once the session ends):
-/// this side sees the session's end, closes the tunnel and exits 1 — HOST gave no exit code.
+/// this side sees the session's end, closes the tunnel and exits 1 — HOST gave no exit code. The
+/// lingering ssh stays until the test ends ([`FakeSsh`]), so an end within [`end_of`]'s hang
+/// guard, with that line, is this side's doing: no clock decides it (F-timing).
 #[test]
 fn hosts_sopen_ending_closes_the_tunnel() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4412,9 +4542,7 @@ fn hosts_sopen_ending_closes_the_tunnel() {
     );
     assert!(run.first_line().contains("through a tunnel"));
     let pids = tunnel_pids(&ssh);
-    let started = std::time::Instant::now();
     let (status, err) = run.ended();
-    assert!(started.elapsed() < std::time::Duration::from_secs(15));
     assert_eq!(status.code(), Some(1), "{err}");
     assert!(
         err.contains(&format!(
@@ -4604,7 +4732,7 @@ fn without_a_web_engine_an_address_opens_in_the_system_browser_after_a_line() {
             .env("SOPEN_WEB", "off")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
-        let out = cmd.output().unwrap();
+        let out = finished(cmd, "sopen URL without a display");
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(text(&out.stderr), "", "no display: today's route, no line");
         assert_eq!(browser_calls(&calls).len(), 2);
@@ -4863,6 +4991,8 @@ fn a_line_that_is_not_a_cue_passes_as_a_plain_line() {
     assert_eq!(lines, want);
     let pids = tunnel_pids(&ssh);
     // Not closed by a line that only looks like the closed cue: the tunnel stays.
+    // A while, not a deadline (F-timing): nothing but time shows the tunnel staying, and one
+    // that stays never fails here.
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(
         run.guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -4880,8 +5010,9 @@ fn a_line_that_is_not_a_cue_passes_as_a_plain_line() {
 /// for good); when HOST's half ends at once after the cue and ssh with it (the cue is read after
 /// the relay has drained, whatever HOST's code); and when ssh stays after HOST's half for the
 /// browser's connections (without the cue: the grace, then exit 1). The exit code and the lines
-/// tell these apart; the time to the exit is only bounded loosely, the suite running in
-/// parallel.
+/// tell these apart, no clock (F-timing): without the cue, a HOST's half that holds would keep
+/// the run past [`end_of`]'s hang guard, and the other cases end without the closed line, or 3,
+/// or 1.
 #[test]
 fn hosts_closed_cue_closes_the_tunnel_at_once_whether_ssh_stays_or_goes() {
     use sopen::url::{TUNNEL_CLOSED, TUNNEL_OPEN, TUNNEL_WINDOW};
@@ -4909,9 +5040,7 @@ fn hosts_closed_cue_closes_the_tunnel_at_once_whether_ssh_stays_or_goes() {
             &env,
         );
         let first = run.first_line();
-        let opened = std::time::Instant::now();
         let pids = tunnel_pids(&ssh);
-        let to_exit = run.exited_after(opened);
         let (status, err) = run.ended();
         let mut lines = vec![first];
         lines.extend(run.to_end());
@@ -4923,10 +5052,6 @@ fn hosts_closed_cue_closes_the_tunnel_at_once_whether_ssh_stays_or_goes() {
         assert_eq!(status.code(), Some(0), "{case}: {err}");
         assert!(!err.contains("sopen: "), "{case}: {err}");
         no_secrets(&err);
-        assert!(
-            to_exit < std::time::Duration::from_secs(10),
-            "{case}: {to_exit:?}"
-        );
         all_gone(&pids);
     }
 }
@@ -4987,7 +5112,9 @@ fn hosts_end_without_the_closed_cue_keeps_todays_rule() {
 
 /// This side's own lines are written as HOST's plain ones are, a write error ignored: with its
 /// output gone (`sopen … | head -1`), the open and closed lines are no panic — HOST's window
-/// closed still ends the run with 0 (09 §7, as HOST's cues).
+/// closed still ends the run with 0 (09 §7, as HOST's cues). HOST's half holds until its input
+/// ends, which this side holds: only the closed cue ends the run, and its wait is a hang guard
+/// ([`end_of`]), no clock deciding it (F-timing).
 #[test]
 fn the_tunnels_lines_on_a_closed_output_are_no_panic() {
     use sopen::url::{TUNNEL_CLOSED, TUNNEL_OPEN, TUNNEL_WINDOW};
@@ -5013,20 +5140,7 @@ fn the_tunnels_lines_on_a_closed_output_are_no_panic() {
     let mut guard = Reaped(Some(cmd.spawn().unwrap()));
     drop(cmd);
     let stderr = collected(guard.0.as_mut().unwrap().stderr.take());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
-            break status;
-        }
-        assert!(std::time::Instant::now() < deadline, "sopen did not end");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    guard.0 = None;
-    let err = text(
-        &stderr
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .unwrap_or_default(),
-    );
+    let (status, err) = end_of(&mut guard, &stderr);
     assert_eq!(status.code(), Some(0), "{err}");
     assert!(!err.contains("panicked"), "{err}");
     all_gone(&tunnel_pids(&ssh));
@@ -5062,7 +5176,6 @@ fn the_tunnels_output_keeps_hosts_order() {
         let mut run = host_saying(tmp.path(), &ssh, &browser, url, &say, &env);
         let first = run.first_line();
         let pids = tunnel_pids(&ssh);
-        run.exited_after(std::time::Instant::now());
         let (status, err) = run.ended();
         let mut lines = vec![first];
         lines.extend(run.to_end());
@@ -5167,13 +5280,11 @@ fn channel_and_update_are_commands_and_a_file_of_that_name_is_dot_slash() {
         let dir = tmp.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "text").unwrap();
-        let out = sopen_command(tmp.path())
-            .current_dir(tmp.path())
+        let mut cmd = sopen_command(tmp.path());
+        cmd.current_dir(tmp.path())
             .args([format!("./{name}")])
-            .env("SOPEN_LIST", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+            .env("SOPEN_LIST", "1");
+        let out = finished(cmd, &format!("sopen ./{name}"));
         assert!(out.status.success(), "{name}: {}", text(&out.stderr));
         let listed = text(&out.stdout);
         let real = std::fs::canonicalize(&dir).unwrap();

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+mod signals;
 mod stub;
+pub use signals::default_signals;
 pub use stub::write_stub;
 
 /// Set in the child [`rerun_under_umask_022`] starts, to the name of the test it runs.
