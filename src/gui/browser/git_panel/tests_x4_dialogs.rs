@@ -3264,3 +3264,139 @@ fn x4d_run_follows_the_width_a_plan_row_is_split_at() {
         assert_eq!(printed.contains("ветка"), runs, "{printed}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-box-jump: a row there only while the plan's reads are on their way (`not read yet: …`) is cut
+// to the plan's width, never past the box, and never widens it: a box keeps the width its plan's
+// rows that last gave it while it waits and as its reads land; every other row widens it as before.
+
+/// The end of [`unread_clean`]'s line, which no box shows.
+const UNREAD_END: &str = "and the rest of the read's words";
+
+/// [`reads`], its refusal far wider than the widest box: `not read yet:` and a line of Clean's read
+/// with paths after it.
+fn unread_clean(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    match repo.seen.get(&ls_files()) {
+        None => Err(Refused(format!(
+            "not read yet: git ls-files -z --others --exclude-standard --directory -- {} {UNREAD_END}",
+            "build/output/".repeat(4)
+        ))),
+        Some(_) => reads(action, repo),
+    }
+}
+
+/// F-box-jump: Clean's box while its read is on its way — `not read yet: …` far wider than the
+/// widest box, cut to the plan's width, never past the box, on one row — is as wide as once the
+/// read lands and the plan shows, the nominal 72 cells inside (it was 76, then 72).
+#[test]
+fn f_box_jump_an_action_s_box_keeps_its_width_as_its_reads_land() {
+    let d = open(A::Clean, Target::Uncommitted, &dirty(), unread_clean);
+    let mut fx = Fx::new(d, unread_clean, 100, 30);
+    let waiting = rows(&fx.boxed("Remove untracked files")).join("\n");
+    assert!(waiting.contains("not read yet: git ls-files"), "{waiting}");
+    assert!(!waiting.contains(UNREAD_END), "cut: {waiting}");
+    let before = fx.host.covers[0].width;
+    fx.dialog_mut().set_repo(with_read("a.txt"));
+    fx.idle(2);
+    let shown = rows(&fx.boxed("Fake clean")).join("\n");
+    assert!(shown.contains("removes a.txt"), "{shown}");
+    assert_eq!(
+        [before, fx.host.covers[0].width],
+        [76, 76],
+        "{waiting}\n{shown}"
+    );
+}
+
+/// [`long`]'s plan — a command line far longer than a row — except Clean without its folders, which
+/// waits for a read of its own: an option that adds a read, as Reset's `hard` adds `ls-tree`.
+fn long_unless_files(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let files = matches!(action, Action::Clean { folders: false });
+    match repo.seen.get(&ls_files()) {
+        None if files => Err(Refused("not read yet: git ls-files --others".into())),
+        _ => long(action, repo),
+    }
+}
+
+/// F-box-jump: a box whose plan wants more than the nominal width — 76 cells inside — keeps it
+/// when an option makes the plan wait for a read (`not read yet: …`, shorter than the box: the
+/// rows that wait want what the plan's rows that last wanted) and once that lands: it never
+/// narrows to the nominal 72 and back.
+#[test]
+fn f_box_jump_an_option_that_waits_keeps_a_wide_box_s_width() {
+    let planner = long_unless_files;
+    let d = open(A::Clean, Target::Uncommitted, &dirty(), planner);
+    let mut fx = Fx::new(d, planner, 100, 30);
+    let mut widths = vec![fx.host.covers[0].width];
+    fx.focus(choice_id(dialogs::row_id(0), 0));
+    fx.frame(space());
+    assert_eq!(fx.draft(), Action::Clean { folders: false });
+    fx.idle(2);
+    let waiting = rows(&fx.boxed("Remove untracked files")).join("\n");
+    assert!(waiting.contains("not read yet: git ls-files"), "{waiting}");
+    widths.push(fx.host.covers[0].width);
+    fx.dialog_mut().set_repo(with_read("a.txt"));
+    fx.idle(2);
+    let shown = rows(&fx.boxed("Long clean")).join("\n");
+    widths.push(fx.host.covers[0].width);
+    assert_eq!(widths, [80; 3], "{waiting}\n{shown}");
+}
+
+/// F-box-jump: a box whose plan waits for no read is laid out as before — a refusal that lasts and
+/// a command line, each wider than the nominal width, widen it to the widest box (76 cells inside
+/// on a grid of 100) and wrap there, whole.
+#[test]
+fn f_box_jump_a_row_that_lasts_still_widens_the_box() {
+    const END: &str = "the end of the path";
+    fn in_the_way(_: &Action, _: &Repo) -> Result<Plan, Refused> {
+        let path = "build/output/".repeat(6);
+        Err(Refused(format!(
+            "an ignored file is in the way: {path}{END}"
+        )))
+    }
+    let cases: [(Planner, &str, &str); 2] = [
+        (in_the_way, "Remove untracked files", END),
+        (long, "Long clean", "word word"),
+    ];
+    for (planner, title, end) in cases {
+        let d = open(A::Clean, Target::Uncommitted, &dirty(), planner);
+        let fx = Fx::new(d, planner, 100, 30);
+        let shown = rows(&fx.boxed(title)).join("\n");
+        assert_eq!(fx.host.covers[0].width, 80, "{shown}");
+        assert!(shown.contains(end), "whole: {shown}");
+    }
+}
+
+/// F-box-jump: the real planners refuse a plan whose read is not in yet in the words the dialogs
+/// cut (`not read yet: …`, [`dialogs::plan_rows`]): `actions::plan`'s Clean and `rebase::plan`'s
+/// Reword on a repository that holds no read; a refusal that lasts is not cut.
+#[test]
+fn f_box_jump_the_real_planners_wait_in_the_words_the_dialogs_cut() {
+    use crate::git::rebase::{self, Edit, Quick};
+    let clean = crate::git::actions::plan(&Action::Clean { folders: false }, &dirty());
+    let reword = Edit::Quick(Quick::Reword {
+        commit: oid('c'),
+        message: "third".into(),
+    });
+    let reword = rebase::plan(&reword, &repo());
+    for planned in [clean, reword] {
+        let rows = dialogs::plan_rows(None, Some(&planned));
+        assert!(
+            matches!(&rows[..], [row] if row.text.starts_with("not read yet: git ") && row.transient),
+            "{rows:?}"
+        );
+    }
+    let lasting = dialogs::plan_rows(
+        None,
+        Some(&refuse(
+            &Action::Fetch {
+                prune: false,
+                prune_tags: false,
+            },
+            &repo(),
+        )),
+    );
+    assert!(
+        matches!(&lasting[..], [row] if !row.transient),
+        "{lasting:?}"
+    );
+}
