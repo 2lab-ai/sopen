@@ -47,6 +47,8 @@ mod tests;
 #[cfg(test)]
 mod tests_f_git_ids;
 #[cfg(test)]
+mod tests_f_menu_file;
+#[cfg(test)]
 mod tests_s3;
 #[cfg(test)]
 mod tests_s4;
@@ -134,6 +136,20 @@ pub enum Subject {
     Compare { from: RowKey, to: RowKey },
 }
 
+impl Subject {
+    /// Whether its files' new endpoints are a revision (03 §6.2's table): a commit's or a
+    /// stash's, or a comparison of two of them — not the uncommitted row's index or work tree,
+    /// nor the work tree of a comparison with it.
+    pub fn at_a_revision(&self) -> bool {
+        match self {
+            Subject::Row(row) => *row != RowKey::Uncommitted,
+            Subject::Compare { from, to } => {
+                *from != RowKey::Uncommitted && *to != RowKey::Uncommitted
+            }
+        }
+    }
+}
+
 /// What HEAD is (03 §4.1's HEAD read), for the labels: `◙`, `►` and the detached `HEAD`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum HeadRef {
@@ -206,8 +222,24 @@ pub enum GitAction {
         group: Group,
         file: FileRow,
     },
-    /// Shift+F3 on a file row: the file at its new endpoint (03 §6.3).
+    /// Shift+F3 on a file row, or its menu's "File at this revision": the file at its new
+    /// endpoint (03 §6.3).
     RevisionFile {
+        subject: Subject,
+        group: Group,
+        file: FileRow,
+    },
+    /// A file row's menu's "Version before": the file at its old endpoint, its old path for a
+    /// rename (03 §6.3).
+    VersionBefore {
+        subject: Subject,
+        group: Group,
+        file: FileRow,
+    },
+    /// A file row's menu's "Diff against the working file": its new endpoint, a revision, against
+    /// the work tree, the path then and the path now — followed through its renames since —
+    /// diffed as one rename (03 §6.3).
+    DiffWorking {
         subject: Subject,
         group: Group,
         file: FileRow,
@@ -1112,6 +1144,19 @@ impl GitView {
         let pane = self.pane.as_ref()?;
         match pane.line()? {
             details::Line::File { group, file } => pane.file(*group, *file).map(|(_, f)| f),
+            _ => None,
+        }
+    }
+
+    /// The file row under the details pane's bar while the pane has the keyboard — what Shift+F3
+    /// acts on (03 §6.3) — with the pane's subject and the row's group.
+    fn pane_row(&self) -> Option<(Subject, Group, FileRow)> {
+        let pane = self.pane.as_ref().filter(|p| p.keyboard)?;
+        match pane.line()? {
+            details::Line::File { group, file } => {
+                let (g, f) = pane.file(*group, *file)?;
+                Some((pane.subject.clone(), g, f.clone()))
+            }
             _ => None,
         }
     }
@@ -2406,19 +2451,68 @@ impl GitView {
     }
 
     /// The menu of the object under the bar (03 §7, §9: F10, Shift+F10, a right click), a
-    /// commit's with its history row (S4) as the loaded graph allows it.
+    /// commit's with its history row (S4) as the loaded graph allows it. With the keyboard on a
+    /// file row of the details pane, that row's lines after its items (03 §6.3; 10 T17, where
+    /// Shift+F3 does not arrive): the uncommitted row's file keeps its actions (§7.6) first; any
+    /// other file row is a menu of its own ([`Target::File`]) — not the bar's commit, which the
+    /// F-keys still act on ([`GitView::object`]) — where it offers a line; elsewhere (a folder's
+    /// row, a name not UTF-8) F10 opens the bar's row's menu, as before.
     fn open_menu(&mut self) {
-        let Some(target) = self.object() else {
-            return;
+        let file = self.pane_row();
+        let lines = (file.as_ref()).map_or_else(Vec::new, |(subject, g, f)| {
+            menu::file_lines(*g, f, subject.at_a_revision())
+        });
+        let target = match (&file, self.object()) {
+            (Some(_), Some(files @ Target::Files(_))) => files,
+            (Some((_, _, f)), _) if !lines.is_empty() => Target::File(f.clone()),
+            (_, Some(object)) => object,
+            (_, None) => return,
         };
         let eligible = match &target {
             Target::Commit { commit, .. } => self.eligibility(&commit.oid),
             _ => menu::Eligibility::default(),
         };
         if let Some(repo) = &self.repo {
-            self.menu = Some(menu::HistoryMenu::new(target, eligible, repo));
+            let mut menu = menu::HistoryMenu::new(target, eligible, repo);
+            if let (Some((subject, group, file)), false) = (file, lines.is_empty()) {
+                let at = menu::FileAt {
+                    subject,
+                    group,
+                    file,
+                };
+                menu = menu.with_file(at, lines);
+            }
+            self.menu = Some(menu);
             self.bump(Front::Menu);
         }
+    }
+
+    /// A file row's line chosen in its menu (03 §6.3), on `at`, the row the menu opened on: "File
+    /// at this revision" asks what Shift+F3 asks on that row, "Version before" its old endpoint,
+    /// "Diff against the working file" its new one against the work tree.
+    fn file_line(line: menu::FileLine, at: menu::FileAt) -> Vec<GitAction> {
+        let menu::FileAt {
+            subject,
+            group,
+            file,
+        } = at;
+        vec![match line {
+            menu::FileLine::New => GitAction::RevisionFile {
+                subject,
+                group,
+                file,
+            },
+            menu::FileLine::Old => GitAction::VersionBefore {
+                subject,
+                group,
+                file,
+            },
+            menu::FileLine::AgainstWorking => GitAction::DiffWorking {
+                subject,
+                group,
+                file,
+            },
+        }]
     }
 
     /// What the Backups list asks for (03 §8.2–§8.3).
@@ -2554,6 +2648,11 @@ impl GitView {
                 Some(menu::HistoryMenuEnd::Menu(menu::MenuEnd::Key(command))) => {
                     self.menu = None;
                     self.run(ctx, command)
+                }
+                // A file row's line (03 §6.3; 10 T17: Shift+F3's file at this revision).
+                Some(menu::HistoryMenuEnd::Menu(menu::MenuEnd::File { line, at })) => {
+                    self.menu = None;
+                    Self::file_line(line, at)
                 }
                 Some(menu::HistoryMenuEnd::Menu(menu::MenuEnd::Cancel)) => {
                     self.menu = None;
@@ -3141,6 +3240,7 @@ fn menu_hint(history: &menu::HistoryMenu) -> String {
             [one] => one.path.clone(),
             many => format!("{} files", many.len()),
         },
+        Target::File(f) => f.path.clone(),
         Target::Repository => "the repository".to_string(),
     };
     match history.lines() {
@@ -3511,12 +3611,30 @@ pub fn draw(
                 if !details::PAINTS_CELLS {
                     eguis.push(with_border(pane_cells));
                 }
+                // A right click on a file row of the pane (the translator's `Secondary` in a
+                // terminal): the pane's bar on it with the keyboard, then its menu, as F10 there
+                // (03 §9.2: the menu of the object clicked).
+                let right = ui.input(|i| {
+                    i.pointer
+                        .secondary_clicked()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                });
+                let right = (right.filter(|_| !dialog))
+                    .and_then(|p| pane.file_line_at(grid, pane_cells, p));
                 if let Some((line, twice)) = clicked.filter(|_| !dialog) {
                     pane.keyboard = true;
                     pane.scroll.to(line);
                     if twice {
                         asked.extend(view.run_pane(Command::Details));
                     }
+                }
+                if let Some(line) = right {
+                    if let Some(pane) = &mut view.pane {
+                        pane.keyboard = true;
+                        pane.scroll.to(line);
+                    }
+                    view.open_menu();
                 }
             }
             asked.extend(view.ask_more());
