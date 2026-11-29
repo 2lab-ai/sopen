@@ -24,7 +24,8 @@
 //!   each written once. A re-read ([`Session::reread`]) writes the new original, generation `k`.
 //! - **Restore** ([`restore`]) rebuilds the buffer from the journal alone — the original it was
 //!   made on, the chunks, the pieces — and never applies a piece to the file; a file changed since
-//!   makes the next Save ask.
+//!   makes the next Save ask. Whatever can refuse it is checked before anything is changed: a
+//!   journal refused is left as it was, its cut-off Save unsettled.
 
 use super::buffer::{Buffer, Original, Span};
 use super::ops::{Doubt, Editor};
@@ -509,7 +510,7 @@ impl Session {
     ) -> Session {
         Session {
             label: label.map(str::to_string),
-            host: label.unwrap_or(crate::cache::LOCAL_HOST).to_string(),
+            host: crate::cache::host_key(label),
             target: read.path.clone(),
             baseline: read.baseline,
             cache: cache.to_path_buf(),
@@ -1262,84 +1263,48 @@ pub enum Restoring {
     /// The cut-off Save the journal recorded had landed and nothing later was kept: nothing to
     /// restore, and the journal is gone.
     Landed(Vec<String>),
+    /// Refused before anything was changed (`why`): the journal is as it was, and its
+    /// [`Recovery`] — its lock never let go — is handed back, to be offered again, refused.
+    Refused {
+        rec: Box<Recovery>,
+        why: String,
+    },
 }
 
-/// Restore (§9.5, ES-3): a Save the journal records as cut off is reconciled first (its temp and
-/// its other file acted on); then the buffer is rebuilt from the journal alone — the original it
-/// was made on, the add buffer's chunks, the pieces — and the session takes the journal over.
-/// The file as it is now only decides whether the edits are against it (else the line says so,
-/// and Save asks).
-pub fn restore(
-    rec: Recovery,
-    fs: &mut dyn RemoteFs,
-    label: Option<&str>,
-    cache: &Path,
-    journal_fs: Arc<dyn journal::Fs>,
-    guessed: bool,
-) -> Result<Restoring> {
-    let mut orphan = rec.orphan;
-    let show = |p: &str| match label {
-        Some(label) => format!("{label}:{p}"),
-        None => p.to_string(),
-    };
-    let mut lines = Vec::new();
-    // A cut-off Save found landed with edits kept after it: the file is that Save's, and its
-    // baseline the one the edits are now against (as the next Save's `settle` takes it).
-    let mut landed = None;
-    if let Some(r) = orphan.reconcile(&mut Look(fs)) {
-        let target = match &orphan.save {
-            journal::SaveFile::Intent(intent) => intent.target.clone(),
-            _ => String::new(),
-        };
-        let notes = act(fs, &r, &target, &show);
-        lines.push(r.line.clone());
-        lines.extend(notes);
-        match r.outcome {
-            journal::Outcome::Landed => match orphan.landed()? {
-                Some(later) => {
-                    orphan = later;
-                    let sha = r.next.as_ref().and_then(|(base, _)| base.sha256);
-                    if let (Some(now), Some(sha)) = (fs.lstat_opt(&target)?, sha) {
-                        let id = fs.file_id(&target)?.map(|(id, _)| id);
-                        landed = Some((now, sha, id));
-                    }
-                }
-                None => return Ok(Restoring::Landed(lines)),
-            },
-            journal::Outcome::NotLanded => orphan.clear_save()?,
-            journal::Outcome::InPart | journal::Outcome::Unknown => {}
-        }
-    }
-    let backing = orphan.text()?;
+/// What Restore checked before changing anything: the generation, the buffer rebuilt from the
+/// journal alone, and what the session is made of.
+struct Checked {
+    gen: journal::Generation,
+    name: String,
+    edits: TextEdits,
+    base: Fingerprint,
+    sha: Sha,
+    buffer: Buffer<super::ops::Sel>,
+    doubt: Doubt,
+}
+
+/// Every check Restore makes that can refuse, reading only: the generation whole and the
+/// editor's, the original and the chunks the ones it names, the pieces fitting them.
+fn check_restore(orphan: &Orphan, guessed: bool) -> Result<Checked> {
     let journal::Found::Edits(gen) = &orphan.found else {
         bail!("these edits cannot be restored: Later or Discard");
     };
     let gen = gen.clone();
-    let edits = &backing.edits;
+    let name = remote::split_parent(&gen.head.path).1.to_string();
+    if gen.head.kind != Kind::Text {
+        bail!(
+            "{name}'s journal is the {} window's, not the editor's",
+            gen.head.kind.word()
+        );
+    }
+    let backing = orphan.text()?;
+    let edits = backing.edits;
     let encoding = Encoding::from_label(&edits.encoding)
         .with_context(|| format!("the journal names an unknown encoding {}", edits.encoding))?;
-    let check = match landed {
-        // The file is the landed Save's: the edits are against it.
-        Some(_) => journal::Restore::Apply { notes: Vec::new() },
-        None => journal::restore_check(&gen, Kind::Text, &mut Look(fs)),
-    };
-    let name = remote::split_parent(&gen.head.path).1.to_string();
-    match check {
-        journal::Restore::Apply { notes } => {
-            lines.extend(notes.iter().map(|n| format!("{name} {n}")));
-        }
-        // A text check applies in every case (journal.rs); these are other kinds' answers.
-        journal::Restore::Refuse { why } | journal::Restore::Unchecked { why } => {
-            lines.push(format!("{name}: {why}"))
-        }
-        journal::Restore::Ask => lines.push(format!("{name}: {}", journal::ASK_PENDING)),
-        journal::Restore::OtherKind(kind) => {
-            bail!(
-                "{name}'s journal is the {} window's, not the editor's",
-                kind.word()
-            )
-        }
-    }
+    let base = gen.head.baseline;
+    let sha = base
+        .sha256
+        .context("a text journal's baseline has its hash")?;
     let k = edits.original.k;
     let spans: Vec<Span> = edits
         .pieces
@@ -1356,12 +1321,115 @@ pub fn restore(
     let doubt = Doubt::of(&original, guessed);
     let buffer = Buffer::restore(original, k, backing.add, &spans)
         .map_err(|_| anyhow!("the journal's pieces do not fit its original and add buffer"))?;
+    Ok(Checked {
+        gen,
+        name,
+        edits,
+        base,
+        sha,
+        buffer,
+        doubt,
+    })
+}
+
+/// Restore (§9.5, ES-3): every check that can refuse runs first and changes nothing — the
+/// generation whole and the editor's, the original and the chunks the ones it names, the pieces
+/// fitting them — so a journal refused is left exactly as it was, a Save it records as cut off
+/// not yet settled, and its [`Recovery`] is handed back ([`Restoring::Refused`]) with its lock
+/// still held (ED-recover). Then that Save is reconciled (its temp and its other file acted on)
+/// and its record ended whatever the outcome but landed (07 §3.1: the line names what to check;
+/// a record that cannot be read is an unknown outcome), and the session takes the journal over.
+/// A failure from then on says what the reconcile settled with why. The file as it is now only
+/// decides whether the edits are against it (else the line says so, and Save asks).
+pub fn restore(
+    rec: Recovery,
+    fs: &mut dyn RemoteFs,
+    label: Option<&str>,
+    cache: &Path,
+    journal_fs: Arc<dyn journal::Fs>,
+    guessed: bool,
+) -> Result<Restoring> {
+    let Checked {
+        gen,
+        name,
+        edits,
+        base,
+        sha,
+        buffer,
+        doubt,
+    } = match check_restore(&rec.orphan, guessed) {
+        Ok(checked) => checked,
+        Err(why) => {
+            let why = format!("{why:#}");
+            let rec = Box::new(rec);
+            return Ok(Restoring::Refused { rec, why });
+        }
+    };
+    let mut orphan = rec.orphan;
+    // Nothing refused: the cut-off Save is settled, then the journal taken over.
+    let show = |p: &str| match label {
+        Some(label) => format!("{label}:{p}"),
+        None => p.to_string(),
+    };
+    let mut lines = Vec::new();
+    // What failed once the settle began, with what it settled (a kept temp's name among them).
+    let with = |lines: &[String], e: anyhow::Error| match lines.is_empty() {
+        true => e,
+        false => anyhow!("{}; {e:#}", lines.join("; ")),
+    };
+    // A cut-off Save found landed with edits kept after it: the file is that Save's, and its
+    // baseline the one the edits are now against (as the next Save's `settle` takes it).
+    let mut landed = None;
+    if let Some(r) = orphan.reconcile(&mut Look(fs)) {
+        let target = match &orphan.save {
+            journal::SaveFile::Intent(intent) => intent.target.clone(),
+            _ => String::new(),
+        };
+        let notes = act(fs, &r, &target, &show);
+        lines.push(r.line.clone());
+        lines.extend(notes);
+        match r.outcome {
+            journal::Outcome::Landed => match orphan.landed().map_err(|e| with(&lines, e))? {
+                Some(later) => {
+                    orphan = later;
+                    let sha = r.next.as_ref().and_then(|(base, _)| base.sha256);
+                    let now = fs.lstat_opt(&target).map_err(|e| with(&lines, e))?;
+                    if let (Some(now), Some(sha)) = (now, sha) {
+                        let id = fs.file_id(&target).map_err(|e| with(&lines, e))?;
+                        landed = Some((now, sha, id.map(|(id, _)| id)));
+                    }
+                }
+                None => return Ok(Restoring::Landed(lines)),
+            },
+            // 07 §3.1: Restore of a journal whose Save did not land, or whose outcome is
+            // unknown or in part, takes the edits over and ends the record — the line above
+            // has named what to check, and the edits are the session's from then on.
+            journal::Outcome::NotLanded | journal::Outcome::InPart | journal::Outcome::Unknown => {
+                orphan.clear_save().map_err(|e| with(&lines, e))?
+            }
+        }
+    }
+    let check = match landed {
+        // The file is the landed Save's: the edits are against it.
+        Some(_) => journal::Restore::Apply { notes: Vec::new() },
+        None => journal::restore_check(&gen, Kind::Text, &mut Look(fs)),
+    };
+    match check {
+        journal::Restore::Apply { notes } => {
+            lines.extend(notes.iter().map(|n| format!("{name} {n}")));
+        }
+        // A text check applies in every case (journal.rs); these are other kinds' answers, and
+        // the kind was checked above.
+        journal::Restore::Refuse { why } | journal::Restore::Unchecked { why } => {
+            lines.push(format!("{name}: {why}"))
+        }
+        journal::Restore::Ask => lines.push(format!("{name}: {}", journal::ASK_PENDING)),
+        journal::Restore::OtherKind(kind) => {
+            lines.push(format!("{name}'s journal is the {} window's", kind.word()))
+        }
+    }
     let editor = Editor::restore(buffer, doubt);
-    let journal = orphan.adopt()?;
-    let base = gen.head.baseline;
-    let sha = base
-        .sha256
-        .context("a text journal's baseline has its hash")?;
+    let journal = orphan.adopt().map_err(|e| with(&lines, e))?;
     let session = Session {
         label: label.map(str::to_string),
         host: gen.head.host.clone(),
@@ -1390,5 +1458,31 @@ pub fn restore(
     })))
 }
 
+/// Discard (07 §3; ED-recover): a Save the journal records as cut off is settled first — its
+/// record reconciled from fresh reads and acted on, which removes only what it proves was the
+/// Save's own (its temp, its link, the version it displaced) and keeps and names any other
+/// file; a record that cannot be read is reconciled too, as an unknown outcome that touches
+/// nothing and says what to check — so nothing of the Save is left beside the file with no line
+/// naming it. Then the journal is removed. What the owner must hear: the reconcile's line and
+/// what it kept.
+pub fn discard(rec: Recovery, fs: &mut dyn RemoteFs, label: Option<&str>) -> Result<Vec<String>> {
+    let orphan = rec.orphan;
+    let mut lines = Vec::new();
+    if let Some(r) = orphan.reconcile(&mut Look(fs)) {
+        let target = match &orphan.save {
+            journal::SaveFile::Intent(intent) => intent.target.clone(),
+            _ => String::new(),
+        };
+        let show = |p: &str| match label {
+            Some(label) => format!("{label}:{p}"),
+            None => p.to_string(),
+        };
+        lines.push(r.line.clone());
+        lines.extend(act(fs, &r, &target, &show));
+    }
+    orphan.remove()?;
+    Ok(lines)
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

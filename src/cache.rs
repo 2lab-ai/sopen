@@ -24,6 +24,19 @@ pub struct Dirs {
 /// Host label used for local targets in cache paths.
 pub const LOCAL_HOST: &str = "local";
 
+/// The host label of cache, backup and journal paths (and of a journal's head): [`LOCAL_HOST`]
+/// for a file on this machine; a remote's own label — but one spelled `local` in any case (a
+/// case-insensitive disk takes `Local` for it) gets `@` after it, a label no ssh destination
+/// has (its host would be empty), so a host alias named `local` never shares this machine's
+/// copies, journals or backups. Encoded, not refused: the alias keeps working.
+pub fn host_key(label: Option<&str>) -> String {
+    match label {
+        None => LOCAL_HOST.to_string(),
+        Some(label) if label.eq_ignore_ascii_case(LOCAL_HOST) => format!("{label}@"),
+        Some(label) => label.to_string(),
+    }
+}
+
 pub fn dirs() -> Result<Dirs> {
     let project = directories::ProjectDirs::from("ai", "2lab", "sopen");
     let cache = match std::env::var_os("SOPEN_CACHE_DIR") {
@@ -1128,6 +1141,25 @@ mod job_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// L5 (ED-recover): a remote labelled `local`, in any case, never shares this machine's
+    /// cache, backup and journal paths; any other label is itself.
+    #[test]
+    fn a_remote_labelled_local_has_a_key_of_its_own() {
+        let mine = host_key(None);
+        assert_eq!(mine, LOCAL_HOST);
+        for label in ["local", "Local", "LOCAL"] {
+            let theirs = host_key(Some(label));
+            assert!(!theirs.eq_ignore_ascii_case(&mine), "{label}: {theirs}");
+            let cache = Path::new("/c");
+            assert_ne!(
+                edits_path(cache, &theirs, "/x"),
+                edits_path(cache, &mine, "/x")
+            );
+        }
+        assert_eq!(host_key(Some("box")), "box");
+        assert_eq!(host_key(Some("me@local")), "me@local");
+    }
     /// A lock found held is asked for again for a moment before the claim takes the copy for
     /// another session's: one let go within that moment (let go elsewhere only by closing it,
     /// while a child between its fork and its exec still holds a copy) gives the shared copy,

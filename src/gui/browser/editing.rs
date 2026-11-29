@@ -5,10 +5,14 @@
 //!
 //! - **Opening** ([`Browser::start_editor`]): §6.2's refusals from what is known at once — a name
 //!   that is not text, an entry that is no regular file, a size over 256 MiB, nothing read —
-//!   then the whole read on a worker: here `edit::file::read_local`; on a remote, over a
-//!   connection of its own, the link followed to the file it names, its stat and its head for
-//!   the kind and the encoding, and the bytes streamed into `edit::file::read_stream` at most the
-//!   stat's size, Esc looked at while they come ([`read_remote`], Reload's read too). A read
+//!   then the whole read on a worker: here `edit::file::read_local`; on a remote a `Bulk` reader
+//!   of the opening's stream into `edit::file::read_stream` ([`read_streamed`], E14) — the
+//!   stream of the preview on screen or of the Enter viewer F4 was pressed in, never taken from
+//!   it, so the blocks it cached are not fetched again (E15) and a read that fails or is
+//!   cancelled leaves it as it was; with none, one opened as an opening opens it, on the
+//!   connection that followed the link, stat'ed the file and sniffed its head, and closed with
+//!   the read. It takes at most the size of the version the stream reads, a file that changes
+//!   under it is refused, and Esc is looked at between its reads and while one waits. A read
 //!   that fails or is cancelled gives back the viewer F4 was pressed in; a second read, the
 //!   window's close and its drop cancel one on its way. The editor opens with the keyboard; the
 //!   active list is drawn in the column at the left, whichever side it is (the git host finds the
@@ -21,7 +25,10 @@
 //!   (E5, `gui::set_editor_keys`). The column's keys are the list's or the git panel's but for
 //!   §6.3's rows ([`Browser::column_keys`], [`Browser::git_column_keys`]).
 //! - **Saving** is `edit::file::Session`'s on the window's thread: no edit, key or frame comes
-//!   in while it runs (E24 by construction; a remote Save holds the frame meanwhile). A Save that
+//!   in while it runs (E24 by construction; a remote Save holds the frame meanwhile), over the
+//!   editor's `Origin` (E14): on a remote a session of its own, connected at its first use (the
+//!   first Save, Save copy or Reload — [`read_remote`], over it) and closed when the editor goes,
+//!   so the window's channels stay 06 §6's. A Save that
 //!   landed sends `FilesChanged` for the file's folder (§9.3): the column re-lists, the git panel
 //!   soft-refreshes, and the preview is made again once the editor has closed.
 //! - **sopen's own changes** (§9.4, E30): `FilesChanged` for the file's folder, `WorkTreeChanged`
@@ -32,6 +39,12 @@
 //!   will ask; a file gone keeps the buffer and says so.
 //! - **Every exit** goes through [`EditView::leave`] (§6.4, §9.6): with unsaved edits the close
 //!   prompt asks, on Cancel; what it chose comes back as `Chosen`.
+//! - **A journal an earlier session left** (§9.5, ED-recover) is listed on the read's worker,
+//!   after the read, and offered over the editor as it opens — Restore · Later · Discard
+//!   ([`recover`]); where the read failed but a journal is kept, the editor opens on nothing
+//!   behind the row.
+
+mod recover;
 
 use super::*;
 use crate::edit::arm::{Backend, Command as Act, Press};
@@ -39,9 +52,11 @@ use crate::edit::file::{self, Read, Saved, Session};
 use crate::edit::ops::{Doubt, Editor, Said};
 use crate::gui::cells::{Buffer, Cells, Pen};
 use crate::gui::edit::{Chosen, EditView, Exit as Leaving, FileState};
-use crate::gui::save_as;
+use crate::gui::{save_as, Origin, Placeholder};
 use crate::remote::{Stat, HASH_CHECK_MAX};
+use crate::stream::{ReadError, ReaderKind};
 use anyhow::{anyhow, Context as _};
+use prepare::{SaveSlot, Stream};
 
 /// The title row's cells kept before its clock for the mode button and the blank before it
 /// (`chrome`'s `MODE_CELLS` + 1): the editor's menus and views stand where the browser's title
@@ -68,8 +83,9 @@ pub(crate) struct Editing {
     pub(crate) view: EditView,
     /// `None` once it closed or was discarded.
     pub(super) session: Option<Session>,
-    /// The connection its Saves go over.
-    fs: Box<dyn RemoteFs + Send>,
+    /// The `Origin` its Saves go over (12 E14): on a remote a session connected at its first
+    /// use, closed when the editor goes.
+    fs: Origin,
     /// The file as the browser names it — a link's own path; the read, the baseline and the
     /// Saves are the session's target, the file it names (12 §7.4).
     pub(crate) abs: String,
@@ -106,6 +122,8 @@ pub(crate) struct Editing {
     look_again: bool,
     /// The change §9.4 last acted on: not acted on again (`None` inside: the file was gone).
     seen: Option<Seen>,
+    /// The journals an earlier session left, while the recovery row asks about them (§9.5).
+    recovery: Option<recover::Recovering>,
 }
 
 /// A file's stat as §9.4 compares it: size, time, and here device and inode; `None`, gone.
@@ -144,7 +162,8 @@ pub(crate) struct Reading {
     abs: String,
     name: String,
     from: From,
-    rx: Receiver<Result<Opened, String>>,
+    /// The read's result, and the journals of the file listed after it (§9.5).
+    rx: Receiver<(Result<Opened, String>, recover::Listed)>,
     pub(super) cancel: Arc<AtomicBool>,
     /// The caret's byte once it opens.
     place: Option<u64>,
@@ -163,10 +182,10 @@ impl Reading {
     }
 }
 
-/// A whole read that landed.
+/// A whole read that landed: the editor's `Origin` with it.
 struct Opened {
     read: Read,
-    fs: Box<dyn RemoteFs + Send>,
+    fs: Origin,
     guessed: bool,
 }
 
@@ -301,13 +320,14 @@ impl std::io::Read for Pull {
     }
 }
 
-/// A remote file's bytes whole for the editor (12 §7.4), `path` its real path and `stat` its
-/// stat: `read_stream` over a transfer on a thread of its own, which takes at most the stat's
-/// size — a byte more is a file that grew, refused — and stops at its next chunk once `cancel`
-/// is set; `read_stream` looks at `cancel` as each chunk comes and every 50 ms while none does.
-/// The open's read (on its worker) and Reload's (on the window's thread, ED-progress's to move).
+/// A remote file's bytes whole over a connection — Reload's read, on the editor's `Origin`
+/// (§9.2; on the window's thread, ED-progress's to move) — `path` its real path and `stat` its
+/// stat: the transfer here, `read_stream` on a thread of its own. The transfer takes at most the
+/// stat's size — a byte more is a file that grew, refused — and stops at its next chunk once
+/// `cancel` is set; `read_stream` looks at `cancel` as each chunk comes and every 50 ms while
+/// none does.
 fn read_remote(
-    fs: &mut (dyn RemoteFs + Send),
+    fs: &mut dyn RemoteFs,
     path: &str,
     stat: Stat,
     encoding: crate::encoding::Encoding,
@@ -315,27 +335,28 @@ fn read_remote(
 ) -> Result<Read> {
     let size = stat.size;
     let (tx, rx) = mpsc::sync_channel(4);
-    let (read, (sent, stopped)) = std::thread::scope(|s| {
-        let transfer = s.spawn(move || {
-            let mut out = Chunks {
-                tx,
-                left: size,
-                cancel,
-                stopped: None,
+    let (read, sent, stopped) = std::thread::scope(|s| {
+        let reader = s.spawn(move || {
+            let mut pull = Pull {
+                rx,
+                chunk: Vec::new(),
+                at: 0,
             };
-            let sent = fs.read_to(path, &mut out, &mut |_| {});
-            (sent, out.stopped)
+            // Gone when it ends: the transfer's next write fails, nothing waits on it.
+            file::read_stream(&mut pull, path, stat, encoding, &mut |_, _| {}, cancel)
         });
-        let mut pull = Pull {
-            rx,
-            chunk: Vec::new(),
-            at: 0,
+        let mut out = Chunks {
+            tx,
+            left: size,
+            cancel,
+            stopped: None,
         };
-        let read = file::read_stream(&mut pull, path, stat, encoding, &mut |_, _| {}, cancel);
-        // The transfer's next write fails: nothing waits on a reader gone.
-        drop(pull);
-        let ended = (transfer.join()).unwrap_or_else(|_| (Err(anyhow!("the read stopped")), None));
-        (read, ended)
+        let sent = fs.read_to(path, &mut out, &mut |_| {});
+        let stopped = out.stopped;
+        // The transfer is over: the reader's next pull is the end.
+        drop(out);
+        let read = (reader.join()).unwrap_or_else(|_| Err(anyhow!("the read stopped")));
+        (read, sent, stopped)
     });
     if cancel.load(Ordering::Relaxed) || stopped == Some(Stopped::Cancelled) {
         bail!(crate::remote::Cancelled);
@@ -350,13 +371,157 @@ fn read_remote(
     }
 }
 
+/// The whole read's reader on a stream (12 §7.4, E14): a `Bulk` reader of the opening's
+/// `Source`, read in order from the start — a block its cache holds served from there, the rest
+/// fetched on the stream's channel at the cache's cold end — never past the handle's size, the
+/// stat the stream reads at; `cancel` looked at between reads and while one waits. Why a read
+/// gave no bytes is kept.
+struct Bulk<'a> {
+    reader: crate::stream::Reader,
+    at: u64,
+    cancel: &'a AtomicBool,
+    failed: Option<ReadError>,
+}
+
+impl std::io::Read for Bulk<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self.reader.read_at(self.at, out, self.cancel) {
+            Ok(n) => {
+                self.at += n as u64;
+                Ok(n)
+            }
+            Err(why) => {
+                self.failed = Some(why.clone());
+                Err(std::io::Error::other(why))
+            }
+        }
+    }
+}
+
+/// Why a read of `path` on a stream gave no bytes, as the status row says it: a file that
+/// changed under it (its fences, 06 §5) is refused as one that grew or shrank is.
+fn stream_error(path: &str, why: ReadError) -> anyhow::Error {
+    match why {
+        ReadError::Cancelled => anyhow!(crate::remote::Cancelled),
+        ReadError::Changed | ReadError::Reloaded => {
+            anyhow!("{path} changed while it was read; try again when it is quiet")
+        }
+        ReadError::Failed(why) => {
+            anyhow!(
+                "cannot read {path}: {}",
+                crate::stream::explain(&anyhow!(why))
+            )
+        }
+        ReadError::Closed => anyhow!("cannot read {path}: its stream closed"),
+    }
+}
+
+/// The head of `stream`'s file for the kind and the encoding (08 §7.2): from its cache where
+/// the preview or the viewer read it.
+fn stream_head(stream: &Stream, size: u64, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    let mut head = vec![0u8; size.min(crate::kind::SNIFF_BYTES as u64) as usize];
+    let mut reader = stream.source.reader(ReaderKind::Bulk);
+    let n = (reader.read_at(0, &mut head, cancel)).map_err(|why| stream_error(&stream.abs, why))?;
+    head.truncate(n);
+    Ok(head)
+}
+
+/// `stream`'s file whole for the editor (12 §7.4, E14): `read_stream` over a [`Bulk`] reader of
+/// its `Source`, the stat the version it reads opened at (`Stream::at_now`) the baseline's — taken
+/// once the reader is made, so a reload between them makes the read refused, never the bytes of
+/// one version under the stat of another. The stream serves no byte past that size, so the read
+/// takes at most it, and `read_stream` refuses one over 256 MiB; a file that changed under the
+/// read, or ends sooner, is refused. With that stat.
+fn read_streamed(
+    stream: &Stream,
+    encoding: crate::encoding::Encoding,
+    cancel: &AtomicBool,
+) -> Result<(Read, Stat)> {
+    let reader = stream.source.reader(ReaderKind::Bulk);
+    let (path, at) = (stream.abs.as_str(), stream.at_now());
+    let mut bulk = Bulk {
+        reader,
+        at: 0,
+        cancel,
+        failed: None,
+    };
+    let read = file::read_stream(&mut bulk, path, at, encoding, &mut |_, _| {}, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        bail!(crate::remote::Cancelled);
+    }
+    match bulk.failed {
+        Some(why) => Err(stream_error(path, why)),
+        None => read.map(|read| (read, at)),
+    }
+}
+
+/// How the whole read reaches a remote file (12 §7.4, E14).
+struct Remote {
+    connect: Connect,
+    label: String,
+    /// The browser's listing connection: where the link is followed again at F4, so a lent
+    /// stream reads the file the link names now (§7.4), with no session more.
+    conn: Arc<Mutex<Box<dyn RemoteFs + Send>>>,
+    /// The stream of the preview on screen, or of the Enter viewer F4 was pressed in, reading the
+    /// file as it is (`Live`): the read's, its cached blocks not fetched again (E15).
+    stream: Option<Stream>,
+    /// What a stream opened for the read wakes.
+    wake: crate::stream::Waker,
+    /// When F4 came (06 §11's `open`).
+    began: std::time::Instant,
+}
+
+/// The file at `abs` opened as a stream for the whole read, as an opening opens one (06 §2):
+/// on a connection of its own that follows the link to the file it names, stats it and sniffs
+/// its head — refused before the stream opens for an entry that is no regular file, a size over
+/// 256 MiB or a file that is not text (`kind_of`). With what the server can do (06 §2's
+/// placeholder answers) and the head.
+fn open_stream(
+    r: &Remote,
+    (abs, name): (&str, &str),
+    kind_of: &dyn Fn(&[u8], u64) -> crate::kind::Kind,
+) -> Result<(Stream, Placeholder, Vec<u8>), String> {
+    let why = |e: anyhow::Error| crate::stream::explain(&e);
+    let mut fs = (r.connect)().map_err(why)?;
+    let real = fs.realpath(abs).map_err(why)?;
+    let stat = fs.stat(&real).map_err(why)?;
+    if !stat.is_file {
+        return Err(not_regular(name));
+    }
+    if stat.size > HASH_CHECK_MAX {
+        return Err(too_big(name, stat.size));
+    }
+    let head = (fs.read_head(&real, crate::kind::SNIFF_BYTES)).map_err(why)?;
+    if kind_of(&head, stat.size) != crate::kind::Kind::Text {
+        return Err(not_text(name));
+    }
+    let answers = Placeholder {
+        can_replace: fs.can_replace(),
+        can_link: fs.can_link(),
+    };
+    let opening = crate::stream::Opening {
+        label: show(Some(&r.label), &real),
+        began: r.began,
+        sniff: head.len() as u64,
+    };
+    let dial = Some(r.connect.clone());
+    let opened = crate::gui::streamed::open(fs, &real, opening, dial, r.wake.clone(), None)
+        .map_err(|not| why(not.error))?;
+    let stream = Stream {
+        source: opened.source,
+        abs: real,
+        at: opened.at,
+    };
+    Ok((stream, answers, head))
+}
+
 /// The whole read of `abs` on a worker: the kind by `name` and the sniff, the encoding as the
 /// viewer picks it (08 §7.2), refused for an entry that is no regular file, over 256 MiB and
-/// for a file that is not text. On a remote the link is followed first: the bytes, the
-/// baseline and the Saves are the file it names.
+/// for a file that is not text. On a remote (`remote`) it reads the opening's stream (E14): the
+/// bytes, the baseline and the Saves are the file it reads — through a link, the one the link
+/// names. The editor's `Origin` comes with it.
 fn read_whole(
-    connect: Connect,
-    remote: bool,
+    remote: Option<Remote>,
     (abs, name): (&str, &str),
     shown: Option<crate::encoding::Encoding>,
     cancel: &AtomicBool,
@@ -377,7 +542,7 @@ fn read_whole(
         )
     };
     let why = |e: anyhow::Error| format!("{e:#}");
-    if !remote {
+    let Some(mut remote) = remote else {
         use std::io::Read as _;
         let meta = std::fs::metadata(abs).map_err(|e| format!("cannot open {abs}: {e}"))?;
         // A FIFO's open would wait for a writer: nothing is opened that is not a file.
@@ -397,30 +562,55 @@ fn read_whole(
         }
         let pick = chosen(crate::encoding::pick(&head, (n as u64) < meta.len()));
         let read = file::read_local(abs, pick.encoding, &mut |_, _| {}, cancel).map_err(why)?;
+        let at = crate::remote::stat_of(&meta);
+        let fs = Origin::new(
+            Box::new(crate::remote::LocalFs::new()),
+            None,
+            None,
+            read.path.clone(),
+            at,
+        );
         return Ok(Opened {
             read,
-            fs: Box::new(crate::remote::LocalFs::new()),
+            fs,
             guessed: pick.guessed,
         });
-    }
-    let mut fs = connect().map_err(why)?;
-    let real = fs.realpath(abs).map_err(why)?;
-    let stat = fs.stat(&real).map_err(why)?;
-    if !stat.is_file {
-        return Err(not_regular(name));
-    }
-    if stat.size > HASH_CHECK_MAX {
-        return Err(too_big(name, stat.size));
-    }
-    let head = (fs.read_head(&real, crate::kind::SNIFF_BYTES)).map_err(why)?;
-    if kind_of(&head, stat.size) != crate::kind::Kind::Text {
-        return Err(not_text(name));
-    }
+    };
+    // The preview's or the viewer's stream as it stands, its head from its cache; else one
+    // opened here, which goes with the read. Either is refused over 256 MiB, and when it is not
+    // text, before the whole read. A lent stream reads the file its link named when it opened:
+    // lent only while the link still names that file (followed again here, on the listing
+    // connection), so the bytes and the Saves are the file it names now (§7.4).
+    let lent = remote.stream.take().filter(|stream| {
+        let mut fs = remote.conn.lock().unwrap_or_else(|p| p.into_inner());
+        fs.realpath(abs).is_ok_and(|real| real == stream.abs)
+    });
+    let (stream, answers, head) = match lent {
+        Some(stream) => {
+            let size = stream.at_now().size;
+            if size > HASH_CHECK_MAX {
+                return Err(too_big(name, size));
+            }
+            let head = stream_head(&stream, size, cancel).map_err(why)?;
+            if kind_of(&head, size) != crate::kind::Kind::Text {
+                return Err(not_text(name));
+            }
+            // Nothing asked of the server yet: the first Save asks (06 §2).
+            (stream, Placeholder::YES, head)
+        }
+        None => open_stream(&remote, (abs, name), &kind_of)?,
+    };
     let pick = chosen(crate::encoding::pick(
         &head,
-        (head.len() as u64) < stat.size,
+        (head.len() as u64) < stream.source.size(),
     ));
-    let read = read_remote(&mut *fs, &real, stat, pick.encoding, cancel).map_err(why)?;
+    let (read, at) = read_streamed(&stream, pick.encoding, cancel).map_err(why)?;
+    // The editor holds no stream: a preview's or a viewer's stays theirs, one opened here
+    // closes now. Its Saves go over an `Origin` that connects at its first use (E14).
+    drop(stream);
+    let Remote { connect, label, .. } = remote;
+    let (fs, reconnect) = SaveSlot::new(answers).origin_fs(connect);
+    let fs = Origin::new(fs, Some(reconnect), Some(label), read.path.clone(), at);
     Ok(Opened {
         read,
         fs,
@@ -429,17 +619,16 @@ fn read_whole(
 }
 
 /// The edited file read again as it is now, on the window's thread (§9.2's Reload, §9.4): its
-/// real path `path`, here through `read_local`, on a remote [`read_remote`] over the editor's
-/// connection; refused once it is no regular file.
+/// real path `path`, here through `read_local` (`fs` `None`), on a remote [`read_remote`] over
+/// the editor's `Origin`; refused once it is no regular file.
 fn read_again(
-    fs: &mut (dyn RemoteFs + Send),
-    remote: bool,
+    fs: Option<&mut dyn RemoteFs>,
     path: &str,
     encoding: crate::encoding::Encoding,
 ) -> Result<Read> {
     let never = AtomicBool::new(false);
     let name = crate::remote::split_parent(path).1;
-    if !remote {
+    let Some(fs) = fs else {
         if !std::fs::metadata(path)
             .with_context(|| format!("cannot open {path}"))?
             .is_file()
@@ -447,7 +636,7 @@ fn read_again(
             bail!(not_regular(name));
         }
         return file::read_local(path, encoding, &mut |_, _| {}, &never);
-    }
+    };
     let stat = fs.stat(path)?;
     if !stat.is_file {
         bail!(not_regular(name));
@@ -491,17 +680,24 @@ impl Browser {
             return;
         }
         if let Some(viewer) = self.viewer.as_mut() {
-            let place = viewer.embedded.window.byte_place();
-            self.ed.enc = viewer.embedded.window.encoding().map(|(enc, _)| enc);
+            // Its place, its encoding (E12) and its stream are this file's only when it shows
+            // this file (`SOPEN_STATE`'s `open=A;edit=B` edits B over A's viewer).
+            let same = viewer.abs == abs;
+            let place = viewer.embedded.window.byte_place().filter(|_| same);
+            let enc = viewer.embedded.window.encoding().map(|(enc, _)| enc);
+            self.ed.enc = enc.filter(|_| same);
             self.exit = Exit::List;
             if !viewer.embedded.window.close_requested() {
                 // Its prompt is up: the editor opens once it closes (`viewer_ui`).
                 self.ed.after = Some((abs, name, place));
                 return;
             }
+            // The viewer's stream is the read's when it shows this file (12 E14): what it holds
+            // is not read again.
+            let lent = viewer.views.stream().filter(|_| same);
             // Kept until the editor opens: a read that fails or is cancelled gives it back.
             let parked = self.viewer.take();
-            match self.start_editor(ctx, abs, name, From::Viewer, place) {
+            match self.start_editor_on(ctx, (abs, name), From::Viewer, place, lent) {
                 true => {
                     self.after_viewer(ctx);
                     if let Some(r) = self.ed.reading.as_mut() {
@@ -550,6 +746,19 @@ impl Browser {
         from: From,
         place: Option<u64>,
     ) -> bool {
+        self.start_editor_on(ctx, (abs, name), from, place, None)
+    }
+
+    /// [`Browser::start_editor`], the read lent `lent` — the stream of the Enter viewer of this
+    /// file F4 was pressed in (12 E14) — else the preview's ([`Browser::opening_stream`]).
+    fn start_editor_on(
+        &mut self,
+        ctx: &egui::Context,
+        (abs, name): (String, String),
+        from: From,
+        place: Option<u64>,
+        lent: Option<Stream>,
+    ) -> bool {
         if let Some(why) = self.edit_refused(&abs, &name) {
             self.status = Status::error(why);
             return false;
@@ -565,12 +774,26 @@ impl Browser {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let (connect, remote) = (self.connect.clone(), self.label.is_some());
+        let remote = self.label.clone().map(|label| Remote {
+            connect: self.connect.clone(),
+            label,
+            conn: self.conn.clone(),
+            stream: self.opening_stream(lent, &abs),
+            wake: {
+                let waker = ctx.clone();
+                Arc::new(move || waker.request_repaint())
+            },
+            began: std::time::Instant::now(),
+        });
+        // The journals' listing after the read (§9.5): its host label and cache.
+        let around = (self.label.clone(), self.cache.clone());
         let shown = self.ed.enc.take();
         let (path, file, stop, waker) = (abs.clone(), name.clone(), cancel.clone(), ctx.clone());
         let sent = done.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(read_whole(connect, remote, (&path, &file), shown, &stop));
+            let read = read_whole(remote, (&path, &file), shown, &stop);
+            let listed = recover::list(&read, &path, &around, &stop);
+            let _ = tx.send((read, listed));
             sent.store(true, Ordering::Relaxed);
             waker.request_repaint();
         });
@@ -587,6 +810,16 @@ impl Browser {
             done,
         });
         true
+    }
+
+    /// The opening's stream for a read of `abs` (12 E14, E15): `lent`, the Enter viewer's of
+    /// this file, else the preview's of it on screen — lent, never taken, so a read that fails or
+    /// is cancelled leaves it as it was — when it reads the file as it is (`Live`); a stream that
+    /// changed, failed or names another file now is not read: the read opens its own.
+    fn opening_stream(&self, lent: Option<Stream>, abs: &str) -> Option<Stream> {
+        let live = |s: &Stream| s.source.state() == crate::stream::State::Live;
+        lent.filter(live)
+            .or_else(|| self.preview.stream(abs).filter(live))
     }
 
     /// §6.2's refusals from what is known now, nothing read: a name whose kind is not text, an
@@ -616,20 +849,25 @@ impl Browser {
         }
     }
 
-    /// The whole read's news: the editor opens, or the status row says why not.
+    /// The whole read's news: the editor opens — on nothing where the read failed but a journal
+    /// of the file is kept, its recovery row up (§9.5) — or the status row says why not.
     pub(super) fn poll_reading(&mut self, ctx: &egui::Context) {
         let Some(reading) = self.ed.reading.as_ref() else {
             return;
         };
-        let result = match reading.rx.try_recv() {
-            Ok(result) => result,
+        let (result, listed) = match reading.rx.try_recv() {
+            Ok(got) => got,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the read stopped without a result".into()),
+            Err(TryRecvError::Disconnected) => (
+                Err("the read stopped without a result".into()),
+                recover::Listed::default(),
+            ),
         };
         let reading = self.ed.reading.take().expect("polled");
         match result {
-            Ok(opened) => self.open_editor(ctx, reading, opened),
-            Err(why) => self.reading_ended(reading, Status::error(why)),
+            Ok(opened) => self.open_editor(ctx, reading, Ok(opened), listed),
+            Err(why) if listed.offers() => self.open_editor(ctx, reading, Err(why), listed),
+            Err(why) => self.reading_ended(reading, Status::error(listed.unoffered(why))),
         }
     }
 
@@ -658,21 +896,50 @@ impl Browser {
         self.status = line;
     }
 
-    /// The editor on the file just read, with the keyboard; the active list in the column.
-    fn open_editor(&mut self, ctx: &egui::Context, mut reading: Reading, opened: Opened) {
-        let Opened { read, fs, guessed } = opened;
+    /// The editor on the file just read, with the keyboard; the active list in the column. The
+    /// journals of the file `listed` found are offered over it (§9.5) — and where the read failed
+    /// (`Err`, a journal being kept) it opens on nothing, with no session, behind their row.
+    fn open_editor(
+        &mut self,
+        ctx: &egui::Context,
+        mut reading: Reading,
+        opened: Result<Opened, String>,
+        listed: recover::Listed,
+    ) {
+        let (read, fs, guessed, unread) = match opened {
+            Ok(Opened { read, fs, guessed }) => (Some(read), fs, guessed, None),
+            // Nothing read: an `Origin` of its own for Restore's checks and the Saves after it —
+            // here the local disk; on a remote one that connects at its first use (E14).
+            Err(why) => {
+                let fs = recover::unread_origin(self.connect.clone(), self.label.clone(), &listed);
+                (None, fs, false, Some(why))
+            }
+        };
         // A given state's encoding is its own, guessed or not as it says (v4).
         let guessed = (reading.given.as_ref())
             .filter(|g| g.encoding.is_some())
             .map_or(guessed, |g| g.guessed);
-        // The Enter viewer F4 was pressed in goes now that the editor opens.
-        if let Some(parked) = reading.parked.take() {
-            let on_screen = self.viewer.replace(parked);
-            self.drop_viewer();
-            self.viewer = on_screen;
+        // The Enter viewer F4 was pressed in goes now that the editor opens — but over nothing
+        // read it waits behind the row, as a revision's viewer does, for Later or Discard to
+        // give it back as a failed read does (ED-recover).
+        let parked = reading.parked.take();
+        let kept_behind = unread.is_some() && parked.is_some() && self.ed.behind.is_none();
+        match parked {
+            Some(parked) if kept_behind => self.ed.behind = Some(parked),
+            Some(parked) => {
+                let on_screen = self.viewer.replace(parked);
+                self.drop_viewer();
+                self.viewer = on_screen;
+            }
+            None => {}
         }
-        let doubt = Doubt::of(&read.original, guessed);
-        let mut ed = Editor::open(read.original.clone(), doubt);
+        // Nothing read (the file is gone): nothing behind the recovery row.
+        let original = read.as_ref().map_or_else(
+            || crate::edit::buffer::Original::new(Vec::new(), crate::encoding::Encoding::Utf8),
+            |read| read.original.clone(),
+        );
+        let doubt = Doubt::of(&original, guessed);
+        let mut ed = Editor::open(original, doubt);
         let given = reading.given.clone();
         let place = given.as_ref().map(|g| g.caret).or(reading.place);
         if let Some(at) = place {
@@ -700,23 +967,23 @@ impl Browser {
         if let Some(line) = view.editor().opening_line(&name) {
             view.say(Said::Warned(line));
         }
-        let session = Session::new(
-            &read,
-            self.label.as_deref(),
-            &self.cache,
-            crate::journal::disk(),
-        );
+        let session = read.as_ref().map(|read| {
+            Session::new(
+                read,
+                self.label.as_deref(),
+                &self.cache,
+                crate::journal::disk(),
+            )
+        });
+        let path = read.map_or_else(|| listed.target().to_string(), |read| read.path);
         view.set_file(FileState {
-            shown: session.show(session.target()),
+            shown: show(self.label.as_deref(), &path),
             can_replace: fs.can_replace(),
             journal: None,
             running: false,
         });
-        let folder = crate::remote::split_parent(&read.path).0.to_string();
-        let inside = |top: &str| {
-            read.path
-                .starts_with(&format!("{}/", top.trim_end_matches('/')))
-        };
+        let folder = crate::remote::split_parent(&path).0.to_string();
+        let inside = |top: &str| path.starts_with(&format!("{}/", top.trim_end_matches('/')));
         // E40: a pinned panel's repository, when the file is in it; else the file's own.
         let repo = (self.git.pin.as_ref())
             .map(|p| p.repo.clone())
@@ -758,7 +1025,7 @@ impl Browser {
         crate::gui::set_editor_keys(ctx, focus == Focus::Text);
         self.editing = Some(Box::new(Editing {
             view,
-            session: Some(session),
+            session,
             fs,
             abs: reading.abs.clone(),
             name,
@@ -781,8 +1048,10 @@ impl Browser {
             looking: None,
             look_again: false,
             seen: None,
+            recovery: None,
         }));
         self.moved_at = None;
+        self.recovery_offer(listed, unread, kept_behind);
     }
 
     /// The editor goes: the journal with nothing unsaved (§9.5), and the display, the tree, the
@@ -807,6 +1076,7 @@ impl Browser {
         };
         let Editing {
             view,
+            fs,
             abs,
             name,
             from,
@@ -814,6 +1084,10 @@ impl Browser {
             exit_with,
             ..
         } = *e;
+        // Its `Origin`'s session is let go now (E14), before any exit opens another. It closes on
+        // a thread of its own (`SaveSlot`: an SFTP close waits for its reply), so a read again
+        // (Ctrl+R) or of another file may connect while that close is still on its way.
+        drop(fs);
         let caret = view.editor().caret();
         let b = view.editor().buffer();
         let line_start = b.line_start(b.line_of(caret)).unwrap_or(0);
@@ -1073,7 +1347,14 @@ impl Browser {
             return;
         };
         let _ = session.keep(e.view.editor());
-        let fs = &mut *e.fs;
+        // The `Origin` connects at its first use (E14), and asks what the server can do then.
+        let fs = match e.fs.fs() {
+            Ok(fs) => fs,
+            Err(why) => {
+                e.view.not_saved(crate::stream::explain(&why));
+                return;
+            }
+        };
         let result = match overwrite {
             false => session.save(e.view.editor_mut(), fs),
             true => session.overwrite(e.view.editor_mut(), fs),
@@ -1101,7 +1382,14 @@ impl Browser {
         let Some(session) = e.session.as_mut() else {
             return;
         };
-        match session.save_copy(e.view.editor(), &mut *e.fs) {
+        let fs = match e.fs.fs() {
+            Ok(fs) => fs,
+            Err(why) => {
+                e.view.not_saved(crate::stream::explain(&why));
+                return;
+            }
+        };
+        match session.save_copy(e.view.editor(), fs) {
             Ok(path) => {
                 e.view.elsewhere(format!("saved a copy at {path}"));
                 self.editor_files_changed(ctx);
@@ -1192,6 +1480,7 @@ impl Browser {
                 }
                 Chosen::Reload => self.editor_reload(),
                 Chosen::Overwrite => self.editor_save(ctx, true),
+                Chosen::Recover(answer) => self.recovery_answer(ctx, answer),
             }
         }
     }
@@ -1206,7 +1495,17 @@ impl Browser {
             return;
         };
         let enc = e.view.editor().buffer().encoding();
-        match read_again(&mut *e.fs, remote, session.target(), enc) {
+        let fs = match remote {
+            false => None,
+            true => match e.fs.fs() {
+                Ok(fs) => Some(fs),
+                Err(why) => {
+                    e.view.not_saved(crate::stream::explain(&why));
+                    return;
+                }
+            },
+        };
+        match read_again(fs, session.target(), enc) {
             Ok(read) => {
                 let doubt = Doubt::of(&read.original, false);
                 session.reload(e.view.editor_mut(), read, doubt);
@@ -1353,7 +1652,7 @@ impl Browser {
         // A clean local editor reads the file again at its place.
         let target = session.target().to_string();
         let enc = e.view.editor().buffer().encoding();
-        match read_again(&mut *e.fs, false, &target, enc) {
+        match read_again(None, &target, enc) {
             Ok(read) => {
                 let caret = e.view.editor().caret();
                 let doubt = Doubt::of(&read.original, false);

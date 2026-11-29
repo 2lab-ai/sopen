@@ -6,7 +6,7 @@ pub(crate) use super::child::log::{
     most_at_once, naming, none_left, started_under, still_processes, still_running,
 };
 use crate::ffmpeg::Tools;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -176,15 +176,18 @@ pub(crate) fn deep_clip(tools: &Tools, dst: &Path) {
 }
 
 /// A program standing in for ffmpeg or ffprobe: a shell script, `body` after the `-version`
-/// answer (asked once here, so a start that finds the new file busy is retried before the
-/// test's own). Bodies use shell builtins and `exec` only: the stand-in is one process, and its
-/// command line names `dir` for as long as it has not become another program.
+/// answer (asked once here: the first start of a new executable can be slow — macOS checks it —
+/// and the tests time what they start). Bodies use shell builtins and `exec` only: the stand-in
+/// is one process, and its command line names `dir` for as long as it has not become another
+/// program.
 pub(crate) fn stand_in(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     let script = format!("#!/bin/sh\n[ \"$1\" = -version ] && exit 0\n{body}\n");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&path).arg("-version"));
+    crate::testutil::write_stub(&path, script);
+    std::process::Command::new(&path)
+        .arg("-version")
+        .output()
+        .unwrap();
     path
 }
 
