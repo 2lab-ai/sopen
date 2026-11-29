@@ -1091,6 +1091,8 @@ fn pointer_on_pane(ui: &egui::Ui, pane: Rect) -> bool {
 const LIST_HINT: &str =
     "Enter open · Tab other panel · Backspace up · a letter jumps to a name · F1 the keys";
 const VIEWER_HINT: &str = "Esc or F3 back to the list · F4 VS Code / Zed";
+/// The viewer's over the tree, where Esc and F3 go back to.
+const VIEWER_HINT_TREE: &str = "Esc or F3 back to the tree · F4 VS Code / Zed";
 
 impl Browser {
     pub(crate) fn new(start: Start) -> Self {
@@ -2322,7 +2324,11 @@ impl Browser {
 
     /// The tree's pass before the sides are drawn (05 §1): its worker once made, the model's
     /// answers and its rows given to the view, a link's target resolved for Enter, then the
-    /// tree's keys — none while a file operation's dialog has the keyboard.
+    /// tree's keys — none while a file operation's dialog has the keyboard, nor while a viewer
+    /// stands over the tree (a switch's state with both, the editor's F4, a git panel's diff that
+    /// lands after F10): they are the viewer's, as the list's and the git panel's are (04 §3 rule
+    /// 4); nor while one is on its way, but Esc, which stops it. A link's target resolved after a
+    /// viewer came up is still listed: it is the owner's own Enter.
     fn tree_pass(&mut self, ctx: &egui::Context) {
         let Some(t) = self.tree.as_mut() else {
             return;
@@ -2425,7 +2431,15 @@ impl Browser {
             self.tree_outcome(ctx, tree::TreeOutcome::GoTo(path));
             return;
         }
-        if self.ops.holds_keyboard() {
+        if self.ops.holds_keyboard() || self.viewer.is_some() {
+            return;
+        }
+        // A viewer or the editor on its way (F4's opening, the whole read) holds the tree's keys
+        // as it holds the list's (`run`): Esc stops it (`stop`), nothing else acts.
+        if self.opening.is_some() || self.ed.reading.is_some() {
+            if ctx.input_mut(|i| keys::take(i, Key::Escape, keys::Mods::None)) {
+                self.stop();
+            }
             return;
         }
         let Some(t) = self.tree.as_mut() else {
@@ -2934,8 +2948,8 @@ impl Browser {
     /// The status row: a running fetch with its progress, a listing, a running file operation
     /// (or a refused rename's reason), a listing that failed, else the F-key switch's line while
     /// it did not take effect (04 §6.3: said until it does, so no last result covers it), else
-    /// the last result, else the keys. Over a viewer: an operation's question, else the switch's
-    /// line, else the viewer's result, else its keys.
+    /// the last result, else the keys. Over a viewer (over the tree too): an operation's
+    /// question, else the switch's line, else the viewer's result, else its keys.
     fn status_line(&self) -> Status {
         // A switch to another machine waits for a job that writes (10 §7.4).
         if let Some(Switching {
@@ -2968,6 +2982,26 @@ impl Browser {
         if let Some(r) = &self.ed.reading {
             return Status::info(format!("reading {} for the editor…", r.name()));
         }
+        if self.viewer.is_some() {
+            // The viewer's row — over the tree too, which takes no key under it (`tree_pass`) and
+            // is where Esc and F3 go back to: only a question an operation waits with is said
+            // over it.
+            let (back, hint) = match self.tree {
+                Some(_) => ("the tree", VIEWER_HINT_TREE),
+                None => ("the list", VIEWER_HINT),
+            };
+            return match (self.ops.waiting(), &self.fkeys_line) {
+                (Some(what), _) => {
+                    Status::info(format!("{what} waiting for an answer — F3 back to {back}"))
+                }
+                (None, Some(line)) => Status::error(line.clone()),
+                (None, None) => match self.viewer.as_ref().and_then(|v| v.views.status()) {
+                    Some(said) => said,
+                    None if !self.status.text.is_empty() => self.status.clone(),
+                    None => Status::info(hint),
+                },
+            };
+        }
         if let Some(t) = &self.tree {
             if let Some(said) = &t.said {
                 return said.clone();
@@ -2981,20 +3015,6 @@ impl Browser {
             return match &t.model {
                 TreeModel::Open(model) if model.ready() => t.view.status_line(),
                 _ => Status::info(format!("reading the tree of {}…", t.view.title)),
-            };
-        }
-        if self.viewer.is_some() {
-            // The viewer's row: only a question an operation waits with is said over it.
-            return match (self.ops.waiting(), &self.fkeys_line) {
-                (Some(what), _) => Status::info(format!(
-                    "{what} waiting for an answer — F3 back to the list"
-                )),
-                (None, Some(line)) => Status::error(line.clone()),
-                (None, None) => match self.viewer.as_ref().and_then(|v| v.views.status()) {
-                    Some(said) => said,
-                    None if !self.status.text.is_empty() => self.status.clone(),
-                    None => Status::info(VIEWER_HINT),
-                },
             };
         }
         if let Some(listing) = self.listing.first() {
@@ -3543,6 +3563,7 @@ impl Window for Browser {
         let editor_has_keys = (self.editing.as_ref()).map(|e| (e.focus, e.layout.tab));
         let editor_asks = (self.editing.as_ref()).is_some_and(|e| e.view.asking());
         match editor_has_keys {
+            // The tree's pass every pass; its keys not under a viewer, which has them.
             _ if self.tree.is_some() => self.tree_pass(&ctx),
             // A viewer over the editor (the Git tab's diff, 03 §6.2) has the keys in its pass.
             Some(_) if self.viewer.is_some() => {}
