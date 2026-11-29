@@ -18,6 +18,7 @@ mod s4;
 mod s5;
 mod s6;
 mod s7;
+mod s8;
 mod vm7;
 mod vm7b;
 mod vm8;

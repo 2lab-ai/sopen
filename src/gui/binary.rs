@@ -1369,9 +1369,7 @@ impl FileSource {
     }
 
     fn host(&self) -> String {
-        self.label
-            .clone()
-            .unwrap_or_else(|| crate::cache::LOCAL_HOST.to_string())
+        crate::cache::host_key(self.label.as_deref())
     }
 
     /// Fetches into the cache unless the copy is there or the file is local. Returns the fetch

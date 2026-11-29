@@ -43,7 +43,7 @@ changes: a folder still opens in a window.
   - F1's key help;
   - the text viewer (Enter on a text file: its bar, its rows, wrapped or not, highlighted, Go to, its scroll bar, F8's encodings);
   - the hex editor (`2` in a viewer: its rows, cursor, Go to field, buttons and status row);
-  - xtools's text editor (F4 on a text file: the column with its Dir and Git tabs, the edit window, its title row's menus, status row, F-key row, menus, Find, Go to and prompts);
+  - xtools's text editor (F4 on a text file: the column with its Dir and Git tabs, the edit window, its title row's menus, status row, F-key row, menus, Find, Go to, prompts and the recovery row of a journal an earlier session left);
   - the preview of a text or hex file beside the list (its frame titled with the file, its rows, its `reading … %`, `…` and failure lines; a page file's as its source);
   - the directory tree (F10: its rows, sizes, info line, bar and scroll bar; clicks and the wheel act on it);
   - the git panel's graph (its frame, heads, rows, lanes, labels, bar, scroll bar, rule and paging line; clicks, the right click and the wheel act on it);
