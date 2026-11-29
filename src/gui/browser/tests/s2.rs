@@ -16,6 +16,17 @@ use std::time::{Duration, Instant};
 /// clock runs a frame at a time).
 const REST: usize = 12;
 
+/// How long a wait for something that does come — passes until the window has it, a stand-in's
+/// pid — is given before the test fails: a guard against a hang, never what decides a race
+/// (F-timing). Generous, since a loaded runner takes many times as long for the same work: Reword
+/// of a mebibyte message lays the message out again each time its box changes width as its
+/// reads come (three widths: its plan's `not read yet: <command>` line is part of the box), and
+/// such a pass took 1.4 s alone in a macOS debug build, 3.9 s beside a load on every core and
+/// 29.5 s in a Linux container held to 8 % of a core; the 20 s this was failed twice on Linux CI
+/// (`s4::f_git_drafted_idle_passes_copy_no_draft_at_the_host`, its last read done). A hook's pid,
+/// one `git commit` after Enter, came past 10 s in a loaded Linux run.
+pub(super) const HANG: Duration = Duration::from_secs(60);
+
 /// The browser on `repo`'s top level (or `folder` in it), its git the fixture's own.
 pub(super) struct Gx {
     pub(super) repo: Repo,
@@ -75,13 +86,25 @@ impl Gx {
         self.fx.drv.idle(&mut self.fx.b, n);
     }
 
-    /// Passes until `done` (at most 20 s), then the window settles.
+    /// Passes until `done`, at most [`HANG`].
     pub(super) fn until(&mut self, what: &str, done: impl Fn(&Browser) -> bool) {
-        let t = Instant::now();
+        self.until_said(what, done, |_| String::new());
+    }
+
+    /// [`Gx::until`], its failure also saying `said` of the window then (what is still awaited).
+    pub(super) fn until_said(
+        &mut self,
+        what: &str,
+        done: impl Fn(&Browser) -> bool,
+        said: impl Fn(&Browser) -> String,
+    ) {
+        let (t, mut passes) = (Instant::now(), 0);
         while !done(&self.fx.b) {
             assert!(
-                t.elapsed() < Duration::from_secs(20),
-                "{what}: not within 20 s; shown {:?}, status {:?}, the last git command {:?}",
+                t.elapsed() < HANG,
+                "{what}: not within {HANG:?} ({passes} passes){}; shown {:?}, status {:?}, the \
+                 last git command {:?}",
+                said(&self.fx.b),
                 self.fx.b.shown,
                 self.fx.b.status_line().text,
                 self.fx
@@ -93,6 +116,7 @@ impl Gx {
             self.fx
                 .drv
                 .frame(&mut self.fx.b, Vec::new(), Modifiers::NONE);
+            passes += 1;
             std::thread::sleep(Duration::from_millis(5));
         }
     }

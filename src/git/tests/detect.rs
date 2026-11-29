@@ -220,7 +220,7 @@ fn detection_reads_every_row_from_gits_bytes() {
 
     let tree = |top: &str, git_dir: &str, common: &str| work_tree(top, git_dir, common);
     let is = |code: Option<i32>, out: &[u8], err: &[u8], folder: &str, want: Detection| {
-        let got = parse::detection(code, out, err, folder);
+        let got = parse::detection(code, None, out, err, folder);
         assert_eq!(got, want, "{:?}", String::from_utf8_lossy(out));
     };
     is(Some(0), wt, b"", "/r", tree("/r", "/r/.git", "/r/.git"));
@@ -279,7 +279,7 @@ fn detection_reads_every_row_from_gits_bytes() {
 
     // What the table does not have: a defined answer that keeps the list, with git's line.
     let odd = |code: Option<i32>, out: &[u8], err: &[u8], why: &str| {
-        let got = parse::detection(code, out, err, "/r");
+        let got = parse::detection(code, None, out, err, "/r");
         assert_eq!(got, Detection::Unavailable(Unavailable::Failed(why.into())));
         assert!(!got.shows_panel());
     };
@@ -288,6 +288,11 @@ fn detection_reads_every_row_from_gits_bytes() {
     let usage = "usage: git rev-parse --parseopt";
     odd(Some(129), b"", format!("{usage}\n").as_bytes(), usage);
     odd(None, b"", b"", "git ended without an exit status");
+    // Ended by a signal: named (F-git-kill).
+    assert_eq!(
+        parse::detection(None, Some(9), b"", b"", "/r"),
+        Detection::Unavailable(Unavailable::Failed("git ended by signal 9".into()))
+    );
     odd(
         Some(0),
         b"false\nfalse\nfalse\n/r/.git\n",
@@ -405,6 +410,7 @@ fn ok(stdout: &str) -> Result<Ran, RunError> {
         code: Some(0),
         stdout: stdout.as_bytes().to_vec(),
         stderr: Vec::new(),
+        signal: None,
     })
 }
 
@@ -454,6 +460,7 @@ fn the_cache_and_the_version_floor() {
             code: Some(127),
             stdout: Vec::new(),
             stderr: b"sopen: no git\n".to_vec(),
+            signal: None,
         }),
     ] {
         let git = Fake::new(move |_, _| answer.clone());

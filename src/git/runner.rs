@@ -1303,6 +1303,12 @@ impl GitRunner {
                 "its arguments are {size} bytes; one command carries at most {MAX_ARGS}"
             ));
         }
+        let line = cmd.command_line();
+        // The handle says this command from here on, its wait for a slot and its spawn included,
+        // not only once it is attached: an Esc in between still sees what it would stop.
+        let Some(sending) = handle.sending(line.clone()) else {
+            return not_sent("stopped before it was sent".into());
+        };
         let Some(slot) = self.slot(handle) else {
             return not_sent("stopped before it was sent".into());
         };
@@ -1313,10 +1319,14 @@ impl GitRunner {
                 return not_sent(gone.said(self.host()));
             }
         }
+        // A stop while it waited for its slot or for the master's revival (an Esc during a
+        // reconnect): never sent, rather than started only to be stopped.
+        if handle.is_stopped() {
+            return not_sent("stopped before it was sent".into());
+        }
         let mut c = inner.via.command(cmd);
         let own = inner.via.own_session(crate::remote::terminal_latched());
         prepare(&mut c, cmd.feed.is_some(), own);
-        let line = cmd.command_line();
         crate::debug!("git {}: {line} (in {})", self.host(), lossy(&cmd.dir));
         let started = Instant::now();
         let mut child = match c.spawn() {
@@ -1362,7 +1372,9 @@ impl GitRunner {
         });
         let reader = shared.clone();
         let stderr_thread = std::thread::spawn(move || read_stderr(&reader, stderr));
-        handle.attach(&shared);
+        #[cfg(test)]
+        attach_pause::here(&cmd.dir);
+        handle.attach(&shared, sending.n);
         Ok(Running {
             reading: Some(Reading {
                 shared,
@@ -1717,8 +1729,51 @@ pub struct Handle(Arc<Mutex<HandleState>>);
 #[derive(Default)]
 struct HandleState {
     stopped: bool,
-    /// Every command given this handle that has not finished, oldest first.
-    attached: Vec<Weak<Shared>>,
+    /// Every command given this handle that has not finished, by the number it was given on its
+    /// way ([`Handle::sending`]).
+    attached: Vec<(u64, Weak<Shared>)>,
+    /// The commands given this handle on their way to being sent — waiting for a slot, or
+    /// started and not attached yet — by a number of their own, oldest first.
+    sending: Vec<(u64, String)>,
+    /// The last number `sending` gave: one count for both, so the newest command is the one
+    /// with the highest number, on its way or attached.
+    sent: u64,
+}
+
+impl HandleState {
+    /// The newest command's line: on its way or running.
+    fn newest_line(&self) -> Option<String> {
+        let sending = self.sending.last().map(|(n, line)| (*n, line.clone()));
+        let attached = (self.attached.iter())
+            .filter_map(|(n, w)| w.upgrade().map(|s| (*n, s.line.clone())))
+            .max_by_key(|(n, _)| *n);
+        [sending, attached]
+            .into_iter()
+            .flatten()
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, line)| line)
+    }
+
+    /// Stopped from now on; what is attached, to be stopped.
+    fn stop(&mut self) -> Vec<Arc<Shared>> {
+        self.stopped = true;
+        (self.attached.iter())
+            .filter_map(|(_, w)| w.upgrade())
+            .collect()
+    }
+}
+
+/// A command on its way to being sent with a handle ([`Handle::sending`]); it is no longer
+/// once this goes.
+struct Sending<'a> {
+    handle: &'a Handle,
+    n: u64,
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        lock(&self.handle.0).sending.retain(|(n, _)| *n != self.n);
+    }
 }
 
 impl Handle {
@@ -1728,24 +1783,38 @@ impl Handle {
 
     /// Stops what runs now and keeps what comes next from being sent. Never blocks.
     pub fn stop(&self) {
-        let attached: Vec<Arc<Shared>> = {
-            let mut state = lock(&self.0);
-            state.stopped = true;
-            state.attached.iter().filter_map(Weak::upgrade).collect()
-        };
+        let attached = lock(&self.0).stop();
         // Together: a host's commands are stopped in one stop session (S2-F).
         Shared::request_stops(&attached, StopBy::Asked);
+    }
+
+    /// [`Handle::stop`], only when `now` holds for the newest command's line
+    /// ([`Handle::command_line`]; `None` with nothing on its way or running) — read and stopped
+    /// under one lock, so a command given the handle meanwhile is never stopped for another's
+    /// line: one on its way before it is the line read, one after it is not sent (03 §3.4: Esc
+    /// stops a network command at once, a write only after its question). Whether it stopped.
+    pub fn stop_if(&self, now: impl FnOnce(Option<&str>) -> bool) -> bool {
+        let attached = {
+            let mut state = lock(&self.0);
+            if !now(state.newest_line().as_deref()) {
+                return false;
+            }
+            state.stop()
+        };
+        Shared::request_stops(&attached, StopBy::Asked);
+        true
     }
 
     pub fn is_stopped(&self) -> bool {
         lock(&self.0).stopped
     }
 
-    fn attach(&self, shared: &Arc<Shared>) {
+    /// `shared`, given this handle as number `n` ([`Handle::sending`]).
+    fn attach(&self, shared: &Arc<Shared>, n: u64) {
         let stopped = {
             let mut state = lock(&self.0);
-            state.attached.retain(|w| w.strong_count() > 0);
-            state.attached.push(Arc::downgrade(shared));
+            state.attached.retain(|(_, w)| w.strong_count() > 0);
+            state.attached.push((n, Arc::downgrade(shared)));
             state.stopped
         };
         if stopped {
@@ -1754,19 +1823,39 @@ impl Handle {
     }
 
     fn detach(&self, shared: &Arc<Shared>) {
-        lock(&self.0)
-            .attached
-            .retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared)));
+        lock(&self.0).attached.retain(|(_, w)| {
+            w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared))
+        });
+    }
+
+    /// `line` is on its way to being sent with this handle until what this returns goes
+    /// ([`GitRunner::start`]: from before its slot until it is attached); `None`, and nothing on
+    /// its way, once the handle is stopped — checked under the same lock as [`Handle::stop_if`].
+    fn sending(&self, line: String) -> Option<Sending<'_>> {
+        let mut state = lock(&self.0);
+        if state.stopped {
+            return None;
+        }
+        state.sent += 1;
+        let n = state.sent;
+        state.sending.push((n, line));
+        Some(Sending { handle: self, n })
     }
 
     /// The newest command given this handle that still runs.
     fn running(&self) -> Option<Arc<Shared>> {
-        lock(&self.0).attached.iter().rev().find_map(Weak::upgrade)
+        let state = lock(&self.0);
+        (state.attached.iter())
+            .filter_map(|(n, w)| w.upgrade().map(|s| (*n, s)))
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, s)| s)
     }
 
-    /// The command running now: its line.
+    /// The newest command given this handle — running, or on its way to being sent (waiting for
+    /// a slot, or started and not attached yet): its line. So a command is known from before its
+    /// process is (Esc on a fetch the moment it starts stops it, 03 §3.4).
     pub fn command_line(&self) -> Option<String> {
-        self.running().map(|s| s.line.clone())
+        lock(&self.0).newest_line()
     }
 
     /// The newest stderr line of what runs now (03 §3.6), masked.
@@ -2788,6 +2877,82 @@ impl Reading {
             (Some(code), _) => Ending::Exit(code),
             (None, Some(signal)) => Ending::Signal(signal),
             (None, None) => Ending::Exit(-1),
+        }
+    }
+}
+
+/// The tests' pause between a command's spawn and its attachment to its handle (F-timing):
+/// armed for a folder, the next command started in it stops there, says so, and goes on once
+/// released — the moment the handle must already know the command ([`Handle::command_line`]).
+/// Keyed by the folder (`-C`), so no other test's command ever waits in it.
+#[cfg(test)]
+pub(crate) mod attach_pause {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum At {
+        Armed,
+        Here,
+        Released,
+    }
+
+    static PAUSES: Mutex<Option<HashMap<OsString, At>>> = Mutex::new(None);
+    static CHANGED: Condvar = Condvar::new();
+
+    fn pauses() -> MutexGuard<'static, Option<HashMap<OsString, At>>> {
+        PAUSES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next command started in `dir` pauses between its spawn and its attachment.
+    pub fn arm(dir: &OsStr) {
+        pauses()
+            .get_or_insert_with(HashMap::new)
+            .insert(dir.to_os_string(), At::Armed);
+    }
+
+    /// Whether a command in `dir` is in the pause now, waited for at most `limit`.
+    pub fn reached(dir: &OsStr, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut p = pauses();
+        loop {
+            if p.as_ref().and_then(|m| m.get(dir)) == Some(&At::Here) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            p = CHANGED
+                .wait_timeout(p, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The command paused in `dir` goes on.
+    pub fn release(dir: &OsStr) {
+        if let Some(at) = pauses().as_mut().and_then(|m| m.get_mut(dir)) {
+            *at = At::Released;
+        }
+        CHANGED.notify_all();
+    }
+
+    /// `start`'s side: in an armed `dir`, the pause until it is released.
+    pub(super) fn here(dir: &OsStr) {
+        let mut p = pauses();
+        match p.as_mut().and_then(|m| m.get_mut(dir)) {
+            Some(at) if *at == At::Armed => *at = At::Here,
+            _ => return,
+        }
+        CHANGED.notify_all();
+        while p.as_ref().and_then(|m| m.get(dir)) == Some(&At::Here) {
+            p = CHANGED.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(m) = p.as_mut() {
+            m.remove(dir);
         }
     }
 }

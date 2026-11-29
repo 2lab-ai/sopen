@@ -10,7 +10,8 @@
 //! settles), a plan that is not its range (the planner as read), Enters while the Commit or the
 //! Reword dialog comes back (nothing runs).
 
-use super::s2::{small, Gx};
+use super::s2::{small, Gx, HANG};
+use super::s3::script;
 use super::*;
 use crate::git::history::fixture;
 use crate::gui::browser::switch_state::{
@@ -81,13 +82,14 @@ fn given(g: &Gx, state: SwitchState) -> Fx {
     fx
 }
 
-/// Passes until the window is ready (git's workers take real time), then two more.
+/// Passes until the window is ready (git's workers take real time; at most [`HANG`]), then two
+/// more.
 fn settle(fx: &mut Fx) {
     let t = Instant::now();
     while !fx.b.ready() {
         assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "not ready within 20 s; status {:?}",
+            t.elapsed() < HANG,
+            "not ready within {HANG:?}; status {:?}",
             fx.b.status_line().text
         );
         fx.drv.frame(&mut fx.b, Vec::new(), Modifiers::NONE);
@@ -475,9 +477,57 @@ fn a_plan_that_is_not_the_hosts_range_leaves_the_planner_as_read() {
     );
 }
 
+/// HOST's git held at a gate the test opens (F-timing): a stand-in for `g`'s git that holds every
+/// command whose words hold `words` until the gate is opened, and writes down each one it holds —
+/// no longer than that record, so a test that fails first leaves none behind once its folder goes.
+/// Given to the windows made after it ([`fresh`], `g.repo.local()`); `g`'s own window keeps the
+/// git it was made with.
+struct Gate {
+    held: std::path::PathBuf,
+    gate: std::path::PathBuf,
+    words: String,
+}
+
+impl Gate {
+    fn on(g: &mut Gx, words: &str) -> Gate {
+        let tmp = g.repo.tmp.path();
+        let (held, gate) = (tmp.join("held"), tmp.join("gate"));
+        let stand_in = tmp.join("git-gated");
+        script(
+            &stand_in,
+            &format!(
+                "case \" $* \" in *\" {words} \"*)\n  echo \"$*\" >> '{0}'\n  \
+                 while [ ! -e '{1}' ] && [ -e '{0}' ]; do sleep 0.02; done;;\nesac\n\
+                 exec '{2}' \"$@\"",
+                held.display(),
+                gate.display(),
+                g.repo.git.display()
+            ),
+        );
+        g.repo.git = stand_in;
+        Gate {
+            held,
+            gate,
+            words: words.to_string(),
+        }
+    }
+
+    /// A command it gates is held now (its record's content, not the file alone).
+    fn holds(&self) -> bool {
+        std::fs::read_to_string(&self.held).is_ok_and(|s| s.contains(&self.words))
+    }
+
+    fn open(&self) {
+        std::fs::write(&self.gate, "").unwrap();
+    }
+}
+
 /// Enters, typed text and a Space — several in one pass — in every pass while HOST's Commit
 /// dialog comes back and in the pass its message goes in: nothing is committed, and the dialog
-/// stays, its message exactly as typed there.
+/// stays, its message exactly as typed there. HOST's prefill read (`rev-parse --git-path
+/// SQUASH_MSG`) waits at a gate the test opens after two passes of keys (F-timing: left to
+/// itself, the keys of how many passes went in while it came was the read's timing — with
+/// 400 ms passes exactly the 10 asserted).
 #[test]
 fn enters_while_the_commit_dialog_comes_back_run_nothing() {
     let Some(mut g) = ready() else {
@@ -489,6 +539,7 @@ fn enters_while_the_commit_dialog_comes_back_run_nothing() {
     g.until_quiet("the typing");
     let state = g.fx.b.take_state(&g.fx.drv.ctx);
     let head = g.repo.run(&["rev-parse", "HEAD"]);
+    let gate = Gate::on(&mut g, "--git-path SQUASH_MSG");
     let tmp = tempfile::tempdir().unwrap();
     let local = g.repo.local();
     let git: GitConnect = Arc::new(move || Ok(GitRunner::local(local.clone())));
@@ -537,9 +588,8 @@ fn enters_while_the_commit_dialog_comes_back_run_nothing() {
         repeat: false,
         modifiers: Modifiers::NONE,
     };
-    let (t, mut pressed) = (Instant::now(), 0);
-    while !given(&host.b) {
-        assert!(t.elapsed() < Duration::from_secs(20), "given within 20 s");
+    // A pass, with the keys while the dialog is coming back.
+    let pass = |host: &mut Fx, pressed: &mut usize| {
         let coming = draft(&host.b).is_some_and(|(prefill, d)| prefill || d.is_some());
         let events = match coming {
             true => vec![
@@ -551,11 +601,27 @@ fn enters_while_the_commit_dialog_comes_back_run_nothing() {
             ],
             false => Vec::new(),
         };
-        pressed += events.len();
+        *pressed += events.len();
         host.drv.frame(&mut host.b, events, Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
+    };
+    let (t, mut pressed) = (Instant::now(), 0);
+    while !gate.holds() {
+        assert!(t.elapsed() < HANG, "HOST's prefill read never came");
+        pass(&mut host, &mut pressed);
     }
-    assert!(pressed >= 10, "keys while it came back: {pressed}");
+    let at_hold = draft(&host.b).map(|(prefill, _)| prefill);
+    assert_eq!(at_hold, Some(true), "the read held is the Commit's prefill");
+    for _ in 0..2 {
+        pass(&mut host, &mut pressed);
+    }
+    let while_held = pressed;
+    gate.open();
+    while !given(&host.b) {
+        assert!(t.elapsed() < HANG, "never given");
+        pass(&mut host, &mut pressed);
+    }
+    assert!(while_held >= 10, "keys while it came back: {while_held}");
     settle(&mut host);
     let i = host.b.git.panel(&g.top()).unwrap();
     let p = &host.b.git.panels[i];
@@ -687,17 +753,14 @@ fn fresh(g: &Gx, state: SwitchState) -> Fx {
     fx
 }
 
-/// Passes until `g`'s repository has its panel in `fx`.
+/// Passes until `g`'s repository has its panel in `fx` (at most [`HANG`]).
 fn until_the_panel(fx: &mut Fx, top: &str) -> usize {
     let t = Instant::now();
     loop {
         if let Some(i) = fx.b.git.panel(top) {
             return i;
         }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "the panel within 20 s"
-        );
+        assert!(t.elapsed() < HANG, "the panel within {HANG:?}");
         fx.drv.frame(&mut fx.b, Vec::new(), Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1000,10 +1063,7 @@ fn the_owners_dialog_opened_while_the_plan_opens_stays() {
     let i = until_the_panel(&mut host, &g.top());
     let t = Instant::now();
     while host.b.git.panels[i].edit_open.is_none() {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "the planner's range asked for"
-        );
+        assert!(t.elapsed() < HANG, "the planner's range asked for");
         host.drv.frame(&mut host.b, Vec::new(), Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1078,10 +1138,7 @@ fn a_plan_whose_giving_ended_opens_no_planner_later() {
     let i = until_the_panel(&mut host, &g.top());
     let t = Instant::now();
     while host.b.git.panels[i].edit_open.is_none() {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "the planner's range asked for"
-        );
+        assert!(t.elapsed() < HANG, "the planner's range asked for");
         host.drv.frame(&mut host.b, Vec::new(), Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1261,7 +1318,9 @@ fn the_planners_message_dialog_typed_into_crosses() {
 
 /// Enters, typed text and a Space — several in one pass — in every pass while HOST's Reword
 /// dialog comes back and in the pass its message goes in: nothing is reworded, nothing runs, and
-/// the dialog stays with its message exactly as typed there.
+/// the dialog stays with its message exactly as typed there. HOST's read of Reword's range waits
+/// at a gate the test opens after two passes of keys (F-timing: left to itself, a fast read came
+/// back within one pass, so the keys of only one pass were sent while it came).
 #[test]
 fn enters_while_rewords_dialog_comes_back_run_nothing() {
     use crate::git::rebase::{Edit, Quick};
@@ -1274,6 +1333,8 @@ fn enters_while_rewords_dialog_comes_back_run_nothing() {
     replace_typed(&mut g, "kept");
     let state = g.fx.b.take_state(&g.fx.drv.ctx);
     let head = g.repo.run(&["rev-parse", "HEAD"]);
+    // A history edit's range is read by `log` with `--date=raw`, `rebase::open_needs`'s alone.
+    let gate = Gate::on(&mut g, "--date=raw");
     let mut host = fresh(&g, across(&state));
     let key = |key| Event::Key {
         key,
@@ -1284,14 +1345,15 @@ fn enters_while_rewords_dialog_comes_back_run_nothing() {
     };
     let top = g.top();
     let given = |b: &Browser| matches!(quick_draft(b, &top), Some(Edit::Quick(Quick::Reword { message, .. })) if message == "kept");
-    let (t, mut pressed) = (Instant::now(), 0);
-    while !given(&host.b) {
-        assert!(t.elapsed() < Duration::from_secs(20), "given within 20 s");
-        let coming = (host.b.git.panel(&top)).is_some_and(|i| {
-            let p = &host.b.git.panels[i];
+    let coming = |b: &Browser| {
+        (b.git.panel(&top)).is_some_and(|i| {
+            let p = &b.git.panels[i];
             p.edit_open.is_some() || p.view.edit_draft().is_some()
-        });
-        let events = match coming {
+        })
+    };
+    // A pass, with the keys while the dialog is coming back.
+    let pass = |host: &mut Fx, pressed: &mut usize| {
+        let events = match coming(&host.b) {
             true => vec![
                 key(Key::Enter),
                 Event::Text("x".into()),
@@ -1300,11 +1362,31 @@ fn enters_while_rewords_dialog_comes_back_run_nothing() {
             ],
             false => Vec::new(),
         };
-        pressed += events.len();
+        *pressed += events.len();
         host.drv.frame(&mut host.b, events, Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
+    };
+    let (t, mut pressed) = (Instant::now(), 0);
+    while !gate.holds() {
+        assert!(t.elapsed() < HANG, "HOST's range read never came");
+        pass(&mut host, &mut pressed);
     }
-    assert!(pressed >= 8, "keys while it came back: {pressed}");
+    let at_hold = host
+        .b
+        .git
+        .panel(&top)
+        .map(|i| host.b.git.panels[i].edit_open.is_some());
+    assert_eq!(at_hold, Some(true), "the read held is Reword's range");
+    for _ in 0..2 {
+        pass(&mut host, &mut pressed);
+    }
+    let while_held = pressed;
+    gate.open();
+    while !given(&host.b) {
+        assert!(t.elapsed() < HANG, "never given");
+        pass(&mut host, &mut pressed);
+    }
+    assert!(while_held >= 8, "keys while it came back: {while_held}");
     settle(&mut host);
     let i = host.b.git.panel(&top).unwrap();
     assert!(host.b.git.panels[i].running.is_empty(), "nothing runs");
@@ -1315,7 +1397,7 @@ fn enters_while_rewords_dialog_comes_back_run_nothing() {
     let t = Instant::now();
     let ran = |b: &Browser| (b.git.panels.iter()).all(|p| p.running.is_empty());
     while g.repo.run(&["rev-parse", "HEAD"]) == head || !ran(&host.b) {
-        assert!(t.elapsed() < Duration::from_secs(20), "the control's run");
+        assert!(t.elapsed() < HANG, "the control's run");
         host.drv.frame(&mut host.b, Vec::new(), Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1339,10 +1421,7 @@ fn the_owners_dialog_opened_while_a_quick_edit_opens_stays() {
     let i = until_the_panel(&mut host, &g.top());
     let t = Instant::now();
     while host.b.git.panels[i].edit_open.is_none() {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "Reword's range asked for"
-        );
+        assert!(t.elapsed() < HANG, "Reword's range asked for");
         host.drv.frame(&mut host.b, Vec::new(), Modifiers::NONE);
         std::thread::sleep(Duration::from_millis(5));
     }

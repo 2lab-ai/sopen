@@ -10,10 +10,11 @@
 //! (`git::history::fixture`). They skip with a note where there is no git, and fail under
 //! `SOPEN_REQUIRE_GIT=1` (CI).
 
-use super::s2::{small, Gx};
+use super::s2::{small, Gx, HANG};
 use super::*;
 use crate::git::actions::{Action, ActionId};
 use crate::git::history::fixture::{self, Repo};
+use crate::git::runner::{Ending, StopBy, Stopped};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -35,16 +36,38 @@ impl Gx {
         self.until_quiet("the snapshot");
     }
 
-    /// Passes until the panel has its snapshot and nothing of S3 runs or reads, then settles.
+    /// Passes until the panel has its snapshot and nothing of S3 runs or reads, then settles; a
+    /// failure names what is still awaited.
     pub(super) fn until_quiet(&mut self, what: &str) {
-        let top = self.top();
-        self.until(what, move |b| {
+        let (top, at) = (self.top(), self.top());
+        let quiet = move |b: &Browser| {
             let Some(i) = b.git.panel(&top) else {
                 return false;
             };
             let p = &b.git.panels[i];
             p.view.repo().is_some() && !p.acting() && p.read.is_none() && !p.dialog_reading()
-        });
+        };
+        let awaited = move |b: &Browser| {
+            let Some(i) = b.git.panel(&at) else {
+                return "; no panel".to_string();
+            };
+            let p = &b.git.panels[i];
+            let legs = [
+                (p.view.repo().is_none(), "no snapshot"),
+                (!p.running.is_empty(), "a run"),
+                (p.prefill.is_some(), "a prefill"),
+                (p.inspect.is_some(), "a dialog's reads"),
+                (p.backups_read.is_some(), "the Backups list"),
+                (p.restore_read.is_some(), "a restore's entries"),
+                (p.text_read.is_some(), "a tag's details"),
+                (p.edit_open.is_some(), "a history edit's range"),
+                (p.read.is_some(), "a load"),
+                (p.dialog_reading(), "the dialog lacks a read"),
+            ];
+            let open: Vec<&str> = (legs.iter()).filter(|l| l.0).map(|l| l.1).collect();
+            format!("; awaited: {}", open.join(", "))
+        };
+        self.until_said(what, quiet, awaited);
         self.settle();
     }
 
@@ -211,7 +234,9 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// The pid a stand-in wrote to `file`, waited for (at most 10 s).
+/// The pid a stand-in wrote to `file`: its content waited for until a pid parses, at most
+/// [`HANG`] (a hook's pid comes after one `git commit` and its hook's start: past 10 s on a
+/// loaded runner, F-timing).
 fn pid_in(file: &Path) -> i32 {
     let t = Instant::now();
     loop {
@@ -221,8 +246,122 @@ fn pid_in(file: &Path) -> i32 {
         {
             return pid;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "no pid in {file:?}");
+        assert!(t.elapsed() < HANG, "no pid in {file:?}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The pid a stand-in that `g`'s command `line` (the start of its log line) starts wrote to
+/// `file`. A command in the log is one that ended: ended with no pid written, the stand-in never
+/// got that far, and the test fails at once with how the command ended; else at most [`HANG`].
+fn pid_of(g: &Gx, file: &Path, line: &str) -> i32 {
+    let read = || -> Option<i32> {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    };
+    let t = Instant::now();
+    loop {
+        if let Some(pid) = read() {
+            return pid;
+        }
+        let log = g.b().git_runner().unwrap().log().entries();
+        if let Some(e) = log.into_iter().find(|e| e.line.starts_with(line)) {
+            // The stand-in writes its pid before its command can end: read once more after.
+            if let Some(pid) = read() {
+                return pid;
+            }
+            panic!(
+                "{line}… ended with no pid in {file:?}: {}\n{}",
+                e.ending, e.stderr
+            );
+        }
+        assert!(t.elapsed() < HANG, "no pid in {file:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The ending the command log gives the newest command whose line starts with `start`.
+fn ending_of(g: &Gx, start: &str) -> Option<Ending> {
+    let log = g.b().git_runner().unwrap().log().entries();
+    let entry = log.into_iter().find(|e| e.line.starts_with(start))?;
+    Some(entry.ending)
+}
+
+/// The command log says the stop Esc or "Stop git?"'s Yes asked for (03 §3.5) ended it, not a
+/// limit — whichever of its signals, if either: how soon `SIGTERM` ends a group, and so whether
+/// the `SIGKILL` after the grace was needed, is the machine's (F-timing). It does not say a
+/// signal ended it (the stop says `Stopped` once its grace is over, the group gone or not): that
+/// is what a stand-in's `ended` marker ([`Waits`]) tells (F1).
+fn stopped_as_asked(ending: &Option<Ending>) -> bool {
+    matches!(
+        ending,
+        Some(Ending::Stopped(Stopped {
+            by: StopBy::Asked,
+            ..
+        }))
+    )
+}
+
+/// POSIX sh that waits until `gate` exists, `there` is gone or `limit` has passed by `date`'s
+/// seconds.
+fn gate_loop(gate: &Path, there: &Path, limit: Duration) -> String {
+    format!(
+        "end=$(( $(date +%s) + {} ))\nwhile [ ! -e '{}' ] && [ -e '{}' ] && \
+         [ \"$(date +%s)\" -lt \"$end\" ]; do sleep 0.05; done",
+        limit.as_secs(),
+        gate.display(),
+        there.display()
+    )
+}
+
+/// A stand-in that waits (a hook): it writes its pid to its pid file, then waits at its gate — a
+/// file the test makes only once it has asserted ([`Waits::open`]) — and makes its own `ended`
+/// marker ([`Waits::ran_out`]) only if it gets to its end: so a stop that never ended it is told
+/// from one that did with no clock to race (F-timing, F1 — it slept 30 s before, which a loaded
+/// runner's dialog steps could outlast), and two of one hook apart. It waits no longer than its
+/// pid file, so a test that fails first leaves none behind once its folder goes (`Gx` drops its
+/// repository first), nor, an orphan of a test process that was killed, ten [`HANG`]s. No
+/// `exec`: the pid is the shell's, which a stop ends with its `sleep`, before it gets to the
+/// `touch`.
+struct Waits {
+    pid: PathBuf,
+    gate: PathBuf,
+    ended: PathBuf,
+}
+
+impl Waits {
+    /// `name`'s files in `dir`: `<name>.pid`, `<name>.gate`, and `<name>.ended.<pid>` for each.
+    fn in_dir(dir: &Path, name: &str) -> Waits {
+        Waits {
+            pid: dir.join(format!("{name}.pid")),
+            gate: dir.join(format!("{name}.gate")),
+            ended: dir.join(format!("{name}.ended")),
+        }
+    }
+
+    /// Its body: its pid written to the pid file (appended, one a line, with `append`).
+    fn body(&self, append: bool) -> String {
+        let to = if append { ">>" } else { ">" };
+        format!(
+            "echo $$ {to} '{pid}'\n{wait}\n[ -e '{pid}' ] && touch '{ended}.'$$",
+            pid = self.pid.display(),
+            wait = gate_loop(&self.gate, &self.pid, 10 * HANG),
+            ended = self.ended.display()
+        )
+    }
+
+    /// Whether the stand-in `pid` got to its end — its gate opened, or it gave up — rather than
+    /// a stop ending it.
+    fn ran_out(&self, pid: i32) -> bool {
+        let mut name = self.ended.clone().into_os_string();
+        name.push(format!(".{pid}"));
+        PathBuf::from(name).exists()
+    }
+
+    /// Its gate opened, once the test has asserted: what still waits there goes on to its end.
+    fn open(&self) {
+        std::fs::write(&self.gate, "").unwrap();
     }
 }
 
@@ -387,7 +526,12 @@ fn g_a2_check_out_at_once_and_f8_deletes_after_the_second_dialog() {
 
 /// G-A3 and G-R3's local half through the window: a pull whose fetch's upload-pack waits (a
 /// stand-in that writes its pid and sleeps) is stopped by Esc — a network command, at once, no
-/// question — within 6 s; nothing of its group is left; HEAD is where it was; the log says so.
+/// question; nothing of its group is left; HEAD is where it was; the log says so. As G-R3 says
+/// it, in passes, not seconds (F-timing): the Esc's own pass stops the run's handle, the fetch's
+/// log entry says the stop ended it, and its stand-in's wait never ran out (its `ended` marker:
+/// [`HANG`], a hang guard only, outlives that wait). An Esc in the moment between the fetch's
+/// start and its handle knowing it was taken for a write's and stopped nothing (the runner's
+/// `a_command_between_its_spawn_and_its_attachment_is_its_handles_line`).
 #[test]
 fn g_a3_g_r3_esc_stops_a_pull_during_its_fetch_and_leaves_head() {
     let git = git_or_skip!();
@@ -398,8 +542,15 @@ fn g_a3_g_r3_esc_stops_a_pull_during_its_fetch_and_leaves_head() {
     repo.write("d.txt", "more\n");
     repo.commit("more on side");
     repo.run(&["checkout", "-q", "main"]);
-    let pidfile = repo.tmp.path().join("upload-pack.pid");
-    let pack = format!("echo $$ > '{}'; exec sleep 30 #", pidfile.display());
+    let (pidfile, ended) = (
+        repo.tmp.path().join("upload-pack.pid"),
+        repo.tmp.path().join("upload-pack.ended"),
+    );
+    let pack = format!(
+        "echo $$ > '{}'; sleep 30; touch '{}' #",
+        pidfile.display(),
+        ended.display()
+    );
     repo.run(&["config", "remote.origin.uploadpack", &pack]);
     let head = repo.rev("HEAD");
     let mut g = Gx::new(repo);
@@ -409,15 +560,26 @@ fn g_a3_g_r3_esc_stops_a_pull_during_its_fetch_and_leaves_head() {
     g.menu("Pull into the current branch…");
     assert_eq!(g.dialog_id(), Some(ActionId::Pull));
     g.key(Key::Enter);
-    let pid = pid_in(&pidfile);
+    let pid = pid_of(&g, &pidfile, "git fetch");
     assert!(alive(pid));
     assert!(g.status().contains("git fetch") || g.status().contains("Pull"));
-    let t = Instant::now();
-    g.esc();
-    assert!(gone_within(pid, Duration::from_secs(6)), "upload-pack left");
+    let handle = g.panel().running[0].handle.clone();
+    g.key(Key::Escape);
+    assert!(
+        handle.is_stopped(),
+        "Esc stopped the pull in its own pass: {}",
+        g.status()
+    );
+    g.idle(2);
+    assert!(gone_within(pid, HANG), "upload-pack left");
+    assert!(
+        !ended.exists(),
+        "the upload-pack's wait ran out: the stop never ended it"
+    );
     g.until_quiet("the stop and the refresh");
-    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     assert_eq!(g.repo.rev("HEAD"), head, "HEAD where it was");
+    let fetch = ending_of(&g, "git fetch");
+    assert!(stopped_as_asked(&fetch), "{fetch:?}");
     let log = g.b().git_runner().unwrap().log().entries();
     assert!(
         log.iter()
@@ -701,17 +863,17 @@ fn g_s8_bisect_is_its_own_line_and_reset_ends_it() {
 
 /// G-R5 through the window: a `pre-commit` hook that waits for ever — the status row says what
 /// git may be waiting for once it is silent (the 10 s shortened); Esc on the write asks "Stop
-/// git?"; Yes stops it within 6 s; nothing of its group is left, no `*.lock`, the commit not
-/// made, its change still staged.
+/// git?"; Yes stops it; nothing of its group is left, no `*.lock`, the commit not made, its
+/// change still staged. As G-R5 says it, in passes, not seconds (F-timing): Yes's own pass stops
+/// the run's handle, and the commit's log entry says the stop ended it. The hook's pid
+/// is waited for until the commit has ended without it ([`pid_of`]), not 10 s: on a loaded
+/// runner one `git commit` and its hook's start took longer.
 #[test]
 fn g_r5_a_waiting_hook_is_said_and_stopped_after_the_question() {
     let git = git_or_skip!();
     let repo = small(&git);
-    let pidfile = repo.tmp.path().join("hook.pid");
-    script(
-        &repo.top.join(".git/hooks/pre-commit"),
-        &format!("echo $$ > '{}'\nexec sleep 30", pidfile.display()),
-    );
+    let hook = Waits::in_dir(repo.tmp.path(), "hook");
+    script(&repo.top.join(".git/hooks/pre-commit"), &hook.body(false));
     repo.run(&["add", "a.txt"]);
     let head = repo.rev("HEAD");
     let mut g = Gx::new(repo);
@@ -723,7 +885,7 @@ fn g_r5_a_waiting_hook_is_said_and_stopped_after_the_question() {
     g.fx.typed("held");
     g.idle(2);
     g.key(Key::Enter);
-    let pid = pid_in(&pidfile);
+    let pid = pid_of(&g, &hook.pid, "git commit");
     g.until("the status row's warning", |b| {
         b.status_line()
             .text
@@ -731,17 +893,27 @@ fn g_r5_a_waiting_hook_is_said_and_stopped_after_the_question() {
     });
     g.esc();
     assert!(g.painted("Stop git?"), "{:#?}", g.texts());
-    let t = Instant::now();
+    let handle = g.panel().running[0].handle.clone();
     g.key(Key::Enter);
-    assert!(gone_within(pid, Duration::from_secs(6)), "the hook left");
+    assert!(
+        handle.is_stopped(),
+        "Yes stopped the commit in its own pass"
+    );
+    assert!(gone_within(pid, HANG), "the hook left");
+    assert!(
+        !hook.ran_out(pid),
+        "the hook got to its end: the stop never ended it"
+    );
     g.until_quiet("the stop");
-    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    let commit = ending_of(&g, "git commit");
+    assert!(stopped_as_asked(&commit), "{commit:?}");
     assert_eq!(g.repo.rev("HEAD"), head, "no commit");
     assert_eq!(
         g.repo.run(&["diff", "--cached", "--name-only"]).trim(),
         "a.txt"
     );
     assert!(!g.repo.top.join(".git/index.lock").exists());
+    hook.open();
 }
 
 /// 02 §6's write lock through the window: a second action while a write runs waits in line,
@@ -750,11 +922,8 @@ fn g_r5_a_waiting_hook_is_said_and_stopped_after_the_question() {
 fn a_second_write_waits_for_the_first() {
     let git = git_or_skip!();
     let repo = small(&git);
-    let pidfile = repo.tmp.path().join("hook.pid");
-    script(
-        &repo.top.join(".git/hooks/pre-commit"),
-        &format!("echo $$ > '{}'\nexec sleep 30", pidfile.display()),
-    );
+    let hook = Waits::in_dir(repo.tmp.path(), "hook");
+    script(&repo.top.join(".git/hooks/pre-commit"), &hook.body(false));
     repo.run(&["add", "a.txt"]);
     let mut g = Gx::new(repo);
     g.ready_in_git();
@@ -762,7 +931,7 @@ fn a_second_write_waits_for_the_first() {
     g.fx.typed("held");
     g.idle(2);
     g.key(Key::Enter);
-    pid_in(&pidfile);
+    let pid = pid_in(&hook.pid);
     let ctx = g.fx.drv.ctx.clone();
     let i = g.b().git.panel(g.repo.top()).unwrap();
     let stage = Action::Stage {
@@ -783,10 +952,15 @@ fn a_second_write_waits_for_the_first() {
     // The first stopped: the second runs.
     g.panel().running[0].handle.stop();
     g.until_quiet("both ended");
+    assert!(
+        !hook.ran_out(pid),
+        "the hook got to its end: the stop never ended it"
+    );
     assert!(g
         .repo
         .run(&["diff", "--cached", "--name-only"])
         .contains("u.txt"));
+    hook.open();
 }
 
 /// "Stop git?" goes with the write it asks about (X4-dialogs2, round 1): Esc over a commit A whose
@@ -797,10 +971,13 @@ fn a_second_write_waits_for_the_first() {
 fn the_stop_question_goes_with_its_write() {
     let git = git_or_skip!();
     let repo = small(&git);
-    let (a_pid, b_pid) = (repo.tmp.path().join("a.pid"), repo.tmp.path().join("b.pid"));
-    for (hook, pid) in [("pre-commit", &a_pid), ("post-checkout", &b_pid)] {
-        let body = format!("echo $$ > '{}'\nexec sleep 30", pid.display());
-        script(&repo.top.join(".git/hooks").join(hook), &body);
+    let (a_hook, b_hook) = (
+        Waits::in_dir(repo.tmp.path(), "a"),
+        Waits::in_dir(repo.tmp.path(), "b"),
+    );
+    for (hook, stand_in) in [("pre-commit", &a_hook), ("post-checkout", &b_hook)] {
+        let path = repo.top.join(".git/hooks").join(hook);
+        script(&path, &stand_in.body(false));
     }
     repo.run(&["add", "a.txt"]);
     repo.run(&["branch", "side"]);
@@ -812,7 +989,7 @@ fn the_stop_question_goes_with_its_write() {
     g.fx.typed("held");
     g.idle(2);
     g.key(Key::Enter);
-    pid_in(&a_pid);
+    let a = pid_in(&a_hook.pid);
     let ctx = g.fx.drv.ctx.clone();
     let i = g.b().git.panel(g.repo.top()).unwrap();
     let side = Action::CheckoutBranch {
@@ -828,8 +1005,12 @@ fn the_stop_question_goes_with_its_write() {
     assert!(g.painted("Stop git?"), "{:#?}", g.texts());
     // A ends; B runs.
     g.panel().running[0].handle.stop();
-    let b = pid_in(&b_pid);
+    let b = pid_in(&b_hook.pid);
     g.until("A's end", |b| b.git.panels[0].running.len() == 1);
+    assert!(
+        !a_hook.ran_out(a),
+        "A's hook got to its end: its stop never ended it"
+    );
     g.idle(3);
     // A's result, if its end shows one, first.
     if g.painted("[ OK ]") {
@@ -838,11 +1019,18 @@ fn the_stop_question_goes_with_its_write() {
     assert!(!g.painted("Stop git?"), "asked over B: {:#?}", g.texts());
     g.key(Key::Enter);
     g.idle(3);
-    assert!(!gone_within(b, Duration::from_millis(500)), "B was stopped");
     assert_eq!(g.panel().running.len(), 1, "B still runs");
-    g.panel().running[0].handle.stop();
-    assert!(gone_within(b, Duration::from_secs(6)));
+    let b_handle = g.panel().running[0].handle.clone();
+    assert!(!b_handle.is_stopped() && alive(b), "B was stopped");
+    b_handle.stop();
+    assert!(gone_within(b, HANG));
     g.until_quiet("B's stop");
+    assert!(
+        !b_hook.ran_out(b),
+        "B's hook got to its end: its stop never ended it"
+    );
+    a_hook.open();
+    b_hook.open();
 }
 
 /// Two commits of the same words, A behind a hook that waits and B in line behind it (the
@@ -882,7 +1070,7 @@ fn two_commits(g: &mut Gx, pids: &Path) -> i32 {
     a
 }
 
-/// The second pid the hook wrote: B's, once it runs.
+/// The second pid the hook wrote: B's, once it runs (its line waited for, at most [`HANG`]).
 fn second_pid(pids: &Path) -> i32 {
     let t = Instant::now();
     loop {
@@ -890,27 +1078,24 @@ fn second_pid(pids: &Path) -> i32 {
         if let Some(pid) = all.lines().nth(1).and_then(|l| l.trim().parse().ok()) {
             return pid;
         }
-        assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "B never ran: {all:?}"
-        );
+        assert!(t.elapsed() < HANG, "B never ran: {all:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// A repository whose pre-commit hook writes its pid to `pids` and waits; `a.txt` staged.
-fn hanging_commits(git: &Path) -> (Gx, std::path::PathBuf) {
+/// A repository whose pre-commit hook waits ([`Waits`]), each run's pid appended to its pid
+/// file and each its own `ended` marker; `a.txt` staged.
+fn hanging_commits(git: &Path) -> (Gx, Waits) {
     let repo = small(git);
-    let pids = repo.tmp.path().join("pids");
-    let body = format!("echo $$ >> '{}'\nexec sleep 30", pids.display());
-    script(&repo.top.join(".git/hooks/pre-commit"), &body);
+    let hook = Waits::in_dir(repo.tmp.path(), "hook");
+    script(&repo.top.join(".git/hooks/pre-commit"), &hook.body(true));
     repo.write("a.txt", "changed\n");
     repo.run(&["add", "a.txt"]);
     let mut g = Gx::new(repo);
     g.fx.b.git.quiet_after = Duration::from_millis(300);
     g.fx.b.git.stop_after = Duration::from_millis(300);
     g.ready_in_git();
-    (g, pids)
+    (g, hook)
 }
 
 /// "Stop git?" asks about one write, not about its words (the fix-check): two commits of the same
@@ -919,11 +1104,15 @@ fn hanging_commits(git: &Path) -> (Gx, std::path::PathBuf) {
 #[test]
 fn the_stop_question_over_a_commit_goes_with_it_not_its_twin() {
     let git = git_or_skip!();
-    let (mut g, pids) = hanging_commits(&git);
-    two_commits(&mut g, &pids);
+    let (mut g, hook) = hanging_commits(&git);
+    let a = two_commits(&mut g, &hook.pid);
     g.panel().running[0].handle.stop();
-    let b = second_pid(&pids);
+    let b = second_pid(&hook.pid);
     g.until("A's end", |b| b.git.panels[0].running.len() == 1);
+    assert!(
+        !hook.ran_out(a),
+        "A's hook got to its end: its stop never ended it"
+    );
     g.idle(3);
     if g.painted("[ OK ]") {
         g.esc();
@@ -931,10 +1120,16 @@ fn the_stop_question_over_a_commit_goes_with_it_not_its_twin() {
     assert!(!g.painted("Stop git?"), "asked over B: {:#?}", g.texts());
     g.key(Key::Enter);
     g.idle(3);
-    assert!(!gone_within(b, Duration::from_millis(500)), "B was stopped");
-    g.panel().running[0].handle.stop();
-    assert!(gone_within(b, Duration::from_secs(6)));
+    let b_handle = g.panel().running[0].handle.clone();
+    assert!(!b_handle.is_stopped() && alive(b), "B was stopped");
+    b_handle.stop();
+    assert!(gone_within(b, HANG));
     g.until_quiet("B's stop");
+    assert!(
+        !hook.ran_out(b),
+        "B's hook got to its end: its stop never ended it"
+    );
+    hook.open();
 }
 
 /// Yes stops the write it asked about alone (the fix-check, 03 §3.4: "Yes stops it"): A stops,
@@ -942,19 +1137,26 @@ fn the_stop_question_over_a_commit_goes_with_it_not_its_twin() {
 #[test]
 fn yes_stops_the_write_it_asked_about_alone() {
     let git = git_or_skip!();
-    let (mut g, pids) = hanging_commits(&git);
-    let a = two_commits(&mut g, &pids);
+    let (mut g, hook) = hanging_commits(&git);
+    let a = two_commits(&mut g, &hook.pid);
     g.key(Key::Enter);
-    assert!(gone_within(a, Duration::from_secs(6)), "A stopped");
-    let b = second_pid(&pids);
+    assert!(gone_within(a, HANG), "A stopped");
+    let b = second_pid(&hook.pid);
     g.until("A's end", |b| b.git.panels[0].running.len() == 1);
     assert!(
-        !gone_within(b, Duration::from_millis(500)),
-        "B was stopped too"
+        !hook.ran_out(a),
+        "A's hook got to its end: Yes never ended it"
     );
-    g.panel().running[0].handle.stop();
-    assert!(gone_within(b, Duration::from_secs(6)));
+    let b_handle = g.panel().running[0].handle.clone();
+    assert!(!b_handle.is_stopped() && alive(b), "B was stopped too");
+    b_handle.stop();
+    assert!(gone_within(b, HANG));
     g.until_quiet("B's stop");
+    assert!(
+        !hook.ran_out(b),
+        "B's hook got to its end: its stop never ended it"
+    );
+    hook.open();
 }
 
 /// G-K1: each slot of 03 §9.1 does its row's action on each kind of row, and the F-key row
@@ -1632,28 +1834,48 @@ fn the_banners_continue_reads_before_it_plans() {
 
 /// 02 §6, 03 §3.4: closing the window while a write runs waits for it — the run is handed over
 /// when the browser goes, and `open`'s end waits for it and prints its result; the commit is
-/// made.
+/// made. The commit's hook waits at a gate the test opens once the window is gone, so the write
+/// still runs as it closes (F-timing: a hook that slept 1 s could be over by then on a loaded
+/// runner, and its pid was waited for 10 s at most), then takes 1 s more, so a close that did not
+/// wait for it would find no commit; it waits no longer than its pid file, so a test that fails
+/// before the gate leaves no hook behind once its folder goes, nor longer than [`HANG`], so a
+/// close that waits for the write before the gate opens fails at the HEAD below, the commit made
+/// after all, instead of hanging (F-3).
 #[test]
 fn closing_the_window_waits_for_a_running_write() {
     let git = git_or_skip!();
     let repo = small(&git);
-    let pidfile = repo.tmp.path().join("hook.pid");
+    let (pidfile, gate) = (
+        repo.tmp.path().join("hook.pid"),
+        repo.tmp.path().join("gate"),
+    );
     script(
         &repo.top.join(".git/hooks/pre-commit"),
-        &format!("echo $$ > '{}'\nsleep 1", pidfile.display()),
+        &format!(
+            "echo $$ > '{}'\n{}\nsleep 1",
+            pidfile.display(),
+            gate_loop(&gate, &pidfile, HANG)
+        ),
     );
     repo.run(&["add", "a.txt"]);
+    let head = repo.rev("HEAD");
     let mut g = Gx::new(repo);
     g.ready_in_git();
     g.f(Key::F7);
     g.fx.typed("made while closing");
     g.idle(2);
     g.key(Key::Enter);
-    pid_in(&pidfile);
+    pid_of(&g, &pidfile, "git commit");
     assert_eq!(g.panel().running.len(), 1, "the commit runs");
     let Gx { repo, fx } = g;
     let leftover = fx.b.leftover.clone();
     drop(fx);
+    assert_eq!(
+        repo.rev("HEAD"),
+        head,
+        "the commit still runs as the window goes"
+    );
+    std::fs::write(&gate, "").unwrap();
     leftover.borrow_mut().finish();
     assert_eq!(
         repo.run(&["log", "-1", "--format=%s"]).trim(),
@@ -2405,12 +2627,14 @@ fn x4_menu_a_runs_end_waits_for_the_other_panels_dialog_and_is_heard() {
 // and what it carries out agree.
 
 /// A tree whose worker is never made while it is open: its side says it reads the tree, Enter,
-/// Space, Esc and the letters are its keys (05 §1), and its connect returns once it closes (at
-/// most 30 s).
+/// Space, Esc and the letters are its keys (05 §1), and its connect returns once it closes —
+/// by Esc, F10 or Enter, or the window going, a failed test's included (the flag is `Closed`'s,
+/// set when it is dropped). No limit besides (F-timing: 30 s before, a clock a loaded runner's
+/// passes with the tree open could outlast, the tree then failing under the test): nothing
+/// waits for the thread, so it can hang nothing.
 fn a_tree_that_waits(g: &mut Gx) {
     let connect: TreeConnect = Arc::new(|closed: &AtomicBool| {
-        let t = Instant::now();
-        while !closed.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(30) {
+        while !closed.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
         bail!("the test's tree, closed")
@@ -2660,14 +2884,11 @@ impl Asking {
         });
     }
 
-    /// Waits (at most 10 s, drawing no pass) until the question is queued.
+    /// Waits (at most [`HANG`], drawing no pass) until the question is queued.
     fn until_queued(&self) {
         let t = Instant::now();
         while !self.queued.load(Ordering::Acquire) {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the copy never asked"
-            );
+            assert!(t.elapsed() < HANG, "the copy never asked");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -2803,10 +3024,7 @@ fn f_git_listq_a_click_in_the_pass_the_question_arrives_runs() {
     );
     let t = Instant::now();
     while g.repo.rev("HEAD") != light {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "the click ran nothing"
-        );
+        assert!(t.elapsed() < HANG, "the click ran nothing");
         g.idle(1);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -2848,7 +3066,7 @@ fn f_git_listq_a_dialog_heard_in_a_pass_takes_its_keys() {
     while !(g.b().git.panels[i].running.first())
         .is_some_and(|r| r.worker.as_ref().is_some_and(|w| w.is_finished()))
     {
-        assert!(t.elapsed() < Duration::from_secs(20), "the run never ended");
+        assert!(t.elapsed() < HANG, "the run never ended");
         std::thread::sleep(Duration::from_millis(5));
     }
     let list = (g.b().panels[0].dir.clone(), g.b().panels[0].highlight);
@@ -2913,14 +3131,14 @@ pub(super) fn a_run_that_runs(
     (id, tx)
 }
 
-/// Waits, drawing no pass, until panel `i`'s first run's worker has sent its end: the next pass
-/// hears it.
+/// Waits, drawing no pass, until panel `i`'s first run's worker has sent its end (at most
+/// [`HANG`]): the next pass hears it.
 fn its_end_sent_unheard(g: &Gx, i: usize) {
     let t = Instant::now();
     while !(g.b().git.panels[i].running.first())
         .is_some_and(|r| r.worker.as_ref().is_some_and(|w| w.is_finished()))
     {
-        assert!(t.elapsed() < Duration::from_secs(20), "the run never ended");
+        assert!(t.elapsed() < HANG, "the run never ended");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -3030,7 +3248,7 @@ fn f_git_listq_a_page_asked_beside_the_tree_is_read() {
     let last = git_panel::RowKey::of(&g.view().rows()[before - 1]);
     assert!(g.panel_mut().view.select(last), "the bar on the last row");
     let t = Instant::now();
-    while g.view().rows().len() == before && t.elapsed() < Duration::from_secs(10) {
+    while g.view().rows().len() == before && t.elapsed() < HANG {
         g.idle(1);
         std::thread::sleep(Duration::from_millis(10));
     }

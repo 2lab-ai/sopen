@@ -9,9 +9,9 @@
 //! name tests (missing ones fail under `SOPEN_REQUIRE_SHELLS=1`, as `forward.rs`'s lanes do).
 
 use crate::git::runner::{
-    kill_words, mask_credentials, quote, Class, Done, Ending, Faults, GitCommand, GitRunner,
-    Handle, Limits, LocalGit, Running, ShellGit, Snippet, SshGit, StopBy, Stopped, LOCAL_REPO_ENV,
-    LOCATE, MAX_ARGS,
+    attach_pause, kill_words, mask_credentials, quote, Class, Done, Ending, Faults, GitCommand,
+    GitRunner, Handle, Limits, LocalGit, Running, ShellGit, Snippet, SshGit, StopBy, Stopped,
+    LOCAL_REPO_ENV, LOCATE, MAX_ARGS,
 };
 use crate::remote::exec;
 use std::ffi::OsString;
@@ -21,8 +21,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+/// How long a wait for something that does come — a marker, a `sopen-pid` line, a group's end,
+/// a command's end — is given before the test fails: a guard against a hang, never what decides
+/// a race (F-timing; the browser's tests' `s2::HANG`, the same 60 s).
+const HANG: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -722,16 +727,19 @@ fn a_fetch_that_needs_a_password_fails_at_once() {
 // ---------------------------------------------------------------------------------------------
 // G-R3: stopping
 
-/// `fetch --upload-pack='touch <marker>; sleep 30; git-upload-pack' <origin>`: a fetch that
-/// waits 30 s on the "server", the marker made once it waits.
+/// `fetch --upload-pack='touch <marker>; sleep 30; touch <marker>.ended; git-upload-pack'
+/// <origin>`: a fetch that waits 30 s on the "server", the marker made once it waits, and
+/// `<marker>.ended` ([`ended`]) only if the wait ran out — so a stop that never ended it is told
+/// from one that did, whatever a hang guard longer than the wait saw (F1).
 fn slow_fetch(fx: &Fixture, repo: &Path, marker: &Path) -> GitCommand {
     let origin = fx.repo(&format!(
         "{}-origin",
         repo.file_name().unwrap().to_string_lossy()
     ));
     let upload = format!(
-        "--upload-pack=touch {}; sleep 30; git-upload-pack",
-        sh_word(marker)
+        "--upload-pack=touch {}; sleep 30; touch {}; git-upload-pack",
+        sh_word(marker),
+        sh_word(&ended(marker))
     );
     GitCommand::new(
         Class::Network,
@@ -740,8 +748,18 @@ fn slow_fetch(fx: &Fixture, repo: &Path, marker: &Path) -> GitCommand {
     )
 }
 
-/// G-R3 (03:1107), the runner's half: Esc on a fetch whose upload-pack sleeps 30 s → within 6 s
-/// the log says `stopped`, no process of its group is left and no `*.lock` exists. Locally the
+/// The marker [`slow_fetch`]'s upload-pack makes if its 30 s ran out.
+fn ended(marker: &Path) -> PathBuf {
+    let mut name = marker.as_os_str().to_os_string();
+    name.push(".ended");
+    PathBuf::from(name)
+}
+
+/// G-R3 (03:1107), the runner's half: Esc on a fetch whose upload-pack sleeps 30 s → the log says
+/// `stopped` (as asked), no process of its group is left and no `*.lock` exists; the waits are
+/// hang guards, no clock decides it (F-timing). `stopped` alone does not say a signal ended it —
+/// the stop says so once its grace is over, the group gone or not — so the upload-pack's
+/// `.ended` marker, never made, is what tells the stop's end from its own (F1). Locally the
 /// group is git's own (a session of its own); through `ShellGit` it is the pid of the
 /// `sopen-pid` line — the login shell's, which sshd would make a session leader — and the stop
 /// travels as `exec 'kill' '-TERM' '--' '-<pid>'` through the login shell.
@@ -756,24 +774,16 @@ fn esc_stops_a_slow_fetch_and_its_whole_group() {
             .start(&slow_fetch(&fx, &repo, &marker), &handle)
             .unwrap();
         let group = Group(running.pid());
-        wait_for("the upload-pack's sleep", Duration::from_secs(10), || {
-            marker.exists()
-        });
+        wait_for("the upload-pack's sleep", HANG, || marker.exists());
         if lane != "local" {
-            wait_for("the sopen-pid line", Duration::from_secs(5), || {
+            wait_for("the sopen-pid line", HANG, || {
                 running.remote_pid().is_some()
             });
             assert_eq!(running.remote_pid(), Some(running.pid()), "{lane}");
         }
         assert!(group.alive());
-        let t = Instant::now();
         handle.stop();
         let done = running.finish();
-        assert!(
-            t.elapsed() < Duration::from_secs(6),
-            "{lane}: {:?}",
-            t.elapsed()
-        );
         assert!(
             matches!(
                 done.ending,
@@ -789,7 +799,11 @@ fn esc_stops_a_slow_fetch_and_its_whole_group() {
             done.entry.ending.to_string().starts_with("stopped"),
             "{lane}"
         );
-        wait_for("the group gone", Duration::from_secs(1), || !group.alive());
+        wait_for("the group gone", HANG, || !group.alive());
+        assert!(
+            !ended(&marker).exists(),
+            "{lane}: the upload-pack's wait ran out: the stop never ended it"
+        );
         assert_eq!(
             lock_files(&repo.join(".git")),
             Vec::<PathBuf>::new(),
@@ -812,10 +826,8 @@ fn with_the_master_gone_a_stop_says_it_may_still_be_running() {
         .start(&slow_fetch(&fx, &repo, &marker), &handle)
         .unwrap();
     let group = Group(running.pid());
-    wait_for("the upload-pack's sleep", Duration::from_secs(10), || {
-        marker.exists()
-    });
-    wait_for("the sopen-pid line", Duration::from_secs(5), || {
+    wait_for("the upload-pack's sleep", HANG, || marker.exists());
+    wait_for("the sopen-pid line", HANG, || {
         running.remote_pid().is_some()
     });
     faults.master_gone.store(true, Ordering::SeqCst);
@@ -1086,6 +1098,31 @@ fn a_missing_master_is_revived_before_a_write() {
     assert_eq!(faults.dispatched.load(Ordering::SeqCst), 1);
 }
 
+/// Esc during the master's revival before a write (03 §3.2, §3.4): the command is never sent —
+/// `NotSent`, its hook never run — not started only to be stopped once attached.
+#[test]
+fn a_stop_during_the_masters_revival_sends_nothing() {
+    let Some(fx) = fixture() else { return };
+    let (repo, counter) = counted_repo(&fx, "revived-stopped");
+    let (runner, faults) = fx.shell();
+    faults.master_gone.store(true, Ordering::SeqCst);
+    let handle = Handle::new();
+    let (f, esc) = (faults.clone(), handle.clone());
+    let runner = runner.with_revive(Arc::new(move || {
+        // The owner's Esc while it reconnects.
+        esc.stop();
+        f.master_gone.store(false, Ordering::SeqCst);
+        Ok(())
+    }));
+    let done = runner.run(&commit(&repo, "never sent\n"), &handle);
+    assert_eq!(
+        done.ending,
+        Ending::NotSent("stopped before it was sent".into())
+    );
+    assert_eq!(runs(&counter), 0, "the commit ran");
+    assert_eq!(faults.dispatched.load(Ordering::SeqCst), 0);
+}
+
 /// 03 §3.2: a master that cannot be revived means the command was never sent.
 #[test]
 fn a_master_that_cannot_be_revived_sends_nothing() {
@@ -1305,8 +1342,105 @@ fn a_fourth_command_waits_for_a_slot() {
         r.finish();
     }
     for g in &groups {
-        wait_for("the group gone", Duration::from_secs(6), || !g.alive());
+        wait_for("the group gone", HANG, || !g.alive());
     }
+}
+
+/// 03 §3.4 (Esc stops a network command at once): a command given a handle is the handle's
+/// `command_line` from before its process is — while it waits for a slot, as here, and in the
+/// moment between its spawn and its attachment — so the panel's Esc knows the fetch it is to
+/// stop. Before, it was known only once attached: an Esc in that moment took the fetch for a
+/// write and stopped nothing — a way `s3::g_a3_g_r3_…` ends in "upload-pack left" (F-timing; so
+/// it does with a pause put between the spawn and the attachment). The wait for its line is a
+/// hang guard only: it is there before the thread can reach the slot.
+#[test]
+fn a_command_on_its_way_to_be_sent_is_its_handles_line() {
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("on-its-way");
+    let runner = fx.local();
+    let hang = read(repo.as_os_str(), &["-c", "alias.hang=!sleep 30", "hang"]);
+    let holders: Vec<Handle> = (0..3).map(|_| Handle::new()).collect();
+    let running: Vec<Running> = holders
+        .iter()
+        .map(|h| runner.start(&hang, h).unwrap())
+        .collect();
+    let groups: Vec<Group> = running.iter().map(|r| Group(r.pid())).collect();
+    assert_eq!(runner.in_flight(), 3);
+    let fetch = GitCommand::new(Class::Network, repo.as_os_str(), ["fetch", "origin"]);
+    let line = fetch.command_line();
+    let handle = Handle::new();
+    let (r, h) = (runner.clone(), handle.clone());
+    let waiting = std::thread::spawn(move || r.run(&fetch, &h));
+    wait_for("the fetch's line on its handle", HANG, || {
+        handle.command_line().as_deref() == Some(line.as_str())
+    });
+    assert!(!waiting.is_finished(), "it waits for a slot");
+    // Esc now: it is never sent, and nothing is on its way any more.
+    handle.stop();
+    let done = waiting.join().unwrap();
+    assert_eq!(
+        done.ending,
+        Ending::NotSent("stopped before it was sent".into())
+    );
+    assert_eq!(handle.command_line(), None);
+    for h in &holders {
+        h.stop();
+    }
+    for r in running {
+        r.finish();
+    }
+    for g in &groups {
+        wait_for("the group gone", HANG, || !g.alive());
+    }
+}
+
+/// A command held in folder `.0`'s [`attach_pause`], let go when this goes, its handle `.1`
+/// stopped first (F-2): a test that fails while it waits there leaves neither its thread waiting
+/// for ever nor its process unreaped — stopped once attached, it ends and `finish` reaps it.
+struct Paused<'a>(&'a std::ffi::OsStr, &'a Handle);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        self.1.stop();
+        attach_pause::release(self.0);
+    }
+}
+
+/// The moment the handle's fix is for (F-timing; 03 §3.4): a fetch between its spawn and its
+/// attachment to its handle — held there by the tests' pause ([`attach_pause`]) — is already the
+/// handle's line, so Esc's `stop_if` reads it under the handle's lock: a question for a write
+/// declines, the one for a network command stops it at once, and once attached it ends
+/// `stopped`, its upload-pack's wait never run out. Before, the line came with the attachment,
+/// and Esc there took the fetch for a write (`s3::g_a3_g_r3_…`'s "upload-pack left").
+#[test]
+fn a_command_between_its_spawn_and_its_attachment_is_its_handles_line() {
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("spawned");
+    let marker = fx.root.join("waiting-spawned");
+    let fetch = slow_fetch(&fx, &repo, &marker);
+    let line = fetch.command_line();
+    attach_pause::arm(repo.as_os_str());
+    let handle = Handle::new();
+    let _paused = Paused(repo.as_os_str(), &handle);
+    let (runner, h) = (fx.local(), handle.clone());
+    let started = std::thread::spawn(move || runner.start(&fetch, &h).map(Running::finish));
+    assert!(
+        attach_pause::reached(repo.as_os_str(), HANG),
+        "spawned, not attached"
+    );
+    assert_eq!(handle.command_line().as_deref(), Some(line.as_str()));
+    let starts = |word: &'static str| move |l: Option<&str>| l.is_some_and(|l| l.starts_with(word));
+    assert!(!handle.stop_if(starts("git commit")), "a write's question");
+    assert!(!handle.is_stopped());
+    assert!(handle.stop_if(starts("git fetch")), "a network command's");
+    attach_pause::release(repo.as_os_str());
+    let done = started.join().unwrap().expect("sent before the stop");
+    assert!(
+        matches!(&done.ending, Ending::Stopped(s) if s.by == StopBy::Asked),
+        "{}",
+        done.ending
+    );
+    assert!(!ended(&marker).exists(), "the stop never ended it");
 }
 
 /// One handle given to several commands at once (a load's parallel reads): one `stop` ends
@@ -1323,7 +1457,7 @@ fn one_stop_ends_every_command_of_a_handle() {
         let second = runner.start(&hang, &handle).unwrap();
         let groups = [Group(first.pid()), Group(second.pid())];
         if lane != "local" {
-            wait_for("the sopen-pid lines", Duration::from_secs(5), || {
+            wait_for("the sopen-pid lines", HANG, || {
                 first.remote_pid().is_some() && second.remote_pid().is_some()
             });
         }
@@ -1336,13 +1470,16 @@ fn one_stop_ends_every_command_of_a_handle() {
                 done.ending
             );
         }
+        // The one clock kept here: `Stopped` alone does not say a signal ended them (the stop
+        // says it once its grace is over, the groups gone or not), and their 30 s `sleep` is
+        // what they would end by otherwise — so a stop that sends no signal fails only here.
         assert!(
             t.elapsed() < Duration::from_secs(6),
             "{lane}: {:?}",
             t.elapsed()
         );
         for g in &groups {
-            wait_for("the group gone", Duration::from_secs(1), || !g.alive());
+            wait_for("the group gone", HANG, || !g.alive());
         }
         let later = runner.run(&hang, &handle);
         assert_eq!(
@@ -1545,42 +1682,86 @@ fn a_cut_in_stderr_never_shows_a_secret() {
 }
 
 /// Review 1.3: a record that never meets its delimiter, and output past what `finish` collects,
-/// stop the command with `StopBy::Overflow` instead of growing without end. The flood never
-/// ends by itself (S3-C): a finite one (8 MiB) lets the command also end on its own around the
-/// stop — after the bound was passed, while the stop was on its way — so the ending depends on
-/// which comes first (the remote stop's `-0` look at a group already ended, a `SIGPIPE` status),
-/// the one timing-dependent branch here; endless, the command ends only through the bound's stop.
-/// (One loaded run in three failed at the `max_output` assertion; its ending was not recorded.)
+/// stop the command with `StopBy::Overflow` instead of growing without end. The flood does not
+/// end by itself first (S3-C): a short one (8 MiB) lets the command also end on its own around
+/// the stop — after the bound was passed, while the stop was on its way — so the ending depends
+/// on which comes first (the remote stop's `-0` look at a group already ended, a `SIGPIPE`
+/// status), the one timing-dependent branch here. (One loaded run in three failed at the
+/// `max_output` assertion; its ending was not recorded.) It ends past 1 GiB, its end marked, so
+/// a stop that never comes fails the test then instead of hanging it, and a flood that ended
+/// itself is said as that. A stop that comes and whose signal never lands is the other way it
+/// could hang (F-1): the stop gives up after its grace, the reader stops draining, the flood
+/// blocks on its full pipe and `finish` waits for its exit for ever — so each command is read and
+/// finished on a thread of its own, its end awaited at most [`HANG`], and its group's guard ends
+/// the flood when it fails there.
+/// Two clocks of the stop itself are kept out of it (F-timing, once more at load 33–45): the
+/// remote stop gives up on a group whose `sopen-pid` line its reader has not had within 2 s
+/// (`stop sent`), and the bound's stop can come a moment after the start, so remotely the line is
+/// waited for first, as the other remote stops here do — the one-shot `run` is its `start` and
+/// `finish` here, in both lanes, for its group's guard; and whether the group took the `SIGKILL`
+/// after the grace is the machine's, not the bound's, so the entry is read up to it.
 #[test]
 fn a_record_or_an_output_past_its_bound_is_stopped() {
     let Some(fx) = fixture() else { return };
     let repo = fx.repo("overflow");
-    // Output with no newline that never ends: only the stop ends it.
-    let alias = "alias.flood=!tr '\\0' x < /dev/zero";
-    let flood = read(repo.as_os_str(), &["-c", alias, "flood"]);
+    // Output with no newline that ends only past 1 GiB — so a stop that never comes fails the
+    // test there rather than hangs it — marking its own end: only the stop may end it. The pipe
+    // holds the flood to the reader's pace, past the bound too (it drains until the stop has
+    // ended it), and a debug build reads about 30 MB/s: half a minute and more between the
+    // bound's stop and the flood's own end.
+    let ended = fx.root.join("flood-ended");
+    let alias = format!(
+        "alias.flood=!head -c 1073741824 /dev/zero | tr '\\0' x; touch {}",
+        sh_word(&ended)
+    );
+    let flood = read(repo.as_os_str(), &["-c", &alias, "flood"]);
     let mib = 1024 * 1024;
     for (lane, runner) in fx.lanes() {
-        let mut running = runner
-            .start(&flood.clone().max_record(mib), &Handle::new())
-            .unwrap();
-        assert_eq!(running.read_record(b'\n'), None, "{lane}");
-        let done = running.finish();
+        // Started, and remotely its `sopen-pid` line in, before anything is read past a bound;
+        // then — a record read first, with `record` — finished on a thread of its own, its end
+        // awaited at most HANG under its group's guard.
+        let ended_as = |cmd: GitCommand, record: bool| -> (Option<Vec<u8>>, Done) {
+            let mut running = runner.start(&cmd, &Handle::new()).unwrap();
+            let _group = Group(running.pid());
+            if lane != "local" {
+                wait_for("the sopen-pid line", HANG, || {
+                    running.remote_pid().is_some()
+                });
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let read = record.then(|| running.read_record(b'\n')).flatten();
+                let _ = tx.send((read, running.finish()));
+            });
+            match rx.recv_timeout(HANG) {
+                Ok(ended) => ended,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("{lane}: the overflow's stop never ended the flood")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{lane}: its reader failed"),
+            }
+        };
+        let (record, done) = ended_as(flood.clone().max_record(mib), true);
+        assert_eq!(record, None, "{lane}");
+        assert!(!ended.exists(), "{lane}: the flood ended by itself");
         assert!(
             matches!(&done.ending, Ending::Stopped(s) if s.by == StopBy::Overflow(mib)),
             "{lane}: {}",
             done.ending
         );
-        let done = runner.run(&flood.clone().max_output(mib), &Handle::new());
+        let (_, done) = ended_as(flood.clone().max_output(mib), false);
+        assert!(!ended.exists(), "{lane}: the flood ended by itself");
         assert!(
             matches!(&done.ending, Ending::Stopped(s) if s.by == StopBy::Overflow(mib)),
             "{lane}: {}",
             done.ending
         );
         assert!(done.stdout.len() <= mib, "{lane}: {}", done.stdout.len());
-        assert_eq!(
-            done.entry.ending.to_string(),
-            format!("stopped: more than {mib} bytes of output"),
-            "{lane}"
+        let said = done.entry.ending.to_string();
+        assert!(
+            said.strip_prefix(&format!("stopped: more than {mib} bytes of output"))
+                .is_some_and(|rest| rest.is_empty() || rest == " (SIGKILL)"),
+            "{lane}: {said}"
         );
     }
 }

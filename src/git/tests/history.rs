@@ -188,6 +188,7 @@ impl Git for TestGit {
             code: status.code(),
             stdout: out.join().unwrap(),
             stderr: err.join().unwrap(),
+            signal: None,
         })
     }
 
@@ -233,6 +234,7 @@ impl TestPipe {
             code,
             stdout: Vec::new(),
             stderr,
+            signal: None,
         }
     }
 }
@@ -917,7 +919,8 @@ fn sample(n: usize, odd: bool) -> (crate::git::model::CommitRow, Vec<u8>) {
 
 /// A runner whose one log stream is scripted: `chunks`, each one read at a time (cut to the
 /// reader's buffer), then `endless` more bytes of `x` (output that never ends a record, capped
-/// so a reader that does not stop still ends), then stdout's end and the exit `code`.
+/// so a reader that does not stop still ends), then stdout's end and the exit `code` (with none,
+/// the `signal` that ended it, [`Scripted::killed`]).
 struct Scripted {
     pipe: Mutex<Option<ScriptedPipe>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -927,6 +930,7 @@ struct ScriptedPipe {
     chunks: std::collections::VecDeque<Vec<u8>>,
     endless: usize,
     code: Option<i32>,
+    signal: Option<i32>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -938,10 +942,20 @@ impl Scripted {
                 chunks: chunks.into(),
                 endless,
                 code,
+                signal: None,
                 stopped: stopped.clone(),
             })),
             stopped,
         }
+    }
+
+    /// `chunks`, then an end with no exit status: `signal` ended it.
+    fn killed(chunks: Vec<Vec<u8>>, signal: Option<i32>) -> Scripted {
+        let git = Scripted::new(chunks, 0, None);
+        if let Some(pipe) = git.pipe.lock().unwrap().as_mut() {
+            pipe.signal = signal;
+        }
+        git
     }
 
     /// The stream of `bytes` handed out `sizes` bytes at a time, in turn.
@@ -1006,6 +1020,7 @@ impl Pipe for ScriptedPipe {
             code: self.code,
             stdout: Vec::new(),
             stderr: b"fatal: scripted\n".to_vec(),
+            signal: self.signal,
         }
     }
 }
@@ -1033,6 +1048,40 @@ fn records_split_across_pipe_reads_are_rebuilt() {
         assert_eq!(page.end, PageEnd::AllLoaded);
         assert_eq!(stream.bytes_read(), bytes.len() as u64);
     }
+}
+
+/// F-git-kill: a log that a signal ended says which, and one that ended with neither an exit
+/// status nor a signal says that; so does a read's error.
+#[test]
+fn an_end_by_a_signal_is_named() {
+    let (first, record) = sample(1, false);
+    for (signal, said) in [
+        (Some(9), "git log ended by signal 9"),
+        (None, "git log ended without an exit status"),
+    ] {
+        let git = Scripted::killed(vec![record.clone()], signal);
+        let page = scripted_stream(&git).page(PAGE);
+        assert_eq!(page.rows, vec![first.clone()]);
+        assert_eq!(page.end, PageEnd::Error(said.into()));
+    }
+    let read = |code, signal| {
+        let message = "fatal: scripted".into();
+        history::ReadError::Exit {
+            code,
+            signal,
+            message,
+        }
+        .to_string()
+    };
+    assert_eq!(read(Some(1), None), "git exited with 1: fatal: scripted");
+    assert_eq!(
+        read(None, Some(15)),
+        "git ended by signal 15: fatal: scripted"
+    );
+    assert_eq!(
+        read(None, None),
+        "git ended without an exit status: fatal: scripted"
+    );
 }
 
 /// Review round 1, item 3 (as the coordinator revised it): after a full page, a record whose
