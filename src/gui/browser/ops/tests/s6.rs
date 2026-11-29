@@ -463,3 +463,126 @@ fn the_delete_dialog_enter_clicks_the_focused_button_and_space_deletes_nothing()
         "Enter clicked Delete"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-cut: the list's dialogs lay out by the terminal their pass is shown in.
+
+/// A file name whose delete question is one full row at 60 columns (52 cells inside), 35 of its
+/// letters Cyrillic: one cell each on the grid, two in a terminal that draws a glyph of ambiguous
+/// width in two.
+const CYRILLIC_FILE: &str = "Отчёт об исправлении ошибок разбора пути.txt";
+
+/// The delete question for [`CYRILLIC_FILE`].
+const CYRILLIC_QUESTION: &str = "Delete Отчёт об исправлении ошибок разбора пути.txt?";
+
+/// F8 on [`CYRILLIC_FILE`] in a 60×30 window whose passes are shown in an ambiguous-wide terminal
+/// or not (`wide`, from the first pass): the delete dialog's layer of cells.
+fn cyrillic_delete(drv: &mut Driver, wide: bool) -> Arc<cells::Layer> {
+    let (mut h, _) = host(&[]);
+    let file = entry(CYRILLIC_FILE, EntryKind::File, 10);
+    h.panel.fill("/srv/src".to_string(), vec![file], None, None);
+    at(&mut h.panel, CYRILLIC_FILE);
+    cells::set_ambiguous_wide(&drv.ctx, wide);
+    delete_says(drv, &mut h, None, Removal::Trash, true);
+    (cells::layers(&drv.ctx).into_iter())
+        .find(|l| cells::row_text(&l.buf, l.buf.area.y).0.contains("Delete"))
+        .expect("the delete dialog in cells")
+}
+
+/// The rows of `l` as text, and as an ambiguous-wide terminal is sent them: printed by the real
+/// printer (`term::Term`, its `wide` on), a letter it lays in two cells read once.
+fn rows_and_printed(l: &cells::Layer) -> (Vec<String>, Vec<String>) {
+    let a = l.buf.area;
+    let rows = (a.top()..a.bottom())
+        .map(|y| cells::row_text(&l.buf, y).0)
+        .collect();
+    let mut t = crate::gui::term::Term::new(std::io::sink(), true);
+    t.wide = true;
+    let screen = crate::gui::term::Screen {
+        buf: l.buf.clone(),
+        caret: None,
+        hand_offs: vec![],
+    };
+    t.draw(&screen).expect("printed");
+    let buf = t.shown().expect("printed");
+    let printed = (a.top()..a.bottom())
+        .map(|y| {
+            (a.left()..a.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect()
+        })
+        .collect();
+    (rows, printed)
+}
+
+/// A box's inside, one line: its rows without the frame and the blanks at their ends.
+fn inside_of(rows: &[String]) -> String {
+    (rows.iter())
+        .map(|r| r.trim().trim_matches(['║', '|']).trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// F-wide-cut, a dialog of the list's (F8): in a terminal that draws a glyph of ambiguous width in
+/// two cells, the question for a file named in Cyrillic prints whole — wrapped by the cells that
+/// terminal lays it in, never cut with `~`. In the window, and in a terminal that draws such a
+/// glyph in one cell, the dialog is exactly as before: the question one full row of 52 cells.
+#[test]
+fn the_delete_question_prints_whole_in_an_ambiguous_wide_terminal() {
+    assert_eq!(cells::width(CYRILLIC_QUESTION), 52, "one full row");
+    let mut drv = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    let (rows, printed) = rows_and_printed(&cyrillic_delete(&mut drv, true));
+    assert!(
+        inside_of(&printed).contains(CYRILLIC_QUESTION),
+        "cut:\n{printed:#?}"
+    );
+    assert!(inside_of(&rows).contains(CYRILLIC_QUESTION), "{rows:#?}");
+
+    let mut drv = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    let narrow = cyrillic_delete(&mut drv, false);
+    let (rows, _) = rows_and_printed(&narrow);
+    assert_eq!(narrow.buf.area, Cells::new(1, 10, 58, 10), "{rows:#?}");
+    assert_eq!(rows[2], format!("║ {CYRILLIC_QUESTION} ║  "), "{rows:#?}");
+}
+
+/// F-wide-cut: a pass of the window after one shown in an ambiguous-wide terminal on the same
+/// thread (F12's switch runs the window there) lays its dialogs out for the window: the question
+/// one row, as ever — the terminal's box a row taller — and so does a layout made after it.
+#[test]
+fn a_window_pass_after_an_ambiguous_wide_one_lays_out_for_the_window() {
+    let mut wide = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    let in_wide = cyrillic_delete(&mut wide, true);
+    let mut window = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    let in_window = cyrillic_delete(&mut window, false);
+    assert_eq!(in_window.buf.area, Cells::new(1, 10, 58, 10));
+    assert_eq!(in_wide.buf.area.height, in_window.buf.area.height + 1);
+    let parts = [Part::Text(CYRILLIC_QUESTION.into(), Ink::Text)];
+    let grid = Grid::over(window.ctx.content_rect());
+    let laid = dialog::layout(grid, "Delete", 60, &parts);
+    assert_eq!(laid.texts(), [CYRILLIC_QUESTION], "laid out for the window");
+}
+
+/// F-wide-cut: outside a pass a box is laid out for the last pass begun on the thread
+/// (`cells::pass_wide`'s documented rule; no production code lays one out there): after a pass
+/// shown in an ambiguous-wide terminal, the question wraps by its cells, on two rows; after a
+/// window's pass, it is one row again. Neither pass is running then (`cells::in_pass`).
+#[test]
+fn a_layout_between_passes_is_the_last_passs() {
+    let parts = [Part::Text(CYRILLIC_QUESTION.into(), Ink::Text)];
+    let question = |drv: &Driver| {
+        let grid = Grid::over(drv.ctx.content_rect());
+        dialog::layout(grid, "Delete", 60, &parts).texts()
+    };
+    let mut wide = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    cyrillic_delete(&mut wide, true);
+    assert!(!cells::in_pass() && cells::pass_wide());
+    assert_eq!(
+        question(&wide),
+        ["Delete Отчёт об исправлении", "ошибок разбора пути.txt?"]
+    );
+    let mut window = Driver::new(60.0 * chrome::CELL.x, 30.0 * chrome::CELL.y);
+    cyrillic_delete(&mut window, false);
+    assert!(!cells::in_pass() && !cells::pass_wide());
+    assert_eq!(question(&window), [CYRILLIC_QUESTION]);
+}

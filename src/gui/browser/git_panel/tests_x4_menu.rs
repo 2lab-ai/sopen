@@ -2399,8 +2399,9 @@ fn opened_covers(fx: &Fx) -> Option<Vec<Cells>> {
 
 /// [`opened_covers`] of `view` on `grid`.
 fn opened_on(view: &GitView, grid: &Grid) -> Option<Vec<Cells>> {
-    (view.quick.as_ref().map(|d| d.covers(grid)))
-        .or_else(|| view.dialog.as_ref().map(|d| d.covers(grid)))
+    let wide = cells::pass_wide();
+    (view.quick.as_ref().map(|d| d.covers(grid, wide)))
+        .or_else(|| view.dialog.as_ref().map(|d| d.covers(grid, wide)))
 }
 
 /// The panel's own layer of cells in the pass just run in `ctx`, as it painted it, and that layer

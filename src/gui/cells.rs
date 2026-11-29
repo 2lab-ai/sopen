@@ -16,7 +16,8 @@
 //!   [`runs`]): character, colours and caret per cell.
 //! - [`index256`]: a skin colour in a 256-colour terminal (10 §5).
 //! - [`set_ambiguous_wide`], [`ambiguous_wide`]: whether the passes are shown in a terminal that
-//!   draws a glyph of ambiguous width in two cells (10 §10).
+//!   draws a glyph of ambiguous width in two cells (10 §10); [`pass_wide`]: whether the pass
+//!   running on this thread is, for what is laid out without its context (F-wide-cut).
 //!
 //! A buffer is one layer, and a wide glyph half written over is erased (see [`put`]) inside it
 //! only. A later layer whose cells cover half of a wide glyph in an earlier one leaves the glyph's
@@ -183,6 +184,44 @@ pub fn set_ambiguous_wide(ctx: &egui::Context, wide: bool) {
 /// window's never are.
 pub fn ambiguous_wide(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<AmbiguousWide>(ambiguous_wide_id()).is_some())
+}
+
+thread_local! {
+    /// The last pass begun on this thread is shown in an ambiguous-wide terminal
+    /// ([`begin_pass`]), and whether it is still running ([`end_pass`]).
+    static PASS_WIDE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Says, as a pass of `ctx` begins on this thread, whether it is shown in an ambiguous-wide
+/// terminal ([`ambiguous_wide`]), and that a pass runs: the shell's input plugin
+/// (`gui::FKeyInput`, which `chrome::install` puts into every context sopen runs — the
+/// terminal's, the window's, the test kit's) says it first, before its other hooks and the pass.
+pub fn begin_pass(ctx: &egui::Context) {
+    PASS_WIDE.with(|w| w.set((ambiguous_wide(ctx), true)));
+}
+
+/// Says that the pass running on this thread has ended: the shell's input plugin says it last,
+/// after its other hooks (`gui::FKeyInput`). [`pass_wide`] keeps its value.
+pub fn end_pass() {
+    PASS_WIDE.with(|w| w.set((w.get().0, false)));
+}
+
+/// Whether the last pass begun on this thread is shown in an ambiguous-wide terminal
+/// ([`begin_pass`]): what a box laid out without its context reads (`ops::dialog::layout`,
+/// F-wide-cut). False before any pass, and in every window's pass, though a terminal's ran on the
+/// same thread before it (F12's switch runs the window there). Outside a pass it is the last
+/// pass's, whatever context that was: no production code lays a dialog out there — the one thing
+/// run outside a pass is the window's logic-only tick (`eframe::App::logic` through
+/// `ctx.run_logic` while the window is hidden; `Window::logic`: the switched window's and the
+/// address window's input), which lays out no dialog — and a debug build that is not a test
+/// says so on every [`ops::dialog::layout`](crate::gui::browser::ops::dialog::layout).
+pub fn pass_wide() -> bool {
+    PASS_WIDE.with(|w| w.get().0)
+}
+
+/// Whether a pass is running on this thread ([`begin_pass`], [`end_pass`]).
+pub fn in_pass() -> bool {
+    PASS_WIDE.with(|w| w.get().1)
 }
 
 // ---------------------------------------------------------------------------------------------

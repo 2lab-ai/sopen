@@ -4108,6 +4108,48 @@ fn ts6_a_names_glyphs_stay_as_written_and_a_short_run_shows_the_cut() {
     assert_eq!(row_of(&short), ["~", " ", "|"]);
 }
 
+/// F-wide-cut: `prints_whole` says exactly where the printer cuts a row with `~` — a run too
+/// short for its laid letters, a wide glyph at the edge, letters before box lines the printer takes
+/// for a frame (which end their run) — and nowhere else; `laid_cells` counts the cells a glyph is
+/// laid in as content: two for one of ambiguous width (a letter, `·`, a box line), one for the
+/// cut's `…` (always chrome, sent as `~`), a wide glyph's two, ASCII's one.
+#[test]
+fn ts6_prints_whole_is_the_printers_cut() {
+    let p = chrome::PALETTE;
+    let text = Pen::new(p.text, p.back);
+    let line = Pen::new(p.frame_idle.color, p.back);
+    let rows: [(u16, Vec<(&str, Pen)>); 7] = [
+        (
+            18,
+            vec![
+                ("│", line),
+                ("a─b ♥•○→ x", text),
+                ("      ", text),
+                ("│", line),
+            ],
+        ),
+        (3, vec![("éa", text), ("│", line)]),
+        (3, vec![("é한", text)]),
+        (7, vec![("é한 x", text)]),
+        (4, vec![("é한", text), ("│", line)]),
+        (12, vec![("ёё ab", text), ("      ", text), ("│", line)]),
+        (12, vec![("ёё──ab", text), ("     ", text), ("│", line)]),
+    ];
+    let mut whole = vec![];
+    for (width, parts) in rows {
+        let screen = one_row(width, &parts);
+        let cut = row_of(&shown_wide(&screen)).concat().contains('~');
+        assert_eq!(prints_whole(&screen.buf, 0), !cut, "{parts:?}");
+        whole.push(!cut);
+    }
+    assert_eq!(whole, [true, false, false, true, false, true, false]);
+    let laid: Vec<usize> = ["é", "·", "─", "…", "한", "a"]
+        .iter()
+        .map(|g| laid_cells(g, cells::width(g)))
+        .collect();
+    assert_eq!(laid, [2, 2, 2, 1, 2, 1]);
+}
+
 /// The probe takes the last cursor report before the device attributes: a key typed ahead that
 /// reads as one (Alt+F3 is `CSI 1;3R` in the legacy encoding) is not the report; the kitty flags
 /// come in the same round trip.

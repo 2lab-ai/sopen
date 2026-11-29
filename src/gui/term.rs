@@ -1009,20 +1009,8 @@ fn for_ambiguous_wide(screen: &Screen) -> (Screen, Vec<Vec<u16>>) {
             shown: (a.left()..a.right()).collect(),
             place: (a.left()..a.right()).collect(),
         };
-        let mut i = 0;
-        while i < row.units.len() {
-            let ours = |u: &Glyph, v: &Glyph| {
-                (u.cells[0].fg, u.cells[0].bg) == (v.cells[0].fg, v.cells[0].bg)
-            };
-            let mut j = i;
-            while j < row.units.len() && !row.units[j].frame && ours(&row.units[i], &row.units[j]) {
-                j += 1;
-            }
-            if j == i {
-                j += 1;
-            }
-            lay_run(&mut out.buf, &mut row, y, i..j);
-            i = j;
+        for run in runs_of(&row.units) {
+            lay_run(&mut out.buf, &mut row, y, run);
         }
         if let Some(c) = out.caret.as_mut().filter(|c| c.y == y) {
             c.x = row.place[usize::from(c.x - a.left())].min(a.right() - 1);
@@ -1121,15 +1109,30 @@ pub(crate) fn chrome(buf: &Buffer, x: u16, y: u16) -> bool {
     !inside
 }
 
-/// Lays the glyphs `run` of `row` (a stretch of one pair of colours, or a frame's cell) into
-/// `buf` at their own cells, so that no glyph after them leaves its column: a letter laid in two
-/// cells takes the room of the run's first blank after it that ends a word — before another
-/// blank, or the run's last glyph — never a wide glyph's second cell nor the space between two
-/// words; a run with no such blank is cut, a cell earlier, with `~` (01 §3a) — a wide glyph whole,
-/// never half.
-fn lay_run(buf: &mut Buffer, row: &mut Row, y: u16, run: std::ops::Range<usize>) {
-    let units = &row.units[run.clone()];
-    let start = units[0].x;
+/// The runs of a row's glyphs, each laid on its own ([`lay_run`]): a glyph and those after it in
+/// its pair of colours up to a frame's cell; a frame's cell alone.
+fn runs_of(units: &[Glyph]) -> Vec<std::ops::Range<usize>> {
+    let ours =
+        |u: &Glyph, v: &Glyph| (u.cells[0].fg, u.cells[0].bg) == (v.cells[0].fg, v.cells[0].bg);
+    let mut out = vec![];
+    let mut i = 0;
+    while i < units.len() {
+        let mut j = i;
+        while j < units.len() && !units[j].frame && ours(&units[i], &units[j]) {
+            j += 1;
+        }
+        if j == i {
+            j += 1;
+        }
+        out.push(i..j);
+        i = j;
+    }
+    out
+}
+
+/// The blanks of the run `units` that its letters laid in two cells take ([`lay_run`]), and
+/// whether it is cut all the same: a letter with no such blank left after it.
+fn room_taken(units: &[Glyph]) -> (Vec<bool>, bool) {
     let room: u16 = units.iter().map(|u| u.cells.len() as u16).sum();
     let mut gone = vec![false; units.len()];
     let mut need: u16 = units.iter().map(|u| u.sent).sum();
@@ -1146,8 +1149,42 @@ fn lay_run(buf: &mut Buffer, row: &mut Row, y: u16, run: std::ops::Range<usize>)
             need -= 1;
         }
     }
+    (gone, need > room)
+}
+
+/// Whether row `y` of `buf` prints whole in an ambiguous-wide terminal: no run of it is cut
+/// ([`lay_run`]), every letter laid in two cells finding a blank to take. What a dialog asks of a
+/// line it shows whole before Run (F-wide-cut) — the printer's own walk, so a run ended early (a
+/// box line taken for a frame, [`chrome`]) is judged as it prints.
+pub(crate) fn prints_whole(buf: &Buffer, y: u16) -> bool {
+    let units = glyphs(buf, y);
+    (runs_of(&units).into_iter()).all(|run| !room_taken(&units[run]).1)
+}
+
+/// The cells an ambiguous-wide terminal lays `glyph` in as content, the grid giving it `cells`
+/// ([`glyphs`]): two for a glyph one cell wide of ambiguous width ([`ambiguous`]) but the cut's
+/// `…`, which is always chrome, sent as `~`; else `cells`. A box line elsewhere than between two
+/// letters is chrome too, sent in one cell, and ends its run: counted two here, its run's end is
+/// [`prints_whole`]'s to judge.
+pub(crate) fn laid_cells(glyph: &str, cells: usize) -> usize {
+    match cells == 1 && glyph != "…" && glyph.chars().next().is_some_and(ambiguous) {
+        true => 2,
+        false => cells,
+    }
+}
+
+/// Lays the glyphs `run` of `row` (a stretch of one pair of colours, or a frame's cell) into
+/// `buf` at their own cells, so that no glyph after them leaves its column: a letter laid in two
+/// cells takes the room of the run's first blank after it that ends a word — before another
+/// blank, or the run's last glyph — never a wide glyph's second cell nor the space between two
+/// words; a run with no such blank is cut, a cell earlier, with `~` (01 §3a) — a wide glyph whole,
+/// never half.
+fn lay_run(buf: &mut Buffer, row: &mut Row, y: u16, run: std::ops::Range<usize>) {
+    let units = &row.units[run.clone()];
+    let start = units[0].x;
+    let room: u16 = units.iter().map(|u| u.cells.len() as u16).sum();
+    let (gone, cut) = room_taken(units);
     let kept: Vec<usize> = (0..units.len()).filter(|&k| !gone[k]).collect();
-    let cut = need > room;
     let left = buf.area.left();
     let mut at = start;
     let idx = |at: u16| usize::from(at - left);
@@ -1398,6 +1435,13 @@ impl<O: Write> Term<O> {
         row.and_then(|r| r.get(usize::from(x)))
             .copied()
             .unwrap_or(x)
+    }
+
+    /// The screen as the last [`Term::draw`] printed it — in an ambiguous-wide terminal as
+    /// [`for_ambiguous_wide`] laid it, a letter's second cell sending nothing (the tests).
+    #[cfg(test)]
+    pub fn shown(&self) -> Option<&Buffer> {
+        self.shown.as_ref()
     }
 
     /// The terminal's screen is unknown (entered, resized): the next is printed whole.

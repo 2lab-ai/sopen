@@ -976,7 +976,10 @@ pub fn own_keys(ui: &mut egui::Ui, keys: &[chrome::FKey]) {
 /// Then, while the file browser's viewer is open, its view keys are taken (08 §8,
 /// [`route_view_keys`]). Then [`help::begin_pass`] before the window's pass and [`help::end_pass`] after it, and last the
 /// page views' after-frame step ([`web::after_pass`], 09 §2.2), so that a view under the help or
-/// anything else painted above it is hidden in the same frame.
+/// anything else painted above it is hidden in the same frame. Around all of a pass — first
+/// before it, last after it — whether it is shown in an ambiguous-wide terminal and whether it
+/// runs ([`cells::begin_pass`], [`cells::end_pass`], F-wide-cut), so every hook between lays a
+/// dialog out inside the pass.
 #[derive(Debug, Default)]
 pub(crate) struct FKeyInput {
     /// What each digit key (1…9, 0) is while it is down.
@@ -1046,12 +1049,16 @@ impl egui::Plugin for FKeyInput {
     }
 
     fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        // First: every hook and the window's pass after it lay dialogs out for this pass.
+        cells::begin_pass(ui.ctx());
         help::begin_pass(ui.ctx());
     }
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         help::end_pass(ui.ctx());
         web::after_pass(ui.ctx());
+        // Last: the hooks before it ran inside the pass.
+        cells::end_pass();
     }
 }
 

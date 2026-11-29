@@ -512,7 +512,10 @@ pub fn style(s: &mut egui::Style) {
 /// Puts the skin into a window's context: the fonts, the dark theme whatever the system's, the
 /// style of both themes — and the F-key row's input and F1's help screen, the shell's input
 /// plugin (`gui::FKeyInput`: a clicked slot and Cmd/Ctrl+1…0 become the F-key, 04 §6.1), so
-/// every window and the test kit's driver run the same hook before every pass.
+/// every window and the test kit's driver run the same hook before every pass — which also says,
+/// first before every pass and last after it, whether the pass is shown in an ambiguous-wide
+/// terminal and whether one runs, for what is laid out without its context
+/// (`cells::begin_pass`, `cells::end_pass`, F-wide-cut).
 pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::ThemePreference::Dark);

@@ -442,6 +442,20 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   sopen's own text included (the hint row's `·`, a status line's arrows, `■`), is drawn as written
   in 2 cells, its run moved into the blanks after its words; the CP437 table's last row is the
   viewers' to substitute at the source (X3-text, X3-hex).
+- **A dialog's texts** (F-wide-cut, 2026-11-29): a run with more such letters than blanks after them
+  is cut with `~`, and a dialog's text row, its blanks and its margins are one run. In such a
+  terminal every kit dialog measures, wraps and cuts what it says by the cells the terminal lays
+  it in (`ops::dialog::layout` reads the pass's terminal, `cells::pass_wide`; a width-A glyph 2,
+  the cut's `…` 1): its texts, its rows that scroll (an action's plan), its title, its lists'
+  rows, its choices', check boxes' and buttons' words, its fields' labels — each leaving, in its
+  own pen, the blanks its letters take. A box is laid out, kept and said to cover per terminal;
+  the window's passes, and a terminal's that draws such a glyph in one cell, lay out as before.
+  An action's or a quick edit's Run stays off unless the printer's own walk cuts none of its
+  lost line's rows and none of its plan's (`term::prints_whole`): a box line it takes for a
+  frame ends a run, so letters right before one (`ветка──x`) find no blank and that box never
+  runs in such a terminal; it says first
+  `this terminal cuts part of this box: run it in sopen's window`. Still drawn by the grid's
+  cells: what a field or a message field holds.
 - **Cutting a name** (01 §3a) never splits a wide character: it ends a cell earlier, with "…".
 
 ## 11. Routing, until the flip, and the flip (T2, T3, T24, T36)

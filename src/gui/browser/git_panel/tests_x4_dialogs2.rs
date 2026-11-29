@@ -200,7 +200,7 @@ impl Window for Host {
             cells::put(&mut under, 0, y, &words, usize::from(grid.cols), body);
         }
         self.covers = match &self.over {
-            Some(Over::Action(d)) => d.covers(&grid),
+            Some(Over::Action(d)) => d.covers(&grid, cells::ambiguous_wide(&ctx)),
             Some(Over::Result(r)) => r.covers(&grid),
             None => Vec::new(),
         };

@@ -2087,3 +2087,253 @@ fn x4kit_a_grid_too_small_for_a_whole_text_does_not_fit() {
     assert!(inside(&boxed(&drv, "Delete")).contains(LONG));
     same_in_a_terminal(&drv);
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-cut: texts wrapped by the cells an ambiguous-wide terminal lays them in.
+
+/// A text one full row long at 52 cells inside (a 60-column grid), 16 of its letters Cyrillic:
+/// one cell each on the grid, two in a terminal that draws a glyph of ambiguous width in two.
+const CYRILLIC: &str = "`ветка-исправления` has 2 commits on no other branch";
+
+/// F-wide-cut: laid out for an ambiguous-wide terminal (`dialog::layout_in`), a dialog's texts —
+/// one shown whole, a plain one, a named value — wrap by the cells that terminal lays them in
+/// (`dialog::width_in`), so each row prints whole there (`dialog::prints_whole`, the printer's own
+/// walk); wrapped by the grid's cells the same text fills its row and the printer cuts it. Not
+/// wide, it is `dialog::layout` exactly. On a grid too short for a plain text, its last row shown
+/// is cut to `…` by the same cells, and prints whole too.
+#[test]
+fn x4kit_texts_wrap_by_the_cells_an_ambiguous_wide_terminal_lays_them_in() {
+    let grid = |rows: u16| Grid {
+        origin: Pos2::ZERO,
+        cols: 60,
+        rows,
+    };
+    let parts = vec![
+        Part::Whole(CYRILLIC.into(), Ink::Text),
+        Part::Blank,
+        Part::Text(CYRILLIC.into(), Ink::Weak),
+        Part::Named {
+            name: "Branch".into(),
+            value: CYRILLIC.into(),
+            at: 8,
+        },
+        Part::Blank,
+        buttons(),
+    ];
+    let narrow = dialog::layout_in(grid(30), "Delete", 40, &parts, false);
+    // As before: 52 cells inside (60 columns less eight), seven rows, centred on 60×30.
+    let pin = [
+        Cells::new(1, 9, 56, 11),
+        Cells::new(57, 10, 2, 11),
+        Cells::new(3, 20, 56, 1),
+    ];
+    assert_eq!(narrow.covers(), pin);
+    let named = ["`ветка-исправления` has 2 commits on no", "other branch"];
+    assert_eq!(
+        narrow.texts(),
+        [CYRILLIC, CYRILLIC, "Branch", named[0], named[1]],
+        "one row each, the value at 44 cells"
+    );
+    assert_eq!(narrow.width(), 52);
+    assert_eq!(narrow.texts()[0], CYRILLIC, "one row");
+    assert!(!dialog::prints_whole(CYRILLIC, Ink::Text, 52), "cut there");
+
+    let wide = dialog::layout_in(grid(30), "Delete", 40, &parts, true);
+    assert_eq!(wide.width(), 52);
+    let rows = dialog::wrap_in(CYRILLIC, 52, true);
+    let value = dialog::wrap_in(CYRILLIC, 44, true);
+    // 52 cells as that terminal lays them: `ветка-исправления` with its backticks takes 35.
+    let (r0, r1) = ("`ветка-исправления` has 2 commits on", "no other branch");
+    let (v0, v1) = ("`ветка-исправления` has 2", "commits on no other branch");
+    assert_eq!(wide.texts(), [r0, r1, r0, r1, "Branch", v0, v1]);
+    assert_eq!(rows, [r0, r1]);
+    assert_eq!(value, [v0, v1]);
+    assert_eq!(rows.join(" "), CYRILLIC, "every word");
+    for row in &rows {
+        assert!(dialog::width_in(row, true) <= 52, "{row:?}");
+        assert!(dialog::prints_whole(row, Ink::Text, 52), "{row:?}");
+        assert!(dialog::prints_whole(row, Ink::Weak, 52), "{row:?}");
+    }
+    assert!(
+        value.iter().all(|r| dialog::width_in(r, true) <= 44),
+        "{value:?}"
+    );
+
+    // Too short for a plain text three rows long: its one row shown is cut by the cells that
+    // terminal lays it in, `…` within its row.
+    let long = format!("{CYRILLIC} {CYRILLIC}");
+    let short = [Part::Text(long.clone(), Ink::Text), Part::Blank, buttons()];
+    let cut = dialog::layout_in(grid(8), "Delete", 40, &short, true);
+    assert_eq!(dialog::wrap_in(&long, 52, true).len(), 3);
+    let first = &cut.texts()[0];
+    assert!(first.ends_with('…'), "{:?}", cut.texts());
+    assert!(dialog::width_in(first, true) <= 52, "{first:?}");
+    assert!(dialog::prints_whole(first, Ink::Text, 52), "{first:?}");
+}
+
+/// The rows of the box `frame` as an ambiguous-wide terminal is sent the pass (`term::compose`,
+/// then the real printer with its `wide` on), a letter it lays in two cells read once.
+fn printed_wide(drv: &Driver, frame: Cells) -> Vec<String> {
+    let screen = same_in_a_terminal(drv);
+    let mut t = term::Term::new(std::io::sink(), true);
+    t.wide = true;
+    t.draw(&screen).expect("printed");
+    let buf = t.shown().expect("printed");
+    (frame.top()..frame.bottom())
+        .map(|y| {
+            (frame.left()..frame.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
+/// F-wide-cut: in an ambiguous-wide terminal a box's controls and list rows hold the blanks their
+/// letters move into, in their own pen: a field's label, a row of choices' label and its words, a
+/// check box's label, a list's row before its key and a button's label, all in Cyrillic, print
+/// whole — the choice, the check box and the button with the keyboard (the bar's colours, a run of
+/// their own) too. The same box in the window is laid out as before.
+#[test]
+fn x4kit_controls_and_lists_print_whole_in_an_ambiguous_wide_terminal() {
+    let parts = || {
+        vec![
+            field("Имя ветки", "a"),
+            one_of("Куда", &["origin", "резервный"]),
+            check("Удалить и там", "on"),
+            list(&[("ветка-исправления", "F2"), ("main", "")], 3),
+            Part::Blank,
+            Part::Buttons(vec![
+                Button::new("Выполнить", id("ok")),
+                Button::new("Cancel", id("cancel")),
+            ]),
+        ]
+    };
+    let texts = [
+        "Имя ветки",
+        "Куда",
+        "( ) origin",
+        "( ) резервный",
+        "[ ] Удалить и там",
+        "ветка-исправления",
+        "F2",
+        "[ Выполнить ]",
+    ];
+    let mut h = Host::new("Delete", 30, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    for on in [choice_id(id("one"), 1), id("on"), id("ok")] {
+        focus(&mut drv, &mut h, on);
+        assert_eq!(focused(&drv), Some(on));
+        let printed = printed_wide(&drv, h.covers[0]);
+        let all = printed.join("\n");
+        for text in texts {
+            assert!(all.contains(text), "{text:?} cut:\n{printed:#?}");
+        }
+        assert!(!all.contains('~'), "{printed:#?}");
+    }
+
+    let mut window = Host::new("Delete", 30, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut window, 2);
+    // As before: 30 cells inside (the nominal, which every part's words fit), seven rows.
+    let pin = [
+        Cells::new(12, 9, 34, 11),
+        Cells::new(46, 10, 2, 11),
+        Cells::new(14, 20, 34, 1),
+    ];
+    assert_eq!(window.covers, pin, "the window's box, as before");
+    let l = boxed(&drv, "Delete");
+    let all = rows(&l).join("\n");
+    assert!(all.contains("( ) origin  ( ) резервный"), "{all}");
+    assert!(all.contains("[ Выполнить ]  [ Cancel ]"), "{all}");
+}
+
+/// F-wide-cut: a title longer than its room is cut as ever — its end kept after `…` — by the
+/// cells an ambiguous-wide terminal lays it in: the printer prints that cut (`…` as `~`) and the
+/// end whole, never a cut of its own mid-letter.
+#[test]
+fn x4kit_a_long_title_is_cut_by_the_cells_an_ambiguous_wide_terminal_lays_it_in() {
+    let title = "Удалить ветку исправления ошибок разбора путей в окне просмотра";
+    let mut h = Host::new(title, 30, vec![Part::Blank, buttons()]);
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    let top = &printed_wide(&drv, h.covers[0])[0];
+    let at = top.find(" ~").expect("the kit's cut") + 2;
+    let end = top[at..].split(" =").next().unwrap_or_default();
+    assert!(
+        title.ends_with(end) && end.ends_with("в окне просмотра"),
+        "{top:?}"
+    );
+    assert_eq!(top.matches('~').count(), 1, "{top:?}");
+}
+
+/// F-wide-cut: whether a box's rows that scroll print whole in an ambiguous-wide terminal is
+/// judged for the width they are wrapped at, and kept for that width only: the same rows, shared
+/// as a caller keeps them, laid out at 38 cells inside (46 columns) — a word split hard after
+/// `ветка`, which prints whole — then at 40 (48 columns), where the split takes `ветка─` and the
+/// box line ends the run of `ветка`, which the printer cuts, then at 38 again.
+#[test]
+fn x4kit_rows_that_scroll_are_judged_at_each_width() {
+    let word = format!("refs/heads/{}ветка──исправления", "a".repeat(17));
+    let rows = Wrapped::new(vec![(format!("{word}: b4fb4eed → deleted"), Ink::Text)]);
+    let parts = [Part::Wrapped {
+        rows,
+        most: 10,
+        top: 0,
+    }];
+    let at = |cols: u16| {
+        let grid = Grid {
+            origin: Pos2::ZERO,
+            cols,
+            rows: 40,
+        };
+        dialog::layout_in(grid, "Delete", 30, &parts, true)
+    };
+    let mut seen = vec![];
+    for cols in [46, 48, 46, 48] {
+        let laid = at(cols);
+        seen.push((laid.width(), laid.scroll_prints_whole()));
+    }
+    assert_eq!(seen, [(38, true), (40, false), (38, true), (40, false)]);
+    assert!(at(46).scroll_rows()[0].ends_with("ветка"), "split after it");
+    assert!(at(48).scroll_rows()[0].ends_with("ветка─"));
+}
+
+/// A window that records, inside each of its passes, whether a pass runs (`cells::in_pass`), the
+/// pass's terminal as a layout without its context reads it (`cells::pass_wide`) and as its
+/// context says it (`cells::ambiguous_wide`).
+#[derive(Default)]
+struct PassProbe {
+    seen: Vec<(bool, bool, bool)>,
+}
+
+impl Window for PassProbe {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let wide = cells::ambiguous_wide(ui.ctx());
+        self.seen.push((cells::in_pass(), cells::pass_wide(), wide));
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
+}
+
+/// F-wide-cut: inside a pass of the test kit's driver — every context `chrome::install` sets up —
+/// a pass runs and a layout without its context reads the pass's own terminal: an ambiguous-wide
+/// one's, then a window's on the same thread. Between passes none runs.
+#[test]
+fn x4kit_a_pass_says_it_runs_and_its_terminal() {
+    let mut wide = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&wide.ctx, true);
+    let mut probe = PassProbe::default();
+    wide.idle(&mut probe, 1);
+    assert_eq!(probe.seen.last(), Some(&(true, true, true)));
+    assert!(!cells::in_pass(), "between passes");
+    let mut window = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    let mut probe = PassProbe::default();
+    window.idle(&mut probe, 1);
+    assert_eq!(probe.seen.last(), Some(&(true, false, false)));
+    assert!(!cells::in_pass(), "between passes");
+}
