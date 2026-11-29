@@ -3136,11 +3136,12 @@ fn box_line_plan(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
     Ok(p)
 }
 
-/// F-wide-cut: a row of the plan — what Run does — is held to the printer as the line of what is
-/// lost is. Its Changes row naming `ветка──исправления` is cut in an ambiguous-wide terminal
-/// however it wraps, so the box does not run there and says so first; in the window it runs.
+/// F-wide-cut, F-wide-rest: a row of the plan — what Run does — is held to the printer as it is
+/// drawn. Its Changes row naming `ветка──исправления` is drawn in an ambiguous-wide terminal with
+/// the stand-in that printer sends for a box line it takes for a frame's (`-`), so the run goes
+/// on: it prints whole, `ветка--исправления`, and the box runs, as in the window.
 #[test]
-fn x4d_a_plan_row_the_printer_cuts_never_runs_in_an_ambiguous_wide_terminal() {
+fn x4d_a_plan_row_with_box_lines_prints_whole_and_runs_in_an_ambiguous_wide_terminal() {
     let d = || {
         let branch = Target::Label(local("ветка──исправления"));
         open(A::DeleteBranch, branch, &repo(), box_line_plan)
@@ -3149,15 +3150,20 @@ fn x4d_a_plan_row_the_printer_cuts_never_runs_in_an_ambiguous_wide_terminal() {
     let l = fx.boxed("Fake delete-branch");
     let printed = printed_inside(&fx.drv, fx.host.covers[0]);
     assert!(
-        !printed.contains("ветка──"),
-        "the printer cuts it: {printed}"
+        printed.contains("ветка--исправления: b4fb4eed → deleted"),
+        "printed whole: {printed}"
     );
-    assert!(printed.contains(dialogs::CUT_HERE), "{printed}");
-    assert_eq!(pen_of(&l, "this terminal cuts"), error_pen());
-    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    assert!(!printed.contains(dialogs::CUT_HERE), "{printed}");
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    let screen = same_in_a_terminal(&fx.drv);
+    let frame = fx.host.covers[0];
+    assert!((frame.top()..frame.bottom()).all(|y| term::prints_whole(&screen.buf, y)));
     fx.press(Key::Enter);
-    fx.frame(vec![down(Key::Enter)]);
-    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
 
     let mut fx = Fx::new(d(), box_line_plan, 60, 30);
     assert_eq!(
@@ -3194,8 +3200,8 @@ fn remote_delete_of(refname: &'static str) -> Planner {
 /// in the error colour — is drawn in an ambiguous-wide terminal as a text's row is, its blanks
 /// in its own colour, so its letters laid in two cells move into them: for
 /// `origin/ветка-исправления` the warning prints whole, red, and Run is on. Its `──` variant is
-/// cut by the printer however it wraps: the box says [`dialogs::CUT_HERE`] first and does not
-/// run.
+/// drawn with the stand-in the printer sends for a box line it takes for a frame's (F-wide-rest):
+/// it prints whole too, `ветка--исправления`, and the box runs.
 #[test]
 fn x4d_a_red_plan_row_prints_whole_in_an_ambiguous_wide_terminal() {
     let warning = "deletes refs/heads/ветка-исправления on origin, with a lease on the value read \
@@ -3221,10 +3227,16 @@ fn x4d_a_red_plan_row_prints_whole_in_an_ambiguous_wide_terminal() {
     let mut fx = Fx::wide(d, planner, 60, 30);
     let l = fx.boxed("Fake delete-remote-branch");
     let printed = printed_inside(&fx.drv, fx.host.covers[0]);
-    assert!(printed.contains(dialogs::CUT_HERE), "{printed}");
-    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    let warning = warning.replace("ветка-", "ветка--");
+    assert!(printed.contains(&warning), "{printed}");
+    assert!(!printed.contains(dialogs::CUT_HERE), "{printed}");
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
     fx.press(Key::Enter);
-    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
 }
 
 /// A Changes row one word long — no blank in it before `ветка──исправления` — 28 cells before
@@ -3239,11 +3251,11 @@ fn hard_split(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
     Ok(p)
 }
 
-/// F-wide-cut: Run follows the width a plan row is wrapped at. In an ambiguous-wide terminal the
-/// Changes row of [`hard_split`] is split hard after `ветка` at 48 columns (40 inside), where
-/// every row prints whole and the box runs, and after `ветка─` at 50 (42 inside), where the box
-/// line ends the run of `ветка`, which the printer cuts: [`dialogs::CUT_HERE`], Run off. Resized
-/// back and forth, Run follows each time.
+/// F-wide-cut, F-wide-rest: Run follows the width a plan row is wrapped at, judged as the row is
+/// drawn there. In an ambiguous-wide terminal the Changes row of [`hard_split`] is split hard
+/// after `ветка` at 48 columns (40 inside) and after `ветка─` at 50 (42 inside), where the box
+/// line, drawn as the stand-in the printer sends for it, ends no run: at both, every row prints
+/// whole and the box runs. Resized back and forth, each time.
 #[test]
 fn x4d_run_follows_the_width_a_plan_row_is_split_at() {
     let d = open(
@@ -3253,7 +3265,7 @@ fn x4d_run_follows_the_width_a_plan_row_is_split_at() {
         hard_split,
     );
     let mut fx = Fx::wide(d, hard_split, 48, 40);
-    for (cols, runs) in [(48u16, true), (50, false), (48, true), (50, false)] {
+    for (cols, runs) in [(48u16, true), (50, true), (48, true), (50, true)] {
         fx.drv.resize(f32::from(cols) * CELL.x, 40.0 * CELL.y);
         fx.idle(2);
         let l = fx.boxed("Fake delete-branch");
@@ -3399,4 +3411,101 @@ fn f_box_jump_the_real_planners_wait_in_the_words_the_dialogs_cut() {
         matches!(&lasting[..], [row] if !row.transient),
         "{lasting:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-rest: a line of what is lost holding a box line, in an ambiguous-wide terminal.
+
+/// [`fake`]'s plan, its line of what is lost naming `ветка` with a box line the printer takes
+/// for a frame's — two in a row, one between blanks, one cell wide everywhere — or with one
+/// between two letters, a name's.
+fn lost_with(action: &Action, repo: &Repo, name: &str) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(format!("`{name}` has 2 commits on no other branch"));
+    }
+    Ok(p)
+}
+
+fn lost_two_lines(a: &Action, r: &Repo) -> Result<Plan, Refused> {
+    lost_with(a, r, "ветка──исправления")
+}
+
+fn lost_spaced_line(a: &Action, r: &Repo) -> Result<Plan, Refused> {
+    lost_with(a, r, "ветка ─ исправления")
+}
+
+fn lost_one_cell_lines(a: &Action, r: &Repo) -> Result<Plan, Refused> {
+    lost_with(a, r, "ветка╌╌исправления")
+}
+
+fn lost_inside_line(a: &Action, r: &Repo) -> Result<Plan, Refused> {
+    lost_with(a, r, "ветка─исправления")
+}
+
+/// F-wide-rest: Run is on only if the line of what is lost prints whole — judged as the printer
+/// lays the text as written, never by its stand-ins. Delete of a branch whose line of what is
+/// lost holds a box line, in an ambiguous-wide terminal at 60×30 and 100×40: where the box runs,
+/// every row of it prints whole and the line is there as written; where it does not, it says
+/// [`dialogs::CUT_HERE`] first, in the error colour, and the line shows as the printer cuts it —
+/// never Run on with the line cut. A box line between two letters is the name's: that box runs.
+#[test]
+fn f_wide_rest_run_is_on_only_where_the_lost_line_prints_whole() {
+    let cases: [(Planner, &str, bool); 4] = [
+        (lost_two_lines, "ветка──исправления", false),
+        (lost_spaced_line, "ветка ─ исправления", false),
+        (lost_one_cell_lines, "ветка╌╌исправления", false),
+        (lost_inside_line, "ветка─исправления", true),
+    ];
+    for (planner, name, runs) in cases {
+        for (cols, rows) in [(60, 30), (100, 40)] {
+            let d = open(
+                A::DeleteBranch,
+                Target::Label(local(name)),
+                &repo(),
+                planner,
+            );
+            let fx = Fx::wide(d, planner, cols, rows);
+            let l = fx.boxed("Fake delete-branch");
+            let on = pen_of(&l, "[ Run ]") == text_pen();
+            assert_eq!(on, runs, "{name:?} at {cols}×{rows}");
+            let screen = same_in_a_terminal(&fx.drv);
+            let frame = fx.host.covers[0];
+            let printed = printed_inside(&fx.drv, frame);
+            let cut = (frame.top()..frame.bottom()).any(|y| !term::prints_whole(&screen.buf, y));
+            if on {
+                assert!(!cut, "{name:?}: Run on, a row cut: {printed}");
+                assert!(printed.contains(name), "{name:?}: {printed}");
+            } else {
+                assert!(printed.contains(dialogs::CUT_HERE), "{name:?}: {printed}");
+                assert_eq!(pen_of(&l, "this terminal cuts"), error_pen());
+                // As the printer lays it as written: cut before the letters' blanks.
+                assert!(!printed.contains("ветка"), "{name:?} shows cut: {printed}");
+            }
+        }
+    }
+}
+
+fn lost_shaded(a: &Action, r: &Repo) -> Result<Plan, Refused> {
+    lost_with(a, r, "é` ░tmp `x")
+}
+
+/// F-wide-rest 3: a line of what is lost that prints whole as written runs, and is drawn as
+/// written there too: `░`, which the printer sends as it is, shows as `░`, never as a stand-in —
+/// the owner reads in full what Run loses, as the printer lays that very text.
+#[test]
+fn f_wide_rest_a_lost_line_that_runs_is_drawn_as_written() {
+    let d = open(
+        A::DeleteBranch,
+        Target::Label(local("x")),
+        &repo(),
+        lost_shaded,
+    );
+    let fx = Fx::wide(d, lost_shaded, 60, 30);
+    let l = fx.boxed("Fake delete-branch");
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    let printed = printed_inside(&fx.drv, fx.host.covers[0]);
+    // As the printer lays it: `é` in the blank before `░`, which ends its run.
+    assert!(printed.contains("`é`░tmp `x` has 2 commits"), "{printed}");
+    assert!(!printed.contains(".tmp"), "{printed}");
 }

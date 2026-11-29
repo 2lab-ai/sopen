@@ -232,9 +232,11 @@ fn filters_of(f: &GitFilters) -> Filters {
     }
 }
 
-fn target_part(t: &Target) -> GitTarget {
+/// The target as the state carries it. A file row of a commit's details has none: its menu holds
+/// its versions alone, no action, so no dialog stands on it.
+fn target_part(t: &Target) -> Option<GitTarget> {
     let oid = |o: &Oid| o.as_str().to_string();
-    match t {
+    Some(match t {
         Target::Commit { commit, marked } => GitTarget::Commit {
             commit: oid(&commit.oid),
             marked: marked.iter().map(|c| oid(&c.oid)).collect(),
@@ -243,8 +245,9 @@ fn target_part(t: &Target) -> GitTarget {
         Target::Stash(s) => GitTarget::Stash(oid(&s.oid)),
         Target::Uncommitted => GitTarget::Uncommitted,
         Target::Files(files) => GitTarget::Files(files.iter().map(|f| f.path.clone()).collect()),
+        Target::File(_) => return None,
         Target::Repository => GitTarget::Repository,
-    }
+    })
 }
 
 fn plan_part(model: &Model, bar: Option<&Oid>) -> GitPlan {
@@ -408,7 +411,7 @@ impl GitView {
                 let choices = (choices.into_iter())
                     .map(|(row, chosen)| GitChoice { row, chosen })
                     .collect();
-                let (id, on) = (id.as_str().to_string(), target_part(on));
+                let (id, on) = (id.as_str().to_string(), target_part(on)?);
                 GitDialog::Action {
                     id,
                     on,

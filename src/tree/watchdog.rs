@@ -90,6 +90,9 @@ struct Inner {
     work: Condvar,
     /// The watchdog waits here for running calls.
     watch: Condvar,
+    /// Tests: how far [`Pool::advance`] has moved the pool's clock on, in nanoseconds.
+    #[cfg(test)]
+    skew: AtomicU64,
 }
 
 /// The pool of the tree's local calls. Cheap to clone.
@@ -112,6 +115,8 @@ impl Pool {
             state: Mutex::new(State::default()),
             work: Condvar::new(),
             watch: Condvar::new(),
+            #[cfg(test)]
+            skew: AtomicU64::new(0),
         }))
     }
 
@@ -179,7 +184,27 @@ impl Pool {
     }
 
     fn now(&self) -> u64 {
-        self.0.epoch.elapsed().as_nanos() as u64
+        (self.0.epoch.elapsed().as_nanos() as u64).saturating_add(self.skew())
+    }
+
+    /// Tests: the pool's clock moved on by `by`, at once — every call running now has gone that
+    /// much longer without a beat, so the watchdog's next look abandons it as late, with no test
+    /// waiting the watchdog out (and no shorter one put on the calls that should answer).
+    #[cfg(test)]
+    pub fn advance(&self, by: Duration) {
+        let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        self.0.skew.fetch_add(by, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn skew(&self) -> u64 {
+        self.0.skew.load(Ordering::Relaxed)
+    }
+
+    /// Only a test moves the clock on.
+    #[cfg(not(test))]
+    fn skew(&self) -> u64 {
+        0
     }
 
     /// Tests: the pool's threads end once idle (none is waited for).

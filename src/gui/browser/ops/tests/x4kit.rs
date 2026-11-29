@@ -2269,11 +2269,13 @@ fn x4kit_a_long_title_is_cut_by_the_cells_an_ambiguous_wide_terminal_lays_it_in(
     assert_eq!(top.matches('~').count(), 1, "{top:?}");
 }
 
-/// F-wide-cut: whether a box's rows that scroll print whole in an ambiguous-wide terminal is
-/// judged for the width they are wrapped at, and kept for that width only: the same rows, shared
-/// as a caller keeps them, laid out at 38 cells inside (46 columns) — a word split hard after
-/// `ветка`, which prints whole — then at 40 (48 columns), where the split takes `ветка─` and the
-/// box line ends the run of `ветка`, which the printer cuts, then at 38 again.
+/// F-wide-cut, F-wide-rest: whether a box's rows that scroll print whole in an ambiguous-wide
+/// terminal is judged for the width they are wrapped at, as they are drawn there, and kept for
+/// that width only: the same rows, shared as a caller keeps them, laid out at 38 cells inside (46
+/// columns) — a word split hard after `ветка` — then at 40 (48 columns), where the split takes
+/// `ветка─`, then at 38 again. Drawn with the box line's stand-in, each prints whole at both;
+/// as written — how a line of what is lost is judged — the box line would end the run of
+/// `ветка` at 40, and the printer would cut it.
 #[test]
 fn x4kit_rows_that_scroll_are_judged_at_each_width() {
     let word = format!("refs/heads/{}ветка──исправления", "a".repeat(17));
@@ -2294,9 +2296,17 @@ fn x4kit_rows_that_scroll_are_judged_at_each_width() {
     let mut seen = vec![];
     for cols in [46, 48, 46, 48] {
         let laid = at(cols);
-        seen.push((laid.width(), laid.scroll_prints_whole()));
+        let first = laid.scroll_rows()[0].clone();
+        let written = dialog::prints_whole(&first, Ink::Text, laid.width());
+        seen.push((laid.width(), laid.scroll_prints_whole(), written));
     }
-    assert_eq!(seen, [(38, true), (40, false), (38, true), (40, false)]);
+    let want = [
+        (38, true, true),
+        (40, true, false),
+        (38, true, true),
+        (40, true, false),
+    ];
+    assert_eq!(seen, want);
     assert!(at(46).scroll_rows()[0].ends_with("ветка"), "split after it");
     assert!(at(48).scroll_rows()[0].ends_with("ветка─"));
 }
@@ -2336,4 +2346,601 @@ fn x4kit_a_pass_says_it_runs_and_its_terminal() {
     window.idle(&mut probe, 1);
     assert_eq!(probe.seen.last(), Some(&(true, false, false)));
     assert!(!cells::in_pass(), "between passes");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-rest: what the kit still laid out by the grid's cells in an ambiguous-wide terminal.
+
+/// The pass as an ambiguous-wide terminal shows it (`same_in_a_terminal`, then the real printer
+/// with its `wide` on): the screen composed, the printed screen — a letter laid in two cells
+/// holding nothing in its second — and where the printer put the caret.
+fn printed_screen(drv: &Driver) -> (Screen, Buffer, Option<Position>) {
+    let (screen, t) = printer(drv);
+    let printed = t.shown().expect("printed").clone();
+    (screen, printed, t.cursor())
+}
+
+/// The pass composed (`same_in_a_terminal`) and the ambiguous-wide terminal's printer that
+/// printed it, which knows the grid's column of each cell it shows (`Term::grid_column`).
+fn printer(drv: &Driver) -> (Screen, term::Term<std::io::Sink>) {
+    let screen = same_in_a_terminal(drv);
+    let mut t = term::Term::new(std::io::sink(), true);
+    t.wide = true;
+    t.draw(&screen).expect("printed");
+    (screen, t)
+}
+
+/// The field `name`'s caret, as its engine holds it.
+fn caret_of(drv: &Driver, name: &str) -> Option<usize> {
+    let state = egui::text_edit::TextEditState::load(&drv.ctx, id(name))?;
+    state.cursor.char_range().map(|r| r.primary.index.0)
+}
+
+/// Row `y` of a printed screen as text, a letter laid in two cells read once.
+fn printed_row(buf: &Buffer, y: u16) -> String {
+    (buf.area.left()..buf.area.right())
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
+
+/// Where `text` first stands on row `y` of a printed screen: the terminal's cell its first glyph
+/// is printed in.
+fn printed_at(buf: &Buffer, y: u16, text: &str) -> Option<u16> {
+    let (mut s, mut cols) = (String::new(), vec![]);
+    for x in buf.area.left()..buf.area.right() {
+        for ch in buf[(x, y)].symbol().chars() {
+            s.push(ch);
+            cols.push(x);
+        }
+    }
+    let start = s.find(text)?;
+    Some(cols[s[..start].chars().count()])
+}
+
+/// The field `name`'s caret and selection: from character `anchor` to `caret`.
+fn select(drv: &mut Driver, h: &mut Host, name: &str, (anchor, caret): (usize, usize)) {
+    let mut state = egui::text_edit::TextEditState::load(&drv.ctx, id(name)).unwrap_or_default();
+    let range = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(anchor),
+        egui::text::CCursor::new(caret),
+    );
+    state.cursor.set_char_range(Some(range));
+    state.store(&drv.ctx, id(name));
+    drv.idle(h, 2);
+}
+
+/// F-wide-rest 4: what a field holds, in an ambiguous-wide terminal, with the caret where its
+/// character is printed. `Имя` before a field of a 30-cell box on a 60×30 grid:
+/// - typed `ветка`, the caret after it: printed whole, the caret on the cell after its `а`;
+/// - `ветка.txt`, its stem selected as F2 opens a rename (the bar's colours, a run of its own):
+///   printed whole, the caret on `.`;
+/// - a name longer than the field as that terminal lays it, the caret at its end: the field shows
+///   as much of its end as it lays whole, the caret on the cell after its last letter;
+/// - `ветка`, all of it selected, the caret at its start or at its end.
+///
+/// The printer cuts none of them. Not wide, the field shows them as ever.
+#[test]
+fn x4kit_a_fields_text_and_caret_print_whole_in_an_ambiguous_wide_terminal() {
+    let parts = || vec![field("Имя", "a"), Part::Blank, buttons()];
+    let long = "ветка-исправления-ошибок";
+    let cases: [(&str, (usize, usize)); 5] = [
+        ("ветка", (5, 5)),
+        ("ветка.txt", (0, 5)),
+        (long, (24, 24)),
+        ("ветка", (5, 0)),
+        ("ветка", (0, 5)),
+    ];
+    for (text, (anchor, caret)) in cases {
+        let mut h = Host::new("Rename", 30, parts());
+        h.a = text.to_string();
+        let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+        cells::set_ambiguous_wide(&drv.ctx, true);
+        drv.idle(&mut h, 2);
+        focus(&mut drv, &mut h, id("a"));
+        select(&mut drv, &mut h, "a", (anchor, caret));
+        let (screen, printed, at) = printed_screen(&drv);
+        let field = place(&boxed(&drv, "Rename"), "Имя");
+        let y = field.y;
+        let shown_row = printed_row(&printed, y);
+        assert!(
+            term::prints_whole(&screen.buf, y),
+            "{text:?}: {shown_row:?}"
+        );
+        let at = at.expect("the caret");
+        assert_eq!(at.y, y, "{text:?}");
+        let (shown, before) = match (text, caret) {
+            ("ветка", 0) => ("ветка", ""),
+            ("ветка", _) => ("ветка", "ветка"),
+            ("ветка.txt", _) => ("ветка.txt", "ветка"),
+            _ => ("ошибок", "ошибок"),
+        };
+        let start = printed_at(&printed, y, shown);
+        let start = start.unwrap_or_else(|| panic!("{shown:?} in {shown_row:?}"));
+        let after = start + dialog::width_in(before, true) as u16;
+        assert_eq!(
+            at.x, after,
+            "{text:?}: the caret after {before:?} in {shown_row:?}"
+        );
+        if text == long {
+            assert!(shown_row.contains("-ошибок"), "{shown_row:?}");
+        }
+    }
+
+    // Typed, one letter in one pass, past what the field holds as that terminal lays it — and a
+    // name of Latin and Cyrillic words past it: in that very pass the letter typed is printed
+    // and the caret after it, the printer cutting nothing.
+    for (before, typed) in [("ветка-испра", "в"), ("fix ветка parser ош", "и")] {
+        let mut h = Host::new("Rename", 30, parts());
+        h.a = before.to_string();
+        let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+        cells::set_ambiguous_wide(&drv.ctx, true);
+        drv.idle(&mut h, 2);
+        focus(&mut drv, &mut h, id("a"));
+        let n = before.chars().count();
+        select(&mut drv, &mut h, "a", (n, n));
+        drv.frame(&mut h, vec![Event::Text(typed.into())], Modifiers::NONE);
+        assert_eq!(h.a, format!("{before}{typed}"));
+        let (screen, printed, at) = printed_screen(&drv);
+        let y = place(&boxed(&drv, "Rename"), "Имя").y;
+        let shown_row = printed_row(&printed, y);
+        assert!(term::prints_whole(&screen.buf, y), "{shown_row:?}");
+        let end = format!("{}{typed}", &before[before.len() - "ош".len()..]);
+        let start = printed_at(&printed, y, &end);
+        let start = start.unwrap_or_else(|| panic!("{end:?} in {shown_row:?}"));
+        let after = start + dialog::width_in(&end, true) as u16;
+        assert_eq!(
+            at.map(|c| c.x),
+            Some(after),
+            "after {typed:?} in {shown_row:?}"
+        );
+    }
+
+    // A click where the terminal shows `.txt` after the selected stem lands there too: the engine
+    // places each glyph where the field draws it, the cells the stem's letters take included, and
+    // a click comes back by the grid's column the printer says it shows.
+    let mut h = Host::new("Rename", 30, parts());
+    h.a = "ветка.txt".to_string();
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, id("a"));
+    select(&mut drv, &mut h, "a", (0, 5));
+    let (_, t) = printer(&drv);
+    let y = place(&boxed(&drv, "Rename"), "Имя").y;
+    let dot = printed_at(t.shown().expect("printed"), y, ".txt").expect("the dot");
+    // The `t` after it: the engine puts the caret on either side of it — not past the text, where
+    // the grid's column would be without the stem's cells.
+    let col = t.grid_column(dot + 1, y);
+    drv.click(&mut h, at_cell(col, y));
+    drv.idle(&mut h, 1);
+    let caret = caret_of(&drv, "a");
+    assert!(
+        matches!(caret, Some(6 | 7)),
+        "{caret:?}: on `t`, column {col}"
+    );
+
+    // Not wide: as before, the field's text from its first cell, by the grid's cells.
+    let mut h = Host::new("Rename", 30, parts());
+    h.a = long.to_string();
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, id("a"));
+    select(&mut drv, &mut h, "a", (24, 24));
+    let l = boxed(&drv, "Rename");
+    let label = place(&l, "Имя");
+    let all = row(&l, label.y);
+    assert!(all.contains(&format!("Имя {long}")), "{all:?}");
+}
+
+/// F-wide-rest 6: a choice wider than its row is clipped to the row as in the window — and, in an
+/// ambiguous-wide terminal, by the cells that terminal lays it in, ending in sopen's own `…`
+/// (printed as `~`): the printer does not cut it again.
+#[test]
+fn x4kit_a_choice_wider_than_its_row_is_cut_by_the_kit_in_an_ambiguous_wide_terminal() {
+    let word = "ветка-исправления-ошибок-разбора-путей";
+    let parts = || vec![one_of("", &[word]), Part::Blank, buttons()];
+    let mut h = Host::new("Push", 20, parts());
+    let mut drv = Driver::new(40.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    let (screen, printed, _) = printed_screen(&drv);
+    let choice = place(&boxed(&drv, "Push"), "( ) ");
+    let shown = printed_row(&printed, choice.y);
+    assert!(term::prints_whole(&screen.buf, choice.y), "{shown:?}");
+    assert_eq!(shown.matches('~').count(), 1, "the kit's `…`: {shown:?}");
+    let kept = shown.split("( ) ").nth(1).and_then(|r| r.split('~').next());
+    let kept = kept.unwrap_or_default();
+    assert!(
+        word.starts_with(kept) && kept.chars().count() > 8,
+        "{shown:?}"
+    );
+
+    // Not wide: clipped to the row as ever, no `…`.
+    let mut h = Host::new("Push", 20, parts());
+    let mut drv = Driver::new(40.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Push");
+    let at = place(&l, "( ) ");
+    let all = row(&l, at.y);
+    assert!(
+        all.contains("( ) ветка-исправления") && !all.contains('…'),
+        "{all:?}"
+    );
+}
+
+/// A name with two box lines in a row, which the printer takes for sopen's own frame — so the run
+/// of letters before them ends there, with no blank to move into — but where a box line stands
+/// between two letters, as in `a─b`, a name's.
+const BOXED: &str = "ветка──x";
+
+/// F-wide-rest 5: in an ambiguous-wide terminal a box line the printer takes for a frame's ends a
+/// run early, so the letters before it find no blank. In a box's title, its controls — a check
+/// box, a choice, a button — a choice's label, a list's row, a field's label, a value after its
+/// name and the delete question's text, it is drawn as the stand-in that printer sends for it
+/// (10 §10: `-`), so the run goes on to its blanks: each prints whole, `ветка--x`; the list's
+/// Cyrillic key, right-aligned as laid there, too. In the window and a terminal that draws such a
+/// glyph in one cell, each says `ветка──x` as before.
+#[test]
+fn x4kit_box_lines_in_a_name_end_no_run_in_an_ambiguous_wide_terminal() {
+    let parts = || {
+        vec![
+            Part::Held(format!("Delete {BOXED}?"), Ink::Text, id("held")),
+            Part::Named {
+                name: "Ветка".into(),
+                value: BOXED.into(),
+                at: 8,
+            },
+            check(BOXED, "on"),
+            one_of(BOXED, &[BOXED]),
+            list(&[(BOXED, "ключ")], 3),
+            field(BOXED, "a"),
+            Part::Blank,
+            Part::Buttons(vec![
+                Button::new(BOXED, id("ok")),
+                Button::new("Cancel", id("cancel")),
+            ]),
+        ]
+    };
+    let title = format!("Удалить {BOXED}");
+    let mut h = Host::new(&title, 30, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    let (screen, printed, _) = printed_screen(&drv);
+    let frame = h.covers[0];
+    let mut named = 0;
+    for y in frame.top()..frame.bottom() {
+        let shown = printed_row(&printed, y);
+        assert!(term::prints_whole(&screen.buf, y), "row {y}: {shown:?}");
+        assert!(!shown.contains("ветка~"), "row {y}: {shown:?}");
+        named += shown.matches("ветка--x").count();
+    }
+    // The title, the question, the value, the check box, the choice's label and its word, the
+    // list's row, the field's label and the button; the list's key at the row's right end, whole.
+    assert_eq!(named, 9, "every one whole");
+    // The row's last blank and the box's margin after it, then the border.
+    let key = printed_row(&printed, place(&boxed(&drv, "Удалить"), "ключ").y);
+    assert!(key.contains("ключ  |"), "{key:?}");
+
+    let mut h = Host::new(&title, 30, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let all = rows(&boxed(&drv, "Удалить")).join("\n");
+    assert_eq!(all.matches(BOXED).count(), 9, "as before:\n{all}");
+}
+
+/// F-wide-rest 5: a box's texts — a plain one and its rows that scroll — draw a box line their
+/// printer takes for a frame's as the stand-in it sends there, so the run goes on to their
+/// blanks: in an ambiguous-wide terminal each prints whole, `ветка--x`, and each row is judged so
+/// (`Layout::scroll_prints_whole`). A text shown whole — the line of what is lost where its box
+/// runs — is drawn as written, `░` as the printer sends it. Not wide, each as before.
+#[test]
+fn x4kit_a_boxs_texts_print_box_lines_whole_in_an_ambiguous_wide_terminal() {
+    let rows = Wrapped::new(vec![
+        (format!("{BOXED}: b4fb4eed → deleted"), Ink::Text),
+        (format!("git branch -d '{BOXED}'"), Ink::Weak),
+    ]);
+    let parts = || {
+        vec![
+            Part::Text(format!("Delete {BOXED} and its 2 commits?"), Ink::Text),
+            Part::Whole("x ░tmp has 2 commits on no other branch".into(), Ink::Error),
+            Part::Blank,
+            Part::Wrapped {
+                rows: rows.clone(),
+                most: 4,
+                top: 0,
+            },
+            Part::Blank,
+            buttons(),
+        ]
+    };
+    let mut h = Host::new("Delete", 40, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    let (screen, printed, _) = printed_screen(&drv);
+    let frame = h.covers[0];
+    let mut named = 0;
+    for y in frame.top()..frame.bottom() {
+        let shown = printed_row(&printed, y);
+        assert!(term::prints_whole(&screen.buf, y), "row {y}: {shown:?}");
+        named += shown.matches("ветка--x").count();
+    }
+    assert_eq!(named, 3, "the text and both rows that scroll");
+    let whole: String = (frame.top()..frame.bottom())
+        .map(|y| printed_row(&printed, y))
+        .collect();
+    assert!(
+        whole.contains("x ░tmp has 2 commits"),
+        "as written: {whole}"
+    );
+    let grid = Grid {
+        origin: Pos2::ZERO,
+        cols: 60,
+        rows: 30,
+    };
+    let laid = dialog::layout_in(grid, "Delete", 40, &parts(), true);
+    assert!(laid.scroll_prints_whole(), "the rows judged as drawn");
+
+    let mut h = Host::new("Delete", 40, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let all = rows_of(&boxed(&drv, "Delete"));
+    assert_eq!(all.matches(BOXED).count(), 3, "as before:\n{all}");
+    assert!(all.contains("x ░tmp has 2 commits"), "{all}");
+}
+
+/// The rows of a box's layer, one text.
+fn rows_of(l: &Layer) -> String {
+    rows(l).join("\n")
+}
+
+/// The field `a` of a 30-cell box on a 60×30 grid in an ambiguous-wide terminal, holding `text`,
+/// with the keyboard and the selection `(anchor, caret)`.
+fn wide_field(text: &str, (anchor, caret): (usize, usize)) -> (Host, Driver) {
+    let mut h = Host::new(
+        "Rename",
+        30,
+        vec![field("Имя", "a"), Part::Blank, buttons()],
+    );
+    h.a = text.to_string();
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, id("a"));
+    select(&mut drv, &mut h, "a", (anchor, caret));
+    (h, drv)
+}
+
+/// F-wide-rest 4, the field's edges, in an ambiguous-wide terminal, on a name longer than the
+/// field as that terminal lays it:
+/// - all of it selected, the caret at its start: the selection runs past the field's end, and
+///   what shows of it prints whole, the caret on its first letter;
+/// - its stem selected as F2 opens it, the caret at the stem's end — at the field's last cell,
+///   where egui keeps a caret it scrolled to — the stem's start scrolled out: the selection's last
+///   letter is printed right before `.`, no cell between them, and the caret is on `.`;
+/// - the caret at its end, then two to the left, a click past the end of what the field shows —
+///   where the cells hold only blanks — puts the caret at its end, as in the window.
+#[test]
+fn x4kit_a_fields_edges_print_whole_in_an_ambiguous_wide_terminal() {
+    let long = "ветка-исправления-ошибок-разбора";
+    let n = long.chars().count();
+    let (_, drv) = wide_field(long, (n, 0));
+    let (screen, printed, at) = printed_screen(&drv);
+    let y = place(&boxed(&drv, "Rename"), "Имя").y;
+    let row = printed_row(&printed, y);
+    assert!(term::prints_whole(&screen.buf, y), "{row:?}");
+    let first = printed_at(&printed, y, "ветка").unwrap_or_else(|| panic!("{row:?}"));
+    assert_eq!(at.map(|c| c.x), Some(first), "{row:?}");
+
+    let name = "ветка-исправления-ошибок.txt";
+    let stem = name.chars().count() - 4;
+    let (_, drv) = wide_field(name, (0, stem));
+    let (screen, printed, at) = printed_screen(&drv);
+    let row = printed_row(&printed, y);
+    assert!(term::prints_whole(&screen.buf, y), "{row:?}");
+    let k = printed_at(&printed, y, "к.").unwrap_or_else(|| panic!("no gap: {row:?}"));
+    assert_eq!(at.map(|c| c.x), Some(k + 2), "the caret on `.`: {row:?}");
+
+    let (mut h, mut drv) = wide_field(long, (n, n));
+    for _ in 0..2 {
+        drv.key(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    }
+    assert_eq!(caret_of(&drv, "a"), Some(n - 2));
+    let (_, t) = printer(&drv);
+    let field = place(&boxed(&drv, "Rename"), "Имя");
+    let past = field.x + 29;
+    let col = t.grid_column(past, y);
+    drv.click(&mut h, at_cell(col, y));
+    drv.idle(&mut h, 1);
+    assert_eq!(caret_of(&drv, "a"), Some(n), "a click at column {col}");
+}
+
+/// F-wide-rest 4, the message field, in an ambiguous-wide terminal: what it holds is wrapped by
+/// the cells that terminal lays it in — a row of Cyrillic words never runs past the field's room
+/// there — each letter laid in two cells by the field itself, its second marked, the selection's
+/// too, and the caret printed after the last letter. Every row of the field prints whole, and an
+/// idle pass lays nothing again (F-box-jump's bound). Not wide, it wraps by the grid's cells as
+/// before.
+#[test]
+fn x4kit_the_messages_rows_and_caret_print_whole_in_an_ambiguous_wide_terminal() {
+    let text = "Исправить разбор путей в окне просмотра\nи в списке веток после переименования";
+    let n = text.chars().count();
+    for (anchor, caret) in [(n, n), (0, 9), (n, n - 6)] {
+        // Rows enough for all of it, as that terminal wraps it (six).
+        let mut h = message_dialog(8, 40);
+        h.message = text.to_string();
+        let mut drv = Driver::new(640.0, 400.0);
+        cells::set_ambiguous_wide(&drv.ctx, true);
+        drv.idle(&mut h, 2);
+        focus(&mut drv, &mut h, id("message"));
+        let mut state =
+            egui::text_edit::TextEditState::load(&drv.ctx, id("message")).unwrap_or_default();
+        let range = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(anchor),
+            egui::text::CCursor::new(caret),
+        );
+        state.cursor.set_char_range(Some(range));
+        state.store(&drv.ctx, id("message"));
+        drv.idle(&mut h, 2);
+        let (screen, printed, at) = printed_screen(&drv);
+        let frame = h.covers[0];
+        for y in frame.top()..frame.bottom() {
+            let row = printed_row(&printed, y);
+            assert!(
+                term::prints_whole(&screen.buf, y),
+                "{caret}: row {y}: {row:?}"
+            );
+        }
+        let all: String = (frame.top()..frame.bottom())
+            .map(|y| printed_row(&printed, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for word in text.split_whitespace() {
+            assert!(all.contains(word), "{word:?} whole:\n{all}");
+        }
+        let at = at.expect("the caret");
+        let before = &text[..text
+            .char_indices()
+            .nth(caret)
+            .map_or(text.len(), |(i, _)| i)];
+        let last = before.split_whitespace().next_back().unwrap_or_default();
+        let start = printed_at(&printed, at.y, last).unwrap_or_else(|| panic!("{last:?}\n{all}"));
+        let end = start + dialog::width_in(last, true) as u16;
+        let want = if before.ends_with(' ') { end + 1 } else { end };
+        assert_eq!(at.x, want, "{caret}: the caret after {last:?}:\n{all}");
+        // An idle pass lays nothing again: the rows and the galley kept for this terminal.
+        work::take();
+        drv.idle(&mut h, 1);
+        let done = work::take();
+        assert_eq!(done.glyphs, 0, "{done:?}");
+        assert!(done.cut <= n, "only what is drawn: {done:?}");
+    }
+
+    let mut h = message_dialog(4, 40);
+    h.message = text.to_string();
+    let mut drv = Driver::new(640.0, 400.0);
+    drv.idle(&mut h, 2);
+    let all = rows(&boxed(&drv, "Commit")).join("\n");
+    assert!(
+        all.contains("Исправить разбор путей в окне просмотра"),
+        "as before:\n{all}"
+    );
+}
+
+/// F-wide-rest 4, 5: what needs no stand-in keeps its glyphs. Not wide, a box with `a╌b`, `░x`
+/// and `x──y` in a text and its rows that scroll is laid out exactly as written; in an
+/// ambiguous-wide terminal a row with no letter that needs a blank before such a glyph keeps it
+/// too (`git branch -D ░x`, as the printer sends it), while `x──y`'s lines are its stand-ins
+/// there, as the printer sends them anyway.
+#[test]
+fn x4kit_glyphs_that_need_no_stand_in_keep_theirs() {
+    let rows = Wrapped::new(vec![
+        ("git branch -D ░x".to_string(), Ink::Text),
+        ("refs/heads/x──y: b4fb4eed → deleted".to_string(), Ink::Text),
+    ]);
+    let parts = || {
+        vec![
+            Part::Text("Delete a╌b?".into(), Ink::Text),
+            Part::Blank,
+            Part::Wrapped {
+                rows: rows.clone(),
+                most: 4,
+                top: 0,
+            },
+            Part::Blank,
+            buttons(),
+        ]
+    };
+    let mut h = Host::new("Delete", 40, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let all = rows_of(&boxed(&drv, "Delete"));
+    for written in [
+        "Delete a╌b?",
+        "git branch -D ░x",
+        "refs/heads/x──y: b4fb4eed → deleted",
+    ] {
+        assert!(all.contains(written), "{written:?}:\n{all}");
+    }
+
+    let mut h = Host::new("Delete", 40, parts());
+    let mut drv = Driver::new(60.0 * CELL.x, 30.0 * CELL.y);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    let (_, printed, _) = printed_screen(&drv);
+    let frame = h.covers[0];
+    let all: String = (frame.top()..frame.bottom())
+        .map(|y| printed_row(&printed, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for shown in [
+        "Delete a╌b?",
+        "git branch -D ░x",
+        "refs/heads/x--y: b4fb4eed → deleted",
+    ] {
+        assert!(all.contains(shown), "{shown:?}:\n{all}");
+    }
+}
+
+/// F-wide-rest 7: the caret where the terminal prints its character, by every way it moves in a
+/// field and a message field in an ambiguous-wide terminal:
+/// - an IME's composition committed, `ё`: printed after it;
+/// - a click on either cell of a laid letter, through the engine: on its first, the caret before
+///   it; on its second, after it, as on a glyph's halves in the window;
+/// - a click on a message field's row, on the second cell of a letter: the caret after it there.
+#[test]
+fn x4kit_the_caret_follows_ime_and_clicks_in_an_ambiguous_wide_terminal() {
+    let (mut h, mut drv) = wide_field("ветка", (5, 5));
+    let ime = |e| Event::Ime(e);
+    let events = vec![
+        ime(egui::ImeEvent::Preedit {
+            text: "ё".into(),
+            active_range_chars: None,
+        }),
+        ime(egui::ImeEvent::Commit("ё".into())),
+    ];
+    drv.frame(&mut h, events, Modifiers::NONE);
+    drv.idle(&mut h, 1);
+    assert_eq!(h.a, "веткаё");
+    let (_, printed, at) = printed_screen(&drv);
+    let y = place(&boxed(&drv, "Rename"), "Имя").y;
+    let start = printed_at(&printed, y, "веткаё").expect("printed");
+    assert_eq!(at.map(|c| c.x), Some(start + 12), "after `ё`");
+
+    // Clicks on `т`'s two cells (the third letter): before it, then after it.
+    for (half, want) in [(0u16, 2usize), (1, 3)] {
+        let (_, t) = printer(&drv);
+        let col = t.grid_column(start + 4 + half, y);
+        drv.click(&mut h, at_cell(col, y));
+        drv.idle(&mut h, 1);
+        assert_eq!(caret_of(&drv, "a"), Some(want), "half {half}, column {col}");
+        let (_, _, at) = printed_screen(&drv);
+        assert_eq!(at.map(|c| c.x), Some(start + 2 * want as u16));
+    }
+
+    let text = "ветка\nисправления";
+    let mut h = message_dialog(4, 40);
+    h.message = text.into();
+    let mut drv = Driver::new(640.0, 400.0);
+    cells::set_ambiguous_wide(&drv.ctx, true);
+    drv.idle(&mut h, 2);
+    focus(&mut drv, &mut h, id("message"));
+    let (_, t) = printer(&drv);
+    let printed = t.shown().expect("printed").clone();
+    let row = (0..printed.area.height)
+        .find(|&y| printed_at(&printed, y, "исправления").is_some())
+        .expect("the second row");
+    let x = printed_at(&printed, row, "исправления").unwrap();
+    // `с`'s second cell, the third letter's: the caret after it, 6 + 3 characters in.
+    let col = t.grid_column(x + 5, row);
+    drv.click(&mut h, at_cell(col, row));
+    drv.idle(&mut h, 1);
+    let caret = |drv: &Driver| {
+        let state = egui::text_edit::TextEditState::load(&drv.ctx, id("message")).unwrap();
+        state.cursor.char_range().unwrap().primary.index.0
+    };
+    assert_eq!(caret(&drv), 6 + 3);
+    let (_, _, at) = printed_screen(&drv);
+    assert_eq!(at, Some(Position::new(x + 6, row)));
 }

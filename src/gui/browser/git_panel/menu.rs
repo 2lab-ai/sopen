@@ -8,7 +8,11 @@
 //! remote action without a remote, nothing that names a ref or a path that is not UTF-8). Every
 //! menu but the repository's ends in `Repository…`, which turns it into the repository's menu.
 //! Choosing gives the id and its target back; [`super::dialogs::ActionDialog::open`] makes the
-//! dialog of it, and the views among the ids ([`is_view`]) are the panel's to carry out.
+//! dialog of it, and the views among the ids ([`is_view`]) are the panel's to carry out. A file
+//! row under the details pane's bar adds its [`FileLine`]s after the items (03 §6.3, 10 T17):
+//! "File at this revision", what Shift+F3 opens, "Version before" and "Diff against the working
+//! file", each where what it opens is not none — a commit's, a stash's or a comparison's file row
+//! has them alone ([`Target::File`]).
 //!
 //! **In cells** (X4-menu, 10 §17): the menu is an `ops::dialog` box on the panels' grid, its
 //! lines one list of the kit's — each item with its key at the right, then a commit's history
@@ -32,8 +36,10 @@
 //! the menu has no panel's column (the panel hands its dialogs the panels' grid alone,
 //! `GitView::modals`).
 
+use super::details::{FileRow, Group};
 use super::filters::split_remote;
 use super::in_progress::{self, StopStep};
+use super::Subject;
 use crate::git::actions::{ActionId, Proceed, Repo};
 use crate::git::model::{
     CommitRow, Head, ObjectType, RefKind, RefLabel, StashRow, StatusEntry, StatusState,
@@ -64,8 +70,73 @@ pub enum Target {
     /// Files of the uncommitted row (§7.6): the one under the details pane's bar, or the marked
     /// ones.
     Files(Vec<StatusEntry>),
+    /// A file row of a commit's, a stash's or a comparison's details, under the pane's bar
+    /// (§6.2–§6.3): no action of §7 acts on it, so its menu holds its [`FileLine`]s alone.
+    File(FileRow),
     /// The repository (§7.7).
     Repository,
+}
+
+/// The details pane's file row a menu opened on (03 §6.3): the pane's subject, the row's group
+/// and the row — what its [`FileLine`]s open, as the menu showed it; a refresh may move the
+/// pane's bar while the menu is up, never the menu's lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAt {
+    pub subject: Subject,
+    pub group: Group,
+    pub file: FileRow,
+}
+
+/// A line of a file row's menu (03 §6.3), after the target's items: what of the file it opens —
+/// the menu's way to a file at its revision where Shift+F3 does not arrive (10 §9, T17: a
+/// terminal's legacy encoding reads `CSI 1;2R` as a cursor report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileLine {
+    /// Its new endpoint, "File at this revision": what Shift+F3 opens.
+    New,
+    /// Its old endpoint, "Version before".
+    Old,
+    /// Its new endpoint against the work tree, its renames since followed, "Diff against the
+    /// working file".
+    AgainstWorking,
+}
+
+impl FileLine {
+    /// What the menu calls it (03 §6.3, §9.2).
+    fn label(self) -> &'static str {
+        match self {
+            FileLine::New => "File at this revision",
+            FileLine::Old => "Version before",
+            FileLine::AgainstWorking => "Diff against the working file",
+        }
+    }
+
+    /// Its key at the line's right end: Shift+F3 for the new endpoint (03 §9.2); none for the
+    /// others.
+    fn key(self) -> String {
+        match self {
+            FileLine::New => format!("{}F3", Mods::Shift.prefix()),
+            FileLine::Old | FileLine::AgainstWorking => String::new(),
+        }
+    }
+}
+
+/// The lines the menu of `file`, a row of `group`, offers (03 §6.3): its new endpoint and its
+/// old one, each where it is not none ([`FileRow::has_new`], [`FileRow::has_old`]), and the new
+/// one against the working file where it is a revision (`revision`: a commit's or a stash's, not
+/// the index or the work tree, which the uncommitted row's Enter already diffs) and a tracked
+/// file there ([`FileRow::tracked_at_revision`]: not a stash's untracked file) — offered or
+/// absent, never greyed, as every item; none on a folder's row, which is no file, nor on a name
+/// that is not UTF-8, which names nothing.
+pub fn file_lines(group: Group, file: &FileRow, revision: bool) -> Vec<FileLine> {
+    if file.lossy || file.is_folder() {
+        return Vec::new();
+    }
+    let new = file.has_new().then_some(FileLine::New);
+    let old = file.has_old(group).then_some(FileLine::Old);
+    let against = revision && file.tracked_at_revision(group);
+    let against = against.then_some(FileLine::AgainstWorking);
+    new.into_iter().chain(old).chain(against).collect()
 }
 
 /// One line of a menu.
@@ -391,6 +462,7 @@ fn ids(target: &Target, repo: &Repo) -> Vec<ActionId> {
             }
             v
         }
+        Target::File(_) => Vec::new(),
         Target::Repository => {
             let mut v = Vec::new();
             if any_remote {
@@ -499,6 +571,7 @@ fn title(target: &Target) -> String {
             [one] => super::graph_view::printable(&one.path).into_owned(),
             many => format!("{} files", many.len()),
         },
+        Target::File(f) => super::graph_view::printable(&f.path).into_owned(),
         Target::Repository => "Repository".to_string(),
     }
 }
@@ -512,6 +585,9 @@ pub enum MenuEnd {
     /// A line of the repository's menu that is a key of the panel's ([`Step`]): its command, for
     /// the panel to run as that key runs it.
     Key(Command),
+    /// A file row's line, on the row the menu opened on: the panel opens it there — the new
+    /// endpoint asked as Shift+F3 asks it on that row.
+    File { line: FileLine, at: FileAt },
     /// Esc, F10 or a click outside it.
     Cancel,
 }
@@ -579,6 +655,10 @@ pub struct Menu {
     /// The repository's key lines, before its items and after them ([`steps_of`]): the
     /// repository's menu shows them, another keeps them for `Repository…`.
     steps: (Vec<Step>, Vec<Step>),
+    /// A file row's lines, after its items ([`file_lines`], [`HistoryMenu::with_file`]), and
+    /// the row they open, as the menu opened on it; neither once `Repository…` was chosen.
+    file_lines: Vec<FileLine>,
+    file_at: Option<FileAt>,
     /// Its lines in cells: the items, then `Repository…` unless this is the repository's menu.
     list: List,
 }
@@ -614,9 +694,9 @@ impl List {
     }
 }
 
-/// A menu's rows: its key lines before its items, the items, the key lines after them, each
-/// with its key at the right ([`Menu::lines`]), a commit's `history` row, then `Repository…`
-/// where `repository`.
+/// A menu's rows: its key lines before its items, the items, the key lines after them, a file
+/// row's lines, each with its key at the right ([`Menu::lines`]), a commit's `history` row, then
+/// `Repository…` where `repository`.
 fn rows_of(menu: &Menu, history: &[HistoryItem], repository: bool) -> Arc<Rows> {
     let row = |label: &str, key: &Option<String>| Row::new(label, key.as_deref().unwrap_or(""));
     let (before, items, after) = menu.lines();
@@ -624,6 +704,11 @@ fn rows_of(menu: &Menu, history: &[HistoryItem], repository: bool) -> Arc<Rows> 
     let mut all: Vec<Row> = before.iter().map(step).collect();
     all.extend(items.iter().map(|i| row(&i.label, &i.key)));
     all.extend(after.iter().map(step));
+    all.extend(
+        menu.file_lines
+            .iter()
+            .map(|l| Row::new(l.label(), &l.key())),
+    );
     all.extend(history.iter().map(|i| row(&i.label, &i.key)));
     if repository {
         all.push(Row::new(REPOSITORY, ""));
@@ -828,6 +913,8 @@ impl Menu {
             target,
             repository,
             steps: steps_of(repo),
+            file_lines: Vec::new(),
+            file_at: None,
         };
         let repository = !menu.repository.is_empty();
         menu.list = List::new(rows_of(&menu, &[], repository));
@@ -843,21 +930,21 @@ impl Menu {
         }
     }
 
-    /// How many lines [`Menu::lines`] holds.
+    /// How many lines [`Menu::lines`] and a file row's lines hold.
     fn len(&self) -> usize {
         let (before, items, after) = self.lines();
-        before.len() + items.len() + after.len()
+        before.len() + items.len() + after.len() + self.file_lines.len()
     }
 
     pub fn target(&self) -> &Target {
         &self.target
     }
 
-    /// The line under the bar chosen: its id, a key line's command, or the repository's menu in
-    /// its place (its lines made anew).
+    /// The line under the bar chosen: its id, a key line's command, a file row's line, or the
+    /// repository's menu in its place (its lines made anew).
     fn choose(&mut self, at: usize) -> Option<MenuEnd> {
         let (before, items, after) = self.lines();
-        let (b, n) = (before.len(), items.len());
+        let (b, n, a) = (before.len(), items.len(), after.len());
         if let Some(step) = before.get(at) {
             return Some(MenuEnd::Key(step.command));
         }
@@ -870,9 +957,15 @@ impl Menu {
         if let Some(step) = after.get(at - b - n) {
             return Some(MenuEnd::Key(step.command));
         }
+        if let Some(line) = self.file_lines.get(at - b - n - a) {
+            let at = self.file_at.clone()?;
+            return Some(MenuEnd::File { line: *line, at });
+        }
         if at == self.len() && !self.repository.is_empty() {
             self.target = Target::Repository;
             self.title = title(&self.target);
+            self.file_lines.clear();
+            self.file_at = None;
             self.items = std::mem::take(&mut self.repository);
             let rows = rows_of(self, &[], false);
             self.list.renew(rows);
@@ -1046,6 +1139,17 @@ impl HistoryMenu {
             commit,
             history,
         }
+    }
+
+    /// The menu with the lines of `at`, the pane's file row under its bar, after its items
+    /// ([`file_lines`]): the uncommitted row's after its actions, another's alone (03 §6.3). It
+    /// keeps `at` for them, as it showed it. Its bar on its first line.
+    pub fn with_file(mut self, at: FileAt, lines: Vec<FileLine>) -> HistoryMenu {
+        self.menu.file_lines = lines;
+        self.menu.file_at = Some(at);
+        let repository = !self.menu.repository.is_empty();
+        self.menu.list = List::new(rows_of(&self.menu, &self.history, repository));
+        self
     }
 
     /// S3-B's menu inside.

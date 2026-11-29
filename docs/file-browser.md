@@ -28,11 +28,14 @@ the repository's **git panel**: every commit and branch as a graph — lanes, br
 top — read 500 commits at a time, more as you scroll. `Tab` gives it the keyboard; `Enter` on a
 commit opens its details below the graph (summary, message, changed files with `+adds -dels`),
 `Enter` on a file shows its diff and `Shift+F3` the file as it was at that commit, each in its
-viewer and read-only. Mark a commit (`Space`) and `F3` on another to compare them. A typed letter
-finds in the loaded rows, `⌘⇧F` searches the whole history, `⌘K` filters it (branches, remotes,
-tags, stashes, first parent, order), `⌘R` refreshes. `⌘G` pins the panel to its side: it stays
-while you move over files or go elsewhere; `Esc` unpins. It runs the host's own `git` (on a remote
-over the same ssh connection, nothing installed).
+viewer and read-only; the file's `F10` menu (or a right click on it) has it too ("File at this
+revision"), the file as it was before ("Version before") and its diff against the file in your
+work tree now, renames followed ("Diff against the working file"). Mark a commit (`Space`) and
+`F3` on another to compare them. A typed letter finds in the loaded rows, `⌘⇧F` searches the
+whole history, `⌘K` filters it (branches, remotes, tags, stashes, first parent, order), `⌘R`
+refreshes. `⌘G` pins the panel to its side: it stays while you move over files or go elsewhere;
+`Esc` unpins. It runs the host's own `git` (on a remote over the same ssh connection, nothing
+installed).
 
 ### Git Graph actions
 

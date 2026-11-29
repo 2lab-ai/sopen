@@ -187,6 +187,8 @@ pub struct TreeView {
     moved: bool,
     /// The first pass with rows puts the bar's row in the middle (05 §1).
     center: bool,
+    /// A key or a click reached the view since [`TreeView::took`] last asked.
+    took: bool,
 }
 
 impl TreeView {
@@ -254,6 +256,14 @@ impl TreeView {
         }
     }
 
+    /// Whether a key or a click reached the view since the last ask — any command [`keys`] read
+    /// (a bar key too, which gives no [`TreeAction`]), a click on a row — and from now, none did.
+    /// The browser's last result, if its status row drew it, gives way to the tree's own row on
+    /// it (F-tree-status, `Browser::tree_took`).
+    pub fn took(&mut self) -> bool {
+        std::mem::take(&mut self.took)
+    }
+
     /// The status row while the tree is shown: what the whole tree says; else, the bar on a
     /// boundary row, what its filesystem holds (05 §6.1); else what the keys do.
     pub fn status_line(&self) -> Status {
@@ -285,6 +295,7 @@ impl TreeView {
     /// (05 §3), ← on a row that is not open takes the bar to its parent (05 §1).
     fn run(&mut self, command: Command) -> Option<TreeAction> {
         use TreeAction::*;
+        self.took = true;
         // A bar the caller left past the end (the fields are public; rows replaced without
         // `set_rows`) is on the last row before any key acts — not only once a pass draws.
         self.clamp_bar();
@@ -686,6 +697,7 @@ pub fn draw(
     if let Some((at, double)) = clicked {
         view.bar = at;
         view.moved = true;
+        view.took = true;
         if double {
             asked.extend(view.run(Command::GoTo));
         }

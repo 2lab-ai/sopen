@@ -126,6 +126,27 @@ impl FileRow {
             None => self.path.clone(),
         }
     }
+
+    /// Whether its new endpoint is a version to open (03 §6.3, Shift+F3): a deleted file's is
+    /// none.
+    pub fn has_new(&self) -> bool {
+        self.letter != 'D'
+    }
+
+    /// Whether its old endpoint in `group` is a version to open (03 §6.3, "Version before"): an
+    /// added or untracked file's is none, and a conflict's would be the index, which holds its
+    /// stages and no stage 0 for `cat-file blob :<path>` to read.
+    pub fn has_old(&self, group: Group) -> bool {
+        !matches!(self.letter, 'A' | '?') && group != Group::Conflicts
+    }
+
+    /// Whether its new endpoint in `group`, where that is a revision, is a tracked file there —
+    /// one git's diff against the work tree sees (03 §6.3, "Diff against the working file"): not
+    /// none, and not a stash's untracked file (`<s>^3` holds untracked files alone, which that
+    /// diff never sees: it would read as deleted, or a tracked look-alike as its rename).
+    pub fn tracked_at_revision(&self, group: Group) -> bool {
+        self.has_new() && group != Group::Untracked
+    }
 }
 
 /// One line of the pane.
@@ -401,6 +422,20 @@ impl Pane {
     pub fn file(&self, group: usize, file: usize) -> Option<(Group, &FileRow)> {
         let g = self.details.as_ref()?.groups.get(group)?;
         Some((g.group, g.files.get(file)?))
+    }
+
+    /// The file row's line [`draw`] put at `p` in `area` of `grid` this pass — what a right click
+    /// there is on (03 §9.2: the menu of the object clicked), as the graph's `row_at` finds its
+    /// row; `None` off the pane's rows or on a line that is no file's.
+    pub fn file_line_at(&self, grid: &Grid, area: Cells, p: egui::Pos2) -> Option<usize> {
+        let at = grid.at(p)?;
+        if !area.contains(at) {
+            return None;
+        }
+        let range = self.scroll.range(self.lines.len());
+        let k = range.start + usize::from(at.y - area.y);
+        let file = matches!(self.lines.get(k), Some(Line::File { .. }));
+        (k < range.end && file).then_some(k)
     }
 }
 

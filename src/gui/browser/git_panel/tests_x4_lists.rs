@@ -591,6 +591,21 @@ fn the_backups_list_is_cells_with_its_columns_bar_buttons_and_hint() {
     assert_eq!(cell(&fx, border, foot).symbol, "║", "the foot's row");
 }
 
+/// F-wide-rest: the Backups list's hint, in an ambiguous-wide terminal, keeps the keys that fit as
+/// that terminal lays them, each `·` two cells: in a room that holds all of them on the grid the
+/// last one is left out there, whole ones only; in a room that holds them as laid, all; not wide,
+/// as before.
+#[test]
+fn f_wide_rest_the_backups_hint_fits_as_an_ambiguous_wide_terminal_lays_it() {
+    let all = backups::hint_in(usize::MAX, false);
+    let room = cells::width(&all);
+    assert_eq!(backups::hint_in(room, false), all, "as before");
+    let wide = backups::hint_in(room, true);
+    assert!(cells::width_in(&wide, true) <= room, "{wide:?}");
+    assert!(all.starts_with(&wide) && wide.len() < all.len(), "{wide:?}");
+    assert_eq!(backups::hint_in(cells::width_in(&all, true), true), all);
+}
+
 /// Hangul names and subjects are cut by cells, each column a blank before the next: a kind too
 /// long for its column ends in `…` and never splits a glyph, and the hash after it stands at its
 /// cell; an empty list says so.
