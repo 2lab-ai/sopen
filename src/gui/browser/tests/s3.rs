@@ -201,10 +201,8 @@ pub(super) fn with_origin(repo: &Repo) -> std::path::PathBuf {
 
 /// `path` written as an executable script (a hook, a stand-in).
 pub(super) fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::write_stub(path, format!("#!/bin/sh\n{body}\n"));
 }
 
 /// Whether process `pid` still exists.

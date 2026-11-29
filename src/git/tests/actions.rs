@@ -250,10 +250,9 @@ pub(super) fn sh_word(path: &Path) -> String {
     String::from_utf8(quote(path.as_os_str().as_encoded_bytes())).unwrap()
 }
 
-/// Writes an executable script.
+/// Writes an executable script ([`crate::testutil::write_stub`]).
 pub(super) fn script(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::write_stub(path, format!("#!/bin/sh\n{body}\n"));
 }
 
 fn run_read(runner: &GitRunner, top: &str, args: &[&str]) -> Vec<u8> {
@@ -3216,9 +3215,7 @@ fn g_r5_a_wait_that_never_ends_is_stopped() {
             let action = match waiter {
                 "hook" => {
                     let hook = dir.join(".git/hooks/pre-commit");
-                    std::fs::copy(&stand_in, &hook).unwrap();
-                    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    crate::testutil::write_stub(&hook, std::fs::read(&stand_in).unwrap());
                     None
                 }
                 "signer" => {

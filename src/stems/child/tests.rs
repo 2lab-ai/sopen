@@ -8,31 +8,15 @@ use std::time::{Duration, Instant};
 /// spawn_child passes (`stems --work-dir W --wait-to-publish -- SOURCE`, so `$3` is the work
 /// folder).
 fn fake(dir: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-sopen");
-    std::fs::write(&path, format!("#!/bin/sh\nw=\"$3\"\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::write_stub(&path, format!("#!/bin/sh\nw=\"$3\"\n{body}\n"));
     path
 }
 
-/// spawn_child, retried while Linux calls the just-written script busy (ETXTBSY: another test
-/// thread forked while it was open for writing; see testutil::run_fresh).
+/// spawn_child for `box:/a.mp3` with `program`, a stand-in ([`fake`]).
 fn spawn(program: &Path, work_root: &Path) -> StemsChild {
-    for _ in 0..50 {
-        match spawn_child(Command::new(program), "box:/a.mp3", None, work_root) {
-            Ok(child) => return child,
-            Err(e)
-                if e.chain().any(|c| {
-                    c.downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::ExecutableFileBusy)
-                }) =>
-            {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Err(e) => panic!("{e:#}"),
-        }
-    }
-    panic!("the stand-in stayed busy");
+    spawn_child(Command::new(program), "box:/a.mp3", None, work_root)
+        .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {

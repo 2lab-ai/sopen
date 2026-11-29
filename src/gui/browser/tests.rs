@@ -978,22 +978,18 @@ fn cells_fit_their_columns_at_a_glyph_boundary() {
 /// in a viewer (12 E3: Shift+F4 is today's F4 wherever F4 is).
 #[test]
 fn f4_on_a_folder_and_shift_f4_open_vs_code() {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let record = bin.path().join("argv");
     let code = bin.path().join("code");
-    std::fs::write(
+    crate::testutil::write_stub(
         &code,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
             record.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Started once first: a stub just written can be "busy" on Linux for a moment (another test
-    // thread's fork), and its first start on macOS can be slow.
-    crate::testutil::run_fresh(&mut std::process::Command::new(&code));
+    );
+    // Started once first: its first start on macOS can be slow.
+    std::process::Command::new(&code).output().unwrap();
     std::fs::remove_file(&record).unwrap();
     let editor = crate::zed::Editor::Code(code);
     let launch: Launch = Arc::new(move |abs: &str, is_dir: bool| {
