@@ -15,7 +15,11 @@
 //!   §4.4's "inverted": no modifier, T37).
 //! - **An ambiguous-wide terminal** (10 §10, T38): the panel's own `↔` (a label's joiner) and the
 //!   foot's `↑ ↓` are §10's stand-ins, at the source, as the nodes and lanes are through
-//!   [`lanes::rows`]; labels, subjects and names are content and stay as written.
+//!   [`lanes::rows`]; labels, subjects and names are content and stay as written — but a box line
+//!   in one that its printer takes for a frame's, sent as its stand-in there anyway — and are
+//!   laid out by the cells that terminal lays them in (`cells::width_in`, `cells::put_in`): a
+//!   label in its colours with the blanks its letters take, the subject and the author cut to
+//!   their columns so, its printer cutting none of them (F-wide-rest).
 
 use super::filters::{short_name, split_remote, Filters};
 use super::{lanes, HeadRef, Label, LabelKind, Paging, RowKey, Scroll, Tracking};
@@ -547,9 +551,12 @@ pub(super) fn draw(
             if cursor == n + 1 {
                 colours = colours.inverted();
             }
-            // No more of a name than the description holds is laid out.
+            // No more of a name than the description holds is laid out. In an ambiguous-wide
+            // terminal it takes the cells that terminal lays it in, in its own colours: a run of
+            // its own, which its printer cuts nothing of (F-wide-rest).
             let text = label_text(label, cols.desc_w, wide);
-            let w = cells::width(&text);
+            let text = cells::shown_in(&text, wide);
+            let w = cells::width_in(&text, wide);
             let more = labels.len() - n - 1;
             let reserve = if more > 0 {
                 2 + more.to_string().len()
@@ -565,32 +572,25 @@ pub(super) fn draw(
                 at = desc_right;
                 break;
             }
-            cells::put(
-                buf,
-                x(at),
-                y,
-                &text,
-                w,
-                Pen::new(colours.text, colours.back),
-            );
+            let colours = Pen::new(colours.text, colours.back);
+            cells::put_in(buf, x(at), y, &text, w, colours, wide);
             at += w + 1;
         }
+        // The subject and the author, cut by the cells their terminal lays them in: the blank
+        // before the next column, which ends no word, is what is left after them there.
         if at < desc_right {
             let room = desc_right - at;
-            cells::put(buf, x(at), y, &cells::fit_start(&subject, room), room, pen);
+            let subject = cells::shown_in(&subject, wide);
+            let shown = cells::fit_start_in(&subject, room, wide);
+            cells::put_in(buf, x(at), y, &shown, room, pen, wide);
         }
         if let Some(at) = cols.date {
             cells::put(buf, x(at), y, &date, DATE, pen);
         }
         if let Some(at) = cols.author {
-            cells::put(
-                buf,
-                x(at),
-                y,
-                &cells::fit_start(&author, AUTHOR),
-                AUTHOR,
-                pen,
-            );
+            let author = cells::shown_in(&author, wide);
+            let shown = cells::fit_start_in(&author, AUTHOR, wide);
+            cells::put_in(buf, x(at), y, &shown, AUTHOR, pen, wide);
         }
         if let Some(at) = cols.commit {
             cells::put(buf, x(at), y, &commit, COMMIT, pen);

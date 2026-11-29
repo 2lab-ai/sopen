@@ -861,11 +861,13 @@ impl Laid {
     }
 
     /// The line of what is lost, `lost`, and the blank row after it: shown whole in a box that
-    /// runs, else cut as any text may be — Run is off.
+    /// runs, else cut as any text may be — Run is off — and its box lines as written there
+    /// ([`Part::Lost`]), as the printer cuts it in a terminal that [`CUT_HERE`] says cuts it
+    /// (F-wide-rest).
     pub(super) fn lost(self, lost: String) -> [Part; 2] {
         let part = match self {
             Laid::Runs => Part::Whole(lost, Ink::Text),
-            _ => Part::Text(lost, Ink::Text),
+            _ => Part::Lost(lost, Ink::Text),
         };
         [part, Part::Blank]
     }
@@ -878,10 +880,12 @@ impl Laid {
 /// a box that does not stand whole a line that wraps shows cut. A box that stands whole costs one
 /// layout, one that does not two. In an ambiguous-wide terminal (`wide`, F-wide-cut) `laid` wraps
 /// the line and the plan's rows by the cells that terminal draws them in ([`kit::layout_in`]), and
-/// the box runs only where that terminal's printer cuts none of them ([`kit::prints_whole`]: the
-/// lost line's rows, and every row of the plan — what Run does — that has a glyph it lays in two
-/// cells, judged once a width and kept with the rows, `kit::Wrapped::whole_at`); one it cuts all
-/// the same says [`CUT_HERE`], which no grid mends.
+/// the box runs only where that terminal's printer cuts none of them: the lost line's rows as
+/// written ([`kit::prints_whole`] — a box line in it that the printer takes for a frame's ends
+/// the run of the letters before it, F-wide-rest), and every row of the plan — what Run does —
+/// that has a glyph it lays in two cells as the box draws it, its box lines as their stand-ins
+/// (`kit::prints_whole_shown`, judged once a width and kept with the rows,
+/// `kit::Wrapped::whole_at`); one it cuts all the same says [`CUT_HERE`], which no grid mends.
 pub(super) fn to_run(
     laid: impl Fn(Laid) -> kit::Layout,
     lost: Option<&str>,

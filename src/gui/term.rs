@@ -654,14 +654,15 @@ fn screen_of(
     said: Option<&str>,
 ) -> Screen {
     let mut screen = compose(ctx, layers, cols, rows);
+    let wide = cells::ambiguous_wide(ctx);
     let modal = ctx.memory(|m| m.top_modal_layer());
     let egui_only = modal.filter(|m| !layers.iter().any(|l| l.layer == *m));
     let stands = egui_only.and_then(|m| ctx.memory(|mem| mem.area_rect(m.id)));
     for &r in &screen.hand_offs {
-        hand_off(&mut screen.buf, r, title_at(titles, r));
+        hand_off(&mut screen.buf, r, title_at(titles, r), wide);
     }
     if let Some(r) = stands.and_then(|rect| cells_over(rect, cols, rows)) {
-        hand_off(&mut screen.buf, r, title_at(titles, r));
+        hand_off(&mut screen.buf, r, title_at(titles, r), wide);
         screen.hand_offs.push(r);
         screen.caret = screen.caret.filter(|c| !r.contains(*c));
         // What is in cells above the dialog in egui's painting order — the key help, a later
@@ -676,7 +677,7 @@ fn screen_of(
         }
     }
     if let Some(line) = said.or(stands.map(|_| MODAL_LINE)) {
-        say(&mut screen.buf, line);
+        say(&mut screen.buf, line, wide);
     }
     screen
 }
@@ -702,7 +703,7 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
     }
     let hand_offs = uncovered(&covered, cols, rows);
     for &r in &hand_offs {
-        hand_off(&mut buf, r, "");
+        hand_off(&mut buf, r, "", cells::ambiguous_wide(ctx));
     }
     Screen {
         buf,
@@ -804,7 +805,12 @@ fn lay(buf: &mut Buffer, x: u16, y: u16, cell: &ratatui_core::buffer::Cell, widt
     // move the terminal's cursor) and a wide blank are blanks.
     let span = width.min(buf.area.right() - x);
     let printable = !symbol.chars().any(char::is_control);
-    let shown = if printable && !blank && cells::width(symbol) == usize::from(span) {
+    // A cell with no symbol stays so: the mark of a letter its screen laid in two ([`glyphs`]),
+    // put by `cells::put_laid` alone. A later write over the letter alone leaves the mark, which
+    // the printer reads as a blank in its pen.
+    let shown = if symbol.is_empty() {
+        ""
+    } else if printable && !blank && cells::width(symbol) == usize::from(span) {
         symbol
     } else {
         " "
@@ -860,10 +866,11 @@ fn uncovered(covered: &[bool], cols: u16, rows: u16) -> Vec<Cells> {
 }
 
 /// A hand-off box in `r` (10 §11): a single-line frame with `title` (what is there) in its top
-/// line, and in its middle [`HAND_OFF`].
-fn hand_off(buf: &mut Buffer, r: Cells, title: &str) {
+/// line, and in its middle [`HAND_OFF`]; laid out after the pass, for the screen's own terminal
+/// (`wide`: an ambiguous-wide one, [`cells::frame_in`]).
+fn hand_off(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     let p = chrome::PALETTE;
-    let inner = cells::frame(buf, r, title, false);
+    let inner = cells::frame_in(buf, r, title, false, wide);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -910,8 +917,11 @@ fn title_at(titles: &[(Pos2, String)], r: Cells) -> &str {
 }
 
 /// `line` on the status row — the row above the F-key row — in the error colour, from its
-/// second cell, cut with "…" to the row less a cell at either end (as `chrome::status_cells`).
-fn say(buf: &mut Buffer, line: &str) {
+/// second cell, cut with "…" to the row less a cell at either end (as `chrome::status_cells`) —
+/// in an ambiguous-wide terminal (`wide`) by the cells it lays the line in, the blanks its letters
+/// take in the line's colour: a run of its own, which that terminal's printer cuts nothing of
+/// (`cells::put_in`, F-wide-rest).
+fn say(buf: &mut Buffer, line: &str, wide: bool) {
     let a = buf.area;
     if a.height < 2 || a.width < 3 {
         return;
@@ -924,8 +934,17 @@ fn say(buf: &mut Buffer, line: &str) {
         Pen::new(p.text, p.back),
     );
     let room = usize::from(a.width) - 2;
-    let shown = cells::fit_start(line, room);
-    cells::put(buf, a.x + 1, y, &shown, room, Pen::new(p.error, p.back));
+    let line = cells::shown_in(line, wide);
+    let shown = cells::fit_start_in(&line, room, wide);
+    cells::put_in(
+        buf,
+        a.x + 1,
+        y,
+        &shown,
+        room,
+        Pen::new(p.error, p.back),
+        wide,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1041,19 +1060,32 @@ struct Row {
 }
 
 /// Row `y` of `buf` as whole glyphs — a wide one with its second cell — each with its stand-in
-/// already where it is chrome ([`chrome`], [`narrow`]).
+/// already where it is chrome ([`chrome`], [`narrow`]). A letter of ambiguous width followed by a
+/// cell with no symbol — its second cell, marked as a printed wide glyph's is, by a screen that
+/// lays it in two cells itself (`cells::put_laid`: a field, a message field) — is one glyph of
+/// both: it takes no blank, and nothing after it moves (F-wide-rest). A mark a later write left
+/// without its letter (a frame's line over the letter, a layer's clip between them) is a blank in
+/// its own pen, printed as any.
 fn glyphs(buf: &Buffer, y: u16) -> Vec<Glyph> {
     let a = buf.area;
     let mut out = vec![];
     let mut x = a.left();
     while x < a.right() {
         let cell = &buf[(x, y)];
-        let width = (cells::width(cell.symbol()) as u16)
+        let mut width = (cells::width(cell.symbol()) as u16)
             .clamp(1, 2)
             .min(a.right() - x);
-        let mut cells: Vec<_> = (x..x + width).map(|k| buf[(k, y)].clone()).collect();
         let symbol = cell.symbol().to_string();
         let chrome = chrome(buf, x, y);
+        let letter = width == 1 && !chrome && symbol.chars().next().is_some_and(ambiguous);
+        if letter && x + 1 < a.right() && buf[(x + 1, y)].symbol().is_empty() {
+            width = 2;
+        }
+        let mut cells: Vec<_> = (x..x + width).map(|k| buf[(k, y)].clone()).collect();
+        let orphan = symbol.is_empty();
+        if orphan {
+            cells[0].set_symbol(" ");
+        }
         let mut sent = width;
         if width == 1 && symbol.chars().next().is_some_and(ambiguous) {
             match narrow(&symbol).filter(|_| chrome) {
@@ -1065,7 +1097,7 @@ fn glyphs(buf: &Buffer, y: u16) -> Vec<Glyph> {
         }
         out.push(Glyph {
             frame: chrome && cells::frame_cell(&symbol, colour(cell.fg), colour(cell.bg)),
-            blank: symbol == " " && width == 1,
+            blank: (symbol == " " || orphan) && width == 1,
             cells,
             x,
             sent,
@@ -1090,9 +1122,10 @@ pub(crate) fn chrome(buf: &Buffer, x: u16, y: u16) -> bool {
         return false;
     }
     let a = buf.area;
-    // The glyphs on either side, whole: the one before may be a wide glyph, `x - 1` its second
-    // cell.
-    let wide_before = x >= a.left() + 2 && cells::width(buf[(x - 2, y)].symbol()) > 1;
+    // The glyphs on either side, whole: the one before may be a wide glyph, or a letter laid in
+    // two cells with its mark ([`glyphs`]), `x - 1` its second cell.
+    let wide_before = x >= a.left() + 2
+        && (cells::width(buf[(x - 2, y)].symbol()) > 1 || buf[(x - 1, y)].symbol().is_empty());
     let before = if wide_before {
         x.checked_sub(2)
     } else {
@@ -1100,13 +1133,104 @@ pub(crate) fn chrome(buf: &Buffer, x: u16, y: u16) -> bool {
     };
     let letter = |k: u16| {
         let c = &buf[(k, y)];
-        (c.fg, c.bg) == (cell.fg, cell.bg)
-            && !c.symbol().trim().is_empty()
-            && !c.symbol().chars().any(cells::frame_glyph)
+        (c.fg, c.bg) == (cell.fg, cell.bg) && name_glyph(c.symbol())
     };
     let inside =
         before.is_some_and(|k| k >= a.left() && letter(k)) && x + 1 < a.right() && letter(x + 1);
     !inside
+}
+
+/// `text`, a text in one pen, as this printer sends it where [`chrome`] would take a box line or
+/// block in it for sopen's own — one not between two glyphs that are no blank and no frame's, the
+/// text's ends counting as neither — that glyph's stand-in ([`narrow`]) already: put so, it no
+/// longer ends the run ([`runs_of`]), and the letters before it reach the blanks after it, the
+/// terminal showing what the printer would have sent there, uncut (F-wide-rest). One a cell
+/// wide everywhere (`╌ ╴ ░ ▖`), which the printer sends as it is but still takes for a frame's,
+/// gets [`one_cell`]'s only where a letter before it in its run is laid in two cells, and so
+/// needs a blank beyond it; elsewhere it stays as written, as the printer sends it. A box line
+/// between two letters (`a─b`, [`name_glyph`]) is a name's and stays.
+pub(crate) fn stand_ins(text: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    if !text.chars().any(cells::frame_glyph) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // The glyphs as cells take them: one of no width (U+200B), or with a control character, is
+    // in none ([`cells::put`]), so it is no neighbour.
+    let all: Vec<&str> = text.graphemes(true).collect();
+    let placed = |g: &str| !g.contains(char::is_control) && cells::width(g) > 0;
+    let near = |from: usize, back: bool| -> Option<&str> {
+        let mut k = from;
+        loop {
+            k = if back { k.checked_sub(1)? } else { k + 1 };
+            let g = *all.get(k)?;
+            if placed(g) {
+                return Some(g);
+            }
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    // A letter laid in two cells since the run began, which needs a blank after it.
+    let mut needs_room = false;
+    for (i, &g) in all.iter().enumerate() {
+        let c = g.chars().next().filter(|_| g.chars().count() == 1);
+        let line = c.is_some_and(cells::frame_glyph) && placed(g) && {
+            let inside =
+                near(i, true).is_some_and(name_glyph) && near(i, false).is_some_and(name_glyph);
+            !inside
+        };
+        if !line {
+            needs_room |= c.is_some_and(ambiguous) && !c.is_some_and(cells::frame_glyph);
+            out.push_str(g);
+            continue;
+        }
+        // The printer sends §10's stand-in for one of ambiguous width anyway; one a cell wide
+        // everywhere it sends as it is, so it gets one only where a letter before it in its run
+        // needs a blank beyond it — else it stays, and ends the run.
+        match narrow(g).or_else(|| c.and_then(one_cell).filter(|_| needs_room)) {
+            Some(stand_in) => out.push_str(stand_in),
+            None => {
+                out.push_str(g);
+                needs_room = false;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `symbol` is a glyph a box line between two of is a name's (`a─b`): no blank and no
+/// frame's glyph. [`chrome`] asks it of the cells either side, in the line's colours; [`stand_ins`]
+/// of the glyphs either side as cells take them — one rule (F-wide-rest).
+fn name_glyph(symbol: &str) -> bool {
+    !symbol.trim().is_empty() && !symbol.chars().any(cells::frame_glyph)
+}
+
+/// The stand-in of the one glyph `g` where it is a box line or block — [`narrow`]'s, or
+/// [`one_cell`]'s for one a cell wide everywhere — wherever it stands: what a field draws for it,
+/// laying its text glyph by glyph with no frame around it (F-wide-rest).
+pub(crate) fn stand_in(g: &str) -> Option<&'static str> {
+    let mut chars = g.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if !cells::frame_glyph(c) {
+        return None;
+    }
+    narrow(g).or_else(|| one_cell(c))
+}
+
+/// The stand-in [`stand_ins`] puts for a box line or block one cell wide everywhere — `╌ ╍ ╎ ╏`,
+/// the half lines `╴ … ╿`, `▐ ░` and the quadrants, of no ambiguous width, so [`narrow`] has none
+/// — which the printer sends as it is yet takes for a frame's ([`chrome`]), ending its run: in
+/// [`narrow`]'s manner, a line along the row `-`, one across it `|`, a block `#` — but the light
+/// shade `░` `.`, so a progress bar's empty part (`█▓░`, whose other glyphs are `#`) still shows.
+fn one_cell(c: char) -> Option<&'static str> {
+    Some(match c {
+        '╌' | '╍' | '╴' | '╶' | '╸' | '╺' | '╼' | '╾' => "-",
+        '╎' | '╏' | '╵' | '╷' | '╹' | '╻' | '╽' | '╿' => "|",
+        '░' => ".",
+        '\u{2590}' | '\u{2596}'..='\u{259f}' => "#",
+        _ => return None,
+    })
 }
 
 /// The runs of a row's glyphs, each laid on its own ([`lay_run`]): a glyph and those after it in
@@ -1271,6 +1395,11 @@ const KEYS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 /// both backends lay: an ambiguous-wide terminal's stand-ins ([`narrow`]) are its printing's.
 pub(crate) fn cells_text(screen: &Screen, masked: Option<Cells>) -> String {
     let mut buf = screen.buf.clone();
+    // A laid letter's mark (no symbol, [`glyphs`]) reads as the blank it prints: a row has a
+    // grapheme a cell, as for a wide glyph's two.
+    for cell in buf.content.iter_mut().filter(|c| c.symbol().is_empty()) {
+        cell.set_symbol(" ");
+    }
     if let Some(r) = masked.map(|r| r.intersection(buf.area)) {
         for y in r.top()..r.bottom() {
             for x in r.left()..r.right() {
@@ -1442,6 +1571,14 @@ impl<O: Write> Term<O> {
     #[cfg(test)]
     pub fn shown(&self) -> Option<&Buffer> {
         self.shown.as_ref()
+    }
+
+    /// Where the last [`Term::draw`] put the terminal's cursor — in an ambiguous-wide terminal
+    /// the caret as [`for_ambiguous_wide`] moved it, at the cell its character is printed in (the
+    /// tests).
+    #[cfg(test)]
+    pub fn cursor(&self) -> Option<Position> {
+        self.cursor
     }
 
     /// The terminal's screen is unknown (entered, resized): the next is printed whole.

@@ -454,8 +454,37 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   lost line's rows and none of its plan's (`term::prints_whole`): a box line it takes for a
   frame ends a run, so letters right before one (`ветка──x`) find no blank and that box never
   runs in such a terminal; it says first
-  `this terminal cuts part of this box: run it in sopen's window`. Still drawn by the grid's
-  cells: what a field or a message field holds.
+  `this terminal cuts part of this box: run it in sopen's window`. Of the plan's rows, F-wide-rest
+  below holds (they are judged as drawn).
+- **The rest of what sopen lays out** (F-wide-rest, 2026-11-29). The printer takes a letter of
+  ambiguous width followed by a cell with no symbol — its second cell marked as a printed wide
+  glyph's is — as one glyph of both cells: it takes no blank and nothing after it moves
+  (`term::glyphs`; `compose` keeps the mark; only `cells::put_laid` puts one). A mark a later write
+  left without its letter (a frame's line over the letter, a layer's clip between them) is read
+  as a blank in its own pen and printed; `SOPEN_CELLS` writes a mark as a blank, a row a grapheme
+  a cell. In
+  such a terminal, by the same measure as the dialogs (`cells::width_in`; `cells::put_in`: the
+  blanks a text's letters take filled in its own pen, one run with it): a frame's title
+  (`cells::frame`: every panel's, the viewers', the help's, a hand-off box's); the title row's
+  place; the git graph's labels, each a run of its own in its colours, and its subject and
+  author, cut to their columns; the status row, an error a run of its own; the git panel's foot,
+  the tracking at its right end; the Backups list's hint; a control wider than its cells, a
+  choice wider than its row, cut with `…`. A box line or block the printer takes for a frame's —
+  not between two letters — ends a run, so wherever sopen lays a text it is drawn as the stand-in
+  the printer sends for it anyway (`term::stand_ins`, by one rule with `chrome`: `name_glyph`,
+  a glyph of no width no neighbour): §10's table's; for one a cell wide everywhere — which the
+  printer sends as it is — `╌ ╍ ╴ … ╿` `-` or `|`, `▐` and the quadrants `#`, `░` `.`, only where
+  a letter before it in its run is laid in two cells and needs a blank beyond it (`git branch -D
+  ░x` and a bar `███░░` print as written). In a dialog that covers its texts, its rows that
+  scroll, its title, controls, choices, labels, lists' rows and named values; a plan's row with
+  `ветка──x` prints `ветка--x` and the box runs, as an ASCII `x──y` printed `x--y` already. The
+  line of what is lost alone is judged as written (`dialog::prints_whole`) and drawn as written,
+  in a box that runs (`Part::Whole`) and one that does not (`Part::Lost`): Run is on only where
+  the printer lays that very text whole, and a box that says `CUT_HERE` shows it cut. A
+  field and a message field lay what they hold at that terminal's cells — a box line as its
+  stand-in, a letter of ambiguous width in two cells, its second marked — so their engine has
+  each glyph, the selection, the caret, a click and how far they scroll where that terminal shows
+  them; a message field's rows wrap by those cells, kept per terminal.
 - **Cutting a name** (01 §3a) never splits a wide character: it ends a cell earlier, with "…".
 
 ## 11. Routing, until the flip, and the flip (T2, T3, T24, T36)

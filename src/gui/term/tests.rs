@@ -4349,11 +4349,12 @@ fn help_1_opens_the_help_in_the_terminals_receipt_as_in_the_windows() {
     assert_eq!(terminal, in_window);
 }
 
-/// A click where an ambiguous-wide terminal shows the title row's `[GUI]` — moved a cell to the
-/// right by an `é` in the folder's name — is the switch: on its `]`, which the grid has a cell
-/// to the left.
+/// A click where an ambiguous-wide terminal shows the title row's `[GUI]` after a folder's name
+/// ending in `é`, cut to the title row, is the switch: on its `]`. The name is cut by the cells
+/// that terminal lays it in, its `é` in a blank of its own (F-wide-rest), so the button stands
+/// where the grid has it — no longer moved a cell to the right — and the row prints whole.
 #[test]
-fn ts6_a_click_on_the_mode_button_moved_for_a_wide_letter_is_the_switch() {
+fn ts6_a_click_on_the_mode_button_after_a_wide_letter_is_the_switch() {
     let tmp = tempfile::tempdir().unwrap();
     let long = "a folder whose name is long enough for the title row to cut it, café";
     let root = std::fs::canonicalize(tmp.path()).unwrap().join(long);
@@ -4377,7 +4378,7 @@ fn ts6_a_click_on_the_mode_button_moved_for_a_wide_letter_is_the_switch() {
     tape.0.borrow_mut().ambiguous = true;
     // `[GUI]` before the clock: at 85–89 of a 100-cell title row (checked below).
     let at = Cells::new(85, 0, 5, 1);
-    let mut events = click(at.right(), 0).to_vec();
+    let mut events = click(at.right() - 1, 0).to_vec();
     events.push(ctrl_q());
     tape.0.borrow_mut().events.extend(events);
     let asked = Rc::new(RefCell::new(0));
@@ -4391,8 +4392,9 @@ fn ts6_a_click_on_the_mode_button_moved_for_a_wide_letter_is_the_switch() {
     let all = bytes.text();
     let mut vt = Vt::wide(100, 30);
     vt.feed(&all.as_bytes()[..all.rfind(LEAVE).expect("left")]);
-    assert_eq!(vt.cell(at.right(), 0).symbol, "]", "{}", vt.row(0));
+    assert_eq!(vt.cell(at.right() - 1, 0).symbol, "]", "{}", vt.row(0));
     let grid = b.screen();
+    assert!(prints_whole(&grid.buf, 0), "{}", vt.row(0));
     let button: String = (85..90)
         .map(|x| grid.buf[(x, 0)].symbol().to_string())
         .collect();
@@ -4630,6 +4632,7 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
 mod questions;
 mod save_lines;
 mod text;
+mod wide_rest;
 
 /// EW-1 (12 §14) through the terminal's own switch (10 §7.2, one process): F4 and an edit in the
 /// terminal, F12 — the window shows the same editor, the edit unsaved, its keys a window's
