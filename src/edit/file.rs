@@ -25,7 +25,12 @@
 //! - **Restore** ([`restore`]) rebuilds the buffer from the journal alone — the original it was
 //!   made on, the chunks, the pieces — and never applies a piece to the file; a file changed since
 //!   makes the next Save ask. Whatever can refuse it is checked before anything is changed: a
-//!   journal refused is left as it was, its cut-off Save unsettled.
+//!   journal refused is left as it was, its cut-off Save unsettled. Restore and [`discard`] take
+//!   an Esc ([`Stop`], ED-progress): every read before their first change stops at its next
+//!   chunk, and the journal is handed back as a refusal hands it; from the settle on they run to
+//!   their end.
+//! - **A Save that did not land** is a typed [`NotSaved`]: its line, and the temp a stopped or
+//!   failed replace could not remove beside the file.
 
 use super::buffer::{Buffer, Original, Span};
 use super::ops::{Doubt, Editor};
@@ -273,21 +278,267 @@ fn first_time(key: String) -> bool {
     SAID.lock().unwrap_or_else(|p| p.into_inner()).insert(key)
 }
 
-/// The one line for a write that failed, keeping the edit: a request with no reply is "outcome
-/// unknown — check <path>", never "not saved" (as the image and hex windows say it).
-fn failed(e: &anyhow::Error, staged: &Path) -> anyhow::Error {
-    match remote::outcome_unknown(e) {
-        Some(unknown) => anyhow!(
-            "{unknown}; your edit is at {} (cause: {})",
-            staged.display(),
-            e.root_cause()
-        ),
-        None => anyhow!("{e:#}; not saved — your edit is at {}", staged.display()),
+/// A Save, Overwrite or Save copy that did not land, the edit kept (ED-progress): its line, as
+/// [`failed`] words it, and — typed, so a Save Esc stopped is told from one that left something
+/// behind without reading its words — every file of its own it made beside the file and could
+/// not remove after: a temp, a link ([`Tracked`]).
+#[derive(Debug)]
+pub struct NotSaved {
+    line: String,
+    pub left: Vec<String>,
+    /// Where the staged copy is kept, the line naming it: a Save that failed keeps it, and a
+    /// stopped one too where it could not be removed.
+    pub staged: Option<PathBuf>,
+}
+
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
     }
 }
 
-/// Fresh reads of the file through its connection, for the journal's checks (07 §3.1, §9.5).
-struct Look<'a>(&'a mut dyn RemoteFs);
+impl std::error::Error for NotSaved {}
+
+/// The one line for a write that failed, keeping the edit: a request with no reply is "outcome
+/// unknown — check <path>", never "not saved" (as the image and hex windows say it). `staged`:
+/// where the staged copy is kept (`None`: removed, a stopped Save's — the edits are in the
+/// editor and the journal). `left`: what of its own it left beside the file
+/// ([`NotSaved::left`]).
+fn failed(e: &anyhow::Error, staged: Option<&Path>, left: Vec<String>) -> anyhow::Error {
+    let kept = staged.map(|p| format!(" — your edit is at {}", p.display()));
+    let kept = kept.unwrap_or_default();
+    let line = match remote::outcome_unknown(e) {
+        Some(unknown) => format!("{unknown}{kept} (cause: {})", e.root_cause()),
+        None => format!("{e:#}; not saved{kept}"),
+    };
+    let staged = staged.map(Path::to_path_buf);
+    anyhow::Error::new(NotSaved { line, left, staged })
+}
+
+/// A stopped Save's staged copy removed (the edits are in the editor and the journal): `None`
+/// once it is gone; else where it stays, for the line to name.
+fn drop_staged(staged: &Path) -> Option<&Path> {
+    match std::fs::remove_file(staged) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            crate::debug!("{}: {e}", staged.display());
+            Some(staged)
+        }
+    }
+}
+
+/// The connection a Save's replace, or Save copy's publishing, runs on: every call passed on,
+/// and the files of its own it makes beside the file — the temps it creates, the links it makes
+/// — noted, so that one it then cannot remove is named ([`NotSaved::left`]): never a file of it
+/// left unnamed (ED-progress).
+struct Tracked<'a> {
+    inner: &'a mut dyn RemoteFs,
+    made: Vec<String>,
+    left: Vec<String>,
+}
+
+impl<'a> Tracked<'a> {
+    fn new(inner: &'a mut dyn RemoteFs) -> Self {
+        Tracked {
+            inner,
+            made: Vec::new(),
+            left: Vec::new(),
+        }
+    }
+
+    fn made(&mut self, path: &str) {
+        if !self.made.iter().any(|p| p == path) {
+            self.made.push(path.to_string());
+        }
+    }
+
+    /// `path` is no longer one of its own at that name (removed, renamed, moved aside).
+    fn gone(&mut self, path: &str) {
+        self.made.retain(|p| p != path);
+        self.left.retain(|p| p != path);
+    }
+
+    /// What a create did: a file at `path` of its own unless the create said nothing was made.
+    fn created<T>(
+        &mut self,
+        path: &str,
+        got: std::result::Result<T, remote::CreateError>,
+    ) -> std::result::Result<T, remote::CreateError> {
+        if got.as_ref().is_ok()
+            || got
+                .as_ref()
+                .is_err_and(|e| e.created != remote::Created::No)
+        {
+            self.made(path);
+        }
+        got
+    }
+}
+
+impl remote::IntoBoxed for Tracked<'_> {
+    fn into_boxed(self: Box<Self>) -> Box<dyn RemoteFs + Send> {
+        unreachable!("a Save's connection is never handed over")
+    }
+}
+
+impl RemoteFs for Tracked<'_> {
+    fn stat_opt(&mut self, path: &str) -> Result<Option<Stat>> {
+        self.inner.stat_opt(path)
+    }
+    fn lstat_opt(&mut self, path: &str) -> Result<Option<Stat>> {
+        self.inner.lstat_opt(path)
+    }
+    fn realpath(&mut self, path: &str) -> Result<String> {
+        self.inner.realpath(path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
+        self.inner.read_head(path, max)
+    }
+    fn list_dir(&mut self, path: &str) -> Result<Vec<String>> {
+        self.inner.list_dir(path)
+    }
+    fn list_entries(&mut self, path: &str) -> Result<Vec<remote::Entry>> {
+        self.inner.list_entries(path)
+    }
+    fn free_space(&mut self, path: &str) -> Option<u64> {
+        self.inner.free_space(path)
+    }
+    fn read_to(
+        &mut self,
+        path: &str,
+        out: &mut dyn std::io::Write,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64> {
+        self.inner.read_to(path, out, progress)
+    }
+    fn create_from(
+        &mut self,
+        local: &Path,
+        path: &str,
+        like: Option<remote::Like>,
+    ) -> std::result::Result<remote::Uploaded, remote::CreateError> {
+        let got = self.inner.create_from(local, path, like);
+        self.created(path, got)
+    }
+    fn create_from_stoppable(
+        &mut self,
+        local: &Path,
+        path: &str,
+        like: Option<remote::Like>,
+        stop: &dyn Fn() -> bool,
+    ) -> std::result::Result<remote::Uploaded, remote::CreateError> {
+        let got = self.inner.create_from_stoppable(local, path, like, stop);
+        self.created(path, got)
+    }
+    fn set_mode(&mut self, path: &str, mode: u32) -> Result<()> {
+        self.inner.set_mode(path, mode)
+    }
+    fn rename_over(&mut self, from: &str, to: &str) -> Result<()> {
+        let got = self.inner.rename_over(from, to);
+        if got.is_ok() {
+            self.gone(from);
+        }
+        got
+    }
+    fn link_new(&mut self, from: &str, to: &str) -> Result<()> {
+        let got = self.inner.link_new(from, to);
+        if got.is_ok() {
+            self.made(to);
+        }
+        got
+    }
+    fn can_link(&self) -> bool {
+        self.inner.can_link()
+    }
+    fn can_replace(&self) -> bool {
+        self.inner.can_replace()
+    }
+    fn remove(&mut self, path: &str) -> Result<()> {
+        let got = self.inner.remove(path);
+        match got {
+            Ok(()) => self.gone(path),
+            Err(_)
+                if self.made.iter().any(|p| p == path) && !self.left.iter().any(|p| p == path) =>
+            {
+                self.left.push(path.to_string())
+            }
+            Err(_) => {}
+        }
+        got
+    }
+    fn hash_check_limit(&self) -> u64 {
+        self.inner.hash_check_limit()
+    }
+    fn exchange(&mut self, a: &str, b: &str) -> Result<()> {
+        self.inner.exchange(a, b)
+    }
+    fn file_id(&mut self, path: &str) -> Result<Option<(FileId, u64)>> {
+        self.inner.file_id(path)
+    }
+    fn sync_dir(&mut self, dir: &str) -> Result<()> {
+        self.inner.sync_dir(dir)
+    }
+    fn move_new(&mut self, from: &str, to: &str) -> Result<()> {
+        let got = self.inner.move_new(from, to);
+        if got.is_ok() {
+            self.gone(from);
+        }
+        got
+    }
+    fn stat(&mut self, path: &str) -> Result<Stat> {
+        self.inner.stat(path)
+    }
+    fn fetch(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Stat> {
+        self.inner.fetch(remote, local, progress)
+    }
+    fn fetch_cancellable(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<Stat> {
+        self.inner
+            .fetch_cancellable(remote, local, progress, cancel)
+    }
+}
+
+/// Fresh reads of the file through its connection, for the journal's checks (07 §3.1, §9.5);
+/// with a stop flag (Restore's and Discard's reads before anything changes, ED-progress) each
+/// read ends at its next chunk once it is set, failing with [`remote::Cancelled`].
+struct Look<'a>(&'a mut dyn RemoteFs, Option<&'a AtomicBool>);
+
+/// What a read writes into: the next chunk fails once `stop` is set, which ends the read (also
+/// the editor's job's cut-short reads, ED-progress).
+pub(crate) struct Until<'a, W> {
+    inner: W,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl<'a, W> Until<'a, W> {
+    pub(crate) fn new(inner: W, stop: Option<&'a AtomicBool>) -> Self {
+        Until { inner, stop }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Until<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(std::io::Error::other(remote::Cancelled));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// Copies `[offset, offset + len)` of what passes through.
 struct Window<'a> {
@@ -322,11 +573,15 @@ impl journal::Inspect for Look<'_> {
 
     fn read_at(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len);
-        let mut w = Window {
+        let window = Window {
             at: 0,
             from: offset,
             out: &mut out,
             len,
+        };
+        let mut w = Until {
+            inner: window,
+            stop: self.1,
         };
         self.0.read_to(path, &mut w, &mut |_| {})?;
         Ok(out)
@@ -334,7 +589,11 @@ impl journal::Inspect for Look<'_> {
 
     fn whole_sha256(&mut self, path: &str, size: u64) -> Result<Option<Sha>> {
         let mut sink = Hashing::new(std::io::sink());
-        self.0.read_to(path, &mut sink, &mut |_| {})?;
+        let mut until = Until {
+            inner: &mut sink,
+            stop: self.1,
+        };
+        self.0.read_to(path, &mut until, &mut |_| {})?;
         let read = sink.finish();
         Ok((read.size == size).then_some(read.sha256))
     }
@@ -390,7 +649,8 @@ struct Told {
     unrecorded: bool,
     staged: Option<Stat>,
     renamed: bool,
-    left: bool,
+    /// The temp this replace made and could not remove ([`Step::Left`]).
+    left: Option<String>,
     ids: Option<(FileId, FileId)>,
 }
 
@@ -408,6 +668,9 @@ impl Told {
             if uploaded.sha256 != sha {
                 bail!("the upload is not the bytes staged; nothing was replaced");
             }
+        }
+        if let Guard::Step(Step::Left { temp }) = guard {
+            self.left = Some(temp.to_string());
         }
         let j = journal.filter(|_| self.begun || snap.is_some());
         let Some(j) = j else {
@@ -444,7 +707,7 @@ impl Told {
             }
             Guard::Step(Step::Renamed { .. }) => self.renamed = true,
             Guard::Step(Step::Removed { .. }) => {}
-            Guard::Step(Step::Left { .. }) => self.left = true,
+            Guard::Step(Step::Left { .. }) => {}
             Guard::Exchanging {
                 temp_id, target_id, ..
             } => {
@@ -497,6 +760,9 @@ pub struct Session {
     not_kept: Option<String>,
     /// The add buffer's bytes kept in chunks.
     kept_add: u64,
+    /// The staged copy of a Save or Save copy on its way, until it returns: one a panic cut off
+    /// is removed by [`Session::save_interrupted`] (ED-progress).
+    staging: Option<PathBuf>,
 }
 
 impl Session {
@@ -520,6 +786,7 @@ impl Session {
             keeping: None,
             not_kept: None,
             kept_add: 0,
+            staging: None,
         }
     }
 
@@ -770,19 +1037,22 @@ impl Session {
 
     /// Save (§9.1): see [`Session::save_with`].
     pub fn save(&mut self, editor: &mut Editor, fs: &mut dyn RemoteFs) -> Result<Saved> {
-        self.save_with(editor, fs, &mut |_, _| Ok(()))
+        self.save_with(editor, fs, &mut |_, _| Ok(()), &NEVER)
     }
 
     /// Save by §9.1's steps: refused where the server cannot replace a file in one step; a cut-off
     /// Save of this session reconciled first, never repeated blindly; the session's first Save
     /// backs the original up; the pieces staged; [`RemoteFs::replace_guarded`], each step
     /// recorded first. `observe` hears every step after it was recorded, with the record (the
-    /// tests' hooks); an error from it stops the Save there, as a failure would.
+    /// tests' hooks); an error from it stops the Save there, as a failure would. `stop` (Esc,
+    /// ED-progress) is looked at before the backup and the staging, and a Save that fails with it
+    /// set removes its staged copy: the edits are in the editor and the journal.
     pub fn save_with(
         &mut self,
         editor: &mut Editor,
         fs: &mut dyn RemoteFs,
         observe: &mut dyn FnMut(&Guard<'_>, Option<&journal::SaveIntent>) -> Result<()>,
+        stop: &AtomicBool,
     ) -> Result<Saved> {
         if !fs.can_replace() {
             let line = format!(
@@ -794,9 +1064,15 @@ impl Session {
         if let Some(found) = self.settle(editor, fs)? {
             return Ok(found);
         }
+        if stop.load(Ordering::Relaxed) {
+            bail!(remote::Cancelled);
+        }
         let made = self.backup.is_none();
         let backup = self.ensure_backup(editor)?;
-        self.replace(editor, fs, observe, made.then_some(backup))
+        let base = self.baseline;
+        let saved = self.replace(editor, fs, observe, (made.then_some(backup), base), stop);
+        self.staging = None;
+        saved
     }
 
     /// A Save of this session cut off with an unknown outcome (07 §3.1): reconciled from fresh
@@ -811,7 +1087,7 @@ impl Session {
         else {
             return Ok(None);
         };
-        let r = journal::reconcile(&intent, &self.host, &mut Look(fs));
+        let r = journal::reconcile(&intent, &self.host, &mut Look(fs, None));
         let show = |p: &str| self.show(p);
         let mut notes = act(fs, &r, &intent.target, &show);
         let line = r.line.replace("(found on reopen)", "(found now)");
@@ -841,15 +1117,22 @@ impl Session {
         }
     }
 
-    /// §9.1 steps 4–6: stage, the guarded replace recorded in the journal, and what landed.
+    /// §9.1 steps 4–6: stage, the guarded replace recorded in the journal, and what landed —
+    /// against `base`, which becomes the session's baseline only once the replace has landed
+    /// (Overwrite's read of the file as it is now, E23, moves nothing until then).
     fn replace(
         &mut self,
         editor: &mut Editor,
         fs: &mut dyn RemoteFs,
         observe: &mut dyn FnMut(&Guard<'_>, Option<&journal::SaveIntent>) -> Result<()>,
-        backup: Option<PathBuf>,
+        (backup, base): (Option<PathBuf>, Baseline),
+        stop: &AtomicBool,
     ) -> Result<Saved> {
+        if stop.load(Ordering::Relaxed) {
+            bail!(remote::Cancelled);
+        }
         let (staged, up) = self.stage(editor)?;
+        self.staging = Some(staged.clone());
         // The generation before the Save (07 §3): the edits as they are, kept first — once the
         // original they are made on is durable, waited for, so every phase is recorded (E32).
         let _ = self.keep(editor);
@@ -857,8 +1140,8 @@ impl Session {
             let _ = self.original_answer(true);
             let _ = self.keep(editor);
         }
-        let snap = self.snapshot(editor, &self.baseline);
-        let route = match (self.baseline.id, fs.can_link()) {
+        let snap = self.snapshot(editor, &base);
+        let route = match (base.id, fs.can_link()) {
             (Some(_), _) => Route::Exchange,
             (None, true) => Route::Link,
             (None, false) => Route::Upload,
@@ -866,11 +1149,12 @@ impl Session {
         let target = self.target.clone();
         let mut told = Told::default();
         let journal = &mut self.journal;
-        let result = fs.replace_guarded(
+        let mut tracked = Tracked::new(fs);
+        let result = tracked.replace_guarded(
             &staged,
             &target,
-            self.baseline.fingerprint(),
-            self.baseline.id,
+            base.fingerprint(),
+            base.id,
             &mut |guard| {
                 told.record(
                     &guard,
@@ -881,6 +1165,8 @@ impl Session {
                 observe(&guard, journal.as_ref().and_then(|j| j.pending_save()))
             },
         );
+        let left = std::mem::take(&mut tracked.left);
+        drop(tracked);
         let landed = match result {
             Ok(Replaced {
                 outcome: WriteOutcome::Written { now, notes },
@@ -902,13 +1188,25 @@ impl Session {
             Err(e) => {
                 // Once the exchange is recorded, which file is where is the record's to tell:
                 // it stays for the next Save to reconcile (by device and inode).
-                let unknown = remote::is_outcome_unknown(&e) || told.left || told.ids.is_some();
+                let unknown = remote::is_outcome_unknown(&e)
+                    || told.left.is_some()
+                    || !left.is_empty()
+                    || told.ids.is_some();
                 self.not_landed(&told, unknown);
-                return Err(failed(&e, &staged));
+                let mut left = left;
+                if let Some(temp) = told.left.clone().filter(|t| !left.contains(t)) {
+                    left.push(temp);
+                }
+                // Stopped (Esc): the staged copy goes — the edits are in the editor and the
+                // journal — unless a request went unanswered, whose line names it.
+                if stop.load(Ordering::Relaxed) && !remote::is_outcome_unknown(&e) {
+                    return Err(failed(&e, drop_staged(&staged), left));
+                }
+                return Err(failed(&e, Some(&staged), left));
             }
         };
         let (now, mut notes, kept, unguarded) = landed;
-        let id = match self.baseline.id {
+        let id = match base.id {
             Some(_) => fs.file_id(&target).ok().flatten().map(|(id, _)| id),
             None => None,
         };
@@ -1021,19 +1319,22 @@ impl Session {
 
     /// Overwrite (§9.2, E23): see [`Session::overwrite_with`].
     pub fn overwrite(&mut self, editor: &mut Editor, fs: &mut dyn RemoteFs) -> Result<Saved> {
-        self.overwrite_with(editor, fs, &mut |_, _| Ok(()))
+        self.overwrite_with(editor, fs, &mut |_, _| Ok(()), &NEVER)
     }
 
     /// Overwrite, a second guarded replace and never a way around the checks: the file is read
     /// again as it is now into the backup folder (its path printed), that read — its stat,
     /// SHA-256 and device and inode — becomes the baseline, and the Save's steps 4–6 run against
     /// it, so a change after that read is caught again. Refused for a file that is gone, a link
-    /// or not a regular file: there is no version to back up.
+    /// or not a regular file: there is no version to back up. That read becomes the session's
+    /// baseline only once the replace has landed: an Overwrite stopped (`stop`, Esc) or failed
+    /// leaves the baseline as it was, so the next Save asks again.
     pub fn overwrite_with(
         &mut self,
         editor: &mut Editor,
         fs: &mut dyn RemoteFs,
         observe: &mut dyn FnMut(&Guard<'_>, Option<&journal::SaveIntent>) -> Result<()>,
+        stop: &AtomicBool,
     ) -> Result<Saved> {
         if !fs.can_replace() {
             let line = format!(
@@ -1044,6 +1345,9 @@ impl Session {
         }
         if let Some(found) = self.settle(editor, fs)? {
             return Ok(found);
+        }
+        if stop.load(Ordering::Relaxed) {
+            bail!(remote::Cancelled);
         }
         let target = self.target.clone();
         match fs.lstat_opt(&target)? {
@@ -1079,22 +1383,38 @@ impl Session {
         }
         eprintln!("backup of {} at {}", self.show(&target), backup.display());
         let sha = at.sha256.context("a fetch hashes what it read")?;
-        self.baseline = Baseline::of(&at, sha, before);
-        self.replace(editor, fs, observe, Some(backup))
+        let base = Baseline::of(&at, sha, before);
+        let saved = self.replace(editor, fs, observe, (Some(backup), base), stop);
+        self.staging = None;
+        saved
     }
 
     /// Save copy (07 §6): `<stem>.edited<ext>` beside the file (`-N` when taken), never over
-    /// anything. The printed path of the new file.
-    pub fn save_copy(&mut self, editor: &Editor, fs: &mut dyn RemoteFs) -> Result<String> {
+    /// anything. The printed path of the new file. One that fails names what of it is left
+    /// beside the file; stopped (`stop`, Esc) its staged copy goes too.
+    pub fn save_copy(
+        &mut self,
+        editor: &Editor,
+        fs: &mut dyn RemoteFs,
+        stop: &AtomicBool,
+    ) -> Result<String> {
         let (staged, _) = self.stage(editor)?;
+        self.staging = Some(staged.clone());
         let (dir, name) = remote::split_parent(&self.target);
         let wanted = crate::gui::edited_name(name);
-        match fs.write_new_sibling(&staged, dir, &wanted) {
+        let mut tracked = Tracked::new(fs);
+        let published = tracked.write_new_sibling(&staged, dir, &wanted);
+        let left = std::mem::take(&mut tracked.left);
+        self.staging = None;
+        match published {
             Ok(made) => {
                 let _ = std::fs::remove_file(&staged);
                 Ok(self.show(&remote::join(dir, &made)))
             }
-            Err(e) => Err(failed(&e, &staged)),
+            Err(e) if stop.load(Ordering::Relaxed) && !remote::is_outcome_unknown(&e) => {
+                Err(failed(&e, drop_staged(&staged), left))
+            }
+            Err(e) => Err(failed(&e, Some(&staged), left)),
         }
     }
 
@@ -1140,6 +1460,18 @@ impl Session {
     /// Discard (§9.6): the journal goes.
     pub fn discard(mut self) {
         self.drop_journal();
+    }
+
+    /// A Save or Save copy of this session that panicked mid-way (ED-progress): what it
+    /// recorded stays, as a Save with no reply does — an unknown outcome, which the next Save
+    /// reconciles first; its staged copy goes (the edits are in the editor and the journal).
+    pub fn save_interrupted(&mut self) {
+        if let Some(j) = self.journal.as_mut() {
+            j.save_unknown();
+        }
+        if let Some(staged) = self.staging.take() {
+            let _ = drop_staged(&staged);
+        }
     }
 }
 
@@ -1269,6 +1601,56 @@ pub enum Restoring {
         rec: Box<Recovery>,
         why: String,
     },
+    /// Esc ([`Stop`]) before anything was changed: handed back as a refusal is, the journal as
+    /// it was and its lock held — to be offered again.
+    Stopped(Box<Recovery>),
+}
+
+/// What Discard came to.
+pub enum Discarding {
+    /// The journal removed — a cut-off Save it recorded settled first — and what the owner must
+    /// hear.
+    Done(Vec<String>),
+    /// Esc ([`Stop`]) before anything was changed: the journal as it was, its lock held.
+    Stopped(Box<Recovery>),
+}
+
+/// Esc for a Restore or Discard (ED-progress): `stop` is looked at between the chunks of every
+/// read made before anything changes — the cut-off Save's reconcile, Restore's hash of the file
+/// — and a read it cuts short stops the Restore or Discard there, its [`Recovery`] handed back.
+/// `settle` is asked once, right before the first change (the settle of a cut-off Save, or
+/// Restore taking the journal over): `false`, the stop came first and nothing changes; from
+/// `true` on it runs to its end, its reads not cut short.
+pub struct Stop<'a> {
+    pub stop: &'a AtomicBool,
+    pub settle: &'a dyn Fn() -> bool,
+}
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+fn goes() -> bool {
+    true
+}
+
+impl Stop<'static> {
+    /// No Esc: the Restore or Discard always runs to its end.
+    pub fn never() -> Self {
+        Stop {
+            stop: &NEVER,
+            settle: &goes,
+        }
+    }
+}
+
+impl Stop<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// The first change is next: whether it goes (no stop came before it).
+    fn settles(&self) -> bool {
+        !self.stopped() && (self.settle)()
+    }
 }
 
 /// What Restore checked before changing anything: the generation, the buffer rebuilt from the
@@ -1341,6 +1723,11 @@ fn check_restore(orphan: &Orphan, guessed: bool) -> Result<Checked> {
 /// a record that cannot be read is an unknown outcome), and the session takes the journal over.
 /// A failure from then on says what the reconcile settled with why. The file as it is now only
 /// decides whether the edits are against it (else the line says so, and Save asks).
+///
+/// `esc` (ED-progress): every read before the first change — the reconcile's, and the hash of
+/// the file when no Save was cut off — stops at its next chunk once Esc came, and the Recovery is
+/// handed back as a refusal hands it ([`Restoring::Stopped`]). From the settle on (`esc.settle`
+/// said yes) it runs to its end.
 pub fn restore(
     rec: Recovery,
     fs: &mut dyn RemoteFs,
@@ -1348,6 +1735,7 @@ pub fn restore(
     cache: &Path,
     journal_fs: Arc<dyn journal::Fs>,
     guessed: bool,
+    esc: &Stop<'_>,
 ) -> Result<Restoring> {
     let Checked {
         gen,
@@ -1365,7 +1753,18 @@ pub fn restore(
             return Ok(Restoring::Refused { rec, why });
         }
     };
-    let mut orphan = rec.orphan;
+    // The cut-off Save's reconcile reads only; Esc during it, or before the settle, changes
+    // nothing — the Recovery is handed back.
+    let reconciled = rec.orphan.reconcile(&mut Look(fs, Some(esc.stop)));
+    let cut_off = reconciled.is_some();
+    if (cut_off || esc.stopped()) && !esc.settles() {
+        return Ok(Restoring::Stopped(Box::new(rec)));
+    }
+    let Recovery {
+        mut orphan,
+        size,
+        date,
+    } = rec;
     // Nothing refused: the cut-off Save is settled, then the journal taken over.
     let show = |p: &str| match label {
         Some(label) => format!("{label}:{p}"),
@@ -1380,7 +1779,7 @@ pub fn restore(
     // A cut-off Save found landed with edits kept after it: the file is that Save's, and its
     // baseline the one the edits are now against (as the next Save's `settle` takes it).
     let mut landed = None;
-    if let Some(r) = orphan.reconcile(&mut Look(fs)) {
+    if let Some(r) = reconciled {
         let target = match &orphan.save {
             journal::SaveFile::Intent(intent) => intent.target.clone(),
             _ => String::new(),
@@ -1412,8 +1811,17 @@ pub fn restore(
     let check = match landed {
         // The file is the landed Save's: the edits are against it.
         Some(_) => journal::Restore::Apply { notes: Vec::new() },
-        None => journal::restore_check(&gen, Kind::Text, &mut Look(fs)),
+        // Once a cut-off Save was settled the hash runs to its end; before, Esc cuts it short.
+        None => {
+            let stop = (!cut_off).then_some(esc.stop);
+            journal::restore_check(&gen, Kind::Text, &mut Look(fs, stop))
+        }
     };
+    // Nothing changed yet (no Save was cut off): Esc during the hash, or now, hands it back.
+    if !cut_off && !esc.settles() {
+        let rec = Recovery { orphan, size, date };
+        return Ok(Restoring::Stopped(Box::new(rec)));
+    }
     match check {
         journal::Restore::Apply { notes } => {
             lines.extend(notes.iter().map(|n| format!("{name} {n}")));
@@ -1450,6 +1858,7 @@ pub fn restore(
         keeping: None,
         not_kept: None,
         kept_add: edits.add,
+        staging: None,
     };
     Ok(Restoring::Restored(Box::new(Restored {
         editor,
@@ -1465,10 +1874,23 @@ pub fn restore(
 /// nothing and says what to check — so nothing of the Save is left beside the file with no line
 /// naming it. Then the journal is removed. What the owner must hear: the reconcile's line and
 /// what it kept.
-pub fn discard(rec: Recovery, fs: &mut dyn RemoteFs, label: Option<&str>) -> Result<Vec<String>> {
+///
+/// `esc` (ED-progress): the reconcile's reads stop at their next chunk once Esc came, and until
+/// the settle begins (`esc.settle`) a stop hands the Recovery back untouched
+/// ([`Discarding::Stopped`]); from there it runs to its end.
+pub fn discard(
+    rec: Recovery,
+    fs: &mut dyn RemoteFs,
+    label: Option<&str>,
+    esc: &Stop<'_>,
+) -> Result<Discarding> {
+    let reconciled = rec.orphan.reconcile(&mut Look(fs, Some(esc.stop)));
+    if !esc.settles() {
+        return Ok(Discarding::Stopped(Box::new(rec)));
+    }
     let orphan = rec.orphan;
     let mut lines = Vec::new();
-    if let Some(r) = orphan.reconcile(&mut Look(fs)) {
+    if let Some(r) = reconciled {
         let target = match &orphan.save {
             journal::SaveFile::Intent(intent) => intent.target.clone(),
             _ => String::new(),
@@ -1481,7 +1903,7 @@ pub fn discard(rec: Recovery, fs: &mut dyn RemoteFs, label: Option<&str>) -> Res
         lines.extend(act(fs, &r, &target, &show));
     }
     orphan.remove()?;
-    Ok(lines)
+    Ok(Discarding::Done(lines))
 }
 
 #[cfg(test)]

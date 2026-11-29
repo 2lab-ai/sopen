@@ -424,7 +424,7 @@ fn save_copy_and_save_as_write_new_files_only() {
     let mut ed = editor(&rd);
     let mut s = Session::new(&rd, None, &r.cache, journal::disk());
     typed(&mut ed, 0, "x");
-    let copy = s.save_copy(&ed, &mut LocalFs::new()).unwrap();
+    let copy = s.save_copy(&ed, &mut LocalFs::new(), &never()).unwrap();
     assert_eq!(copy, p(&r.dir.join("notes.edited.txt")));
     assert_eq!(&std::fs::read(&copy).unwrap()[..1], b"x");
     assert_eq!(std::fs::read(&r.target).unwrap(), OLD);
@@ -566,13 +566,18 @@ fn es2_overwrite_backs_up_the_changed_version_and_is_checked_again() {
     let target = r.target.clone();
     let mut once = true;
     let again = s
-        .overwrite_with(&mut ed, &mut LocalFs::new(), &mut |g, _| {
-            if once && matches!(g, Guard::Step(Step::Named { .. })) {
-                once = false;
-                write_in_place(&target, b"x-line one\nFOURTH\n");
-            }
-            Ok(())
-        })
+        .overwrite_with(
+            &mut ed,
+            &mut LocalFs::new(),
+            &mut |g, _| {
+                if once && matches!(g, Guard::Step(Step::Named { .. })) {
+                    once = false;
+                    write_in_place(&target, b"x-line one\nFOURTH\n");
+                }
+                Ok(())
+            },
+            &never(),
+        )
         .unwrap();
     assert!(matches!(again, Saved::Conflict { .. }), "{again:?}");
     assert_eq!(std::fs::read(&r.target).unwrap(), b"x-line one\nFOURTH\n");
@@ -911,16 +916,21 @@ fn kill_save(r: &Rig, remote: bool, kill: Kill) -> Option<()> {
             fs.write_before_rename = Some(r.target.clone());
         }
         let target = r.target.clone();
-        let _ = s.save_with(&mut ed, &mut fs, &mut |g, intent| {
-            if kill.change == Some(word(g)) {
-                write_in_place(&target, THEIRS);
-            }
-            if kill.at == Some(word(g)) {
-                assert!(intent.is_some(), "{kill:?}: recorded first");
-                dead.store(true, Ordering::SeqCst);
-            }
-            Ok(())
-        });
+        let _ = s.save_with(
+            &mut ed,
+            &mut fs,
+            &mut |g, intent| {
+                if kill.change == Some(word(g)) {
+                    write_in_place(&target, THEIRS);
+                }
+                if kill.at == Some(word(g)) {
+                    assert!(intent.is_some(), "{kill:?}: recorded first");
+                    dead.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+            &never(),
+        );
         assert!(dead.load(Ordering::SeqCst), "{kill:?}: the kill came");
     }
     Some(())
@@ -937,13 +947,44 @@ pub(crate) fn cut_off_save(target: &Path, cache: &Path) {
     typed(&mut ed, 0, "x-");
     kept(&mut s, &ed);
     let mut fs = Dying::over(Box::new(LocalFs::new()), &dead, None);
-    let _ = s.save_with(&mut ed, &mut fs, &mut |g, intent| {
-        if word(g) == "staged" {
-            assert!(intent.is_some(), "recorded first");
-            dead.store(true, Ordering::SeqCst);
-        }
-        Ok(())
-    });
+    let _ = s.save_with(
+        &mut ed,
+        &mut fs,
+        &mut |g, intent| {
+            if word(g) == "staged" {
+                assert!(intent.is_some(), "recorded first");
+                dead.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+        &never(),
+    );
+    assert!(dead.load(Ordering::SeqCst), "the kill came");
+}
+
+/// [`cut_off_save`] of a file as a remote's (`label`'s, by the link route: no device and inode
+/// in its baseline) — its record staged, its temp and its link beside the file.
+pub(crate) fn cut_off_remote_save(target: &Path, cache: &Path, label: &str) {
+    let mut rd = read_local(p(target), Encoding::Utf8, &mut |_, _| {}, &never()).unwrap();
+    rd.baseline.id = None;
+    let dead = Arc::new(AtomicBool::new(false));
+    let mut ed = editor(&rd);
+    let mut s = Session::new(&rd, Some(label), cache, Arc::new(DyingDisk(dead.clone())));
+    typed(&mut ed, 0, "x-");
+    kept(&mut s, &ed);
+    let mut fs = Dying::over(Box::new(LocalFs::new()), &dead, None);
+    let _ = s.save_with(
+        &mut ed,
+        &mut fs,
+        &mut |g, intent| {
+            if word(g) == "staged" {
+                assert!(intent.is_some(), "recorded first");
+                dead.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+        &never(),
+    );
     assert!(dead.load(Ordering::SeqCst), "the kill came");
 }
 
@@ -956,11 +997,13 @@ fn reopen(r: &Rig, remote: bool, kill: Kill) -> Option<Killed> {
     let mut recs = listed(r, host);
     assert_eq!(recs.len(), 1, "{kill:?}");
     let rec = recs.remove(0);
-    let restored = restore(rec, fresh.as_mut(), label, &r.cache, jfs, false).unwrap();
+    let never = Stop::never();
+    let restored = restore(rec, fresh.as_mut(), label, &r.cache, jfs, false, &never).unwrap();
     let file = std::fs::read(&r.target).unwrap();
     Some(match restored {
         Restoring::Landed(lines) => (file, lines, None),
         Restoring::Refused { why, .. } => panic!("{why}"),
+        Restoring::Stopped(_) => panic!("no Esc"),
         Restoring::Restored(r) => (file, r.lines, Some(doc(&r.editor))),
     })
 }
@@ -1106,20 +1149,25 @@ fn the_intent_shows_exchanging_then_swapped_back() {
     let target = r.target.clone();
     let mut guards = Vec::new();
     let saved = s
-        .save_with(&mut ed, &mut LocalFs::new(), &mut |g, intent| {
-            let shown = match intent.and_then(|i| i.guard.clone()) {
-                Some(Guarded::Exchanging { .. }) => Some("exchanging"),
-                Some(Guarded::SwappedBack { .. }) => Some("swapped back"),
-                _ => None,
-            };
-            if let Some(w) = shown.filter(|w| guards.last() != Some(w)) {
-                guards.push(w);
-            }
-            if matches!(g, Guard::Exchanging { .. }) {
-                write_in_place(&target, THEIRS);
-            }
-            Ok(())
-        })
+        .save_with(
+            &mut ed,
+            &mut LocalFs::new(),
+            &mut |g, intent| {
+                let shown = match intent.and_then(|i| i.guard.clone()) {
+                    Some(Guarded::Exchanging { .. }) => Some("exchanging"),
+                    Some(Guarded::SwappedBack { .. }) => Some("swapped back"),
+                    _ => None,
+                };
+                if let Some(w) = shown.filter(|w| guards.last() != Some(w)) {
+                    guards.push(w);
+                }
+                if matches!(g, Guard::Exchanging { .. }) {
+                    write_in_place(&target, THEIRS);
+                }
+                Ok(())
+            },
+            &never(),
+        )
         .unwrap();
     assert_eq!(guards, ["exchanging", "swapped back"]);
     assert!(
@@ -1151,12 +1199,14 @@ fn restored(r: &Rig) -> Restored {
         &r.cache,
         jfs,
         false,
+        &Stop::never(),
     )
     .unwrap()
     {
         Restoring::Restored(r) => *r,
         Restoring::Landed(lines) => panic!("{lines:?}"),
         Restoring::Refused { why, .. } => panic!("{why}"),
+        Restoring::Stopped(_) => panic!("no Esc"),
     }
 }
 
@@ -1458,6 +1508,7 @@ fn a_refused_restore_changes_nothing() {
         &r.cache,
         journal::disk(),
         false,
+        &Stop::never(),
     );
     // Handed back (item 4): its lock never let go, so no other listing takes it meanwhile.
     let rec = match refused {
@@ -1548,7 +1599,10 @@ fn discard_settles_a_cut_off_save_first() {
     assert_eq!(leftovers(&r.dir).0.len(), 1, "its temp");
     let mut recs = listed(&r, "local");
     let dir = recs[0].orphan.dir().to_path_buf();
-    let lines = discard(recs.remove(0), &mut LocalFs::new(), None).unwrap();
+    let lines = discard(recs.remove(0), &mut LocalFs::new(), None, &Stop::never()).unwrap();
+    let Discarding::Done(lines) = lines else {
+        panic!("no Esc")
+    };
     assert!(
         lines.iter().any(|l| l.contains("did not land")),
         "{lines:?}"
@@ -1624,6 +1678,7 @@ fn a_restore_failing_after_the_settle_keeps_its_lines() {
         &r.cache,
         journal::disk(),
         false,
+        &Stop::never(),
     );
     let why = match failed {
         Err(why) => format!("{why:#}"),
@@ -1654,7 +1709,10 @@ fn discard_names_a_save_record_that_cannot_be_read() {
     let (temps, _) = leftovers(&r.dir);
     assert_eq!(temps.len(), 1);
     let mut recs = listed(&r, "local");
-    let lines = discard(recs.remove(0), &mut LocalFs::new(), None).unwrap();
+    let lines = discard(recs.remove(0), &mut LocalFs::new(), None, &Stop::never()).unwrap();
+    let Discarding::Done(lines) = lines else {
+        panic!("no Esc")
+    };
     let said = lines.join("; ");
     assert!(said.contains("its record cannot be read"), "{said}");
     assert!(said.contains("may be left"), "{said}");
@@ -1721,7 +1779,10 @@ fn discard_on_the_link_route_removes_the_link_and_keeps_the_target() {
         let mut recs = listed(&r, "box");
         assert_eq!(recs.len(), 1, "{kill:?}");
         let dir = recs[0].orphan.dir().to_path_buf();
-        let lines = discard(recs.remove(0), &mut fs, Some("box")).unwrap();
+        let lines = discard(recs.remove(0), &mut fs, Some("box"), &Stop::never()).unwrap();
+        let Discarding::Done(lines) = lines else {
+            panic!("no Esc")
+        };
         assert!(
             lines.iter().any(|l| l.contains("did not land")),
             "{kill:?}: {lines:?}"
@@ -1761,7 +1822,7 @@ fn check_text_refuses_what_text_refuses() {
         let kept_bytes = std::fs::read(dir.join(name)).unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
         let rec = listed(&r, "local").remove(0);
-        let check = rec.orphan.check_text();
+        let check = rec.orphan.check_text(&never());
         let text = rec.orphan.text().map(|_| ());
         match refused {
             "" => assert!(check.is_ok() && text.is_ok(), "{name}: {check:?}"),
@@ -1798,12 +1859,17 @@ fn a_save_before_the_original_is_durable_is_recorded() {
     });
     let mut recorded = None;
     let saved = s
-        .save_with(&mut ed, &mut LocalFs::new(), &mut |g, intent| {
-            if matches!(g, Guard::Exchanging { .. }) {
-                recorded = Some(intent.and_then(|i| i.guard.clone()));
-            }
-            Ok(())
-        })
+        .save_with(
+            &mut ed,
+            &mut LocalFs::new(),
+            &mut |g, intent| {
+                if matches!(g, Guard::Exchanging { .. }) {
+                    recorded = Some(intent.and_then(|i| i.guard.clone()));
+                }
+                Ok(())
+            },
+            &never(),
+        )
         .unwrap();
     opener.join().unwrap();
     written(&saved);
@@ -2008,6 +2074,7 @@ fn restore_after_a_landed_lost_save_takes_its_baseline() {
         &r.cache,
         journal::disk(),
         false,
+        &Stop::never(),
     )
     .unwrap() else {
         panic!("later edits are kept")
@@ -2066,7 +2133,7 @@ fn reconcile_and_act_twice_is_the_same_as_once() {
     let show = |p: &str| p.to_string();
     let mut fs = LocalFs::new();
     for round in 0..2 {
-        let r2 = journal::reconcile(intent, "local", &mut Look(&mut fs));
+        let r2 = journal::reconcile(intent, "local", &mut Look(&mut fs, None));
         assert_eq!(r2.outcome, journal::Outcome::Landed, "{round}");
         act(&mut fs, &r2, &intent.target, &show);
         assert_eq!(leftovers(&r.dir).1.len(), 1, "{round}");

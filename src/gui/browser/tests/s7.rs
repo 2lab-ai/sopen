@@ -642,6 +642,11 @@ fn ek3_no_save_from_a_key_not_meant_as_save() {
             fx.ed_pass(vec![e.clone()]);
         }
         fx.drv.idle(&mut fx.b, 2);
+        // A Save a key started would run on the editor's worker: waited for, so no write
+        // passes unseen.
+        fx.drv.until(&mut fx.b, 20, |b| {
+            b.editing.as_ref().is_none_or(|e| e.quiet())
+        });
         let label = format!("{input:?}");
         // F1's help (Ctrl+1, Alt+1) has the keys until Esc.
         if crate::gui::help::is_open(&fx.drv.ctx) {
@@ -678,7 +683,7 @@ fn ek3_no_save_from_a_key_not_meant_as_save() {
         for e in input {
             fx.ed_pass(vec![e.clone()]);
         }
-        fx.drv.idle(&mut fx.b, 2);
+        fx.ed_quiet();
         let now = std::fs::read(&path).unwrap();
         assert_eq!(now.len(), bytes.len() + n + 1, "{input:?} saved");
         assert!(fx.ed().view.editor().buffer().is_saved(), "{input:?}");
@@ -696,7 +701,7 @@ fn ek3_no_save_from_a_key_not_meant_as_save() {
         press(Key::C, Modifiers::NONE),
         Event::Text("c".into()),
     ]);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(std::fs::read(&path).unwrap(), saved);
     let copy = std::fs::read(format!("{}/notes.edited.txt", fx.root)).expect("the copy");
     assert!(copy.starts_with(b"z"));
@@ -733,7 +738,7 @@ fn ek4_undo_redo_and_close() {
     assert_eq!(fx.ed_bytes(), b"wordplain notes\n");
     // Clean: the close goes through.
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     fx.drv.key(&mut fx.b, Key::Q, command(false));
     fx.drv.idle(&mut fx.b, 3);
     assert!(fx.drv.window_closed, "a clean editor lets the window close");
@@ -793,7 +798,7 @@ fn es1_a_save_lands_and_the_views_follow() {
     fx.ed_open("notes.txt");
     fx.typed("한글 ");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     let path = format!("{}/notes.txt", fx.root);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -819,7 +824,7 @@ fn es1_a_save_lands_and_the_views_follow() {
     // A second Save: no second backup.
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(backups(&fx), 1);
     fx.key(Key::Escape);
     fx.drv.idle(&mut fx.b, REST);
@@ -899,7 +904,7 @@ fn es4_sopens_own_changes() {
     );
     fx.typed("y");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(fx.ed().view.asking(), "the conflict dialog");
     assert!(
         fx.drv
@@ -942,6 +947,8 @@ fn ew1_one_process_carries_the_unsaved_edits() {
     assert_eq!(fx.ed().view.editor().caret(), 1, "the caret");
     window.frame(&mut fx.b, vec![ctrl_s()], command(false));
     window.idle(&mut fx.b, 2);
+    // The Save runs on the editor's worker (ED-progress): waited for.
+    window.until(&mut fx.b, 20, |b| b.ready());
     let path = format!("{}/notes.txt", fx.root);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -986,7 +993,7 @@ fn ew2_across_machines_the_question_asks_first() {
         "stays"
     );
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(fx.b.before_switch("HOST"), Before::Go);
     let state = fx.b.take_state(&fx.drv.ctx);
     let e = state.editor.as_ref().expect("the editor");
@@ -1069,11 +1076,11 @@ fn es7_two_editors_on_one_file() {
     drv.until(&mut two, 20, |b| b.editing.is_some() && b.ready());
     fx.typed("one ");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one plain notes\n");
     drv.frame(&mut two, vec![Event::Text("two ".into())], Modifiers::NONE);
     drv.key(&mut two, Key::F2, Modifiers::NONE);
-    drv.idle(&mut two, 2);
+    drv.until(&mut two, 20, |b| b.ready());
     assert!(
         two.editing.as_ref().unwrap().view.asking(),
         "the conflict dialog"
@@ -1089,12 +1096,12 @@ fn es7_two_editors_on_one_file() {
     assert!(!two.editing.as_ref().unwrap().view.asking());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one plain notes\n");
     drv.key(&mut two, Key::F2, Modifiers::NONE);
-    drv.idle(&mut two, 2);
+    drv.until(&mut two, 20, |b| b.ready());
     for _ in 0..2 {
         drv.key(&mut two, Key::ArrowLeft, Modifiers::NONE);
     }
     drv.key(&mut two, Key::Enter, Modifiers::NONE);
-    drv.idle(&mut two, 2);
+    drv.until(&mut two, 20, |b| b.ready());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "two plain notes\n",
@@ -1331,7 +1338,7 @@ fn ew2_the_questions_save_saves_the_editor_from_the_column() {
     assert_eq!(fx.b.before_switch("HOST"), Before::Held);
     fx.drv.idle(&mut fx.b, 2);
     fx.drv.click_text(&mut fx.b, "[ Save ]");
-    fx.drv.idle(&mut fx.b, 3);
+    fx.ed_quiet();
     let path = format!("{}/notes.txt", fx.root);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "abplain notes\n");
     assert!(
@@ -1396,7 +1403,7 @@ fn ek3_bursts_in_one_pass() {
     }
     let ctrl_k = press(Key::K, command(false));
     fx.ed_pass(vec![ctrl_k, press(Key::S, none), Event::Text("s".into())]);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "xplain notes\n",
@@ -1411,7 +1418,7 @@ fn ek3_bursts_in_one_pass() {
         press(Key::S, none),
         Event::Text("s".into()),
     ]);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "xyplain notes\n",
@@ -1429,7 +1436,7 @@ fn es1_a_remote_file_reads_saves_and_comes_back() {
     fx.ed_open("notes.txt");
     fx.typed("r");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     let path = format!("{}/notes.txt", fx.root);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "rplain notes\n");
     assert!(
@@ -1949,7 +1956,7 @@ fn es4_a_checkout_from_the_git_tab() {
         g.fx.ed_said()
     );
     g.key(Key::F2);
-    g.idle(2);
+    g.settle();
     assert!(g.fx.ed().view.asking(), "the conflict dialog");
     g.key(Key::Escape);
     g.idle(2);
@@ -1991,7 +1998,7 @@ fn es4_a_checkout_from_the_git_tab() {
 /// How the stream of [`OddFs`]'s file reads once armed (12 §7.4, E14: the editor's whole read
 /// is a stream's, so its transport is what misbehaves).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Odd {
+pub(super) enum Odd {
     /// Every `fstat` and `stat` says 64 KiB more than the file holds: a file that grew while it
     /// was read.
     Grows,
@@ -2001,15 +2008,24 @@ enum Odd {
     Fails,
     /// Nothing past half the file comes back: a file that shrank while it was read.
     Shrinks,
+    /// The stream as it is; but every upload, and every whole read (`read_to`), of the file waits
+    /// between its chunks while [`OddRead::held`] is set — a server that has stopped answering —
+    /// at most [`HOLD_MAX`], then gives up waiting ([`OddRead::gave_up`]: what a window that
+    /// waited on it sees). An upload's stop is looked at while it waits.
+    Held,
 }
 
+/// The longest an [`Odd::Held`] transfer waits: a window that waits on it shows as a pass that
+/// took this long, and the hold as given up.
+const HOLD_MAX: Duration = Duration::from_secs(6);
+
 /// What an [`OddFs`]'s streams were told and did.
-struct OddRead {
+pub(super) struct OddRead {
     /// The file's name: a stream of a path ending in `/<name>` misbehaves.
     name: String,
     odd: Odd,
     /// Off until the bar has rested, so the listing and the preview read the disk.
-    armed: AtomicBool,
+    pub(super) armed: AtomicBool,
     /// Only reads at this offset or past it misbehave (0: every read), so a viewer's first
     /// screen comes before it.
     from: std::sync::atomic::AtomicU64,
@@ -2020,6 +2036,105 @@ struct OddRead {
     taken: std::sync::atomic::AtomicU64,
     /// Whole reads (`read_to`) of the file begun once armed: §9.4's look must make none.
     calls: std::sync::atomic::AtomicU64,
+    /// [`Odd::Held`]: the file's transfers wait while it is set.
+    pub(super) held: AtomicBool,
+    /// The times a transfer of the file began to wait on [`OddRead::held`].
+    pub(super) holds: std::sync::atomic::AtomicU64,
+    /// A transfer waited [`HOLD_MAX`] and went on: whoever waited on it waited that long.
+    pub(super) gave_up: AtomicBool,
+    /// [`Odd::Held`]: a new connection waits while it is set (a server slow to answer the
+    /// login), at most [`HOLD_MAX`].
+    pub(super) connects_held: AtomicBool,
+    /// The connections that began to wait on [`OddRead::connects_held`].
+    pub(super) connect_holds: std::sync::atomic::AtomicU64,
+    /// A temp or a link of a Save beside the file (`….sopen-…`) cannot be removed: the server
+    /// refuses.
+    refuse_removes: AtomicBool,
+    /// [`Odd::Held`]: which transfers [`OddRead::held`] holds ([`HOLD_UPLOADS`],
+    /// [`HOLD_READS`], [`HOLD_LINKS`]; both of the first two unless a test says otherwise).
+    pub(super) what: std::sync::atomic::AtomicU8,
+    /// The next upload of a Save's temp panics (a worker that panics mid-save, on purpose).
+    pub(super) panic_upload: AtomicBool,
+    /// The next rename of a Save's temp over the file panics (after the replace was decided).
+    panic_rename: AtomicBool,
+    /// The next removal of a Save's temp or link panics.
+    panic_remove: AtomicBool,
+    /// Every rename of a Save's temp over the file is refused (a status reply: nothing renamed).
+    fail_rename: AtomicBool,
+}
+
+/// [`OddRead::what`]: uploads of a Save's temp.
+pub(super) const HOLD_UPLOADS: u8 = 1;
+/// [`OddRead::what`]: whole reads of the file.
+pub(super) const HOLD_READS: u8 = 2;
+/// [`OddRead::what`]: whole reads of a Save's link (`.<name>.sopen-prev-…`): its check after the
+/// rename.
+pub(super) const HOLD_LINKS: u8 = 4;
+
+impl OddRead {
+    /// [`Odd::Held`]: a transfer of kind `kind` waits while the hold is on, or until `stop` says
+    /// so, at most [`HOLD_MAX`].
+    fn hold(&self, kind: u8, stop: &dyn Fn() -> bool) {
+        if self.odd != Odd::Held || !self.armed.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.what.load(Ordering::Relaxed) & kind == 0 {
+            return;
+        }
+        if !self.held.load(Ordering::Relaxed) {
+            return;
+        }
+        self.holds.fetch_add(1, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while self.held.load(Ordering::Relaxed) && !stop() {
+            if t.elapsed() > HOLD_MAX {
+                self.gave_up.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// [`Odd::Held`]: a connection being made waits while connects are held, at most
+    /// [`HOLD_MAX`].
+    fn hold_connect(&self) {
+        let on = self.odd == Odd::Held && self.armed.load(Ordering::Relaxed);
+        if !on || !self.connects_held.load(Ordering::Relaxed) {
+            return;
+        }
+        self.connect_holds.fetch_add(1, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while self.connects_held.load(Ordering::Relaxed) {
+            if t.elapsed() > HOLD_MAX {
+                self.gave_up.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `path` is the odd file.
+    fn mine(&self, path: &str) -> bool {
+        path.ends_with(&format!("/{}", self.name))
+    }
+}
+
+/// What a whole read of the odd file, or of a Save's link, writes into: each chunk waits on the
+/// hold first.
+struct HeldOut<'a> {
+    inner: &'a mut dyn Write,
+    read: &'a OddRead,
+    kind: u8,
+}
+
+impl Write for HeldOut<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.read.hold(self.kind, &|| false);
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// This machine's disk, but for the stream of one file once armed ([`OddRead`]).
@@ -2029,7 +2144,7 @@ struct OddFs {
 }
 
 /// A connect whose connections are [`OddFs`] over `name`, and what their streams do.
-fn odd_fs(name: &str, odd: Odd) -> (Connect, Arc<OddRead>) {
+pub(super) fn odd_fs(name: &str, odd: Odd) -> (Connect, Arc<OddRead>) {
     let read = Arc::new(OddRead {
         name: name.to_string(),
         odd,
@@ -2038,9 +2153,21 @@ fn odd_fs(name: &str, odd: Odd) -> (Connect, Arc<OddRead>) {
         delay: std::sync::atomic::AtomicU64::new(50),
         taken: Default::default(),
         calls: Default::default(),
+        held: AtomicBool::new(false),
+        holds: Default::default(),
+        gave_up: AtomicBool::new(false),
+        connects_held: AtomicBool::new(false),
+        connect_holds: Default::default(),
+        refuse_removes: AtomicBool::new(false),
+        what: std::sync::atomic::AtomicU8::new(HOLD_UPLOADS | HOLD_READS),
+        panic_upload: AtomicBool::new(false),
+        panic_rename: AtomicBool::new(false),
+        panic_remove: AtomicBool::new(false),
+        fail_rename: AtomicBool::new(false),
     });
     let shared = read.clone();
     let connect: Connect = Arc::new(move || {
+        shared.hold_connect();
         Ok(Box::new(OddFs {
             inner: Box::new(LocalFs::new()),
             read: shared.clone(),
@@ -2075,8 +2202,18 @@ impl RemoteFs for OddFs {
         progress: &mut dyn FnMut(u64),
     ) -> anyhow::Result<u64> {
         let r = &self.read;
-        if path.ends_with(&format!("/{}", r.name)) && r.armed.load(Ordering::Relaxed) {
+        if r.mine(path) && r.armed.load(Ordering::Relaxed) {
             r.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let link = path.contains(&format!("/.{}.sopen-prev-", r.name));
+        if r.mine(path) || link {
+            let kind = if link { HOLD_LINKS } else { HOLD_READS };
+            let mut out = HeldOut {
+                inner: out,
+                read: r,
+                kind,
+            };
+            return self.inner.read_to(path, &mut out, progress);
         }
         self.inner.read_to(path, out, progress)
     }
@@ -2086,18 +2223,58 @@ impl RemoteFs for OddFs {
         path: &str,
         like: Option<crate::remote::Like>,
     ) -> std::result::Result<crate::remote::Uploaded, crate::remote::CreateError> {
+        // A Save's temp beside the file (`.<name>.sopen-…`).
+        if path.contains(".sopen-") {
+            self.read.hold(HOLD_UPLOADS, &|| false);
+        }
         self.inner.create_from(local, path, like)
+    }
+    fn create_from_stoppable(
+        &mut self,
+        local: &Path,
+        path: &str,
+        like: Option<crate::remote::Like>,
+        stop: &dyn Fn() -> bool,
+    ) -> std::result::Result<crate::remote::Uploaded, crate::remote::CreateError> {
+        let r = &self.read;
+        // A Save's temp (`.notes.txt.sopen-…`) or Save copy's (`.notes.edited.txt.sopen-…`).
+        let temp = path.contains(".sopen-");
+        if temp && r.panic_upload.swap(false, Ordering::SeqCst) {
+            panic!("a worker panics mid-save (on purpose)");
+        }
+        let between = || {
+            if temp {
+                r.hold(HOLD_UPLOADS, stop);
+            }
+            stop()
+        };
+        self.inner
+            .create_from_stoppable(local, path, like, &between)
     }
     fn set_mode(&mut self, path: &str, mode: u32) -> anyhow::Result<()> {
         self.inner.set_mode(path, mode)
     }
     fn rename_over(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
+        if from.contains(".sopen-") {
+            if self.read.panic_rename.swap(false, Ordering::SeqCst) {
+                panic!("a worker panics at the rename (on purpose)");
+            }
+            if self.read.fail_rename.load(Ordering::SeqCst) {
+                anyhow::bail!("cannot rename {from} to {to}: permission denied (a test's)");
+            }
+        }
         self.inner.rename_over(from, to)
     }
     fn link_new(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
         self.inner.link_new(from, to)
     }
     fn remove(&mut self, path: &str) -> anyhow::Result<()> {
+        if path.contains(".sopen-") && self.read.panic_remove.swap(false, Ordering::SeqCst) {
+            panic!("a worker panics at a removal (on purpose)");
+        }
+        if self.read.refuse_removes.load(Ordering::Relaxed) && path.contains(".sopen-") {
+            anyhow::bail!("cannot remove {path}: permission denied (a test's)");
+        }
         self.inner.remove(path)
     }
     fn into_ranged(
@@ -2543,7 +2720,7 @@ fn es1_a_remote_link_saves_to_its_file() {
     assert_eq!(fx.ed().abs, link, "the browser's path");
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     let said = fx.ed_said();
     assert!(fx.ed().view.editor().buffer().is_saved(), "{said}");
     let file = format!("{}/notes.txt", fx.root);
@@ -2783,7 +2960,7 @@ fn ew1_the_pass_the_backend_changes_in_gives_no_key() {
     fx.typed("x");
     crate::gui::mark_terminal(&fx.drv.ctx);
     fx.ed_pass(vec![press(Key::F2, Modifiers::NONE)]);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(fx.ed().backend, Backend::Terminal);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -2958,14 +3135,14 @@ fn es2_reload_says_the_undo_history_went() {
     let path = format!("{}/notes.txt", fx.root);
     std::fs::write(&path, "another writer\n").unwrap();
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(fx.ed().view.asking(), "the conflict dialog");
     fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     if fx.ed().view.asking() {
         // Reload's own question: the edits go.
         fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
-        fx.drv.idle(&mut fx.b, 2);
+        fx.ed_quiet();
     }
     assert_eq!(fx.ed_bytes(), b"another writer\n", "read again");
     let said = fx.ed_said();
@@ -3265,7 +3442,7 @@ fn el2_a_zero_byte_file_opens_empty() {
         assert_eq!(fx.ed_bytes(), b"", "{label:?}");
         fx.typed("x");
         fx.key(Key::F2);
-        fx.drv.idle(&mut fx.b, 2);
+        fx.ed_quiet();
         let path = format!("{}/empty.txt", fx.root);
         assert_eq!(std::fs::read(&path).unwrap(), b"x", "{label:?}: saved");
     }
@@ -3382,7 +3559,7 @@ fn es6_a_previewed_remote_text_reads_only_what_the_preview_did_not() {
     );
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(
         fx.ed().view.editor().buffer().is_saved(),
         "{}",
@@ -3565,7 +3742,7 @@ fn es6_a_change_the_stream_has_not_seen_is_caught_at_save() {
     assert_eq!(fx.ed_bytes(), b"plain notes\n", "the stream's version");
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(
         fx.ed().view.asking(),
         "the conflict dialog: {}",
@@ -3655,7 +3832,7 @@ fn es6_with_no_preview_the_read_opens_a_stream_of_its_own() {
     );
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(
         fx.ed().view.editor().buffer().is_saved(),
         "{}",
@@ -3685,7 +3862,7 @@ fn es6_reload_reads_a_remote_file_again_over_the_origin() {
     let path = format!("{}/notes.txt", fx.root);
     std::fs::write(&path, "another writer\n").unwrap();
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert!(
         fx.ed().view.asking(),
         "the conflict dialog: {}",
@@ -3694,11 +3871,11 @@ fn es6_reload_reads_a_remote_file_again_over_the_origin() {
     let connects = meter.connects.load(Ordering::SeqCst);
     let reads = meter.whole_reads.load(Ordering::SeqCst);
     fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     if fx.ed().view.asking() {
         // Reload's own question: the edits go.
         fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
-        fx.drv.idle(&mut fx.b, 2);
+        fx.ed_quiet();
     }
     assert_eq!(fx.ed_bytes(), b"another writer\n", "read again");
     let said = fx.ed_said();
@@ -3792,7 +3969,7 @@ fn es6_a_link_retargeted_after_its_preview_reads_what_it_names_now() {
     );
     fx.typed("x");
     fx.key(Key::F2);
-    fx.drv.idle(&mut fx.b, 2);
+    fx.ed_quiet();
     assert_eq!(
         std::fs::read_to_string(&b).unwrap(),
         "xversion b\n",
@@ -3803,4 +3980,974 @@ fn es6_a_link_retargeted_after_its_preview_reads_what_it_names_now() {
         "version a\n",
         "a untouched"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ED-progress (12 §9.1's "While it runs", §9.4, §9.5): the editor's Save, its reads again and
+// Restore on a worker — the window never waits on the network, and Esc stops what can be.
+
+impl Fx {
+    /// Passes until the editor's job, and what it set off, has ended: the browser ready again.
+    fn ed_quiet(&mut self) {
+        self.settle();
+        self.drv.idle(&mut self.b, 2);
+    }
+}
+
+/// The browser posing as host `box` over [`Odd::Held`] connections, 200 cells wide (the
+/// status row's whole line), the editor open on `notes.txt`; the hold armed, not on.
+fn ep_held_editor() -> (Fx, Arc<OddRead>, String) {
+    let (connect, odd) = odd_fs("notes.txt", Odd::Held);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    fx.drv.resize(1600.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.settle();
+    fx.ed_open("notes.txt");
+    odd.armed.store(true, Ordering::Relaxed);
+    let path = format!("{}/notes.txt", fx.root);
+    (fx, odd, path)
+}
+
+/// Passes until `done` (at most 10 s, sleeping between them, as the worker runs on its own):
+/// whether it came.
+pub(super) fn ep_until(fx: &mut Fx, mut done: impl FnMut(&Fx) -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done(fx) && std::time::Instant::now() < deadline {
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    done(fx)
+}
+
+/// The staged copies a Save or Save copy left in the cache (`.edits/…/<stem>.edited-…`): named
+/// nowhere, so none may be left behind a stop.
+fn ep_staged(fx: &Fx) -> Vec<PathBuf> {
+    files(&fx.cache.join(".edits"))
+        .into_iter()
+        .filter(|f| f.to_string_lossy().contains(".edited-"))
+        .collect()
+}
+
+/// Until the editor's journal says kept: the edits so far are its last generation.
+fn ep_kept(fx: &mut Fx) -> PathBuf {
+    let t0 = std::time::Instant::now();
+    loop {
+        let e = fx.b.editing.as_mut().expect("the editor is open");
+        let session = e.session.as_mut().expect("a session");
+        match session.keep(e.view.editor()) {
+            crate::journal::Keep::Kept => {
+                return session.journal_dir().expect("a journal").to_path_buf()
+            }
+            crate::journal::Keep::Keeping if t0.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A journal's files and their bytes, by name.
+fn ep_journal(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = (std::fs::read_dir(dir).unwrap().flatten())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// The tests' hold on the editor's job results, on: each worker waits, its operation done.
+fn ep_hold(fx: &mut Fx) -> Arc<editing::Hold> {
+    let gate = Arc::new(editing::Hold::default());
+    gate.on.store(true, Ordering::SeqCst);
+    fx.b.ed.hold_results = Some(gate.clone());
+    gate
+}
+
+/// What a Save leaves beside the file it writes: its temp, its link (`.notes.txt.sopen-…`).
+fn ep_left(fx: &Fx) -> Vec<String> {
+    (std::fs::read_dir(&fx.root).unwrap().flatten())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".sopen-"))
+        .collect()
+}
+
+/// ED-progress (12 §9.1's "While it runs"): a remote Save whose upload the server holds — the
+/// window's passes go on meanwhile (F2's pass and every one after return with the upload still
+/// held, so none waits on the network), the status row says where the Save is and that Esc
+/// stops it, and an edit typed meanwhile is refused; let go, the Save lands as it did on the
+/// window's thread: the file holds the edit and the editor is clean.
+#[test]
+fn ep1_a_held_remote_save_keeps_the_passes_going() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.held.store(true, Ordering::Relaxed);
+    fx.key(Key::F2);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "F2's pass waited for the held upload"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    let before = fx.ed_bytes();
+    for _ in 0..20 {
+        fx.drv.idle(&mut fx.b, 1);
+    }
+    fx.typed("y");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("saving — uploading")
+            && said.contains("Esc stops it · editing resumes when the save is done"),
+        "{said}"
+    );
+    assert_eq!(fx.ed_bytes(), before, "no edit while it runs");
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "21 passes ran with the upload held"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xplain notes\n");
+    assert!(
+        fx.ed().view.editor().buffer().is_saved(),
+        "{}",
+        fx.ed_said()
+    );
+    assert!(fx.ed_said().contains("saved box:"), "{}", fx.ed_said());
+    assert!(ep_left(&fx).is_empty(), "{:?}", ep_left(&fx));
+}
+
+/// ED-progress: Esc while a remote Save's upload is held stops it there — nothing was written:
+/// the file as it was (its bytes and its time), no temp or link of the Save left beside it, the
+/// editor still open with its edit, unsaved, and the status row saying it was stopped. F2 again
+/// saves.
+#[test]
+fn ep2_esc_stops_a_remote_save_and_the_file_is_as_it_was() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    let then = mtime(&path);
+    odd.held.store(true, Ordering::Relaxed);
+    fx.key(Key::F2);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "F2's pass waited for the held upload"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    fx.key(Key::Escape);
+    fx.ed_quiet();
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Esc stopped it while held"
+    );
+    assert!(fx.b.editing.is_some(), "Esc stops the Save, not the editor");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert_eq!(mtime(&path), then, "the file untouched");
+    assert!(ep_left(&fx).is_empty(), "{:?}", ep_left(&fx));
+    assert!(
+        ep_staged(&fx).is_empty(),
+        "no staged copy: {:?}",
+        ep_staged(&fx)
+    );
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n", "the edit stays");
+    assert!(!fx.ed().view.editor().buffer().is_saved(), "unsaved");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: nothing was written; notes.txt is as it was"),
+        "{said}"
+    );
+    odd.held.store(false, Ordering::Relaxed);
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xplain notes\n");
+    assert!(fx.ed().view.editor().buffer().is_saved());
+}
+
+/// ED-progress (§9.2): the conflict dialog's Reload reads the remote file again on the editor's
+/// worker — its read held, the passes go on and the line says so; Esc stops it, and the text,
+/// the edit in it, is as it was.
+#[test]
+fn ep3_esc_stops_a_held_reload_and_the_text_is_as_it_was() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    std::fs::write(&path, "another writer\n").unwrap();
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert!(
+        fx.ed().view.asking(),
+        "the conflict dialog: {}",
+        fx.ed_said()
+    );
+    odd.held.store(true, Ordering::Relaxed);
+    fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+    fx.drv.idle(&mut fx.b, 2);
+    if fx.ed().view.asking() {
+        // Reload's own question: the edits go.
+        fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+        fx.drv.idle(&mut fx.b, 2);
+    }
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Reload's pass waited for the held read"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the read reached the hold"
+    );
+    for _ in 0..10 {
+        fx.drv.idle(&mut fx.b, 1);
+    }
+    let said = fx.ed_said();
+    assert!(
+        said.contains("reading notes.txt again — ") && said.contains("Esc stops it"),
+        "{said}"
+    );
+    fx.key(Key::Escape);
+    // The read goes on to its next chunk, where it stops.
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n", "the text as it was");
+    assert!(!fx.ed().view.editor().buffer().is_saved(), "the edit kept");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: notes.txt was not read again — the text is as it was"),
+        "{said}"
+    );
+}
+
+/// ED-progress (§9.4): Ctrl/⌘+R on a clean remote editor reads the file again in place over the
+/// editor's `Origin`, on its worker — held, the passes go on with the editor open, and Esc stops
+/// it: the text as it was; again, not held, it lands in the same editor: the other writer's
+/// text and the undo line.
+#[test]
+fn ep4_ctrl_r_reads_again_in_place_and_esc_leaves_the_text() {
+    let (mut fx, odd, path) = ep_held_editor();
+    std::fs::write(&path, "changed outside\n").unwrap();
+    odd.held.store(true, Ordering::Relaxed);
+    fx.drv.key(&mut fx.b, Key::R, command(false));
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Ctrl/⌘+R's pass waited for the held read"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "a whole read over the editor's Origin, held"
+    );
+    assert!(fx.b.editing.is_some(), "the editor stays while it reads");
+    let said = fx.ed_said();
+    assert!(said.contains("reading notes.txt again"), "{said}");
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert!(fx.b.editing.is_some());
+    assert_eq!(fx.ed_bytes(), b"plain notes\n", "the text as it was");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: notes.txt was not read again"),
+        "{said}"
+    );
+    fx.drv.key(&mut fx.b, Key::R, command(false));
+    fx.ed_quiet();
+    assert_eq!(fx.ed_bytes(), b"changed outside\n", "read again");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("undo history cleared — the file was read again"),
+        "{said}"
+    );
+}
+
+/// ED-progress (§9.6, 07 §10): an exit asked for while a Save runs waits for it, and none drops
+/// it midway — F3 says so and goes once the Save lands; the window's close is refused until it
+/// lands, then asked for again; the switch to another machine is held, waiting for that Save,
+/// and goes once it has landed.
+#[test]
+fn ep6_f3_the_close_and_the_switch_wait_for_a_running_save() {
+    let (mut fx, odd, path) = ep_held_editor();
+    let held_save = |fx: &mut Fx, text: &str| {
+        fx.typed(text);
+        odd.held.store(true, Ordering::Relaxed);
+        odd.holds.store(0, Ordering::Relaxed);
+        fx.key(Key::F2);
+        assert!(
+            !odd.gave_up.load(Ordering::Relaxed),
+            "F2's pass waited for the held upload"
+        );
+        assert!(
+            ep_until(fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+            "the upload reached the hold"
+        );
+    };
+    // F3.
+    held_save(&mut fx, "a");
+    fx.key(Key::F3);
+    assert!(fx.b.editing.is_some(), "F3 waits for the Save");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("saving — ") && said.contains("· the editor goes on when the save is done"),
+        "{said}"
+    );
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "aplain notes\n");
+    assert!(fx.b.editing.is_none(), "then F3 goes");
+    // The window's close.
+    fx.ed_open("notes.txt");
+    held_save(&mut fx, "b");
+    fx.drv.take_viewport_commands();
+    assert!(!fx.b.close_requested(), "the close waits for the Save");
+    assert!(fx.b.editing.is_some());
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "baplain notes\n");
+    assert!(fx.drv.closed(), "then the close is asked for again");
+    // The switch to another machine.
+    fx.ed_open("notes.txt");
+    held_save(&mut fx, "c");
+    assert_eq!(fx.b.before_switch("other"), Before::Held);
+    let waiting = fx.b.writing();
+    assert!(
+        waiting.as_deref().is_some_and(|w| w.contains("notes.txt")),
+        "{waiting:?}"
+    );
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "cbaplain notes\n");
+    assert!(fx.b.switch_due(), "the switch goes once the Save landed");
+    assert_eq!(fx.b.before_switch("other"), Before::Go);
+}
+
+/// ED-progress (E23): Overwrite reads the file as it is now, into the backup folder, on the
+/// editor's worker — its read held, Esc stops it: nothing was written, the other writer's
+/// version as it was, the edit unsaved, and the line says so.
+#[test]
+fn ep8_esc_stops_overwrites_read_and_nothing_is_written() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    std::fs::write(&path, "another writer\n").unwrap();
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert!(
+        fx.ed().view.asking(),
+        "the conflict dialog: {}",
+        fx.ed_said()
+    );
+    odd.held.store(true, Ordering::Relaxed);
+    fx.drv.click_text_on_top(&mut fx.b, "[ Overwrite ]");
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Overwrite's pass waited for the held read"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "Overwrite's read reached the hold"
+    );
+    // The line of a pass after the job got there.
+    fx.drv.idle(&mut fx.b, 3);
+    let said = fx.ed_said();
+    assert!(
+        said.contains("saving — reading the file as it is now") && said.contains("Esc stops it"),
+        "{said}"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::Relaxed);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "another writer\n");
+    assert!(ep_left(&fx).is_empty(), "{:?}", ep_left(&fx));
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n", "the edit stays");
+    assert!(!fx.ed().view.editor().buffer().is_saved());
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: nothing was written; notes.txt is as it was"),
+        "{said}"
+    );
+}
+
+/// ED-progress (07 §6): Esc while Save copy's upload is held stops it there — no copy beside the
+/// file, nothing of its temp left, the file and the edit as they were, the line saying so.
+#[test]
+fn ep9_esc_stops_save_copys_upload() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.held.store(true, Ordering::Relaxed);
+    // File → Save copy.
+    fx.key(Key::F10);
+    fx.key(Key::F);
+    fx.key(Key::C);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Save copy's pass waited for the held upload"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the copy's upload reached the hold"
+    );
+    // The line of a pass after the job got there.
+    fx.drv.idle(&mut fx.b, 3);
+    let said = fx.ed_said();
+    assert!(
+        said.contains("saving — uploading") && said.contains("Esc stops it"),
+        "{said}"
+    );
+    fx.key(Key::Escape);
+    fx.ed_quiet();
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "Esc stopped it while held"
+    );
+    let copy = format!("{}/notes.edited.txt", fx.root);
+    assert!(!Path::new(&copy).exists(), "no copy");
+    assert!(ep_left(&fx).is_empty(), "{:?}", ep_left(&fx));
+    assert!(
+        ep_staged(&fx).is_empty(),
+        "no staged copy: {:?}",
+        ep_staged(&fx)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n", "the edit stays");
+    assert!(!fx.ed().view.editor().buffer().is_saved());
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: no copy was made; notes.txt is as it was"),
+        "{said}"
+    );
+}
+
+/// ED-progress: Esc mid-upload where the server then refuses to remove the Save's temp — the
+/// Save says it stopped but names what is left (in the error colour), not "nothing was written";
+/// the file itself as it was.
+#[test]
+fn ep10_a_stopped_save_whose_temp_stays_says_so() {
+    let (mut fx, odd, path) = ep_held_editor();
+    // Wide enough for the whole line: it names the temp's path.
+    fx.drv.resize(4000.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.held.store(true, Ordering::Relaxed);
+    odd.refuse_removes.store(true, Ordering::Relaxed);
+    fx.key(Key::F2);
+    assert!(
+        !odd.gave_up.load(Ordering::Relaxed),
+        "F2's pass waited for the held upload"
+    );
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    fx.key(Key::Escape);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    let left = ep_left(&fx);
+    assert_eq!(left.len(), 1, "the temp stays: {left:?}");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped, but") && said.contains("is left behind"),
+        "{said}"
+    );
+    assert!(!said.contains("nothing was written"), "{said}");
+}
+
+/// ED-progress (§9.2, §9.4): a read again that Esc stopped lands nothing — even one whose last
+/// chunk was read and hashed before Esc came (its result held: the tests' `hold_results`). The
+/// conflict dialog's Reload, and Ctrl/⌘+R's Discard, both leave the text, its edit and its
+/// journal as they were.
+#[test]
+fn ep11_a_read_stopped_after_its_last_chunk_lands_nothing() {
+    for discard in [false, true] {
+        let mut fx = fixture();
+        fx.ed_open("notes.txt");
+        fx.typed("x");
+        let dir = ep_kept(&mut fx);
+        let path = format!("{}/notes.txt", fx.root);
+        std::fs::write(&path, "another writer\n").unwrap();
+        if !discard {
+            fx.key(Key::F2);
+            fx.ed_quiet();
+            assert!(fx.ed().view.asking(), "the conflict dialog");
+        }
+        fx.drv.idle(&mut fx.b, 2);
+        let before = ep_journal(&dir);
+        let gate = ep_hold(&mut fx);
+        if discard {
+            fx.drv.key(&mut fx.b, Key::R, command(false));
+            fx.drv.idle(&mut fx.b, 2);
+            fx.drv.click_text_on_top(&mut fx.b, "[ Discard ]");
+        } else {
+            fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+            fx.drv.idle(&mut fx.b, 2);
+            // Reload's own question: the edits go.
+            fx.drv.click_text_on_top(&mut fx.b, "[ Reload ]");
+        }
+        assert!(
+            ep_until(&mut fx, |_| gate.reached.load(Ordering::SeqCst) > 0),
+            "{discard}: the read done, its result held"
+        );
+        fx.key(Key::Escape);
+        gate.on.store(false, Ordering::SeqCst);
+        fx.ed_quiet();
+        assert_eq!(
+            fx.ed_bytes(),
+            b"xplain notes\n",
+            "{discard}: the text as it was"
+        );
+        assert!(!fx.ed().view.editor().buffer().is_saved(), "{discard}");
+        assert_eq!(ep_journal(&dir), before, "{discard}: the journal as it was");
+        let said = fx.ed_said();
+        assert!(
+            said.contains("stopped: notes.txt was not read again"),
+            "{said}"
+        );
+    }
+}
+
+/// ED-progress: a Save whose worker panicked mid-way hands the session and the `Origin` back —
+/// the line says so, the edit stays, unsaved — and the next F2 saves (the media window's
+/// `a_save_after_a_worker_panicked_still_saves`).
+#[test]
+fn ep12_a_save_after_its_worker_panicked_still_saves() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.panic_upload.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    let said = fx.ed_said();
+    assert!(said.contains("the save stopped unexpectedly"), "{said}");
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n", "the edit stays");
+    assert!(!fx.ed().view.editor().buffer().is_saved());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert!(
+        ep_staged(&fx).is_empty(),
+        "its staged copy gone: {:?}",
+        ep_staged(&fx)
+    );
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "xplain notes\n",
+        "{}",
+        fx.ed_said()
+    );
+    assert!(fx.ed().view.editor().buffer().is_saved());
+}
+
+/// ED-progress (E23): Overwrite stopped during its upload — after its read of the file as it is
+/// now — leaves the baseline where it was: the next F2 asks again (the conflict dialog), never
+/// writing over the other writer's version unasked.
+#[test]
+fn ep13_a_stopped_overwrite_leaves_the_baseline_and_f2_asks_again() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    std::fs::write(&path, "another writer\n").unwrap();
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert!(fx.ed().view.asking(), "the conflict dialog");
+    odd.what.store(HOLD_UPLOADS, Ordering::SeqCst);
+    odd.held.store(true, Ordering::SeqCst);
+    fx.drv.click_text_on_top(&mut fx.b, "[ Overwrite ]");
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "Overwrite's upload reached the hold"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "another writer\n");
+    let said = fx.ed_said();
+    assert!(said.contains("stopped: nothing was written"), "{said}");
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert!(
+        fx.ed().view.asking(),
+        "the conflict dialog again: {}",
+        fx.ed_said()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "another writer\n");
+}
+
+/// ED-progress (07 §6): Save copy stopped mid-upload where the server then refuses to remove its
+/// temp — the line names that temp, beside the file, in the error colour.
+#[test]
+fn ep14_a_stopped_save_copy_names_the_temp_it_left() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(4000.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.held.store(true, Ordering::SeqCst);
+    odd.refuse_removes.store(true, Ordering::SeqCst);
+    fx.key(Key::F10);
+    fx.key(Key::F);
+    fx.key(Key::C);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the copy's upload reached the hold"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    let left = ep_left(&fx);
+    assert_eq!(left.len(), 1, "its temp stays: {left:?}");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped, but") && said.contains(&left[0]) && said.contains("left beside"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert!(ep_staged(&fx).is_empty(), "{:?}", ep_staged(&fx));
+}
+
+/// ED-progress (§9.1): Esc during today's re-read before the rename (the link route: the link
+/// made, the temp uploaded) cuts that read short — nothing was replaced, the link and the temp
+/// removed, the staged copy gone, the line saying it stopped.
+#[test]
+fn ep15_esc_during_the_re_read_before_the_rename_cuts_it_short() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.what.store(HOLD_READS, Ordering::SeqCst);
+    odd.held.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the re-read reached the hold"
+    );
+    fx.drv.idle(&mut fx.b, 3);
+    let said = fx.ed_said();
+    assert!(
+        said.contains("saving — re-reading the file") && said.contains("Esc stops it"),
+        "{said}"
+    );
+    assert_eq!(
+        ep_left(&fx).len(),
+        2,
+        "the temp and the link: {:?}",
+        ep_left(&fx)
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert!(ep_left(&fx).is_empty(), "{:?}", ep_left(&fx));
+    assert!(ep_staged(&fx).is_empty(), "{:?}", ep_staged(&fx));
+    let said = fx.ed_said();
+    assert!(said.contains("stopped: nothing was written"), "{said}");
+}
+
+/// ED-progress: the same stop where the server refuses every removal — the line names both what
+/// is left beside the file, the link and the temp, never "nothing was written" alone.
+#[test]
+fn ep16_a_stopped_save_names_its_link_and_its_temp_left() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(6000.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.what.store(HOLD_READS, Ordering::SeqCst);
+    odd.held.store(true, Ordering::SeqCst);
+    odd.refuse_removes.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the re-read reached the hold"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    let left = ep_left(&fx);
+    assert_eq!(left.len(), 2, "{left:?}");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped, but") && said.contains("are left beside"),
+        "{said}"
+    );
+    for name in &left {
+        assert!(said.contains(name.as_str()), "{name}: {said}");
+    }
+}
+
+/// ED-progress (§9.1): Esc once the replace is done — during the link check after the rename —
+/// is refused: the line says it can no longer be stopped, and the Save lands.
+#[test]
+fn ep17_esc_after_the_rename_is_refused() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.what.store(HOLD_LINKS, Ordering::SeqCst);
+    odd.held.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the link check reached the hold"
+    );
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 3);
+    let said = fx.ed_said();
+    assert!(said.contains("it can no longer be stopped"), "{said}");
+    assert!(!said.contains("stopping"), "{said}");
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xplain notes\n");
+    assert!(
+        fx.ed().view.editor().buffer().is_saved(),
+        "{}",
+        fx.ed_said()
+    );
+}
+
+/// ED-progress (07 §10): the window going away while a Save runs hands it to the run's end, which
+/// waits for it: the Save lands, and its session closes as the editor's would (nothing unsaved,
+/// so no journal stays).
+#[test]
+fn ep19_a_save_outlives_its_window() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.typed("x");
+    odd.held.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    let left = fx.b.leftovers();
+    let fresh = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect: local_connect(),
+        label: None,
+        destination: None,
+        abs: fx.root.clone(),
+        cache: fx.cache.join("fresh"),
+        state_dir: fx.cache.join("fresh-state"),
+        launch: Arc::new(|abs: &str, _| Ok(abs.to_string())),
+        git: None,
+    });
+    drop(std::mem::replace(&mut fx.b, fresh));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "plain notes\n",
+        "still held"
+    );
+    odd.held.store(false, Ordering::SeqCst);
+    left.finish();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xplain notes\n");
+    let journals = crate::journal::this_files_journals(&fx.cache, "box", &path);
+    assert!(journals.is_empty(), "{journals:?}");
+}
+
+/// ED-progress: Esc in the pass a Save lands in is the Save's (refused: it landed) — it never
+/// leaves the editor.
+#[test]
+fn ep20_esc_in_the_pass_a_save_lands_stays() {
+    let mut fx = fixture();
+    fx.ed_open("notes.txt");
+    fx.typed("x");
+    let gate = ep_hold(&mut fx);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| gate.reached.load(Ordering::SeqCst) > 0),
+        "the Save done, its result held"
+    );
+    gate.on.store(false, Ordering::SeqCst);
+    // Its result sent, not yet taken: the next pass takes it, with Esc.
+    std::thread::sleep(Duration::from_millis(100));
+    fx.key(Key::Escape);
+    fx.ed_quiet();
+    assert!(fx.b.editing.is_some(), "Esc meant the Save");
+    assert!(
+        fx.ed().view.editor().buffer().is_saved(),
+        "{}",
+        fx.ed_said()
+    );
+}
+
+/// ED-progress (§9.4): a change on disk while Save As…'s modal is up is not read in under it —
+/// the modal writes the text as it is; once the modal closes the file is looked at again, and
+/// read again then.
+#[test]
+fn ep21_no_re_read_under_save_as() {
+    let mut fx = fixture();
+    fx.ed_open("notes.txt");
+    fx.key(Key::F7);
+    fx.drv.idle(&mut fx.b, 2);
+    let path = format!("{}/notes.txt", fx.root);
+    std::fs::write(&path, "changed outside\n").unwrap();
+    let ctx = fx.drv.ctx.clone();
+    let dirs = vec![fx.root.clone()];
+    fx.b.event(&ctx, BrowserEvent::FilesChanged { host: None, dirs });
+    for _ in 0..5 {
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!fx.b.editing_busy(), "no read under the modal");
+    assert_eq!(fx.ed_bytes(), b"plain notes\n", "the text as it was");
+    fx.key(Key::Escape);
+    fx.ed_quiet();
+    assert_eq!(
+        fx.ed_bytes(),
+        b"changed outside\n",
+        "read again once it closed"
+    );
+}
+
+/// ED-progress (§9.1): Esc while a Save reconciles this session's cut-off Save (its record left
+/// by a worker that panicked at the rename) — those reads are never cut short, so the settle
+/// runs to its end, and the model's own check of the stop before the backup then ends the Save:
+/// "stopped: nothing was written", never a bare red "cancelled".
+#[test]
+fn ep22_esc_during_the_settle_says_stopped() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(2400.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.panic_rename.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert!(
+        fx.ed_said().contains("whether it landed is not known"),
+        "{}",
+        fx.ed_said()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert_eq!(
+        ep_left(&fx).len(),
+        2,
+        "its temp and its link: {:?}",
+        ep_left(&fx)
+    );
+    // The next Save reconciles that record first: its link hashed, held.
+    odd.what.store(HOLD_LINKS, Ordering::SeqCst);
+    odd.held.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the settle's read reached the hold"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    let said = fx.ed_said();
+    assert!(
+        said.contains("stopped: nothing was written; notes.txt is as it was"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert!(
+        ep_left(&fx).is_empty(),
+        "the settle removed them: {:?}",
+        ep_left(&fx)
+    );
+    assert!(ep_staged(&fx).is_empty(), "{:?}", ep_staged(&fx));
+}
+
+/// ED-progress: a Save Esc stopped whose cleanup then panicked (at the removal of its temp) says
+/// the panic, not the plain "stopped" — the stop is not known to be clean.
+#[test]
+fn ep23_a_panic_after_esc_is_said() {
+    let (mut fx, odd, _path) = ep_held_editor();
+    fx.drv.resize(2400.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.held.store(true, Ordering::SeqCst);
+    odd.panic_remove.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    let said = fx.ed_said();
+    assert!(said.contains("the save stopped unexpectedly"), "{said}");
+    assert!(!said.contains("stopped: nothing was written"), "{said}");
+}
+
+/// ED-progress: a stopped Save whose staged copy cannot be removed from the cache keeps naming
+/// it — nothing of it is left unnamed.
+#[test]
+fn ep24_a_staged_copy_that_stays_is_named() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(6000.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.held.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    assert!(
+        ep_until(&mut fx, |_| odd.holds.load(Ordering::Relaxed) > 0),
+        "the upload reached the hold"
+    );
+    let staged = ep_staged(&fx);
+    assert_eq!(staged.len(), 1, "staged: {staged:?}");
+    let folder = staged[0].parent().unwrap().to_path_buf();
+    let mode = |m: u32| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m));
+    mode(0o500).unwrap();
+    fx.key(Key::Escape);
+    odd.held.store(false, Ordering::SeqCst);
+    fx.ed_quiet();
+    mode(0o700).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert_eq!(ep_staged(&fx), staged, "it stays");
+    let said = fx.ed_said();
+    let name = staged[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        said.contains("stopped: nothing was written") && said.contains(&name),
+        "{name}: {said}"
+    );
+}
+
+/// ED-progress: a Save that fails (the rename refused) where the server then refuses every
+/// removal names what of it is left beside the file — its link and its temp — on the failure's
+/// own line.
+#[test]
+fn ep25_a_failed_save_names_what_it_left() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(8000.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.fail_rename.store(true, Ordering::SeqCst);
+    odd.refuse_removes.store(true, Ordering::SeqCst);
+    fx.key(Key::F2);
+    fx.ed_quiet();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    let left = ep_left(&fx);
+    assert_eq!(left.len(), 2, "{left:?}");
+    let said = fx.ed_said();
+    assert!(
+        said.contains("permission denied"),
+        "the failure's own line: {said}"
+    );
+    assert!(said.contains("are left beside the file"), "{said}");
+    for name in &left {
+        assert!(said.contains(name.as_str()), "{name}: {said}");
+    }
+}
+
+/// ED-progress (07 §6): Save copy whose worker panicked says so in Save copy's own words — no
+/// record, nothing replaced — and the edit stays.
+#[test]
+fn ep26_save_copys_panic_is_said_as_a_copy() {
+    let (mut fx, odd, path) = ep_held_editor();
+    fx.drv.resize(2400.0, 640.0);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.typed("x");
+    odd.panic_upload.store(true, Ordering::SeqCst);
+    fx.key(Key::F10);
+    fx.key(Key::F);
+    fx.key(Key::C);
+    fx.ed_quiet();
+    let said = fx.ed_said();
+    assert!(
+        said.contains("Save copy stopped unexpectedly") && said.contains("was not touched"),
+        "{said}"
+    );
+    assert!(!said.contains("the next Save"), "{said}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n");
 }

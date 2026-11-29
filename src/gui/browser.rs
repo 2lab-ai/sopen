@@ -3047,7 +3047,7 @@ impl Browser {
             && !self.uncommitted
             && match (&self.viewer, &self.editing) {
                 (Some(viewer), _) => viewer.embedded.window.ready() && viewer.views.settled(),
-                (None, Some(e)) => e.view.ready() && e.looking.is_none(),
+                (None, Some(e)) => e.view.ready() && e.quiet(),
                 (None, None) => self.preview.settled(),
             }
             // A running operation counts only while it waits at its question — not while a
@@ -3073,8 +3073,9 @@ impl Browser {
     /// What the editor and the viewer on screen — over it, or alone — hold (07 §10): unsaved
     /// when either is; clean with neither.
     fn viewer_hold(&mut self) -> crate::views::Hold {
-        if self.editor_hold() == Some(crate::views::Hold::Unsaved) {
-            return crate::views::Hold::Unsaved;
+        use crate::views::Hold;
+        if let Some(hold @ (Hold::Unsaved | Hold::Saving)) = self.editor_hold() {
+            return hold;
         }
         (self.viewer.as_mut()).map_or(crate::views::Hold::Clean, |v| v.embedded.window.hold())
     }
@@ -3101,6 +3102,9 @@ impl Browser {
             if v.embedded.window.hold() == crate::views::Hold::Saving {
                 return Some(format!("the save of {}", show(label, &v.abs)));
             }
+        }
+        if let Some(save) = self.editor_writing() {
+            return Some(save);
         }
         if self.ops.busy() {
             return Some("the file operation".to_string());
