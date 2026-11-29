@@ -23,7 +23,8 @@
 //!   a new line) or author's Name, Email and Author date fields and its committer date (a row of
 //!   one of several), the plan in the kit's rows that scroll (`dialogs::KeptPlan`), `[ Run ]`
 //!   (off until the plan is in, nothing refuses it and the grid holds all of the box, the lost
-//!   line whole among it: F-lost-line, `dialogs::to_run`), `[ Cancel ]` and the hint — and
+//!   line whole among it: F-lost-line, `dialogs::to_run` — printed whole in an ambiguous-wide
+//!   terminal, F-wide-cut), `[ Cancel ]` and the hint — and
 //!   [`QuickDialog::covers`] says its cells. Its fields open afresh: the message's caret at its
 //!   start, a one-line field's at its end. Its keys are an action's
 //!   dialog's: each Enter of a pass goes to what has the keyboard at that point, one egui cannot
@@ -965,18 +966,21 @@ impl QuickDialog {
         (0..n).map(|k| self.ids.field(k)).collect()
     }
 
-    /// The box on `grid`, and whether it stands whole there, its line of what is lost whole too
-    /// (F-lost-line): if not, it says why first ([`to_run`]) and its Run is off.
-    fn layout(&self, grid: Grid) -> (kit::Layout, bool) {
-        to_run(|how| self.laid(grid, how), self.shows.lost.as_deref())
+    /// The box on `grid` in an ambiguous-wide terminal or not (`wide`), and whether it stands
+    /// whole there, its line of what is lost whole too (F-lost-line; printed whole in such a
+    /// terminal, F-wide-cut): if not, it says why first ([`to_run`]) and its Run is off.
+    fn layout(&self, grid: Grid, wide: bool) -> (kit::Layout, bool) {
+        let lost = self.shows.lost.as_deref();
+        to_run(|how| self.laid(grid, how, wide), lost, wide)
     }
 
     /// The box on `grid`, laid out as `how` says ([`Laid`]): the lost line first, then the options
     /// — the message, or author's fields and its committer date, or a planner run's options and
     /// the checks that fail — the plan in rows that scroll (kept, [`KeptPlan`]), the buttons and
-    /// the hint; as wide as its widest text by 10 §6's rule. One that does not run says why before
-    /// all of it, Run off.
-    fn laid(&self, grid: Grid, how: Laid) -> kit::Layout {
+    /// the hint; as wide as its widest text by 10 §6's rule, its texts measured for an
+    /// ambiguous-wide terminal or not (`wide`, [`kit::layout_in`]). One that does not run says why
+    /// before all of it, Run off.
+    fn laid(&self, grid: Grid, how: Laid, wide: bool) -> kit::Layout {
         let Shows {
             title,
             lost,
@@ -984,11 +988,18 @@ impl QuickDialog {
             checks,
             ..
         } = &self.shows;
-        let others = (lost.as_deref().map_or(0, cells::width))
-            .max(checks.iter().map(|c| cells::width(c)).max().unwrap_or(0))
+        let others = (lost.as_deref().map_or(0, |l| kit::width_in(l, wide)))
+            .max(
+                checks
+                    .iter()
+                    .map(|c| kit::width_in(c, wide))
+                    .max()
+                    .unwrap_or(0),
+            )
             .max(cells::width(title) + 2);
         let width_for = |wants: usize| kit::inside_width(grid.cols, QUICK_WIDTH, wants.max(others));
-        let shown = (self.kept).part(self.revision, || plan, width_for, grid, self.plan_top);
+        let on = (grid, wide);
+        let shown = (self.kept).part(self.revision, || plan, width_for, on, self.plan_top);
         let mut parts: Vec<Part> = how.first().into_iter().collect();
         if let Some(lost) = lost {
             parts.extend(how.lost(lost.clone()));
@@ -1040,7 +1051,7 @@ impl QuickDialog {
             true => Part::Text(CHANGED.to_string(), Ink::Text),
             false => Part::Text(RUN_HINT.to_string(), Ink::Weak),
         });
-        kit::layout(grid, title, QUICK_WIDTH, &parts)
+        kit::layout_in(grid, title, QUICK_WIDTH, &parts, wide)
     }
 
     /// What a pass paints as the dialog stands now, the box `fits` its grid or not.
@@ -1066,9 +1077,10 @@ impl QuickDialog {
     }
 
     /// The cells of `grid` (the panels') the dialog covers, its box and its shadow, for the panel
-    /// and the other side to blank (10 §17, X4-graph's seam), as the dialog stands now.
-    pub fn covers(&self, grid: &Grid) -> Vec<Cells> {
-        self.layout(*grid).0.covers()
+    /// and the other side to blank (10 §17, X4-graph's seam), as the dialog stands now in an
+    /// ambiguous-wide terminal or not (`wide`, F-wide-cut).
+    pub fn covers(&self, grid: &Grid, wide: bool) -> Vec<Cells> {
+        self.layout(*grid, wide).0.covers()
     }
 
     /// One pass on `grid` (the panels'), in cells through the kit (see the module's notes): Esc
@@ -1111,7 +1123,8 @@ impl QuickDialog {
         let fields = self.fields();
         // An Enter that commits an input method's composition runs nothing ([`Began`]).
         let keyed = Began::read(ctx, &fields, &mut self.composing);
-        let (layout, fits) = self.layout(grid);
+        let wide = cells::ambiguous_wide(ctx);
+        let (layout, fits) = self.layout(grid, wide);
         // What the owner saw — the painting of the last pass that reached the screen (the
         // terminal prints none while input waits) — and what this pass paints: nothing while it
         // is hidden under another dialog (X4-planner2 review).
@@ -1189,7 +1202,7 @@ impl QuickDialog {
         // Only what the screen showed runs: what would run now — this pass's typing and options,
         // a refresh's plan — is what the last pass painted, its Run on; else the screen shows it
         // now and the next Run or Enter runs it.
-        let (_, fits_now) = self.layout(grid);
+        let (_, fits_now) = self.layout(grid, wide);
         let end = self.painted(fits_now);
         if seen != Some(end) {
             self.changed |= seen.is_some();
@@ -1468,10 +1481,11 @@ impl PlannerView {
 
     /// The cells of `grid` (the panels') the planner's own dialog covers, its box and its shadow,
     /// for the panel and the other side to blank (10 §17, X4-graph's seam), as the dialog stands
-    /// now; none while none is up.
-    pub fn covers(&self, grid: &Grid) -> Vec<Cells> {
+    /// now in an ambiguous-wide terminal or not (`wide`: the run's box, F-wide-cut); none while
+    /// none is up.
+    pub fn covers(&self, grid: &Grid, wide: bool) -> Vec<Cells> {
         match &self.inner {
-            Some(Inner::Run(d)) => d.covers(grid),
+            Some(Inner::Run(d)) => d.covers(grid, wide),
             _ => self.layout(*grid).map_or_else(Vec::new, |l| l.covers()),
         }
     }

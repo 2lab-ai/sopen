@@ -9,6 +9,7 @@
 
 use super::planner::{self, EditPlanner, QuickDialog, QuickEnd, QuickOpened};
 use super::tests_s4::repo;
+use super::tests_x4_dialogs::{printed_inside, printed_wide};
 use crate::git::actions::{Confirmation, Plan, Refused, Repo};
 use crate::git::model::{CommitRow, Oid};
 use crate::git::rebase::{Author, Commit, CommitterDate, Date, Edit, EditId, Quick, Split};
@@ -266,7 +267,7 @@ impl Window for Host {
         let hidden = self.skip > 0;
         self.skip = self.skip.saturating_sub(1);
         self.covers = match (&self.dialog, hidden) {
-            (Some(d), false) => d.covers(&grid),
+            (Some(d), false) => d.covers(&grid, cells::ambiguous_wide(&ctx)),
             _ => Vec::new(),
         };
         for c in &self.covers {
@@ -1721,4 +1722,97 @@ fn x4q_a_long_plan_copies_no_rows_a_pass() {
     assert!(done.drawn > 0 && done.drawn <= 10 * 30, "{done:?}");
     let shown = fx.shown("Fake reword");
     assert!(shown.contains("  refs/heads/b000: 11111111"), "{shown}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-wide-cut: in an ambiguous-wide terminal the line of what is lost prints whole, or the dialog
+// does not run.
+
+/// Drop's line of what is lost for two commits with Cyrillic subjects (`describe`'s form in
+/// git/rebase.rs): at 60 columns (52 cells inside) its first row is 45 cells, 15 of them Cyrillic
+/// letters — one cell each on the grid, two in a terminal that draws a glyph of ambiguous width
+/// in two cells.
+const CYRILLIC_DROPPED: &str =
+    "2 commits dropped: cccccccc Исправить разбор, bbbbbbbb Ещё одна правка";
+
+/// [`fake`]'s plan, its line of what is lost [`CYRILLIC_DROPPED`].
+fn cyrillic_dropped(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(edit, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(CYRILLIC_DROPPED.into());
+    }
+    Ok(p)
+}
+
+/// `d` on a `cols`×`rows` grid shown in an ambiguous-wide terminal from its first pass, laid out
+/// twice.
+fn wide(d: QuickDialog, planner: EditPlanner, cols: u16, rows: u16) -> Fx {
+    let mut fx = Fx::unseen(d, planner, cols, rows);
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle(2);
+    fx
+}
+
+/// F-wide-cut, a quick edit's: in a terminal that draws a glyph of ambiguous width in two cells,
+/// Drop of two commits with Cyrillic subjects at 60 columns prints its line of what is lost whole —
+/// the Cyrillic letters laid in two cells each never cut a row with `~` — or does not run. Wrapped
+/// by the cells that terminal lays it in, it stands whole there, and runs.
+#[test]
+fn x4q_a_cyrillic_lost_line_prints_whole_in_an_ambiguous_wide_terminal() {
+    let mut fx = wide(
+        open(EditId::Drop, cyrillic_dropped),
+        cyrillic_dropped,
+        60,
+        30,
+    );
+    let l = fx.boxed("Fake drop");
+    let frame = fx.host.covers[0];
+    let printed = printed_inside(&fx.drv, frame);
+    let runs = pen_of(&l, "[ Run ]") == text_pen();
+    assert!(
+        printed.contains(CYRILLIC_DROPPED) || !runs,
+        "cut while Run is on:\n{:#?}",
+        printed_wide(&fx.drv, frame)
+    );
+    assert!(runs, "Run is off:\n{:#?}", rows(&l));
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-wide-cut, F-dialog-wrap: in an ambiguous-wide terminal too, a quick edit's plan of 500 rows
+/// is kept, wrapped and judged once: ten idle passes — each laying the box out for its covers and
+/// its painting, and asking whether the printer cuts a row of the plan — copy and measure none of
+/// its rows (a pass measures a few hundred glyphs of the rest of the box, never the plan's 30,000),
+/// and the box still runs.
+#[test]
+fn x4q_a_long_plan_measures_no_rows_a_pass_in_an_ambiguous_wide_terminal() {
+    use crate::gui::browser::ops::dialog::work;
+    fn long(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+        let mut p = fake(edit, repo)?;
+        if let Some(c) = &mut p.confirm {
+            c.changes = (0..500)
+                .map(|k| format!("refs/heads/ветка{k:03}: 11111111 → 22222222, a line that wraps"))
+                .collect();
+        }
+        Ok(p)
+    }
+    let mut fx = Fx::unseen(open(EditId::Reword, long), long, 100, 30);
+    cells::set_ambiguous_wide(&fx.drv.ctx, true);
+    fx.idle(2);
+    work::take();
+    cells::measured::take();
+    fx.idle(10);
+    let (done, glyphs) = (work::take(), cells::measured::take());
+    assert_eq!((done.copied, done.measured), (0, 0), "{done:?}");
+    assert!(
+        glyphs < 10 * 2_000,
+        "{glyphs} glyphs measured in ten passes"
+    );
+    let shown = fx.shown("Fake reword");
+    assert!(shown.contains("  refs/heads/ветка000: 11111111"), "{shown}");
+    assert_eq!(pen_of(&fx.boxed("Fake reword"), "[ Run ]"), text_pen());
 }

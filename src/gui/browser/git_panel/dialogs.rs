@@ -25,7 +25,9 @@
 //!   choices, the plan in rows that scroll (at most three fifths of the grid, eight at least, the
 //!   kit giving them way first on a short grid), `[ Run ]` (off until the plan is in and nothing
 //!   refuses it, and while the grid holds less than all of the box — the lost line whole among
-//!   it, never cut to `…`, F-lost-line: [`to_run`]), `[ Cancel ]`, Rebase's
+//!   it, never cut to `…`, F-lost-line: [`to_run`]; in an ambiguous-wide terminal the box is
+//!   laid out by the cells it draws its glyphs in, and the lost line and the plan's rows must
+//!   print whole there too, F-wide-cut), `[ Cancel ]`, Rebase's
 //!   `[ Plan the commits first… ]` and the hint — and [`ActionDialog::covers`] says its cells; so
 //!   are the result ([`ResultDialog::covers`]) and "Stop git?" ([`stop_question`]). The keyboard
 //!   opens on the form's first text field, or on nothing; Enter runs (03 §8.1), but each Enter of
@@ -702,8 +704,9 @@ pub struct ActionDialog {
     /// switch carries (10 §7.4, v2).
     origin: Option<(ActionId, Target)>,
     /// Its box as last laid out ([`ActionDialog::layout`]), kept while what it is laid out from
-    /// stays: a pass that changes nothing — `covers` and the pass alike — lays nothing out, so a
-    /// restore of 20,000 entries is not laid out twice a pass (F-restore-scroll).
+    /// stays — the terminal among it (F-wide-cut): a pass that changes nothing — `covers` and the
+    /// pass alike — lays nothing out, so a restore of 20,000 entries is not laid out twice a pass
+    /// (F-restore-scroll).
     boxed: std::cell::RefCell<Option<KeptBox>>,
     /// The form's controls ([`controls`]) as the last pass left them, and the draft's revision and
     /// terminal (ambiguous-wide or not) they were made for: a pass that changes nothing makes
@@ -713,18 +716,18 @@ pub struct ActionDialog {
     made: Option<(u64, bool, Vec<Control>)>,
 }
 
-/// What an action's dialog's box is laid out from: the grid, the draft's and the screen's
-/// revisions (`drafted`, `revision`), how many plans were made, the form's
-/// refusal, whether what shows can run and whether the hint says the plan changed — the draft
-/// being where its options and choices' words come from, the plan its title, lost line and rows.
-type BoxKey = (Grid, u64, u64, u64, Option<String>, bool, bool);
+/// What an action's dialog's box is laid out from: the grid and whether it is shown in an
+/// ambiguous-wide terminal (a restore entry's arrow, T38; the texts' rows, F-wide-cut), the
+/// draft's and the screen's revisions (`drafted`, `revision`), how many plans were made, the
+/// form's refusal, whether what shows can run and whether the hint says the plan changed — the
+/// draft being where its options and choices' words come from, the plan its title, lost line and
+/// rows.
+type BoxKey = (Grid, bool, u64, u64, u64, Option<String>, bool, bool);
 
-/// An action's dialog's box as laid out: what from, for an ambiguous-wide terminal or not (a
-/// restore entry's arrow, T38), the box and whether it stands whole.
+/// An action's dialog's box as laid out: what from, the box and whether it stands whole.
 #[derive(Debug)]
 struct KeptBox {
     key: BoxKey,
-    wide: bool,
     layout: Arc<kit::Layout>,
     fits: bool,
 }
@@ -811,6 +814,14 @@ pub(super) const TOO_SHORT: &str =
 /// [`TOO_SHORT`].
 pub(super) const LOST_UNSHOWN: &str = "the window is too small to show what is lost";
 
+/// The box's first line when an ambiguous-wide terminal's printer would cut its line of what is
+/// lost or a row of its plan — what Run does — however the box stands (F-wide-cut): a box line it
+/// takes for a frame ends the run of letters before it, which then find no blank to move into
+/// (`term::chrome`). sopen's window draws it whole; whether F12 can open one here is the
+/// switch's to know when it is pressed (10 §7.1), so the line names the window, not the key.
+/// Never cut itself.
+pub(super) const CUT_HERE: &str = "this terminal cuts part of this box: run it in sopen's window";
+
 /// How an action's or a quick edit's box is laid out on its grid ([`to_run`], F-lost-line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Laid {
@@ -821,6 +832,9 @@ pub(super) enum Laid {
     /// Not to run, the grid holding less than it and its line of what is lost wrapped, so cut:
     /// [`LOST_UNSHOWN`] first.
     LostUnshown,
+    /// Not to run, an ambiguous-wide terminal's printer cutting its line of what is lost or a row
+    /// of its plan on any grid: [`CUT_HERE`] first (F-wide-cut).
+    CutHere,
 }
 
 impl Laid {
@@ -837,6 +851,7 @@ impl Laid {
         let why = match self {
             Laid::TooShort => TOO_SHORT,
             Laid::LostUnshown => LOST_UNSHOWN,
+            Laid::CutHere => CUT_HERE,
             Laid::Runs => return None,
         };
         Some(Part::Whole(why.into(), Ink::Error))
@@ -858,23 +873,41 @@ impl Laid {
 /// why — [`LOST_UNSHOWN`] where that line wraps at the box's width, else [`TOO_SHORT`] — and
 /// whether it runs. The kit cuts a box's texts before it lets it stand past the grid's foot, so in
 /// a box that does not stand whole a line that wraps shows cut. A box that stands whole costs one
-/// layout, one that does not two.
+/// layout, one that does not two. In an ambiguous-wide terminal (`wide`, F-wide-cut) `laid` wraps
+/// the line and the plan's rows by the cells that terminal draws them in ([`kit::layout_in`]), and
+/// the box runs only where that terminal's printer cuts none of them ([`kit::prints_whole`]: the
+/// lost line's rows, and every row of the plan — what Run does — that has a glyph it lays in two
+/// cells, judged once a width and kept with the rows, `kit::Wrapped::whole_at`); one it cuts all
+/// the same says [`CUT_HERE`], which no grid mends.
 pub(super) fn to_run(
     laid: impl Fn(Laid) -> kit::Layout,
     lost: Option<&str>,
+    wide: bool,
 ) -> (kit::Layout, bool) {
     let whole = laid(Laid::Runs);
     let width = whole.width();
-    let rows = lost.map(|lost| kit::wrap(lost, width));
+    let rows = lost.map(|lost| kit::wrap_in(lost, width, wide));
     // A glyph wider than the box's inside — two cells (a Hangul branch name's) where a grid of
-    // nine columns or fewer leaves one — stands alone on a row it is not drawn in.
-    let drawn = (rows.iter().flatten()).all(|row| cells::width(row) <= width);
+    // nine columns or fewer leaves one — stands alone on a row it is not drawn in; in an
+    // ambiguous-wide terminal, so does a row whose letters laid in two cells find no blank to
+    // take in its run (a box line taken for a frame ends one early, `term::chrome`).
+    let within = |row: &str| kit::width_in(row, wide) <= width;
+    // Only a row with a glyph laid in two cells asks the printer: no other is ever cut there.
+    let laid_two = |row: &str| kit::width_in(row, true) > cells::width(row);
+    let cut = |row: &str, ink: Ink| {
+        wide && within(row) && laid_two(row) && !kit::prints_whole(row, ink, width)
+    };
+    let lost_cut = (rows.iter().flatten()).any(|row| cut(row, Ink::Text));
+    // The plan's rows are judged once a width, kept with them (`kit::Wrapped::whole_at`).
+    let plan_cut = wide && !whole.scroll_prints_whole();
+    let drawn = (rows.iter().flatten()).all(|row| within(row)) && !lost_cut && !plan_cut;
     if whole.fits() && drawn {
         return (whole, true);
     }
-    let why = match rows.is_some_and(|rows| rows.len() > 1) {
-        true => Laid::LostUnshown,
-        false => Laid::TooShort,
+    let why = match &rows {
+        _ if lost_cut || plan_cut => Laid::CutHere,
+        Some(rows) if rows.len() > 1 => Laid::LostUnshown,
+        _ => Laid::TooShort,
     };
     (laid(why), false)
 }
@@ -1152,11 +1185,11 @@ impl ActionDialog {
     }
 
     /// The cells of `grid` (the panels') the dialog covers, its box and its shadow, for the panel
-    /// and the other side to blank (10 §17, X4-graph's seam), as the dialog stands now.
-    pub fn covers(&self, grid: &Grid) -> Vec<Cells> {
-        // A restore's arrow is one cell either way: the box stands where the pass lays it, the one
-        // kept for either terminal.
-        self.layout(*grid, None, None).0.covers()
+    /// and the other side to blank (10 §17, X4-graph's seam), as the dialog stands now in an
+    /// ambiguous-wide terminal or not (`wide`): its texts wrap by the cells it is drawn in there
+    /// (F-wide-cut), so the box is the one laid for that terminal.
+    pub fn covers(&self, grid: &Grid, wide: bool) -> Vec<Cells> {
+        self.layout(*grid, wide, None).0.covers()
     }
 
     /// Rebase's "Plan the commits first…" button, which its box draws (tests).
@@ -1187,20 +1220,21 @@ impl ActionDialog {
     // -----------------------------------------------------------------------------------------
     // In cells.
 
-    /// The box on `grid` with the form's controls ([`controls`]: `controls`, else made for an
-    /// ambiguous-wide terminal or not, `wide`), and whether it stands whole there, its line of what
-    /// is lost whole too: if not, it says why first ([`to_run`]: [`LOST_UNSHOWN`] or
-    /// [`TOO_SHORT`]) and its Run is off. The one kept ([`KeptBox`]) while what it is laid out from
-    /// stays — for either terminal where `wide` is `None` (`covers`: where it stands is the same) —
-    /// else laid out and kept.
+    /// The box on `grid` in an ambiguous-wide terminal or not (`wide`) with the form's controls
+    /// ([`controls`]: `controls`, else made for that terminal), and whether it stands whole there,
+    /// its line of what is lost whole too: if not, it says why first ([`to_run`]: [`LOST_UNSHOWN`]
+    /// or [`TOO_SHORT`]) and its Run is off. The one kept ([`KeptBox`]) while what it is laid out
+    /// from stays — the terminal among it: its texts wrap by the cells it draws them in
+    /// (F-wide-cut) — else laid out and kept.
     fn layout(
         &self,
         grid: Grid,
-        wide: Option<bool>,
+        wide: bool,
         controls: Option<&[Control]>,
     ) -> (Arc<kit::Layout>, bool) {
         let key = (
             grid,
+            wide,
             self.drafted,
             self.revision,
             self.plans,
@@ -1209,11 +1243,10 @@ impl ActionDialog {
             self.changed,
         );
         if let Some(kept) = &*self.boxed.borrow() {
-            if kept.key == key && wide.is_none_or(|w| w == kept.wide) {
+            if kept.key == key {
                 return (kept.layout.clone(), kept.fits);
             }
         }
-        let wide = wide.unwrap_or(false);
         let made;
         let controls = match controls {
             Some(controls) => controls,
@@ -1223,11 +1256,10 @@ impl ActionDialog {
             }
         };
         let lost = self.confirmation().and_then(|c| c.loses.as_deref());
-        let (layout, fits) = to_run(|how| self.laid(grid, controls, how), lost);
+        let (layout, fits) = to_run(|how| self.laid(grid, controls, how, wide), lost, wide);
         let layout = Arc::new(layout);
         let kept = KeptBox {
             key,
-            wide,
             layout: layout.clone(),
             fits,
         };
@@ -1237,16 +1269,18 @@ impl ActionDialog {
 
     /// The box on `grid` with `controls`, laid out as `how` says ([`Laid`]): the lost line first,
     /// then the options, the plan in rows that scroll (kept, [`KeptPlan`]), the buttons and the
-    /// hint; as wide as its widest text by 10 §6's rule. One that does not run says why before all
-    /// of it, Run off.
-    fn laid(&self, grid: Grid, controls: &[Control], how: Laid) -> kit::Layout {
+    /// hint; as wide as its widest text by 10 §6's rule, its texts measured for an ambiguous-wide
+    /// terminal or not (`wide`, [`kit::layout_in`]). One that does not run says why before all of
+    /// it, Run off.
+    fn laid(&self, grid: Grid, controls: &[Control], how: Laid, wide: bool) -> kit::Layout {
         let title = self.title();
         let lost = self.confirmation().and_then(|c| c.loses.clone());
-        let others = lost.as_deref().map_or(0, cells::width);
+        let others = lost.as_deref().map_or(0, |l| kit::width_in(l, wide));
         let others = others.max(cells::width(&title) + 2);
         let key = (self.plans, self.form.refusal());
         let width_for = |wants: usize| kit::inside_width(grid.cols, NOMINAL, wants.max(others));
-        let plan = (self.kept).part(key, || self.plan_lines(), width_for, grid, self.plan_top);
+        let on = (grid, wide);
+        let plan = (self.kept).part(key, || self.plan_lines(), width_for, on, self.plan_top);
         let mut parts: Vec<Part> = how.first().into_iter().collect();
         if let Some(lost) = lost {
             parts.extend(how.lost(lost));
@@ -1272,7 +1306,7 @@ impl ActionDialog {
             true => Part::Text(CHANGED.to_string(), Ink::Text),
             false => Part::Text(HINT.to_string(), Ink::Weak),
         });
-        kit::layout(grid, &title, NOMINAL, &parts)
+        kit::layout_in(grid, &title, NOMINAL, &parts, wide)
     }
 
     /// What a pass paints as the dialog stands now, the box `fits` its grid or not.
@@ -1325,7 +1359,7 @@ impl ActionDialog {
             .filter_map(Control::text_field)
             .any(|n| began == Some(field_id(n)));
         let enters = take_enters(ctx, began.is_some() && !in_field, in_field);
-        let (layout, fits) = self.layout(grid, Some(wide), Some(controls));
+        let (layout, fits) = self.layout(grid, wide, Some(controls));
         // What the owner saw — the painting of the last pass that reached the screen (the
         // terminal prints none while input waits) — and what this pass paints.
         let seen = self.screen.start(ctx).cloned();
@@ -1399,7 +1433,7 @@ impl ActionDialog {
         // Only what the screen showed runs: what would run now — this pass's options, a refresh's
         // plan, reads that came — is what the last pass painted, its Run on; else the screen shows
         // it now and the next Run or Enter runs it.
-        let (_, fits_now) = self.layout(grid, Some(wide), None);
+        let (_, fits_now) = self.layout(grid, wide, None);
         let end = self.painted(fits_now);
         if seen.as_ref() != Some(&end) {
             self.changed |= seen.is_some();
@@ -1515,21 +1549,23 @@ pub(super) fn plan_rows(
     out
 }
 
-/// How many cells a box wants inside for `rows` to stand whole, a heading's lines two cells in:
-/// a box at least this wide ([`kit::inside_width`]) holds [`plan_part`]'s rows.
-fn plan_wants(rows: &[PlanRow]) -> usize {
+/// How many cells a box wants inside for `rows` to stand whole, a heading's lines two cells in,
+/// measured for an ambiguous-wide terminal or not (`wide`, [`kit::width_in`]): a box at least
+/// this wide ([`kit::inside_width`]) holds [`plan_part`]'s rows.
+fn plan_wants(rows: &[PlanRow], wide: bool) -> usize {
     (rows.iter())
-        .map(|r| cells::width(&r.text) + if r.under { 2 } else { 0 })
+        .map(|r| kit::width_in(&r.text, wide) + if r.under { 2 } else { 0 })
         .max()
         .unwrap_or(0)
 }
 
 /// `rows` as the kit's rows that scroll in a box `width` cells inside: a heading's lines two cells
-/// in, wrapped there (a long line goes on two cells in); none for no rows.
-fn plan_part(rows: &[PlanRow], width: usize) -> Option<Arc<kit::Wrapped>> {
+/// in, wrapped there (a long line goes on two cells in) by the cells of an ambiguous-wide terminal
+/// or not (`wide`, [`kit::wrap_in`]); none for no rows.
+fn plan_part(rows: &[PlanRow], width: usize, wide: bool) -> Option<Arc<kit::Wrapped>> {
     let rows: Vec<(String, Ink)> = (rows.iter())
         .flat_map(|r| match r.under {
-            true => (kit::wrap(&r.text, width.saturating_sub(2)).into_iter())
+            true => (kit::wrap_in(&r.text, width.saturating_sub(2), wide).into_iter())
                 .map(|row| (format!("  {row}"), r.ink))
                 .collect(),
             false => vec![(r.text.clone(), r.ink)],
@@ -1540,8 +1576,9 @@ fn plan_part(rows: &[PlanRow], width: usize) -> Option<Arc<kit::Wrapped>> {
 
 /// A plan's rows as its dialog keeps them between passes (F-dialog-wrap): what its box wants for
 /// them ([`plan_wants`]) and the kit's rows that scroll made of them ([`plan_part`]) for the width
-/// they were made for — made again only when what the rows are made of (the dialog's `K`) or that
-/// width changes, so a pass that changes nothing copies, wraps and measures none of them.
+/// and the terminal (ambiguous-wide or not, F-wide-cut) they were made for — made again only when
+/// what the rows are made of (the dialog's `K`), that width or that terminal changes, so a pass
+/// that changes nothing copies, wraps and measures none of them.
 #[derive(Debug)]
 pub(super) struct KeptPlan<K>(std::cell::RefCell<Option<Kept<K>>>);
 
@@ -1554,43 +1591,47 @@ impl<K> Default for KeptPlan<K> {
 #[derive(Debug)]
 struct Kept<K> {
     key: K,
-    wants: usize,
-    /// The rows as the kit's, and the width they were made for: none for no rows.
-    made: Option<(usize, Option<Arc<kit::Wrapped>>)>,
+    /// What the rows want, and whether measured for an ambiguous-wide terminal.
+    wants: (usize, bool),
+    /// The rows as the kit's, and the width and the terminal they were made for: none for no rows.
+    made: Option<(usize, bool, Option<Arc<kit::Wrapped>>)>,
 }
 
 impl<K: PartialEq> KeptPlan<K> {
     /// The rows `key` names — `rows` makes them, called only when they are not kept — in a box
-    /// whose inside `width_for` gives for the cells they want: the kit's rows that scroll on
-    /// `grid` from row `top`, at most [`plan_most`] of them on screen; none for no rows.
+    /// whose inside `width_for` gives for the cells they want, shown in an ambiguous-wide terminal
+    /// or not (`wide`): the kit's rows that scroll on `grid` from row `top`, at most
+    /// [`plan_most`] of them on screen; none for no rows.
     pub(super) fn part<R: AsRef<[PlanRow]>>(
         &self,
         key: K,
         rows: impl FnOnce() -> R,
         width_for: impl FnOnce(usize) -> usize,
-        grid: Grid,
+        (grid, wide): (Grid, bool),
         top: usize,
     ) -> Option<Part> {
         let mut make = Some(rows);
         let mut made = None;
         let mut kept = self.0.borrow_mut();
-        if kept.as_ref().is_none_or(|k| k.key != key) {
+        let stale = |k: &Kept<K>| k.key != key || k.wants.1 != wide;
+        if kept.as_ref().is_none_or(stale) {
             let rows = make.take().map(|f| f());
-            let wants = rows.as_ref().map_or(0, |r| plan_wants(r.as_ref()));
+            let wants = rows.as_ref().map_or(0, |r| plan_wants(r.as_ref(), wide));
             *kept = Some(Kept {
                 key,
-                wants,
+                wants: (wants, wide),
                 made: None,
             });
             made = rows;
         }
         let kept = kept.as_mut()?;
-        let width = width_for(kept.wants);
-        if kept.made.as_ref().is_none_or(|(at, _)| *at != width) {
+        let width = width_for(kept.wants.0);
+        if (kept.made.as_ref()).is_none_or(|(at, was, _)| (*at, *was) != (width, wide)) {
             let rows = made.or_else(|| make.take().map(|f| f()));
-            kept.made = Some((width, rows.and_then(|r| plan_part(r.as_ref(), width))));
+            let part = rows.and_then(|r| plan_part(r.as_ref(), width, wide));
+            kept.made = Some((width, wide, part));
         }
-        let rows = kept.made.as_ref().and_then(|(_, rows)| rows.clone())?;
+        let rows = kept.made.as_ref().and_then(|(_, _, rows)| rows.clone())?;
         Some(Part::Wrapped {
             rows,
             most: plan_most(grid.rows),
@@ -2866,11 +2907,13 @@ impl ResultDialog {
         rows
     }
 
-    /// The box on `grid` (see the type's notes): the one kept for that grid and `dropped`, else
+    /// The box on `grid` (see the type's notes): the one kept for that grid, `dropped` and the
+    /// terminal the pass is shown in (ambiguous-wide or not, `cells::pass_wide`, F-wide-cut), else
     /// laid out and kept.
     fn layout(&self, grid: Grid) -> Arc<kit::Layout> {
         if let Some((at, dropped, layout)) = &*self.laid.borrow() {
-            if (*at, *dropped) == (grid, self.dropped) {
+            let same = (*at, *dropped, layout.wide()) == (grid, self.dropped, cells::pass_wide());
+            if same {
                 return layout.clone();
             }
         }

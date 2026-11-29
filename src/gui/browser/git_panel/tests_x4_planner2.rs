@@ -120,7 +120,7 @@ impl Window for Host {
                         .collect::<Vec<_>>()
                 });
                 self.left.extend(texts);
-                self.covers = self.view.covers(&grid);
+                self.covers = self.view.covers(&grid, cells::ambiguous_wide(ui.ctx()));
                 for c in &self.covers {
                     cells::fill(&mut buf, *c, Pen::new(PALETTE.text, PALETTE.back));
                 }

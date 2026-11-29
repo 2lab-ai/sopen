@@ -153,16 +153,20 @@ impl LogView {
         let Some(at) = self.whole.filter(|&k| k < self.entries.len()) else {
             return Vec::new();
         };
-        // Where the box stands is the grid's and the entry's alone, whatever the panel's column.
+        // Where the box stands is the grid's, the entry's and the terminal's alone (F-wide-cut),
+        // whatever the panel's column.
         match &self.laid {
-            Some(l) if l.grid == *grid && l.at == at => l.layout.covers(),
+            Some(l) if l.grid == *grid && l.at == at && l.layout.wide() == cells::pass_wide() => {
+                l.layout.covers()
+            }
             _ => entry_layout(*grid, &self.entries[at], self.panel).covers(),
         }
     }
 
     /// The entry shown whole, `at`, laid out on `grid`, once for all three ([`Laid`]).
     fn lay_out(&mut self, grid: Grid, at: usize) {
-        let kept = matches!(&self.laid, Some(l) if (l.grid, l.at) == (grid, at));
+        let kept = matches!(&self.laid,
+            Some(l) if (l.grid, l.at, l.layout.wide()) == (grid, at, cells::pass_wide()));
         if !kept {
             let layout = entry_layout(grid, &self.entries[at], self.panel);
             self.laid = Some(Laid { grid, at, layout });
