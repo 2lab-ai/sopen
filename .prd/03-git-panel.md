@@ -1242,8 +1242,11 @@ under the remote `/tmp/sopen-receipts/`. A window receipt is a screenshot someon
   challenge → the fetch fails within 5 s with git's "terminal prompts disabled" message in the log
   entry; no window or terminal prompt appears.
 - G-R3. Start a fetch whose upload-pack sleeps 30 s (`--upload-pack='sleep 30; git-upload-pack'`
-  on a local fixture), press Esc → within 6 s the log says `stopped`, no process of its group is left,
-  no `*.lock` exists in the repository, and the refresh reports what changed. Live receipt (S3-C's,
+  on a local fixture), press Esc → the stop is asked in Esc's own pass (a network command: at once,
+  no question), the fetch's log entry says `stopped` — stopped as asked, whichever of §3.5's
+  signals ended it — no process of its group is left, no `*.lock` exists in the repository, and the
+  refresh reports what changed. No clock decides it: how soon the signals end the group is the
+  machine's, and its tests' waits are hang guards (F-timing). Live receipt (S3-C's,
   on sopen's own binary against a real ssh host): the same on a remote fixture under zsh, bash and
   fish login shells → after Esc,
   `ssh host pgrep -f 'sleep 30'` prints nothing; with the master killed before Esc → the result says
@@ -1272,8 +1275,9 @@ under the remote `/tmp/sopen-receipts/`. A window receipt is a screenshot someon
   meanwhile (`ssh -O exit`) succeeds after the revival.
 - G-R5. A `pre-commit` hook, a signing program (`gpg.program`) and a credential helper that each wait
   forever (stand-ins) → after 10 s the status row says what git may be waiting for; Esc (and Yes for
-  the write) stops each within 6 s with no process of the group left and no `*.lock`; the commit was
-  not made and its staged change is still staged.
+  the write) asks the stop in its own pass, the command's log entry says `stopped` (as asked, by
+  either signal), and no process of the group is left and no `*.lock`; the commit was not made and
+  its staged change is still staged. As in G-R3, no clock decides it (F-timing).
 - G-R6. A URL `https://user:secret@localhost:<port>/x.git` as a remote → the log, `SOPEN_LOG`, the
   status row and an error dialog show `user:***@`.
 

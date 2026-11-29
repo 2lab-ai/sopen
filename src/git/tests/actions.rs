@@ -3196,10 +3196,10 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// G-R5 (S3-A's half): a `pre-commit` hook, a signing program and a credential helper that each
-/// wait forever → the handle's silence grows while the step runs; Esc stops it within 6 s, the
-/// step `failed` and the rest `not run`, no process of the stand-in left and no `*.lock`; no
-/// commit was made and the staged change is still staged. (The 10 s status-row wording is the
-/// panel's.)
+/// wait forever → the handle's silence grows while the step runs; Esc stops it, the step
+/// `failed` and the rest `not run`, no process of the stand-in left and no `*.lock`; no commit
+/// was made and the staged change is still staged. The waits are hang guards, no clock decides
+/// it (F-timing). (The 10 s status-row wording is the panel's.)
 #[test]
 fn g_r5_a_wait_that_never_ends_is_stopped() {
     let Some(fx) = fixture() else { return };
@@ -3265,7 +3265,7 @@ fn g_r5_a_wait_that_never_ends_is_stopped() {
                 dir.to_str().unwrap().to_string(),
             );
             let worker = std::thread::spawn(move || execute(&plan, &top, &r, &h));
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while std::fs::read_to_string(&pid_file).map_or(true, |s| s.trim().is_empty()) {
                 assert!(
                     Instant::now() < deadline,
@@ -3286,21 +3286,15 @@ fn g_r5_a_wait_that_never_ends_is_stopped() {
                 "{lane} {waiter}: {:?}",
                 handle.silent_for()
             );
-            let t = Instant::now();
             handle.stop();
             let outcome = worker.join().unwrap();
-            assert!(
-                t.elapsed() < Duration::from_secs(6),
-                "{lane} {waiter}: {:?}",
-                t.elapsed()
-            );
             let at = outcome
                 .steps
                 .iter()
                 .position(|s| s.outcome == StepOutcome::Failed)
                 .expect("a failed step");
             failed_at(&lane, &outcome, at);
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while alive(pid) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }

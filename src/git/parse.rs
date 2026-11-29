@@ -201,9 +201,15 @@ fn normalized(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Detection's `rev-parse` (03 §2.1) as it ended — `code` (`None`: no exit status), stdout,
-/// stderr — run with `-C folder`.
-pub fn detection(code: Option<i32>, stdout: &[u8], stderr: &[u8], folder: &str) -> Detection {
+/// Detection's `rev-parse` (03 §2.1) as it ended — `code` (`None`: no exit status), with none
+/// the `signal` that ended it when one did, stdout, stderr — run with `-C folder`.
+pub fn detection(
+    code: Option<i32>,
+    signal: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+    folder: &str,
+) -> Detection {
     let failed = |why: String| Detection::Unavailable(Unavailable::Failed(why));
     let err = shown(stderr);
     match code {
@@ -224,7 +230,10 @@ pub fn detection(code: Option<i32>, stdout: &[u8], stderr: &[u8], folder: &str) 
             Detection::NotARepo(Some(first_line(stderr)))
         }
         Some(128) if err.contains("not a git repository") => Detection::NotARepo(None),
-        None => failed("git ended without an exit status".into()),
+        None => failed(match signal {
+            Some(s) => format!("git ended by signal {s}"),
+            None => "git ended without an exit status".into(),
+        }),
         Some(c) => match first_line(stderr) {
             line if line.is_empty() => failed(format!("git exited with {c}")),
             line => failed(line),

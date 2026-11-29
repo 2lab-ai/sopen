@@ -38,6 +38,10 @@ const WATCHDOG: Duration = Duration::from_secs(90);
 const CHILD_WATCHDOG: &str = "SOPEN_WEBKIT_CHILD_WATCHDOG_MS";
 /// The parent kills a child still running this long after it started, whatever the child does.
 const DEADLINE: Duration = Duration::from_secs(120);
+/// How long a scenario waits for something WebKit does by itself — a page's load, a context
+/// menu, which go through the web process — in seconds: only a hang reaches it. A loaded machine
+/// can hold the web process for seconds, so a shorter bound decides a race, not a failure.
+const PATIENCE: f64 = 60.0;
 
 #[used]
 #[link_section = "__DATA,__mod_init_func"]
@@ -1081,7 +1085,7 @@ fn context_menu(rig: &Rig, web: &WKWebView, y: f64, then: &'static str) -> Vec<S
         .expect("a mouse event")
     };
     web.rightMouseDown(&event(NSEventType::RightMouseDown));
-    wait("the context menu", 5.0, || seen.borrow().is_some());
+    wait("the context menu", PATIENCE, || seen.borrow().is_some());
     web.rightMouseUp(&event(NSEventType::RightMouseUp));
     MENU_HOOK.with(|hook| hook.borrow_mut().take());
     let ids = seen.borrow_mut().take().unwrap_or_default();
@@ -1413,7 +1417,7 @@ impl Shown {
 
     /// Until what it said so far passes `done`.
     fn until(&mut self, what: &str, mut done: impl FnMut(&[Event]) -> bool) {
-        let ok = spin(10.0, || {
+        let ok = spin(PATIENCE, || {
             self.seen.extend(self.events.try_iter());
             done(&self.seen)
         });

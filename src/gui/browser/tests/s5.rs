@@ -659,11 +659,43 @@ fn a_double_click_right_after_a_click_on_another_row_opens_it_in_the_tree() {
     assert_eq!(fx.b.panels[0].dir, format!("{root}/beta"));
 }
 
+/// What [`d2_times`] measured from the timed F10: until the tree's first frame, until the
+/// screen's info lines, and the row listings `t5`'s disk was asked for by the first frame, by
+/// the info lines and once the tree had settled (each path as listed, in order).
+struct D2 {
+    first: Duration,
+    info: Duration,
+    at_first: Vec<String>,
+    listed: Vec<String>,
+    settled: Vec<String>,
+}
+
+/// Only catches a hang: no wall clock decides D-2 here (see its test).
+const D2_HANG: Duration = Duration::from_secs(60);
+
+/// Every row on the tree's screen has its info line (05 §6.1; a tag or the hidden folders' row
+/// is one).
+fn lined(b: &Browser) -> bool {
+    b.tree.as_ref().is_some_and(|t| {
+        t.view.on_screen().all(|at| {
+            let row = &t.view.rows[at];
+            matches!(row.kind, tree::RowKind::Hidden(_))
+                || row.info.dirs.is_some()
+                || matches!(row.info.size, tree::Size::Tag(_))
+        })
+    })
+}
+
 /// F10 once to warm, Esc, then F10 timed from the frame it is pressed in: until the tree's
 /// first frame with rows (phase 1), and until every row on screen has its info line (05 §6.1; a
-/// tag or the hidden folders' row is one).
-fn d2_times(fx: &mut Fx) -> (Duration, Duration) {
+/// tag or the hidden folders' row is one) — and the listings asked for meanwhile.
+fn d2_times(fx: &mut Fx, t5: &Tree5) -> D2 {
     open_tree(fx, Modifiers::NONE);
+    // Every listing of the warm-up answered before it closes: none of them is taken for the
+    // timed F10's.
+    fx.drv.until(&mut fx.b, D2_HANG.as_secs(), |b| {
+        b.tree.as_ref().is_some_and(|t| t.settled(true))
+    });
     fx.key(Key::Escape);
     let press = |pressed| Event::Key {
         key: Key::F10,
@@ -671,6 +703,14 @@ fn d2_times(fx: &mut Fx) -> (Duration, Duration) {
         pressed,
         repeat: false,
         modifiers: Modifiers::NONE,
+    };
+    let from = t5.disk.lists.lock().unwrap().len();
+    let since = |rows: bool| -> Vec<String> {
+        t5.disk.lists.lock().unwrap()[from..]
+            .iter()
+            .filter(|(_, row)| *row == rows)
+            .map(|(path, _)| path.clone())
+            .collect()
     };
     let began = Instant::now();
     fx.drv.frame(&mut fx.b, vec![press(true)], Modifiers::NONE);
@@ -680,26 +720,29 @@ fn d2_times(fx: &mut Fx) -> (Duration, Duration) {
         std::thread::sleep(MS(1));
     };
     let drawn = |b: &Browser| b.tree.as_ref().is_some_and(|t| t.told.is_some());
-    while !drawn(&fx.b) && began.elapsed() < Duration::from_secs(5) {
+    while !drawn(&fx.b) {
+        assert!(began.elapsed() < D2_HANG, "no first frame: {:?}", rows(fx));
         pass(fx);
     }
     let first = began.elapsed();
-    let lined = |b: &Browser| {
-        b.tree.as_ref().is_some_and(|t| {
-            t.view.on_screen().all(|at| {
-                let row = &t.view.rows[at];
-                matches!(row.kind, tree::RowKind::Hidden(_))
-                    || row.info.dirs.is_some()
-                    || matches!(row.info.size, tree::Size::Tag(_))
-            })
-        })
-    };
-    while !(drawn(&fx.b) && lined(&fx.b)) && began.elapsed() < Duration::from_secs(10) {
+    let at_first = since(true);
+    while !(drawn(&fx.b) && lined(&fx.b)) {
+        assert!(began.elapsed() < D2_HANG, "no info lines: {:?}", rows(fx));
         pass(fx);
     }
     let info = began.elapsed();
-    assert!(drawn(&fx.b) && lined(&fx.b), "{:?}", rows(fx));
-    (first, info)
+    let listed = since(true);
+    // Every listing answered: what the tree asks for in all.
+    fx.drv.until(&mut fx.b, D2_HANG.as_secs(), |b| {
+        b.tree.as_ref().is_some_and(|t| t.settled(true))
+    });
+    D2 {
+        first,
+        info,
+        at_first,
+        listed,
+        settled: since(true),
+    }
 }
 
 /// D-2 on this machine's real home, by hand (it reads the home; nothing is written):
@@ -716,18 +759,16 @@ fn d2_on_the_real_home() {
     let t5 = with_tree(&mut fx, &home);
     fx.b.list(Some(0), folder, None, None);
     fx.settle();
-    let (first, info) = d2_times(&mut fx);
-    let listed = t5
-        .disk
-        .lists
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, row)| *row)
-        .count();
+    let D2 {
+        first,
+        info,
+        listed,
+        ..
+    } = d2_times(&mut fx, &t5);
     eprintln!(
-        "D-2 real home: first frame {first:?}, the screen's info lines {info:?}, {listed} row \
-         listings in both opens, {} rows",
+        "D-2 real home: first frame {first:?}, the screen's info lines {info:?}, {} row \
+         listings, {} rows",
+        listed.len(),
         rows(&fx).len()
     );
     assert_eq!(rows(&fx)[0], "~");
@@ -737,31 +778,116 @@ fn d2_on_the_real_home() {
 
 /// D-2 (05 §8), locally, on a folder two levels below the home: the tree's first frame (phase
 /// 1: its rows drawn) and every info line of the screen, from F10, warm (a first F10 before).
-/// The bounds here are ten times 05's (50 ms and 250 ms) for a loaded test machine; the times
-/// measured are printed.
+/// 05's 50 ms and 250 ms are a real machine's (`d2_on_the_real_home`, by hand); here the work
+/// they are the time of is bounded instead, as 05 §6.3 says it — the root and each folder on
+/// the path listed by the first frame, each row on screen by the info lines, every folder once
+/// and nothing else, even once the tree has settled — which no load changes. The times are
+/// printed, and only a hang fails on time. Then a closed row's deep scan (phase 3) held, its
+/// calls filling the pool: the first frame does not wait for it; the info lines come once it is
+/// let go (05 §6.2: at most 4 calls outstanding, phase 2's among them).
 #[test]
-fn d2_the_first_frame_and_the_screens_info_lines_arrive_in_time() {
+fn d2_each_folder_is_listed_once_and_the_first_frame_waits_for_no_deep_scan() {
     let mut fx = fixture();
     let root = fx.root.clone();
     let home = format!("{root}/home");
-    for dir in ["a/b/c1", "a/b/c2", "a/x", "s1/t", "s2", "s3/u/v"] {
+    let folders = ["a/b/c1", "a/b/c2", "a/x", "s1/t", "s2", "s3/u/v"];
+    for dir in folders {
         std::fs::create_dir_all(format!("{home}/{dir}")).unwrap();
     }
     for (i, dir) in ["a", "a/b", "s1", "s2", "s3"].iter().enumerate() {
         std::fs::write(format!("{home}/{dir}/f{i}"), vec![b'x'; 10 * (i + 1)]).unwrap();
     }
-    let _t5 = with_tree(&mut fx, &home);
+    let t5 = with_tree(&mut fx, &home);
     fx.b.list(Some(0), format!("{home}/a/b"), None, None);
     fx.settle();
-    let (first, info) = d2_times(&mut fx);
-    eprintln!("D-2: first frame {first:?}, the screen's info lines {info:?}");
+    let D2 {
+        first,
+        info,
+        at_first,
+        listed,
+        settled,
+    } = d2_times(&mut fx, &t5);
+    eprintln!(
+        "D-2: first frame {first:?} ({} row listings), the screen's info lines {info:?} ({} \
+         row listings)",
+        at_first.len(),
+        listed.len()
+    );
     assert_eq!(rows(&fx)[0], "~", "the root reads ~");
     assert_eq!(tree_bar(&fx), "b", "the bar on the current folder");
     let t = fx.b.tree.as_ref().unwrap();
     let on = t.view.on_screen();
     assert!(on.contains(&t.view.bar), "the bar's row on screen: {on:?}");
-    assert!(first < Duration::from_millis(500), "first frame {first:?}");
-    assert!(info < Duration::from_millis(2500), "info lines {info:?}");
+    assert_eq!(
+        on.len(),
+        t.view.rows.len(),
+        "every row on screen: {:?}",
+        rows(&fx)
+    );
+    let real = |dir: &str| {
+        std::fs::canonicalize(dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let sorted = |paths: &[String]| {
+        let mut got: Vec<String> = paths.iter().map(|p| real(p)).collect();
+        got.sort();
+        got
+    };
+    // Every folder of the home is a row on screen (`u/v` one row of two), or on the path.
+    let mut every: Vec<String> = vec![real(&home)];
+    for dir in folders {
+        let mut at = home.clone();
+        for part in dir.split('/') {
+            at = format!("{at}/{part}");
+            every.push(real(&at));
+        }
+    }
+    every.sort();
+    every.dedup();
+    // By the first frame, phase 1 (05 §6.3): the root and each folder on the path, first and
+    // once each; whatever else had begun is a row's, once.
+    let mut path: Vec<String> = ["", "/a", "/a/b"]
+        .iter()
+        .map(|p| real(&format!("{home}{p}")))
+        .collect();
+    path.sort();
+    assert_eq!(
+        sorted(&at_first[..3.min(at_first.len())]),
+        path,
+        "phase 1 first: {at_first:?}"
+    );
+    let mut once = sorted(&at_first);
+    once.dedup();
+    assert_eq!(
+        once.len(),
+        at_first.len(),
+        "a folder listed twice: {at_first:?}"
+    );
+    assert!(once.iter().all(|p| every.contains(p)), "{at_first:?}");
+    // By the info lines, and once the tree has settled: every folder once, nothing else.
+    assert_eq!(sorted(&listed), every, "by the info lines: {listed:?}");
+    assert_eq!(sorted(&settled), every, "once settled: {settled:?}");
+    // The fixture's folders with subfolders all open by themselves (fewer than 05 §5's N = 5):
+    // none of them is deep-scanned. A closed one — five subfolders — on a tree of its own: its
+    // deep scan (phase 3) asked for and held, four of its calls fill the pool; the first frame
+    // is drawn all the same, and the info lines come once the scan is let go.
+    fx.key(Key::Escape);
+    for i in 0..5 {
+        std::fs::create_dir_all(format!("{home}/z/d{i}")).unwrap();
+    }
+    let closed = with_tree(&mut fx, &home);
+    closed.disk.hold(true);
+    open_tree(&mut fx, Modifiers::NONE);
+    fx.drv
+        .until(&mut fx.b, D2_HANG.as_secs(), |_| closed.disk.scans() >= 4);
+    assert!(
+        fx.b.tree.as_ref().is_some_and(|t| t.told.is_some()),
+        "the first frame waited for a deep scan"
+    );
+    closed.disk.hold(false);
+    fx.drv.until(&mut fx.b, D2_HANG.as_secs(), lined);
 }
 
 impl Fx {

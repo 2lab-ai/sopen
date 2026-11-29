@@ -1073,9 +1073,11 @@ fn continue_reads_the_file_and_the_window_becomes_the_image_window() {
         "{} fetched for {size}",
         fx.fetched()
     );
-    // It is the image window: its rows, its keys, its picture.
-    fx.drv.idle(&mut fx.win, 3);
-    assert!(fx.win.ready());
+    // It is the image window: its rows, its keys, its picture — ready once its look for earlier
+    // sessions' journals is back, which runs on a thread of its own (no count of passes waits
+    // for it).
+    fx.drv.until(&mut fx.win, HANG.as_secs(), |w| w.ready());
+    fx.drv.idle(&mut fx.win, 1);
     assert!(fx.says("300×200 PNG"), "{:?}", fx.painted());
     assert_eq!(fx.win.keys().len(), crate::gui::chrome::IMAGE_KEYS.len());
     assert!(!fx.says("Continue"));
@@ -1105,8 +1107,9 @@ fn a_small_image_streams_in_and_is_ready_when_whole() {
     assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
     assert_eq!(fx.image().doc.size(), (800, 600));
     assert!(fx.fetched() <= size.div_ceil(BLOCK) * BLOCK);
-    fx.drv.idle(&mut fx.win, 3);
-    assert!(fx.win.ready());
+    // Ready once its look for earlier sessions' journals is back, on a thread of its own (no
+    // count of passes waits for it).
+    fx.drv.until(&mut fx.win, HANG.as_secs(), |w| w.ready());
 }
 
 /// A JPEG whose frame is past the first megabyte has no header: not an error — the size line

@@ -2653,6 +2653,286 @@ fn no_edit_is_made_while_a_restore_is_on_its_way() {
     }
 }
 
+/// 07 §3: Restore pressed while the window has edits of its own is refused (`undo or save them
+/// first`) and the row stays; undone, Restore goes ahead — in both orders the journal's tick can
+/// take: the window's own edit kept in a journal of its own before the undo (the tick comes
+/// 250 ms after a change: what a person's undo finds), that journal then going with the undone
+/// edit; and never kept (the tick held). Either way the row's journal is the one left, holding
+/// the restored edits.
+#[test]
+fn undone_edits_let_restore_go_ahead() {
+    for side in sides() {
+        for kept in [true, false] {
+            let Some(mut ed) = with_a_row(side) else {
+                return;
+            };
+            let row = ed.journals();
+            assert_eq!(row.len(), 1, "{side:?} kept={kept}: {row:?}");
+            ed.win.tick_held = !kept;
+            ed.cut(0.6, 0.75);
+            if kept {
+                ed.drv.until(&mut ed.win, 60, |w| {
+                    w.schedule.status() == Keep::Kept && w.journal_dir.is_some()
+                });
+            }
+            assert_eq!(
+                ed.journals().len(),
+                if kept { 2 } else { 1 },
+                "{side:?} kept={kept}: {:?}",
+                ed.journals()
+            );
+            ed.win.restore_row(0);
+            assert_eq!(ed.win.status.text, "undo or save them first", "{side:?}");
+            assert!(
+                ed.win.restoring.is_none() && ed.win.rows.len() == 1,
+                "{side:?}"
+            );
+            ed.drv.key(&mut ed.win, Key::Z, command(false));
+            assert!(!ed.win.unsaved(), "{side:?} kept={kept}: undone");
+            ed.drv
+                .until(&mut ed.win, 60, |w| w.writing.is_none() && !w.write_soon);
+            ed.win.restore_row(0);
+            assert!(
+                ed.win.restoring.is_some(),
+                "{side:?} kept={kept}: Restore went ahead: {}",
+                ed.texts()
+            );
+            ed.drv
+                .until(&mut ed.win, 60, |w| w.restoring.is_none() && w.unsaved());
+            assert_eq!(
+                ed.win.timeline.clips().len(),
+                2,
+                "{side:?} kept={kept}: the row's edit"
+            );
+            ed.win.tick_held = false;
+            ed.drv.until(&mut ed.win, 60, |w| {
+                w.writing.is_none() && w.schedule.status() == Keep::Kept
+            });
+            assert_eq!(ed.journals(), row, "{side:?} kept={kept}");
+        }
+    }
+}
+
+/// [`with_a_row`], its journals written through `fs` when given, and an edit of its own (a cut
+/// of the last quarter but one) kept in a journal of its own: the row's journal folder and that
+/// one.
+fn own_journal_beside_a_row(
+    side: Side,
+    fs: Option<Arc<dyn journal::Fs>>,
+) -> Option<(Ed, PathBuf, PathBuf)> {
+    let mut ed = with_a_row(side)?;
+    let row = ed.journals().pop().unwrap();
+    if let Some(fs) = fs {
+        ed.win.journal_fs = fs;
+    }
+    ed.cut(0.6, 0.75);
+    ed.drv.until(&mut ed.win, 60, |w| {
+        w.schedule.status() == Keep::Kept && w.journal_dir.is_some()
+    });
+    let own = ed.win.journal_dir.clone().unwrap();
+    assert_ne!(own, row, "{side:?}");
+    Some((ed, row, own))
+}
+
+/// 07 §3.1: a Save whose outcome is unknown keeps its record in the window's own journal; a
+/// Restore then removes neither (no edit can be made, so the edits cannot be undone either —
+/// the refusal is the edits' own), and the row stays.
+#[test]
+fn a_restore_keeps_the_record_of_a_save_whose_outcome_is_unknown() {
+    for side in sides() {
+        let Some((mut ed, _, _)) = own_journal_beside_a_row(side, None) else {
+            return;
+        };
+        ed.knobs.lose_rename.store(true, SeqCst);
+        ed.save();
+        assert_eq!(ed.win.status.text, "save outcome unknown", "{}", ed.texts());
+        let own = ed
+            .win
+            .journal_dir
+            .clone()
+            .expect("the journal the Save recorded in");
+        assert!(own.join("save").exists(), "{side:?}: its record");
+        assert!(!ed.win.editable(), "{side:?}: no edit (nor undo) meanwhile");
+        ed.win.restore_row(0);
+        assert_eq!(ed.win.status.text, "undo or save them first", "{side:?}");
+        assert!(
+            ed.win.restoring.is_none() && ed.win.rows.len() == 1,
+            "{side:?}"
+        );
+        assert!(own.join("save").exists(), "{side:?}: the record went");
+        assert_eq!(ed.win.journal_dir.as_ref(), Some(&own), "{side:?}");
+    }
+}
+
+/// 07 §3: a generation of the window's own on its way (held on a slow disk) when Restore is
+/// pressed, its edit undone: nothing is removed under it — the refusal says to wait — and once
+/// it is in, Restore goes ahead and the row's journal is the one left.
+#[test]
+fn a_restore_waits_for_a_generation_on_its_way() {
+    for side in sides() {
+        let held = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
+        let disk = SlowDisk {
+            held: held.clone(),
+            waiting: waiting.clone(),
+        };
+        let Some((mut ed, row, own)) = own_journal_beside_a_row(side, Some(Arc::new(disk))) else {
+            return;
+        };
+        held.store(true, SeqCst);
+        // Let go if the test fails first.
+        let _open = Released(held.clone());
+        ed.drv.key(&mut ed.win, Key::Z, command(false));
+        assert!(!ed.win.unsaved(), "{side:?}: undone");
+        ed.drv.until(&mut ed.win, 60, |w| {
+            w.writing.is_some() && waiting.load(SeqCst)
+        });
+        ed.win.restore_row(0);
+        assert_eq!(
+            ed.win.status.text, "this window's edits are being kept: Restore once that is done",
+            "{side:?}"
+        );
+        assert!(
+            ed.win.restoring.is_none() && ed.win.rows.len() == 1,
+            "{side:?}"
+        );
+        assert!(own.exists(), "{side:?}: the journal went under its write");
+        held.store(false, SeqCst);
+        ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+        ed.win.restore_row(0);
+        assert!(ed.win.restoring.is_some(), "{side:?}: {}", ed.texts());
+        ed.drv
+            .until(&mut ed.win, 60, |w| w.restoring.is_none() && w.unsaved());
+        ed.drv.until(&mut ed.win, 60, |w| {
+            w.writing.is_none() && w.schedule.status() == Keep::Kept
+        });
+        assert_eq!(ed.journals(), [row], "{side:?}");
+    }
+}
+
+/// Sets its flag back to `false` when dropped (a hold let go even if the test fails first).
+struct Released(Arc<AtomicBool>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
+/// A Restore that waits for the row's question removes nothing: the window's own journal of an
+/// undone edit stays, as the row does.
+#[test]
+fn a_restore_its_question_holds_removes_nothing() {
+    for side in sides() {
+        let Some((mut ed, _temp)) = left_in_naming(side) else {
+            return;
+        };
+        ed.cut(0.6, 0.75);
+        ed.drv.until(&mut ed.win, 60, |w| {
+            w.schedule.status() == Keep::Kept && w.journal_dir.is_some()
+        });
+        let own = ed.win.journal_dir.clone().unwrap();
+        ed.drv.key(&mut ed.win, Key::Z, command(false));
+        assert!(!ed.win.unsaved(), "{side:?}: undone");
+        ed.drv
+            .until(&mut ed.win, 60, |w| w.writing.is_none() && !w.write_soon);
+        ed.win.restore_row(0);
+        assert_eq!(
+            ed.win.status.text, "answer the question about the interrupted save's file first",
+            "{side:?}"
+        );
+        assert!(
+            ed.win.restoring.is_none() && ed.win.rows.len() == 1,
+            "{side:?}"
+        );
+        assert!(own.exists(), "{side:?}: the window's own journal went");
+        assert_eq!(ed.win.journal_dir.as_ref(), Some(&own), "{side:?}");
+    }
+}
+
+/// The journal disk, whose removal of a journal (its rename to the tombstone) fails while `fail`
+/// is set.
+struct NoRetire {
+    fail: Arc<AtomicBool>,
+}
+
+impl journal::Fs for NoRetire {
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.create_dir(path)
+    }
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        journal::Disk.write_new(path, bytes)
+    }
+    fn sync_file(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.sync_file(path)
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.sync_dir(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.fail.load(SeqCst) && to.to_string_lossy().ends_with(".gone") {
+            return Err(std::io::Error::other("the disk refused (the test's)"));
+        }
+        journal::Disk.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.remove_file(path)
+    }
+    fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.remove_dir(path)
+    }
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        journal::Disk.read(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        journal::Disk.list(dir)
+    }
+    fn node(&self, path: &Path, follow: bool) -> std::io::Result<Option<journal::Node>> {
+        journal::Disk.node(path, follow)
+    }
+    fn lock(&self, path: &Path, create: bool) -> std::io::Result<Option<journal::Held>> {
+        journal::Disk.lock(path, create)
+    }
+}
+
+/// The window's own journal of an undone edit cannot be removed: Restore goes ahead all the
+/// same, the window says it in a note that stays, and it holds that journal no more — nothing
+/// due for it.
+#[test]
+fn a_journal_that_cannot_be_removed_is_said_and_restore_goes_ahead() {
+    for side in sides() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = NoRetire { fail: fail.clone() };
+        let Some((mut ed, row, own)) = own_journal_beside_a_row(side, Some(Arc::new(disk))) else {
+            return;
+        };
+        ed.drv.key(&mut ed.win, Key::Z, command(false));
+        ed.drv
+            .until(&mut ed.win, 60, |w| w.writing.is_none() && !w.write_soon);
+        fail.store(true, SeqCst);
+        ed.win.restore_row(0);
+        assert!(ed.win.restoring.is_some(), "{side:?}: {}", ed.texts());
+        assert!(
+            ed.win.opened.iter().any(|l| l.starts_with(
+                "this window's journal of its undone edits could not be \
+                                       removed"
+            )),
+            "{side:?}: {:?}",
+            ed.win.opened
+        );
+        assert!(ed.win.journal_dir.is_none(), "{side:?}");
+        assert_eq!(ed.win.schedule.status(), Keep::Clean, "{side:?}");
+        ed.drv
+            .until(&mut ed.win, 60, |w| w.restoring.is_none() && w.unsaved());
+        assert_eq!(
+            ed.win.journal_dir.as_ref(),
+            Some(&row),
+            "{side:?}: the row's now"
+        );
+        assert!(own.exists(), "{side:?}: left where it was");
+    }
+}
+
 /// A render's path and its bytes, as they were before the copy into `part`.
 type Rendered = (PathBuf, Vec<u8>);
 
