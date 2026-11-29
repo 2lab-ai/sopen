@@ -557,6 +557,29 @@ struct Listing {
 /// A listing: the entries and the free space.
 type Listed = (Vec<crate::remote::Entry>, Option<u64>);
 
+/// A listing whose session died (`listed`, its error) and whose new one was `refused`: the
+/// refusal first, as a status row says it ([`crate::remote::refused_line`]: for a master's start
+/// that could not ask, as while a window has the screen, what to do before ssh's words) — then
+/// the old session's error. The status row cuts its end.
+fn reconnect_refused(refused: &anyhow::Error, listed: &anyhow::Error) -> anyhow::Error {
+    let said = crate::remote::refused_line(refused);
+    ReconnectRefused(format!("{said} · {listed:#}")).into()
+}
+
+/// A listing's error when its session died and the new one was refused ([`reconnect_refused`]):
+/// what the status row says. A switch state's putting back stops at it rather than list each
+/// parent, one more refused connect each ([`Browser::given_unlisted`]).
+#[derive(Debug)]
+struct ReconnectRefused(String);
+
+impl std::fmt::Display for ReconnectRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReconnectRefused {}
+
 /// A file being made ready for its viewer.
 struct Opening {
     abs: String,
@@ -1206,11 +1229,18 @@ impl Browser {
                 Ok((entries, fs.free_space(&path)))
             };
             let mut result = once(&mut fs);
-            // The session may have died since the last listing: one more try on a new one.
-            if result.is_err() && remote && fs.stat_opt(&path).is_err() {
-                if let Ok(fresh) = connect() {
-                    *fs = fresh;
-                    result = once(&mut fs);
+            // The session may have died since the last listing. Only then — a request that names
+            // no folder fails too, and so does the folder's own stat — one more try on a new one;
+            // a path error (permission denied, a folder gone) is the folder's, and a live session
+            // is not doubled, even on a server that refuses `stat /`.
+            if result.is_err() && remote && fs.stat_opt("/").is_err() && fs.stat_opt(&path).is_err()
+            {
+                match connect() {
+                    Ok(fresh) => {
+                        *fs = fresh;
+                        result = once(&mut fs);
+                    }
+                    Err(refused) => result = result.map_err(|e| reconnect_refused(&refused, &e)),
                 }
             }
             let _ = tx.send(result);

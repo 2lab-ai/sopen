@@ -22,9 +22,10 @@
 //!   action's dialog is (`dialogs.rs`) — the lost line, the message field (six rows, Shift+Enter
 //!   a new line) or author's Name, Email and Author date fields and its committer date (a row of
 //!   one of several), the plan in the kit's rows that scroll (`dialogs::KeptPlan`), `[ Run ]`
-//!   (off until the plan is in, nothing refuses it and the grid holds all of the box), `[ Cancel ]`
-//!   and the hint — and [`QuickDialog::covers`] says its cells. Its fields open afresh: the
-//!   message's caret at its start, a one-line field's at its end. Its keys are an action's
+//!   (off until the plan is in, nothing refuses it and the grid holds all of the box, the lost
+//!   line whole among it: F-lost-line, `dialogs::to_run`), `[ Cancel ]` and the hint — and
+//!   [`QuickDialog::covers`] says its cells. Its fields open afresh: the message's caret at its
+//!   start, a one-line field's at its end. Its keys are an action's
 //!   dialog's: each Enter of a pass goes to what has the keyboard at that point, one egui cannot
 //!   follow is dropped, the buttons take the kit's presses, and only what the screen showed runs
 //!   (`cells::OnScreen`, of a revision of what the box shows, never a copy of the draft), else
@@ -49,7 +50,7 @@
 //!   follows goes back to the pane's keys once that closed it, and is dropped where it did not
 //!   (see [`draw`]).
 
-use super::dialogs::{plan_rows, take_enters, KeptPlan, PlanRow, CHANGED, TOO_SHORT};
+use super::dialogs::{plan_rows, take_enters, to_run, KeptPlan, Laid, PlanRow, CHANGED};
 use super::graph_view::{self, printable};
 use super::menu;
 use super::Scroll;
@@ -964,21 +965,18 @@ impl QuickDialog {
         (0..n).map(|k| self.ids.field(k)).collect()
     }
 
-    /// The box on `grid`, and whether it stands whole there: if not, it says so first
-    /// ([`TOO_SHORT`]) and its Run is off.
+    /// The box on `grid`, and whether it stands whole there, its line of what is lost whole too
+    /// (F-lost-line): if not, it says why first ([`to_run`]) and its Run is off.
     fn layout(&self, grid: Grid) -> (kit::Layout, bool) {
-        let whole = self.laid(grid, true);
-        if whole.fits() {
-            return (whole, true);
-        }
-        (self.laid(grid, false), false)
+        to_run(|how| self.laid(grid, how), self.shows.lost.as_deref())
     }
 
-    /// The box on `grid`: the lost line first, then the options — the message, or author's
-    /// fields and its committer date, or a planner run's options and the checks that fail — the
-    /// plan in rows that scroll (kept, [`KeptPlan`]), the buttons and the hint; as wide as its
-    /// widest text by 10 §6's rule. Not `fits`: [`TOO_SHORT`] before all of it, Run off.
-    fn laid(&self, grid: Grid, fits: bool) -> kit::Layout {
+    /// The box on `grid`, laid out as `how` says ([`Laid`]): the lost line first, then the options
+    /// — the message, or author's fields and its committer date, or a planner run's options and
+    /// the checks that fail — the plan in rows that scroll (kept, [`KeptPlan`]), the buttons and
+    /// the hint; as wide as its widest text by 10 §6's rule. One that does not run says why before
+    /// all of it, Run off.
+    fn laid(&self, grid: Grid, how: Laid) -> kit::Layout {
         let Shows {
             title,
             lost,
@@ -991,12 +989,9 @@ impl QuickDialog {
             .max(cells::width(title) + 2);
         let width_for = |wants: usize| kit::inside_width(grid.cols, QUICK_WIDTH, wants.max(others));
         let shown = (self.kept).part(self.revision, || plan, width_for, grid, self.plan_top);
-        let mut parts = Vec::new();
-        if !fits {
-            parts.push(Part::Text(TOO_SHORT.to_string(), Ink::Error));
-        }
+        let mut parts: Vec<Part> = how.first().into_iter().collect();
         if let Some(lost) = lost {
-            parts.extend([Part::Text(lost.clone(), Ink::Text), Part::Blank]);
+            parts.extend(how.lost(lost.clone()));
         }
         let field = |label: &str, n| Part::Field {
             label: label.to_string(),
@@ -1033,14 +1028,15 @@ impl QuickDialog {
         if let Some(part) = shown {
             parts.extend([part, Part::Blank]);
         }
+        let runs = how.runs() && self.ready();
         let mut run = Button::new("Run", self.ids.run());
-        run.on = fits && self.ready();
+        run.on = runs;
         parts.push(Part::Buttons(vec![
             run,
             Button::new("Cancel", self.ids.cancel()),
         ]));
         // Said only while what shows can run.
-        parts.push(match self.changed && fits && self.ready() {
+        parts.push(match self.changed && runs {
             true => Part::Text(CHANGED.to_string(), Ink::Text),
             false => Part::Text(RUN_HINT.to_string(), Ink::Weak),
         });

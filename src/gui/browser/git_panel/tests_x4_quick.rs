@@ -711,6 +711,200 @@ fn x4q_a_box_taller_than_the_grid_never_runs() {
     assert_eq!(fx.host.ends, [QuickEnd::Cancel]);
 }
 
+/// A line of what is lost longer than a narrow grid's row: three rows at 32 cells inside (a
+/// 40-column grid), four at 22 (30).
+const LONG_LOST: &str =
+    "`feature/long-name` has 12 commits on no other branch; 3 files lose their changes";
+
+/// [`fake`]'s plan, its line of what is lost [`LONG_LOST`].
+fn long_lost(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(edit, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(LONG_LOST.into());
+    }
+    Ok(p)
+}
+
+/// The box's inside, its rows' texts without the frame and the blanks at their ends, one line:
+/// a text wrapped over rows reads as it was written.
+fn inside(l: &Layer) -> String {
+    (rows(l).iter())
+        .map(|r| r.trim().trim_matches('║').trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The box shows every word of [`LONG_LOST`], in order and in the text's colour, `[ Run ]` on.
+fn shows_it_whole_and_runs(l: &Arc<Layer>) {
+    let all = inside(l);
+    assert!(all.contains(LONG_LOST), "cut:\n{:#?}", rows(l));
+    assert_eq!(pen_of(l, "`feature/long-name`"), text_pen());
+    assert_eq!(pen_of(l, "[ Run ]"), text_pen(), "Run is on");
+    assert!(!all.contains(super::dialogs::LOST_UNSHOWN), "{all}");
+}
+
+/// F-lost-line, a quick edit's: Drop's line of what is lost three rows long on a 40×12 grid wraps
+/// whole and Enter runs; on 30×10, too small for it beside the rest, the box says first, whole
+/// and in the error colour, that the window is too small to show what is lost, `[ Run ]` is off
+/// and Enter runs nothing; grown to 40×12, it runs. The same cells in a terminal each time.
+#[test]
+fn x4q_a_long_lost_line_shows_whole_or_never_runs() {
+    let mut fx = Fx::new(open(EditId::Drop, long_lost), long_lost, 40, 12);
+    shows_it_whole_and_runs(&fx.boxed("Fake drop"));
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(open(EditId::Drop, long_lost), long_lost, 30, 10);
+    let l = fx.boxed("Fake drop");
+    let all = inside(&l);
+    assert!(
+        all.contains(super::dialogs::LOST_UNSHOWN),
+        "{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "the window is too"), error_pen());
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.idle(2);
+    shows_it_whole_and_runs(&fx.boxed("Fake drop"));
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-lost-line: Author and date (its fields never give way, its committer date a row of choices
+/// that does) with a line of what is lost three rows long, on a 40×14 grid too short for the box
+/// even with that line cut: it says first, whole and in the error colour, that the window is too
+/// small to show what is lost; Run is off and Enter edits nothing. Grown to 40×17 the box takes the
+/// whole line, a row from its choices and the shadow's, and Enter runs.
+#[test]
+fn x4q_a_box_too_short_even_with_its_lost_line_cut_says_what_is_lost() {
+    let mut fx = Fx::new(open(EditId::Author, long_lost), long_lost, 40, 14);
+    let l = fx.boxed("Fake author");
+    let all = inside(&l);
+    assert!(
+        all.contains(super::dialogs::LOST_UNSHOWN),
+        "{:#?}",
+        rows(&l)
+    );
+    assert!(!all.contains(super::dialogs::TOO_SHORT), "{all}");
+    assert_eq!(pen_of(&l, "the window is too"), error_pen());
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    fx.drv.resize(40.0 * CELL.x, 17.0 * CELL.y);
+    fx.idle(2);
+    shows_it_whole_and_runs(&fx.boxed("Fake author"));
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-lost-line: the line that says why Run is off is never cut either. On a narrow grid (40×7)
+/// too short for Drop with no line of what is lost, the box says [`super::dialogs::TOO_SHORT`]
+/// whole, over two rows, in the error colour; Run is off and Enter edits nothing. The same cells
+/// in a terminal.
+#[test]
+fn x4q_too_short_is_never_cut() {
+    let mut fx = Fx::new(open(EditId::Drop, plain), plain, 40, 7);
+    let l = fx.boxed("Plain drop");
+    let all = inside(&l);
+    assert!(
+        all.contains(super::dialogs::TOO_SHORT),
+        "cut:\n{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "the window is too short"), error_pen());
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+}
+
+/// [`fake`]'s plan, its line of what is lost naming a Hangul branch: glyphs two cells wide.
+fn hangul_lost(edit: &Edit, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(edit, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some("`기능` has 3 commits on no other branch".into());
+    }
+    Ok(p)
+}
+
+/// F-lost-line, round 1: Drop's line of what is lost names a Hangul branch, on a grid nine
+/// columns wide — the box's inside one cell, where its two-cell glyphs cannot be drawn, though the
+/// box stands whole on a tall grid (9×44): it does not run. Grown to 40×12, it runs.
+#[test]
+fn x4q_a_lost_glyph_wider_than_the_box_never_runs() {
+    let mut fx = Fx::new(open(EditId::Drop, hangul_lost), hangul_lost, 9, 44);
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.idle(2);
+    let l = fx.boxed("Fake drop");
+    assert!(
+        inside(&l).contains("`기능` has 3 commits"),
+        "{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-lost-line, round 1: a resize and an Enter in the same pass run nothing — the pass's box is
+/// not the one the screen showed. Small to big (30×10, Run off, to 40×12, Run on): that Enter runs
+/// nothing and the next runs. Big to small (40×12 to 30×10): that Enter runs nothing, nor does the
+/// next, Run being off.
+#[test]
+fn x4q_a_resize_and_enter_in_one_pass_run_nothing() {
+    let drop = || open(EditId::Drop, long_lost);
+    let mut fx = Fx::new(drop(), long_lost, 30, 10);
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.raw(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "small to big: {:?}", fx.host.ends);
+    fx.idle(1);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [QuickEnd::Run(_)]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(drop(), long_lost, 40, 12);
+    fx.drv.resize(30.0 * CELL.x, 10.0 * CELL.y);
+    fx.raw(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "big to small: {:?}", fx.host.ends);
+    fx.idle(1);
+    fx.press(Key::Enter);
+    assert!(fx.host.ends.is_empty(), "Run is off: {:?}", fx.host.ends);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The keyboard, and what runs.
 

@@ -2501,3 +2501,273 @@ fn x4d_the_panel_blanks_under_its_dialog() {
     let l = boxed(&fx.drv, "Stash the changes").expect("the dialog in cells");
     assert_eq!(l.buf.area.x, covered[0].x);
 }
+
+// ---------------------------------------------------------------------------------------------
+// F-lost-line: the line of what is lost shows whole, or the dialog does not run.
+
+/// A line of what is lost longer than a narrow grid's row (03 §8.1's two kinds, joined as the
+/// planner joins them): three rows at 32 cells inside (a 40-column grid), four at 22 (30).
+const LONG_LOST: &str =
+    "`feature/long-name` has 12 commits on no other branch; 3 files lose their changes";
+
+/// [`fake`]'s plan, its line of what is lost [`LONG_LOST`].
+fn long_lost(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some(LONG_LOST.into());
+    }
+    Ok(p)
+}
+
+/// The box's inside, its rows' texts without the frame and the blanks at their ends, one line:
+/// a text wrapped over rows reads as it was written.
+fn inside(l: &Layer) -> String {
+    (rows(l).iter())
+        .map(|r| r.trim().trim_matches('║').trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Drop of a stash, its line of what is lost [`LONG_LOST`]: a dialog without options.
+fn long_drop() -> ActionDialog {
+    open(A::StashDrop, Target::Stash(stash_row()), &repo(), long_lost)
+}
+
+/// The box shows every word of [`LONG_LOST`], in order and in the text's colour, `[ Run ]` on.
+fn shows_it_whole_and_runs(l: &Arc<Layer>) {
+    let all = inside(l);
+    assert!(all.contains(LONG_LOST), "cut:\n{:#?}", rows(l));
+    assert_eq!(pen_of(l, "`feature/long-name`"), text_pen());
+    assert_eq!(pen_of(l, "[ Run ]"), text_pen(), "Run is on");
+    assert!(!all.contains(dialogs::LOST_UNSHOWN), "{all}");
+}
+
+/// F-lost-line: on a short, narrow grid (40×12) a line of what is lost three rows long wraps over
+/// all three, every word shown — never cut to `…` while Run is on — and Enter runs; the same cells
+/// in a terminal.
+#[test]
+fn x4d_a_long_lost_line_wraps_whole_and_runs() {
+    let mut fx = Fx::new(long_drop(), long_lost, 40, 12);
+    let l = fx.boxed("Fake stash-drop");
+    shows_it_whole_and_runs(&l);
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-lost-line: a grid too small for the whole line of what is lost beside the rest (30×10) never
+/// runs: the box says first, whole and in the error colour, that the window is too small to show
+/// what is lost; `[ Run ]` is off and Enter runs nothing, Esc still cancels. The same cells in a
+/// terminal. Grown to 40×12, the line shows whole, Run is on again and Enter runs.
+#[test]
+fn x4d_a_grid_too_small_for_the_lost_line_never_runs() {
+    let mut fx = Fx::new(long_drop(), long_lost, 30, 10);
+    let l = fx.boxed("Fake stash-drop");
+    let all = inside(&l);
+    assert!(all.contains(dialogs::LOST_UNSHOWN), "{:#?}", rows(&l));
+    assert_eq!(pen_of(&l, "the window is too"), error_pen());
+    assert!(!all.contains(dialogs::TOO_SHORT), "{all}");
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.idle(2);
+    let l = fx.boxed("Fake stash-drop");
+    shows_it_whole_and_runs(&l);
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(long_drop(), long_lost, 30, 10);
+    fx.press(Key::Escape);
+    assert_eq!(fx.host.ends, [DialogEnd::Cancel]);
+}
+
+/// F-lost-line: the line of what is lost takes its rows from a run of choices before it is ever
+/// cut. A restore of five entries on 40×14 shows the whole line (three rows), its entries
+/// scrolling in one row, and runs; on 40×13, a row short of that, it says the window is too small
+/// to show what is lost and does not run — grown back to 40×14, it runs.
+#[test]
+fn x4d_a_long_lost_line_takes_rows_from_the_entries() {
+    let d = || {
+        let stamp = "20261128T101500Z";
+        dialog(ActionDialog::restore(
+            stamp.into(),
+            untracked(5),
+            None,
+            &repo(),
+            long_lost,
+        ))
+    };
+    let mut fx = Fx::new(d(), long_lost, 40, 14);
+    let l = fx.boxed("Fake restore");
+    shows_it_whole_and_runs(&l);
+    let all = rows(&l).join("\n");
+    assert!(all.contains("[X] dir/file00.txt"), "{all}");
+    assert!(
+        !all.contains("dir/file04.txt"),
+        "its entries scroll:\n{all}"
+    );
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(d(), long_lost, 40, 13);
+    let l = fx.boxed("Fake restore");
+    assert!(
+        inside(&l).contains(dialogs::LOST_UNSHOWN),
+        "{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    fx.drv.resize(40.0 * CELL.x, 14.0 * CELL.y);
+    fx.idle(2);
+    shows_it_whole_and_runs(&fx.boxed("Fake restore"));
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+}
+
+/// F-lost-line: a grid too small for the box even with its line of what is lost cut (a restore of
+/// five entries on 40×11) says that the window is too small to show what is lost — the line it
+/// cannot show whole — never cut, in the error colour; Run is off and Enter runs nothing. A one-row
+/// line of what is lost says [`dialogs::TOO_SHORT`] instead
+/// (`x4d_a_restore_taller_than_the_grid_never_runs`).
+#[test]
+fn x4d_a_box_too_short_even_with_its_lost_line_cut_says_what_is_lost() {
+    let stamp = "20261128T101500Z";
+    let d = dialog(ActionDialog::restore(
+        stamp.into(),
+        untracked(5),
+        None,
+        &repo(),
+        long_lost,
+    ));
+    let mut fx = Fx::new(d, long_lost, 40, 11);
+    let l = fx.boxed("Fake restore");
+    let all = inside(&l);
+    assert!(all.contains(dialogs::LOST_UNSHOWN), "{:#?}", rows(&l));
+    assert!(!all.contains(dialogs::TOO_SHORT), "{all}");
+    assert_eq!(pen_of(&l, "the window is too"), error_pen());
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+}
+
+/// F-lost-line: the line that says why Run is off is never cut either. On a narrow grid (40×9)
+/// too short for Drop of a stash, whose line of what is lost is one row, the box says
+/// [`dialogs::TOO_SHORT`] whole, over two rows, in the error colour; Run is off and Enter runs
+/// nothing. The same cells in a terminal.
+#[test]
+fn x4d_too_short_is_never_cut() {
+    let d = open(A::StashDrop, Target::Stash(stash_row()), &repo(), fake);
+    let mut fx = Fx::new(d, fake, 40, 9);
+    let l = fx.boxed("Fake stash-drop");
+    let all = inside(&l);
+    assert!(all.contains(dialogs::TOO_SHORT), "cut:\n{:#?}", rows(&l));
+    assert!(all.contains("stash-drop loses this"), "{all}");
+    assert_eq!(pen_of(&l, "the window is too short"), error_pen());
+    assert_eq!(pen_of(&l, "[ Run ]"), weak_pen(), "Run is off");
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+}
+
+/// [`fake`]'s plan, its line of what is lost naming a Hangul branch: glyphs two cells wide.
+fn hangul_lost(action: &Action, repo: &Repo) -> Result<Plan, Refused> {
+    let mut p = fake(action, repo)?;
+    if let Some(c) = &mut p.confirm {
+        c.loses = Some("`기능` has 3 commits on no other branch".into());
+    }
+    Ok(p)
+}
+
+/// F-lost-line, round 1: on a grid nine columns wide the box's inside is one cell, so a Hangul
+/// branch name's glyphs, two cells each, cannot be drawn there though the box stands whole on a
+/// tall grid (9×44): it does not run — Enter runs nothing, Esc cancels. Grown to 40×12, it runs.
+#[test]
+fn x4d_a_lost_glyph_wider_than_the_box_never_runs() {
+    let d = || {
+        open(
+            A::StashDrop,
+            Target::Stash(stash_row()),
+            &repo(),
+            hangul_lost,
+        )
+    };
+    let mut fx = Fx::new(d(), hangul_lost, 9, 44);
+    same_in_a_terminal(&fx.drv);
+    fx.press(Key::Enter);
+    fx.frame(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "ran: {:?}", fx.host.ends);
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.idle(2);
+    let l = fx.boxed("Fake stash-drop");
+    assert!(
+        inside(&l).contains("`기능` has 3 commits"),
+        "{:#?}",
+        rows(&l)
+    );
+    assert_eq!(pen_of(&l, "[ Run ]"), text_pen(), "Run is on");
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(d(), hangul_lost, 9, 44);
+    fx.press(Key::Escape);
+    assert_eq!(fx.host.ends, [DialogEnd::Cancel]);
+}
+
+/// F-lost-line, round 1: a resize and an Enter in the same pass run nothing — the pass's box is
+/// not the one the screen showed. Small to big (30×10, Run off, to 40×12, Run on): that Enter runs
+/// nothing and the next runs. Big to small (40×12 to 30×10): that Enter runs nothing, nor does the
+/// next, Run being off.
+#[test]
+fn x4d_a_resize_and_enter_in_one_pass_run_nothing() {
+    let mut fx = Fx::new(long_drop(), long_lost, 30, 10);
+    fx.drv.resize(40.0 * CELL.x, 12.0 * CELL.y);
+    fx.raw(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "small to big: {:?}", fx.host.ends);
+    fx.idle(1);
+    fx.press(Key::Enter);
+    assert!(
+        matches!(&fx.host.ends[..], [DialogEnd::Run { .. }]),
+        "{:?}",
+        fx.host.ends
+    );
+
+    let mut fx = Fx::new(long_drop(), long_lost, 40, 12);
+    fx.drv.resize(30.0 * CELL.x, 10.0 * CELL.y);
+    fx.raw(vec![down(Key::Enter)]);
+    assert!(fx.host.ends.is_empty(), "big to small: {:?}", fx.host.ends);
+    fx.idle(1);
+    fx.press(Key::Enter);
+    assert!(fx.host.ends.is_empty(), "Run is off: {:?}", fx.host.ends);
+}

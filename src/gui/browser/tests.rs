@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 mod f_git_own_two;
+mod f_window_refusal;
 mod page;
 mod s1;
 mod s2;
