@@ -55,6 +55,8 @@ pub struct Origin {
     reconnect: Option<Reconnect>,
     /// `[user@]host` for a remote file, `None` for a local one.
     label: Option<String>,
+    /// Its cache, backup and journal paths' host label (`cache::host_key`).
+    host: String,
     /// Absolute path on that host.
     pub abs: String,
     /// The `(size, mtime)` the next overwrite is checked against: the fetch-time stat, then the
@@ -73,6 +75,7 @@ impl Origin {
         Self {
             fs,
             reconnect,
+            host: crate::cache::host_key(label.as_deref()),
             label,
             abs,
             at,
@@ -119,9 +122,10 @@ impl Origin {
         self.fs.can_replace()
     }
 
-    /// Host label used in cache and backup paths.
+    /// Host label used in cache and backup paths (a remote labelled `local` apart from this
+    /// machine: `cache::host_key`).
     pub fn host(&self) -> &str {
-        self.label.as_deref().unwrap_or(crate::cache::LOCAL_HOST)
+        &self.host
     }
 
     /// `(dir, name)` of the opened file.

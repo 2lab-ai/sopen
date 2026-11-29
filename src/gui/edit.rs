@@ -62,7 +62,7 @@ use syntect::parsing::SyntaxReference;
 use unicode_width::UnicodeWidthChar;
 
 mod dialogs;
-pub use dialogs::{Chosen, Exit, FileState};
+pub use dialogs::{Chosen, Exit, FileState, Kept, Recover};
 
 /// The editor's kept highlighting states stand every this many lines (E19): at most about 5 ms
 /// of parsing a keystroke. EH-3 holds their heap over a 16 MiB Rust file to 32 MiB at it.

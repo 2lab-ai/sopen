@@ -456,7 +456,7 @@ impl Place {
 
     fn host_label(&self) -> String {
         match self {
-            Place::Remote(spec, _) => spec.label(),
+            Place::Remote(spec, _) => cache::host_key(Some(&spec.label())),
             Place::Local(_) => cache::LOCAL_HOST.to_string(),
         }
     }

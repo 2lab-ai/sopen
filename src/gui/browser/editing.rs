@@ -39,6 +39,12 @@
 //!   will ask; a file gone keeps the buffer and says so.
 //! - **Every exit** goes through [`EditView::leave`] (§6.4, §9.6): with unsaved edits the close
 //!   prompt asks, on Cancel; what it chose comes back as `Chosen`.
+//! - **A journal an earlier session left** (§9.5, ED-recover) is listed on the read's worker,
+//!   after the read, and offered over the editor as it opens — Restore · Later · Discard
+//!   ([`recover`]); where the read failed but a journal is kept, the editor opens on nothing
+//!   behind the row.
+
+mod recover;
 
 use super::*;
 use crate::edit::arm::{Backend, Command as Act, Press};
@@ -116,6 +122,8 @@ pub(crate) struct Editing {
     look_again: bool,
     /// The change §9.4 last acted on: not acted on again (`None` inside: the file was gone).
     seen: Option<Seen>,
+    /// The journals an earlier session left, while the recovery row asks about them (§9.5).
+    recovery: Option<recover::Recovering>,
 }
 
 /// A file's stat as §9.4 compares it: size, time, and here device and inode; `None`, gone.
@@ -154,7 +162,8 @@ pub(crate) struct Reading {
     abs: String,
     name: String,
     from: From,
-    rx: Receiver<Result<Opened, String>>,
+    /// The read's result, and the journals of the file listed after it (§9.5).
+    rx: Receiver<(Result<Opened, String>, recover::Listed)>,
     pub(super) cancel: Arc<AtomicBool>,
     /// The caret's byte once it opens.
     place: Option<u64>,
@@ -776,11 +785,15 @@ impl Browser {
             },
             began: std::time::Instant::now(),
         });
+        // The journals' listing after the read (§9.5): its host label and cache.
+        let around = (self.label.clone(), self.cache.clone());
         let shown = self.ed.enc.take();
         let (path, file, stop, waker) = (abs.clone(), name.clone(), cancel.clone(), ctx.clone());
         let sent = done.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(read_whole(remote, (&path, &file), shown, &stop));
+            let read = read_whole(remote, (&path, &file), shown, &stop);
+            let listed = recover::list(&read, &path, &around, &stop);
+            let _ = tx.send((read, listed));
             sent.store(true, Ordering::Relaxed);
             waker.request_repaint();
         });
@@ -836,20 +849,25 @@ impl Browser {
         }
     }
 
-    /// The whole read's news: the editor opens, or the status row says why not.
+    /// The whole read's news: the editor opens — on nothing where the read failed but a journal
+    /// of the file is kept, its recovery row up (§9.5) — or the status row says why not.
     pub(super) fn poll_reading(&mut self, ctx: &egui::Context) {
         let Some(reading) = self.ed.reading.as_ref() else {
             return;
         };
-        let result = match reading.rx.try_recv() {
-            Ok(result) => result,
+        let (result, listed) = match reading.rx.try_recv() {
+            Ok(got) => got,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the read stopped without a result".into()),
+            Err(TryRecvError::Disconnected) => (
+                Err("the read stopped without a result".into()),
+                recover::Listed::default(),
+            ),
         };
         let reading = self.ed.reading.take().expect("polled");
         match result {
-            Ok(opened) => self.open_editor(ctx, reading, opened),
-            Err(why) => self.reading_ended(reading, Status::error(why)),
+            Ok(opened) => self.open_editor(ctx, reading, Ok(opened), listed),
+            Err(why) if listed.offers() => self.open_editor(ctx, reading, Err(why), listed),
+            Err(why) => self.reading_ended(reading, Status::error(listed.unoffered(why))),
         }
     }
 
@@ -878,21 +896,50 @@ impl Browser {
         self.status = line;
     }
 
-    /// The editor on the file just read, with the keyboard; the active list in the column.
-    fn open_editor(&mut self, ctx: &egui::Context, mut reading: Reading, opened: Opened) {
-        let Opened { read, fs, guessed } = opened;
+    /// The editor on the file just read, with the keyboard; the active list in the column. The
+    /// journals of the file `listed` found are offered over it (§9.5) — and where the read failed
+    /// (`Err`, a journal being kept) it opens on nothing, with no session, behind their row.
+    fn open_editor(
+        &mut self,
+        ctx: &egui::Context,
+        mut reading: Reading,
+        opened: Result<Opened, String>,
+        listed: recover::Listed,
+    ) {
+        let (read, fs, guessed, unread) = match opened {
+            Ok(Opened { read, fs, guessed }) => (Some(read), fs, guessed, None),
+            // Nothing read: an `Origin` of its own for Restore's checks and the Saves after it —
+            // here the local disk; on a remote one that connects at its first use (E14).
+            Err(why) => {
+                let fs = recover::unread_origin(self.connect.clone(), self.label.clone(), &listed);
+                (None, fs, false, Some(why))
+            }
+        };
         // A given state's encoding is its own, guessed or not as it says (v4).
         let guessed = (reading.given.as_ref())
             .filter(|g| g.encoding.is_some())
             .map_or(guessed, |g| g.guessed);
-        // The Enter viewer F4 was pressed in goes now that the editor opens.
-        if let Some(parked) = reading.parked.take() {
-            let on_screen = self.viewer.replace(parked);
-            self.drop_viewer();
-            self.viewer = on_screen;
+        // The Enter viewer F4 was pressed in goes now that the editor opens — but over nothing
+        // read it waits behind the row, as a revision's viewer does, for Later or Discard to
+        // give it back as a failed read does (ED-recover).
+        let parked = reading.parked.take();
+        let kept_behind = unread.is_some() && parked.is_some() && self.ed.behind.is_none();
+        match parked {
+            Some(parked) if kept_behind => self.ed.behind = Some(parked),
+            Some(parked) => {
+                let on_screen = self.viewer.replace(parked);
+                self.drop_viewer();
+                self.viewer = on_screen;
+            }
+            None => {}
         }
-        let doubt = Doubt::of(&read.original, guessed);
-        let mut ed = Editor::open(read.original.clone(), doubt);
+        // Nothing read (the file is gone): nothing behind the recovery row.
+        let original = read.as_ref().map_or_else(
+            || crate::edit::buffer::Original::new(Vec::new(), crate::encoding::Encoding::Utf8),
+            |read| read.original.clone(),
+        );
+        let doubt = Doubt::of(&original, guessed);
+        let mut ed = Editor::open(original, doubt);
         let given = reading.given.clone();
         let place = given.as_ref().map(|g| g.caret).or(reading.place);
         if let Some(at) = place {
@@ -920,23 +967,23 @@ impl Browser {
         if let Some(line) = view.editor().opening_line(&name) {
             view.say(Said::Warned(line));
         }
-        let session = Session::new(
-            &read,
-            self.label.as_deref(),
-            &self.cache,
-            crate::journal::disk(),
-        );
+        let session = read.as_ref().map(|read| {
+            Session::new(
+                read,
+                self.label.as_deref(),
+                &self.cache,
+                crate::journal::disk(),
+            )
+        });
+        let path = read.map_or_else(|| listed.target().to_string(), |read| read.path);
         view.set_file(FileState {
-            shown: session.show(session.target()),
+            shown: show(self.label.as_deref(), &path),
             can_replace: fs.can_replace(),
             journal: None,
             running: false,
         });
-        let folder = crate::remote::split_parent(&read.path).0.to_string();
-        let inside = |top: &str| {
-            read.path
-                .starts_with(&format!("{}/", top.trim_end_matches('/')))
-        };
+        let folder = crate::remote::split_parent(&path).0.to_string();
+        let inside = |top: &str| path.starts_with(&format!("{}/", top.trim_end_matches('/')));
         // E40: a pinned panel's repository, when the file is in it; else the file's own.
         let repo = (self.git.pin.as_ref())
             .map(|p| p.repo.clone())
@@ -978,7 +1025,7 @@ impl Browser {
         crate::gui::set_editor_keys(ctx, focus == Focus::Text);
         self.editing = Some(Box::new(Editing {
             view,
-            session: Some(session),
+            session,
             fs,
             abs: reading.abs.clone(),
             name,
@@ -1001,8 +1048,10 @@ impl Browser {
             looking: None,
             look_again: false,
             seen: None,
+            recovery: None,
         }));
         self.moved_at = None;
+        self.recovery_offer(listed, unread, kept_behind);
     }
 
     /// The editor goes: the journal with nothing unsaved (§9.5), and the display, the tree, the
@@ -1431,6 +1480,7 @@ impl Browser {
                 }
                 Chosen::Reload => self.editor_reload(),
                 Chosen::Overwrite => self.editor_save(ctx, true),
+                Chosen::Recover(answer) => self.recovery_answer(ctx, answer),
             }
         }
     }

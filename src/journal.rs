@@ -130,6 +130,12 @@ pub trait Fs: Send + Sync {
     fn size(&self, path: &Path) -> io::Result<u64> {
         self.read(path).map(|bytes| bytes.len() as u64)
     }
+    /// The length and SHA-256 of the file at `path`, never through a link (ED-recover's
+    /// listing checks a text journal's original and chunks by it).
+    fn sha256(&self, path: &Path) -> io::Result<(u64, Sha)> {
+        self.read(path)
+            .map(|bytes| (bytes.len() as u64, sha256(&bytes)))
+    }
     /// Bytes free to this user on the filesystem holding `path`; `None` when not known.
     fn free_space(&self, _path: &Path) -> Option<u64> {
         None
@@ -191,6 +197,26 @@ impl Fs for Disk {
         let mut out = Vec::new();
         open_nofollow(path)?.read_to_end(&mut out)?;
         Ok(out)
+    }
+
+    /// Streamed in 1 MiB reads: none of it is held.
+    fn sha256(&self, path: &Path) -> io::Result<(u64, Sha)> {
+        let mut file = open_nofollow(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    len += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((len, hasher.finalize().into()))
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
@@ -2125,6 +2151,15 @@ pub fn this_files_journals(cache: &Path, host: &str, abs: &str) -> Vec<PathBuf> 
         .collect()
 }
 
+/// The kind of the journal in `dir`, as the generation its `CURRENT` names says; `None` where
+/// that cannot be read. Read straight off the disk, without taking any lock: a window's recovery
+/// waits only for a locked journal of its own kind (ED-recover).
+pub fn kind_of(dir: &Path) -> Option<Kind> {
+    let at = parse_current(&std::fs::read(dir.join(CURRENT)).ok()?).ok()?;
+    let gen = parse_generation(&std::fs::read(dir.join(gen_name(at.n))).ok()?).ok()?;
+    Some(gen.head.kind)
+}
+
 /// The journals of `path` on `host` left by sessions that are gone (their lock free), newest
 /// first. A journal whose lock file was never made gets one, made exclusively. One that holds
 /// nothing but its lock is removed, not offered ([`holds_nothing`]). Journals being removed are
@@ -2358,8 +2393,11 @@ impl Orphan {
                 temp: Temp::None,
                 other: Other::None,
                 next: None,
+                // What it named is not known: a temporary file of it, or a link, may be left
+                // beside the file, and only the owner can tell — none is guessed or removed.
                 line: format!(
-                    "a save was cut off, and its record cannot be read ({why}); check {}:{}",
+                    "a save was cut off, and its record cannot be read ({why}); a temporary \
+                     file of it may be left beside {}:{} — check there",
                     self.host, self.path
                 ),
             }),
@@ -2474,6 +2512,42 @@ impl Orphan {
             .iter()
             .filter_map(|name| fs.size(&self.dir.join(name)).ok())
             .sum()
+    }
+
+    /// [`Orphan::text`]'s refusals without its bytes (ED-recover's listing): the generation's
+    /// edits read, then the original and each chunk checked against what the generation names —
+    /// by size first, which refuses with nothing read, then by a streamed SHA-256 that holds
+    /// none of it. The generation names them by length and hash only, and a later read's
+    /// original can have the same length, so a size alone cannot tell.
+    pub fn check_text(&self) -> Result<()> {
+        let Found::Edits(gen) = &self.found else {
+            bail!("these edits cannot be restored: Later or Discard");
+        };
+        ensure!(gen.head.kind == Kind::Text, "not a text journal");
+        let edits = TextEdits::parse(&gen.edits)?;
+        let fs = self.fs.as_ref();
+        let holds = |path: &Path, len: u64, sha: &Sha| -> Result<bool> {
+            if fs.size(path).map_err(|e| io_err(e, "read", path))? != len {
+                return Ok(false);
+            }
+            let (n, got) = fs.sha256(path).map_err(|e| io_err(e, "read", path))?;
+            Ok(n == len && got == *sha)
+        };
+        let want = &edits.original;
+        ensure!(
+            holds(&self.dir.join(ORIGINAL), want.len, &want.sha256)?,
+            "the original these edits were made on (read generation {}) was replaced by a later \
+             read; they are not applied",
+            want.k
+        );
+        for chunk in &edits.chunks {
+            ensure!(
+                holds(&self.dir.join(add_name(chunk.n)), chunk.len, &chunk.sha256)?,
+                "{} is torn (its bytes do not match the generation)",
+                add_name(chunk.n)
+            );
+        }
+        Ok(())
     }
 
     /// A text journal's bytes (12 §9.5, ES-3): its generation's edits, the `original` they were

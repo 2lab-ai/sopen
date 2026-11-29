@@ -926,6 +926,27 @@ fn kill_save(r: &Rig, remote: bool, kill: Kill) -> Option<()> {
     Some(())
 }
 
+/// A Save of the local file `target` (its journal under `cache`) killed once staged, as a kill
+/// leaves it: its record in the journal, its temp beside the file — for the screen's tests
+/// (ED-recover's row).
+pub(crate) fn cut_off_save(target: &Path, cache: &Path) {
+    let rd = read_local(p(target), Encoding::Utf8, &mut |_, _| {}, &never()).unwrap();
+    let dead = Arc::new(AtomicBool::new(false));
+    let mut ed = editor(&rd);
+    let mut s = Session::new(&rd, None, cache, Arc::new(DyingDisk(dead.clone())));
+    typed(&mut ed, 0, "x-");
+    kept(&mut s, &ed);
+    let mut fs = Dying::over(Box::new(LocalFs::new()), &dead, None);
+    let _ = s.save_with(&mut ed, &mut fs, &mut |g, intent| {
+        if word(g) == "staged" {
+            assert!(intent.is_some(), "recorded first");
+            dead.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    assert!(dead.load(Ordering::SeqCst), "the kill came");
+}
+
 /// The next F4 after a killed Save: the journal listed and restored, which reconciles it.
 fn reopen(r: &Rig, remote: bool, kill: Kill) -> Option<Killed> {
     let label = remote.then_some("box");
@@ -939,6 +960,7 @@ fn reopen(r: &Rig, remote: bool, kill: Kill) -> Option<Killed> {
     let file = std::fs::read(&r.target).unwrap();
     Some(match restored {
         Restoring::Landed(lines) => (file, lines, None),
+        Restoring::Refused { why, .. } => panic!("{why}"),
         Restoring::Restored(r) => (file, r.lines, Some(doc(&r.editor))),
     })
 }
@@ -1134,6 +1156,7 @@ fn restored(r: &Rig) -> Restored {
     {
         Restoring::Restored(r) => *r,
         Restoring::Landed(lines) => panic!("{lines:?}"),
+        Restoring::Refused { why, .. } => panic!("{why}"),
     }
 }
 
@@ -1392,6 +1415,365 @@ fn es3_a_reread_starts_a_new_original_generation() {
     assert_eq!(back.editor.buffer().original().bytes(), reread_bytes);
     assert_eq!(doc(&back.editor), b"Bchecked out\n");
     assert!(back.lines.is_empty(), "{:?}", back.lines);
+}
+
+/// A journal's files, by name, with their bytes.
+fn files_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    names(dir)
+        .into_iter()
+        .map(|n| {
+            let bytes = std::fs::read(dir.join(&n)).unwrap();
+            (n, bytes)
+        })
+        .collect()
+}
+
+/// ES-3 (ED-recover): a journal Restore refuses — here its `original` is not the one its
+/// generation names — is refused before anything is changed: the Save it records as cut off is
+/// not reconciled (its temp stays beside the file, its record in the journal), and the journal
+/// is byte for byte as it was.
+#[test]
+fn a_refused_restore_changes_nothing() {
+    let r = rig(OLD);
+    let kill = Kill {
+        at: Some("staged"),
+        after: None,
+        change: None,
+        fail: None,
+        unguarded: false,
+    };
+    kill_save(&r, false, kill).unwrap();
+    let mut recs = listed(&r, "local");
+    assert_eq!(recs.len(), 1);
+    let dir = recs[0].orphan.dir().to_path_buf();
+    std::fs::write(dir.join("original"), b"a later read\n").unwrap();
+    let journal = files_of(&dir);
+    assert!(journal.iter().any(|(n, _)| n == "save"), "a cut-off Save");
+    let (temps, _) = leftovers(&r.dir);
+    assert_eq!(temps.len(), 1, "its temp");
+    let refused = restore(
+        recs.remove(0),
+        &mut LocalFs::new(),
+        None,
+        &r.cache,
+        journal::disk(),
+        false,
+    );
+    // Handed back (item 4): its lock never let go, so no other listing takes it meanwhile.
+    let rec = match refused {
+        Ok(Restoring::Refused { rec, why }) => {
+            assert!(why.contains("replaced by a later read"), "{why}");
+            rec
+        }
+        Ok(_) => panic!("restored over a replaced original"),
+        Err(why) => panic!("refused, not handed back: {why:#}"),
+    };
+    assert_eq!(rec.orphan.dir(), dir.as_path());
+    let others = recoveries(&journal::disk(), &r.cache, "local", p(&r.target)).unwrap();
+    assert!(
+        others.is_empty(),
+        "its lock is still the handed-back Recovery's"
+    );
+    drop(rec);
+    assert_eq!(files_of(&dir), journal, "the journal as it was");
+    assert_eq!(leftovers(&r.dir).0, temps, "nothing settled");
+    assert_eq!(std::fs::read(&r.target).unwrap(), OLD);
+}
+
+fn staged_kill() -> Kill {
+    Kill {
+        at: Some("staged"),
+        after: None,
+        change: None,
+        fail: None,
+        unguarded: false,
+    }
+}
+
+/// 07 §3.1 (ED-recover M1): a Save cut off whose outcome is unknown — killed once staged, then
+/// the file changed by another writer, so it is neither the version read nor the one staged —
+/// is named by Restore, which then takes the edits over and ends the record: the next Save is
+/// not refused on that record but checks the file as any Save does (the conflict, Overwrite in
+/// it), and Overwrite writes the edits.
+#[test]
+fn restore_ends_a_record_of_unknown_outcome() {
+    // Another length; and OLD's length with its mtime put back, so the content hash decides.
+    const SAME_SIZE: &[u8] = b"line one\nline TWO\nline three\n";
+    assert_eq!(SAME_SIZE.len(), OLD.len());
+    for theirs in [THEIRS, SAME_SIZE] {
+        restore_ends_a_record_of_unknown_outcome_with(theirs);
+    }
+}
+
+fn restore_ends_a_record_of_unknown_outcome_with(theirs: &[u8]) {
+    let r = rig(OLD);
+    kill_save(&r, false, staged_kill()).unwrap();
+    write_in_place(&r.target, theirs);
+    let mut back = restored(&r);
+    assert!(
+        back.lines
+            .iter()
+            .any(|l| l.starts_with("a save was cut off")),
+        "named: {:?}",
+        back.lines
+    );
+    let dir = back.session.journal_dir().unwrap().to_path_buf();
+    typed(&mut back.editor, 0, "y");
+    let saved = back.session.save(&mut back.editor, &mut LocalFs::new());
+    match saved {
+        Ok(Saved::Conflict {
+            overwrite: true, ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !names(&dir).contains(&"save".to_string()),
+        "the record ended"
+    );
+    let saved = back
+        .session
+        .overwrite(&mut back.editor, &mut LocalFs::new())
+        .unwrap();
+    written(&saved);
+    assert_eq!(std::fs::read(&r.target).unwrap(), doc(&back.editor));
+}
+
+/// ED-recover M2: Discard on a journal whose Save was cut off settles that Save first — a temp
+/// provably its own (killed once staged, nothing replaced) is removed, so nothing of the Save is
+/// left beside the file unnamed — then removes the journal.
+#[test]
+fn discard_settles_a_cut_off_save_first() {
+    let r = rig(OLD);
+    kill_save(&r, false, staged_kill()).unwrap();
+    assert_eq!(leftovers(&r.dir).0.len(), 1, "its temp");
+    let mut recs = listed(&r, "local");
+    let dir = recs[0].orphan.dir().to_path_buf();
+    let lines = discard(recs.remove(0), &mut LocalFs::new(), None).unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("did not land")),
+        "{lines:?}"
+    );
+    assert_eq!(leftovers(&r.dir).0, Vec::<String>::new(), "no temp left");
+    assert!(!dir.exists(), "the journal removed");
+    assert_eq!(std::fs::read(&r.target).unwrap(), OLD);
+}
+
+/// A journal double whose disk cannot make a folder durable once `broken` is set (a failing
+/// disk): the record's end (`clear_save`) fails after the cut-off Save was settled.
+struct NoSyncDir {
+    broken: Arc<AtomicBool>,
+}
+
+impl journal::Fs for NoSyncDir {
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.create_dir(path)
+    }
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        journal::Disk.write_new(path, bytes)
+    }
+    fn sync_file(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.sync_file(path)
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        match self.broken.load(Ordering::SeqCst) {
+            true => Err(std::io::Error::other("the disk failed")),
+            false => journal::Disk.sync_dir(path),
+        }
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        journal::Disk.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.remove_file(path)
+    }
+    fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+        journal::Disk.remove_dir(path)
+    }
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        journal::Disk.read(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        journal::Disk.list(dir)
+    }
+    fn node(&self, path: &Path, follow: bool) -> std::io::Result<Option<journal::Node>> {
+        journal::Disk.node(path, follow)
+    }
+    fn lock(&self, path: &Path, create: bool) -> std::io::Result<Option<journal::Held>> {
+        journal::Disk.lock(path, create)
+    }
+}
+
+/// Item 6: a Restore that fails once the cut-off Save was settled — here the record's end, on a
+/// failing disk — says what the reconcile settled together with why it failed, so the line
+/// about the Save is not lost.
+#[test]
+fn a_restore_failing_after_the_settle_keeps_its_lines() {
+    let r = rig(OLD);
+    kill_save(&r, false, staged_kill()).unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let jfs: Arc<dyn journal::Fs> = Arc::new(NoSyncDir {
+        broken: broken.clone(),
+    });
+    let mut recs = recoveries(&jfs, &r.cache, "local", p(&r.target)).unwrap();
+    assert_eq!(recs.len(), 1);
+    broken.store(true, Ordering::SeqCst);
+    let failed = restore(
+        recs.remove(0),
+        &mut LocalFs::new(),
+        None,
+        &r.cache,
+        journal::disk(),
+        false,
+    );
+    let why = match failed {
+        Err(why) => format!("{why:#}"),
+        Ok(_) => panic!("the record's end cannot be made durable"),
+    };
+    assert!(why.contains("did not land"), "the settle's line: {why}");
+    assert!(why.contains("the disk failed"), "why: {why}");
+}
+
+/// The journal of a Save killed once staged, its `save` record then cut short (unreadable).
+fn unreadable_record(r: &Rig) -> PathBuf {
+    kill_save(r, false, staged_kill()).unwrap();
+    let dirs = journal::this_files_journals(&r.cache, "local", p(&r.target));
+    assert_eq!(dirs.len(), 1);
+    let save = dirs[0].join("save");
+    let bytes = std::fs::read(&save).unwrap();
+    std::fs::write(&save, &bytes[..bytes.len() / 2]).unwrap();
+    dirs[0].clone()
+}
+
+/// Item 2: Discard of a journal whose save record cannot be read still reconciles it: its line
+/// says a temporary file may be left and what to check — no temp path guessed, none removed —
+/// and the journal goes.
+#[test]
+fn discard_names_a_save_record_that_cannot_be_read() {
+    let r = rig(OLD);
+    let dir = unreadable_record(&r);
+    let (temps, _) = leftovers(&r.dir);
+    assert_eq!(temps.len(), 1);
+    let mut recs = listed(&r, "local");
+    let lines = discard(recs.remove(0), &mut LocalFs::new(), None).unwrap();
+    let said = lines.join("; ");
+    assert!(said.contains("its record cannot be read"), "{said}");
+    assert!(said.contains("may be left"), "{said}");
+    assert!(said.contains(p(&r.target)), "what to check: {said}");
+    assert_eq!(
+        leftovers(&r.dir).0,
+        temps,
+        "nothing guessed, nothing removed"
+    );
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(&r.target).unwrap(), OLD);
+}
+
+/// Item 7: Restore of a journal whose save record cannot be read — an unknown outcome (07 §3.1)
+/// — names it, ends the record, and the next Save writes the file.
+#[test]
+fn restore_ends_a_save_record_that_cannot_be_read() {
+    let r = rig(OLD);
+    let dir = unreadable_record(&r);
+    let mut back = restored(&r);
+    assert!(
+        back.lines
+            .iter()
+            .any(|l| l.contains("its record cannot be read")),
+        "{:?}",
+        back.lines
+    );
+    assert!(
+        !names(&dir).contains(&"save".to_string()),
+        "the record ended"
+    );
+    typed(&mut back.editor, 0, "y");
+    let saved = back
+        .session
+        .save(&mut back.editor, &mut LocalFs::new())
+        .unwrap();
+    written(&saved);
+    assert_eq!(std::fs::read(&r.target).unwrap(), doc(&back.editor));
+}
+
+/// Item 3: Discard on the remote link route, killed once `linked` is recorded and again once the
+/// link is made: what the Save made — its temp, its link — is removed, the target untouched.
+#[test]
+fn discard_on_the_link_route_removes_the_link_and_keeps_the_target() {
+    let kills = [
+        Kill {
+            at: Some("linked"),
+            ..staged_kill()
+        },
+        Kill {
+            at: None,
+            after: Some("link"),
+            ..staged_kill()
+        },
+    ];
+    for kill in kills {
+        let r = rig(OLD);
+        let Some(()) = kill_save(&r, true, kill) else {
+            return;
+        };
+        let Some((mut fs, _)) = remote_read(&r, Encoding::Utf8) else {
+            return;
+        };
+        let mut recs = listed(&r, "box");
+        assert_eq!(recs.len(), 1, "{kill:?}");
+        let dir = recs[0].orphan.dir().to_path_buf();
+        let lines = discard(recs.remove(0), &mut fs, Some("box")).unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("did not land")),
+            "{kill:?}: {lines:?}"
+        );
+        assert_eq!(leftovers(&r.dir), (vec![], vec![]), "{kill:?}: {lines:?}");
+        assert_eq!(std::fs::read(&r.target).unwrap(), OLD, "{kill:?}");
+        assert!(!dir.exists(), "{kill:?}");
+    }
+}
+
+/// ED-recover's listing check (`Orphan::check_text`) refuses what `Orphan::text` refuses — an
+/// original of another length, one of the same length but other bytes, a torn chunk — and
+/// passes an intact journal, by sizes and streamed hashes alone.
+#[test]
+fn check_text_refuses_what_text_refuses() {
+    let r = rig(OLD);
+    let rd = read(&r, Encoding::Utf8);
+    {
+        let mut ed = editor(&rd);
+        let mut s = Session::new(&rd, None, &r.cache, journal::disk());
+        typed(&mut ed, 0, "AB");
+        kept(&mut s, &ed);
+    }
+    let dir = listed(&r, "local")[0].orphan.dir().to_path_buf();
+    let same_len = {
+        let mut other = OLD.to_vec();
+        other[0] = b'L';
+        other
+    };
+    let cases: [(&str, &[u8], &str); 4] = [
+        ("original", OLD, ""),
+        ("original", b"short\n", "replaced by a later read"),
+        ("original", &same_len, "replaced by a later read"),
+        ("add-1", b"XY", "add-1 is torn"),
+    ];
+    for (name, bytes, refused) in cases {
+        let kept_bytes = std::fs::read(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let rec = listed(&r, "local").remove(0);
+        let check = rec.orphan.check_text();
+        let text = rec.orphan.text().map(|_| ());
+        match refused {
+            "" => assert!(check.is_ok() && text.is_ok(), "{name}: {check:?}"),
+            why => {
+                let (check, text) = (check.unwrap_err(), text.unwrap_err());
+                assert!(format!("{check:#}").contains(why), "{name}: {check:#}");
+                assert_eq!(format!("{check:#}"), format!("{text:#}"), "{name}");
+            }
+        }
+        drop(rec);
+        std::fs::write(dir.join(name), kept_bytes).unwrap();
+    }
 }
 
 /// E32 / 07 §3.1: a Save started before the journal's `original` is durable waits for it, so its
