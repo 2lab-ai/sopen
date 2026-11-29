@@ -1533,3 +1533,51 @@ fn r6_a_state_from_another_boot_is_dropped_whatever_it_records() {
         assert!(!dir.join(STATE).exists(), "{path}: the file is removed");
     }
 }
+
+/// A switch that forks a child held before its exec ([`crate::testutil::HeldChild`]) at its
+/// first set: the protocol holds the lock then, so the child holds a copy of its descriptor.
+struct Forking {
+    hid: Fake,
+    child: Option<crate::testutil::HeldChild>,
+}
+
+impl Switch for Forking {
+    fn read(&mut self) -> Result<i64> {
+        self.hid.read()
+    }
+
+    fn write(&mut self, value: i64) -> Result<()> {
+        if self.child.is_none() {
+            self.child = Some(crate::testutil::HeldChild::fork());
+        }
+        self.hid.write(value)
+    }
+}
+
+/// The lock an acquisition let go is free at once, though a child forked while it was held — a
+/// child any thread of sopen starts (ssh, git, ffmpeg) — still has a copy of its descriptor: it is
+/// let go by unlocking, not only by closing, so the next taker (a watchdog's release, which never
+/// waits for it) is not refused for that moment. It runs alone in a child process
+/// ([`crate::testutil::rerun_alone`]): its held child would hold every other test's descriptors.
+#[test]
+fn the_lock_let_go_is_free_while_a_child_has_a_copy_of_it() {
+    if crate::testutil::rerun_alone(
+        "fnkeys::tests::the_lock_let_go_is_free_while_a_child_has_a_copy_of_it",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let procs = Procs::default();
+    let me = procs.start(1);
+    let mut switch = Forking {
+        hid: Fake::at(OFF),
+        child: None,
+    };
+    let got = acquire(&dir, &mut switch, me, &procs.machine()).unwrap();
+    assert_eq!(got, Acquired::Set);
+    let child = switch.child.take().expect("forked while the lock was held");
+    let next = take_lock(&dir, Take::Try).map(drop);
+    drop(child);
+    next.unwrap();
+}

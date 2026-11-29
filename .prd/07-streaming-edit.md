@@ -154,8 +154,10 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
 **Recovery.** On open, sopen looks for `<abs path>.journal-*` directories of the same host and path
 whose lock it can take. A lock found taken is tried again for up to 500 ms before the journal counts
 as another live session's: the lock belongs to the open file, and a child that another thread is
-starting (ssh, ffmpeg) holds a copy of every open descriptor from its fork until its exec, so the
-lock of a journal this process has just let go can look taken for that moment. The viewers' open
+starting (ssh, ffmpeg) holds a copy of every open descriptor from its fork until its exec, so a
+lock let go only by closing — that of a sopen that died while starting one — can look taken for
+that moment. A journal's lock this process lets go is unlocked first, so it is free at once,
+whatever child holds a copy (`cache::Locked`). The viewers' open
 path does the retrying (the hex, image and media windows'); `orphans` itself tries once. The hex window lists them at its
 first pass as a viewer, in the background — never as a browser preview, which must not hold
 another session's journals — and tries a taken lock again every 50 ms for up to 500 ms. It waits

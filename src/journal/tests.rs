@@ -528,10 +528,11 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Takes a lock that nobody holds any more, on the real disk. There the lock belongs to the open
 /// file, and a process another test starts holds a copy of every file this process has open from
-/// its fork until its exec: for that moment a lock stays taken after the session that held it
-/// was dropped. A session that died took its copies with it; a test that only drops the journal
-/// waits for them here. A lock still held after [`LOCK_WAIT`] was not such a copy: that fails,
-/// under its own name.
+/// its fork until its exec: a lock let go only by closing would stay taken for that moment.
+/// [`Disk`]'s are unlocked as they drop (`cache::Locked`,
+/// [`a_journal_let_go_is_free_while_a_child_has_a_copy_of_its_lock`]), so a session dropped here
+/// is found free at once; this waits only for another holder. A lock still held after
+/// [`LOCK_WAIT`] fails, under its own name.
 fn free_lock(fs: &dyn Fs, path: &Path) -> io::Result<Held> {
     free_lock_counting(fs, path, &AtomicUsize::new(0))
 }
@@ -1435,9 +1436,8 @@ fn kills_on_the_real_disk(next: &Arc<dyn Fs>) -> usize {
 }
 
 /// The same kills on the real disk (fewer: every fsync there is a real one). The "killed" session
-/// is only dropped, in this process, so the listing waits out a copy of its lock in a process
-/// another test is starting ([`free_lock`]); everything the listing then reads is checked as
-/// it is.
+/// is only dropped, in this process, and the listing takes its lock as [`free_lock`] does;
+/// everything the listing then reads is checked as it is.
 #[test]
 fn a_kill_at_any_step_on_the_real_disk_recovers_a_whole_generation() {
     kills_on_the_real_disk(&settled_disk());
@@ -2190,6 +2190,38 @@ fn a_journal_is_never_made_through_a_link() {
     let linked = tmp.path().join("linked-cache");
     std::os::unix::fs::symlink(&real, &linked).unwrap();
     assert!(Journal::create(disk(), &linked, HOST, PATH, Kind::Hex).is_ok());
+}
+
+/// §3 Recovery: a journal let go — its session's, then a listing's — is free at once, though a
+/// child forked while it was held still has a copy of its lock's descriptor (its exec not come):
+/// the lock is let go by unlocking, not only by closing, so the next listing offers the journal at
+/// its first look instead of counting it a live session's. It runs alone in a child process
+/// ([`crate::testutil::rerun_alone`]): its held children ([`crate::testutil::HeldChild`])
+/// would hold every other test's descriptors meanwhile.
+#[test]
+fn a_journal_let_go_is_free_while_a_child_has_a_copy_of_its_lock() {
+    use crate::testutil::HeldChild;
+    if crate::testutil::rerun_alone(
+        "journal::tests::a_journal_let_go_is_free_while_a_child_has_a_copy_of_its_lock",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let mut j = Journal::create(disk(), &cache, HOST, PATH, Kind::Hex).unwrap();
+    j.publish(&hex_snap(1)).unwrap();
+    let dir = j.dir().to_path_buf();
+    let child = HeldChild::fork();
+    drop(j);
+    let found = orphans(&disk(), &cache, HOST, PATH).unwrap();
+    assert_eq!(found.len(), 1, "the session's journal, at the first look");
+    assert_eq!(found[0].dir(), dir);
+    drop(child);
+    let child = HeldChild::fork();
+    drop(found);
+    let found = orphans(&disk(), &cache, HOST, PATH).unwrap();
+    assert_eq!(found.len(), 1, "let go by the listing, at the first look");
+    drop((found, child));
 }
 
 /// The semantics the journal relies on, the same on [`Disk`] and on [`MemFs`].

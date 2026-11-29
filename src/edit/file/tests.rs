@@ -873,9 +873,9 @@ fn word(g: &Guard<'_>) -> &'static str {
 }
 
 /// The next F4's recovery row: the text journals of the file, listed again, for a while, until
-/// every one on disk is found — on the real disk a lock stays held for a moment after its
-/// session is dropped, by the copy a child another test forks holds until its exec (07 §3
-/// "Recovery").
+/// every one on disk is found, as the row lists them (07 §3 "Recovery"). A session dropped here
+/// has let its lock go already, by unlocking it, though a child another test forks meanwhile
+/// holds a copy of its descriptor (`cache::Locked`): the first listing finds it.
 fn listed(r: &Rig, host: &str) -> Vec<Recovery> {
     let t0 = Instant::now();
     let want = journal::this_files_journals(&r.cache, host, p(&r.target)).len();

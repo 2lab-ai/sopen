@@ -440,8 +440,10 @@ fn a_running_stems_job_holds_its_lock_and_a_dead_one_is_swept() {
     let lock = PathBuf::from(lock);
     assert!(lock.exists(), "the running job's lock file");
     let held = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
-    assert!(held.try_lock().is_err(), "held by the job");
-    drop(held);
+    assert!(
+        !matches!(crate::cache::Locked::try_take(held), Ok(Some(_))),
+        "held by the job"
+    );
     assert_eq!(crate::cache::sweep_stale_jobs(&cache), [dead.as_path()]);
     assert!(!dead.exists() && work.exists());
     drop(child);

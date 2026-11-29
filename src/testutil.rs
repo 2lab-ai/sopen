@@ -7,8 +7,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+mod held;
 mod signals;
 mod stub;
+pub use held::HeldChild;
 pub use signals::default_signals;
 pub use stub::write_stub;
 

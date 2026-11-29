@@ -169,7 +169,32 @@ pub fn backup_path(cache: &Path, host: &str, abs: &str, at: SystemTime) -> PathB
 /// descriptor until its exec (close-on-exec takes it away only then): closed alone, the lock
 /// stays held by that copy, and the next locker finds it held by no one. Unlocking lets it go
 /// for every copy. Whoever unlinks a lock's path does so before this drops, while it is held.
-struct Locked(File);
+/// Every `flock` sopen takes is taken here ([`Locked::try_take`], [`Locked::take`]), so none
+/// can be taken and then let go only by closing: the cache's own, a journal's
+/// (`journal::Disk::lock`), the F-key switch's (`fnkeys`) and a binary save's and its sweep's
+/// (`gui::binary`). Clippy refuses `File`'s lock methods and `libc::flock` anywhere else
+/// (`clippy.toml`).
+#[derive(Debug)]
+pub(crate) struct Locked(File);
+
+impl Locked {
+    /// Takes `file`'s exclusive lock without waiting: `None` when another holder has it.
+    #[allow(clippy::disallowed_methods)] // The one place a lock is taken without waiting.
+    pub(crate) fn try_take(file: File) -> std::io::Result<Option<Locked>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Locked(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Takes `file`'s exclusive lock, waiting for it as long as another holder has it.
+    #[allow(clippy::disallowed_methods)] // The one place a lock is waited for.
+    pub(crate) fn take(file: File) -> std::io::Result<Locked> {
+        file.lock()?;
+        Ok(Locked(file))
+    }
+}
 
 impl std::ops::Deref for Locked {
     type Target = File;
@@ -206,12 +231,16 @@ impl JobLock {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        file.try_lock()
-            .map_err(|e| anyhow::anyhow!("cannot lock {}: {e}", path.display()))?;
-        Ok(Self {
-            path,
-            _file: Locked(file),
-        })
+        let file = match Locked::try_take(file) {
+            Ok(Some(file)) => file,
+            Ok(None) => anyhow::bail!(
+                "cannot lock {}: {}",
+                path.display(),
+                std::fs::TryLockError::WouldBlock
+            ),
+            Err(e) => anyhow::bail!("cannot lock {}: {e}", path.display()),
+        };
+        Ok(Self { path, _file: file })
     }
 }
 
@@ -281,11 +310,10 @@ fn sweep_with(cache: &Path, between: &mut dyn FnMut(&Path)) -> Vec<PathBuf> {
                 continue;
             };
             between(&path);
-            if file.try_lock().is_err() {
-                continue; // its job is running
-            }
             // Let go when this iteration ends, after its path is removed.
-            let file = Locked(file);
+            let Ok(Some(file)) = Locked::try_take(file) else {
+                continue; // its job is running
+            };
             // A job that ends removes its lock file before letting it go: a lock got after
             // that is of a file no longer at this path (the job ended — a kept render — or a
             // new one took the name). Only the file still there is a dead job's.
@@ -402,6 +430,7 @@ fn split_ext(name: &str) -> (&str, &str) {
 /// `<cache>/.sessions/<host>/<abs path>.<random><ext>`, created exclusively, so neither replaces
 /// nor moves aside the copy another session is editing. Session copies stay until the cache is
 /// cleared: sopen never deletes them.
+#[allow(clippy::disallowed_methods)] // `claim_with` wraps the lock in a `Locked` once it is taken.
 pub fn claim(cache: &Path, host: &str, abs: &str) -> Result<Claim> {
     claim_with(
         cache,
@@ -646,9 +675,9 @@ fn sweep_windows_with(root: &Path, now: SystemTime, took: &mut dyn FnMut(&File))
     let mut gone = |lock: &Path| match File::open(lock) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
-        Ok(file) => file.try_lock().is_ok().then(|| {
+        Ok(file) => Locked::try_take(file).ok().flatten().map(|file| {
             took(&file);
-            Some(Locked(file))
+            Some(file)
         }),
     };
     let window = window_name;
@@ -733,6 +762,7 @@ const SPACE_LOCK_RETRIES: u32 = 5;
 const SPACE_LOCK_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
 
 impl RevisionSpace {
+    #[allow(clippy::disallowed_methods)] // `new_with` wraps the lock in a `Locked` once it is taken.
     pub fn new(cache: &Path) -> Result<Self> {
         Self::new_with(cache, &mut |file| file.try_lock())
     }
@@ -1140,6 +1170,7 @@ mod job_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Its tests hold, probe and stand in for locks by hand.
 mod tests {
 
     /// L5 (ED-recover): a remote labelled `local`, in any case, never shares this machine's

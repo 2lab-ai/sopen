@@ -6907,11 +6907,11 @@ mod stream {
             crate::journal::this_files_journals(&cache, "host", &abs),
             vec![ours.clone()]
         );
-        // Our journal's lock is free before the look. A child another test forks holds a copy
-        // of every descriptor until its exec, so a lock let go a moment ago can look taken for
-        // a while — what the retry is for (07 §3 Recovery). Waited out here: a retry below can
-        // only be for a journal that is not this file's. The look's own lock is let go by
-        // `unlock`, not by closing: a child forked while it is held keeps its copy of the
+        // Our journal's lock is free before the look: the crash let it go by unlocking it, so a
+        // child another test forks meanwhile cannot keep it (`cache::Locked`). Waited for
+        // here all the same: a retry below can only be for a journal that is not this file's
+        // (07 §3 Recovery). The look's own lock is let go by unlocking too (`cache::Locked`), not
+        // by closing, for the same reason: a child forked while it is held keeps its copy of the
         // descriptor, and the lock with it, until its exec — unlocking releases it for both.
         let freed = Instant::now();
         loop {
@@ -6922,13 +6922,10 @@ mod stream {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(ours.join("lock"))
                 .unwrap();
-            match lock.try_lock() {
-                Ok(()) => {
-                    lock.unlock().unwrap();
-                    break;
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => panic!("our journal's lock: {e}"),
+            match crate::cache::Locked::try_take(lock) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) => panic!("our journal's lock: {e}"),
             }
             assert!(
                 freed.elapsed() < Duration::from_secs(30),

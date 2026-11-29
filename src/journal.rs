@@ -267,11 +267,12 @@ impl Fs for Disk {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
+        // Let go by unlocking, on every way out from here: a child another thread is starting
+        // holds a copy of the descriptor until its exec, and a lock only closed would stay taken
+        // by it — the next listing would count the journal a live session's (§3 "Recovery").
+        let Some(file) = crate::cache::Locked::try_take(file)? else {
+            return Ok(None);
+        };
         // The name may have been removed (a journal being retired) or replaced since it was
         // opened: a lock on a file no longer at `path` holds nothing.
         let held = file.metadata()?;
@@ -2200,9 +2201,10 @@ pub fn orphans(fs: &Arc<dyn Fs>, cache: &Path, host: &str, path: &str) -> Result
         }
         let lock = match fs.lock(&dir.join(LOCK), false) {
             Ok(Some(held)) => Some(held),
-            // Taken: a live session's — or, for a moment, a copy of the descriptor in a child
-            // another thread is starting (from its fork until its exec). A caller that lists
-            // right after it dropped a journal lists again (§3 "Recovery").
+            // Taken: a live session's — or, for a moment, a dead sopen's whose child, being
+            // started as it died, holds a copy of the descriptor (from the child's fork until its
+            // exec). A lock this process lets go is unlocked first (`cache::Locked`): free at
+            // once. The windows list again for a while (§3 "Recovery").
             Ok(None) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => match fs.lock(&dir.join(LOCK), true) {
                 Ok(Some(held)) => Some(held),
