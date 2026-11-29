@@ -958,15 +958,17 @@ page (*web* §1.1), so automated runs drive `makeFirstResponder` and `hitTest`; 
   the server starts → the page. A self-signed `https` server → the certificate line, nothing loaded.
   A URL with a password and a query → no shown line or title carries either.
 - **WV-A2** A stand-in ssh whose HOST half prints the window cue, the open cue, then the closed cue:
-  while ssh stays → the remote exits 0 within 1 s with the closed line; with ssh exiting at once after
-  the cue → the same. Without the window cue → today's open line. HOST killed instead → today's rule.
-  HOST's stdout closed early → HOST does not panic, exits 0.
+  the remote exits 0 with the closed line before the session's grace could end it, whether ssh stays
+  or goes (without the cue: a HOST half that holds keeps the run, one that ends gives its code, or 1
+  past the grace while ssh stays). Without the window cue → today's open line. HOST killed instead →
+  today's rule. HOST's stdout closed early → HOST does not panic, exits 0. No clock is checked
+  (F-timing, Tensions); how soon is WV-A4's.
 - **WV-A3** `--browser` on all three routes → today's output byte for byte; with a file → exit 2. In
   the view: a clicked link to another origin → the stand-in records it; a redirect to another origin →
   refused with a line; a script writes into the page (scripts on by default).
 - **WV-A4 [owner]** From the Mac, `sopen --target <the Linux laptop> http://127.0.0.1:<dev server>/` →
-  the page in xtools there; closing it → the Mac's sopen prints the line, exit 0; Ctrl-C on the Mac →
-  the window there closes. ATS: WV-A recorded the Mac's plain `http://` loads (§2.2) — none refused,
+  the page in xtools there; closing it → the Mac's sopen prints the line and exits 0 within 1 s;
+  Ctrl-C on the Mac → the window there closes. ATS: WV-A recorded the Mac's plain `http://` loads (§2.2) — none refused,
   so the address loads on the Mac too.
 
 ## 11. Test plan
@@ -1055,6 +1057,12 @@ looked at (06 §13).
   thread at the prototype's exit, and §2.3 once said "joined when the last window closes"; WebKit
   binds its main thread to the first thread that uses it, so a GTK thread restarted for a later view
   aborts the process (measured). The thread lives for the process instead, parked in its wait.
+- **WV-A2's "within 1 s" vs what the closed path may take.** WV-A2 once said the remote exits within
+  1 s of the closed cue while ssh stays; its test bounded it at 10 s, which a loaded full run passed,
+  and the bound was removed (F-timing): a test checks that the cue, not a grace or HOST's end, ends
+  the run. The path itself may take longer than 1 s with no load: once the cue is read, `end` waits
+  up to 3 s for the guard before it kills it, and `ended` up to 2 s for each relay still running
+  (`forward.rs:1431-1449`) — about 7 s at most. The 1 s is WV-A4's owner check on a real link.
 - **The row's count of outside requests blocked, macOS vs Linux (WV-B).** §3.3's count is macOS's
   (a private delegate word of WebKit's); WebKitGTK gives none, so a Linux file view's row never
   says it. The requests are blocked on both.

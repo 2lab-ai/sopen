@@ -9,7 +9,7 @@ use super::*;
 use crate::gui::browser::switch_state::{Mode, PanelState, ViewerState};
 use crate::gui::browser::Connect;
 use crate::gui::chrome::{self, CELL};
-use crate::gui::testkit::Driver;
+use crate::gui::testkit::{Driver, HANG};
 use crate::gui::{cells, term};
 use crate::remote::{CreateError, Entry, Like, LocalFs, RemoteFs, Stat, Uploaded};
 use eframe::egui::{Event, Key, Modifiers, Pos2};
@@ -858,7 +858,9 @@ fn the_state_cue_waits_for_a_slow_peer() {
 
 /// A relay (the session's output, `--state-stdin`) whose session has gone drains: what is
 /// written into it — far more than a pipe holds — always goes through, what it is asked is
-/// answered at once, and it ends at its input's end.
+/// answered at once, and it ends at its input's end. "At once" is that it is answered at all: a
+/// stalled relay never answers, and the wait for it is a hang guard ([`HANG`]), no clock
+/// deciding it (F-timing).
 #[test]
 fn a_relay_drains_once_its_session_is_gone() {
     let (gone, session) = std::io::pipe().unwrap();
@@ -876,7 +878,7 @@ fn a_relay_drains_once_its_session_is_gone() {
         .expect("the writes never stall");
     assert_eq!(all, Ok(()), "every write went through");
     let answer = line.ask(Ask::Flush);
-    let answered = answer.recv_timeout(std::time::Duration::from_secs(10));
+    let answered = answer.recv_timeout(HANG);
     assert!(
         !matches!(answered, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
         "answered at once"
@@ -892,23 +894,26 @@ fn a_relay_drains_once_its_session_is_gone() {
 #[test]
 fn a_relay_lets_go_only_after_passing_on_what_it_was_given() {
     use std::io::Read as _;
-    let (mut peer, session) = std::io::pipe().unwrap();
+    let (peer, session) = std::io::pipe().unwrap();
     let (from, mut into) = std::io::pipe().unwrap();
     let (ended, _relay_ended) = std::sync::mpsc::channel();
     let mut line = start_relay(1, from, session, ended).unwrap();
     into.write_all(b"one\n").unwrap();
-    line.ask(Ask::Flush)
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("flushed");
+    // Each answer's wait a hang guard only (F-timing): a relay that never answers has stalled.
+    line.ask(Ask::Flush).recv_timeout(HANG).expect("flushed");
     into.write_all(b"two\n").unwrap();
-    line.ask(Ask::LetGo)
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("let go");
+    line.ask(Ask::LetGo).recv_timeout(HANG).expect("let go");
     into.write_all(b"three\n").unwrap();
-    let mut read = String::new();
-    // The end comes from the relay's close: `into` is still open here.
-    peer.read_to_string(&mut read).unwrap();
-    assert_eq!(read, "one\ntwo\n");
+    // The end comes from the relay's close: `into` is still open here. Read on a thread, so a
+    // relay that never closes fails at the hang guard instead of holding the test.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut peer, mut read) = (peer, String::new());
+        let _ = tx.send(peer.read_to_string(&mut read).map(|_| read));
+    });
+    let read = rx.recv_timeout(HANG).expect("the relay closed its stream");
+    assert_eq!(read.unwrap(), "one\ntwo\n");
+    drop(into);
 }
 
 /// Set in the child of [`a_dead_session_never_stops_what_still_writes`]: where its job lands.
