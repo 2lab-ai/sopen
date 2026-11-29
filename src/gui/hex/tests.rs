@@ -189,9 +189,12 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// What [`kept_in`] reads back: a generation's edit lines and its evidence.
+type KeptIn = (Vec<String>, Vec<(u64, crate::journal::Sha)>);
+
 /// The edits of the current generation of the journal at `dir` (their lines) and its evidence
 /// (page → SHA-256), read back through `CURRENT` as a reopen reads them.
-fn kept_in(dir: &Path) -> (Vec<String>, Vec<(u64, crate::journal::Sha)>) {
+fn kept_in(dir: &Path) -> KeptIn {
     let current =
         crate::journal::parse_current(&std::fs::read(dir.join("CURRENT")).unwrap()).unwrap();
     let gen = std::fs::read(dir.join(format!("gen-{}", current.n))).unwrap();
@@ -208,6 +211,88 @@ fn kept_in(dir: &Path) -> (Vec<String>, Vec<(u64, crate::journal::Sha)>) {
         crate::journal::Seen::Pending => panic!("no evidence"),
     };
     (edits, seen)
+}
+
+/// Every file of the journal folder at `dir` with its bytes, but its lock (it holds nothing):
+/// what "the journal stays exactly as it was" compares.
+fn journal_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != "lock")
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+/// A journal an earlier session left for `host:<remote>` under `cache`, written as a session
+/// writes one: `edits` (offset → byte) its current generation over the file as it is now, each
+/// edited page's evidence that page now. With `record`, a Save of other bytes at the same
+/// offsets came first and was cut off with its outcome unknown (its pre-save evidence names
+/// another modification time): its `save` record and the generation it names stay beside the
+/// current one. Its folder and its files.
+fn left_journal(
+    cache: &Path,
+    host: &str,
+    remote: &Path,
+    edits: &[(u64, u8)],
+    record: bool,
+) -> (PathBuf, BTreeMap<String, Vec<u8>>) {
+    use crate::journal as j;
+    let abs = remote.to_str().unwrap();
+    let body = std::fs::read(remote).unwrap();
+    let at = LocalFs::new().stat(abs).unwrap();
+    let seen: BTreeMap<u64, j::Sha> = (edits.iter())
+        .map(|&(at, _)| {
+            let page = (at / PAGE * PAGE) as usize;
+            let end = (page + PAGE as usize).min(body.len());
+            (page as u64, j::sha256(&body[page..end]))
+        })
+        .collect();
+    let snap = |baseline, delta: u8| {
+        let pairs = (edits.iter())
+            .map(|&(at, b)| (at, (b.wrapping_add(delta), body[at as usize])))
+            .collect();
+        j::Snapshot {
+            baseline,
+            seen: j::Seen::pages(seen.clone()),
+            edits: file::edits_text(&pairs),
+            pastes: Vec::new(),
+        }
+    };
+    let mut journal = j::Journal::create(j::disk(), cache, host, abs, j::Kind::Hex).unwrap();
+    if record {
+        let mut before = at.fingerprint();
+        before.mtime += Duration::from_secs(5);
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = remote.file_name().unwrap().to_string_lossy();
+        let temp = remote.with_file_name(format!(".{name}.sopen-{:016x}", stamp as u64));
+        let plan = j::Plan::Temp {
+            route: j::Route::ServerCopy,
+            target: abs.to_string(),
+            temp: temp.to_str().unwrap().to_string(),
+        };
+        journal.begin_save(&snap(before, 1), plan).unwrap();
+        journal.save_unknown();
+    }
+    journal.publish(&snap(at.fingerprint(), 0)).unwrap();
+    let dir = journal.dir().to_path_buf();
+    drop(journal);
+    let files = journal_files(&dir);
+    if record {
+        let gens = files.keys().filter(|n| n.starts_with("gen-")).count();
+        assert!(
+            gens >= 2 && files.contains_key("save"),
+            "{:?}",
+            files.keys()
+        );
+    }
+    (dir, files)
 }
 
 /// The SHA-256 of the 4 KiB page at `page` of `path` (shorter at the end).
@@ -791,6 +876,109 @@ fn an_undo_after_a_save_in_place_is_kept() {
     fx.drv.idle(&mut fx.win, 2);
     assert_eq!(fx.win.doc.byte(0), Some(b's'), "the undo, restored");
     assert!(fx.win.doc.unsaved());
+}
+
+/// 07 §3: a Restore of a local file whose bytes cannot all be put in — the page under two of
+/// them can no longer be read, after the row's checks passed — puts in the one that can, says
+/// how many were not, and gives the journal back exactly as it was, file for file: its two
+/// generations and the record of the Save cut off before them. A line under the grid names it.
+/// The window keeps the byte that went in in a journal of its own; after a kill, the next open
+/// offers the row again, under its own checks. The row's edits: "EF" at 0x10, "ABCD" at 0x2005,
+/// off the first screen.
+#[test]
+fn a_restore_not_all_put_in_gives_its_journal_back_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("local.bin");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &body).unwrap();
+    let cache = tmp.path().join("cache");
+    let edits = [(0x10, 0xEF), (0x2005, 0xAB), (0x2006, 0xCD)];
+    let (row, whole) = left_journal(&cache, crate::cache::LOCAL_HOST, &path, &edits, true);
+    // A kill, and a new window on the file, its rows listed.
+    let reopen = |fx: &mut Fx| {
+        let abs = path.to_str().unwrap().to_string();
+        let at = LocalFs::new().stat(&abs).unwrap();
+        let origin = Origin::new(Box::new(LocalFs::new()), None, None, abs, at);
+        let again = window_for(HexFile::open(origin, &path, None, &cache).unwrap());
+        std::mem::replace(&mut fx.win, again).crash();
+        fx.drv = Driver::new(1000.0, 600.0);
+        fx.drv.until(&mut fx.win, 20, |w| w.ready());
+        fx.drv.idle(&mut fx.win, 2);
+    };
+    let kept = |fx: &mut Fx| {
+        fx.drv
+            .until(&mut fx.win, 20, |w| w.schedule.status() == Keep::Kept)
+    };
+    let mut fx = in_place(&path, tmp, 1000.0, 600.0);
+    fx.drv.until(&mut fx.win, 20, |w| w.ready());
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.win.rows.len(), 1, "one journal to restore");
+    assert!(
+        matches!(
+            &fx.win.rows[0],
+            Row::Edits {
+                check: crate::journal::Restore::Apply { .. },
+                ..
+            }
+        ),
+        "its checks passed"
+    );
+    // After the checks: the page under 0x2005 can no longer be read.
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0x2000)
+        .unwrap();
+    fx.win.row_action(0, RowAction::Restore);
+    fx.drv.idle(&mut fx.win, 3);
+    assert!(fx.win.status.error);
+    assert_eq!(
+        fx.win.status.text,
+        "cannot read the file at 0x2005; 2 bytes not put in — the restore's journal stays on disk \
+         for the next open"
+    );
+    assert_eq!(
+        fx.win.doc.byte(0x10),
+        Some(0xEF),
+        "the byte that could go in"
+    );
+    assert_eq!(journal_files(&row), whole, "the restore's journal changed");
+    let notice = format!(
+        "2 bytes not put in — the restore's journal stays on disk at {} for the next open",
+        crate::gui::binary::tilde(&row)
+    );
+    assert!(
+        crate::gui::browser::shown_wrapped(&fx.drv, &notice),
+        "not under the grid: {notice}"
+    );
+    // The byte that went in, in a journal of the window's own.
+    kept(&mut fx);
+    let own = fx.win.journal_dir.clone().expect("a journal of its own");
+    assert_ne!(own, row);
+    assert_eq!(kept_in(&own).0, ["0x10: EF was 10"]);
+    assert_eq!(journal_files(&row), whole, "the restore's journal changed");
+    // The next open offers both: the row again, refused by its own checks now (the file
+    // under it changed), and the window's own journal.
+    reopen(&mut fx);
+    assert_eq!(journal_files(&row), whole, "the kill");
+    let lines: Vec<String> = (fx.win.rows.iter())
+        .filter_map(|r| match r {
+            Row::Edits { line, .. } => Some(line.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("(3 bytes changed)") && l.contains("— not restored: ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("(1 byte changed)")),
+        "{lines:?}"
+    );
 }
 
 /// 07 §11: the edits of one window are at most 100 000 changed offsets (with the undo steps,
@@ -5458,12 +5646,24 @@ mod stream {
         origin: Option<Origin>,
         moved: &Moved,
     ) -> (Source, HexWindow) {
+        window_with(tmp, remote, side, origin, moved, |t| t)
+    }
+
+    /// [`window_on`], its stream's transport wrapped by `wrap` (tests: reads held on their way).
+    fn window_with(
+        tmp: &Path,
+        remote: &Path,
+        side: Side,
+        origin: Option<Origin>,
+        moved: &Moved,
+        wrap: impl FnOnce(Box<dyn crate::remote::Ranged>) -> Box<dyn crate::remote::Ranged>,
+    ) -> (Source, HexWindow) {
         let abs = remote.to_str().unwrap().to_string();
         let view: Box<dyn RemoteFs + Send> = match side {
             Side::Local => Box::new(LocalFs::new()),
             Side::Sftp => Box::new(SftpRemote::local_server().unwrap()),
         };
-        let transport = view.into_ranged(&abs).map_err(|r| r.error).unwrap();
+        let transport = wrap(view.into_ranged(&abs).map_err(|r| r.error).unwrap());
         let again = abs.clone();
         let repaint = Repaint::default();
         let source = Source::open(
@@ -8110,7 +8310,8 @@ mod stream {
     }
 
     /// A Restore its row's checks refuse (the bytes under the edits changed) removes nothing:
-    /// the window's own journal of an undone edit stays, as the row does.
+    /// the window's own journal of an undone edit stays, as the row does, and the refusal said
+    /// is the row's.
     #[test]
     fn a_restore_its_checks_refuse_removes_nothing() {
         let mut ed = ed(&body());
@@ -8138,6 +8339,13 @@ mod stream {
         assert!(own.exists(), "the window's own journal went");
         assert_eq!(ed.win.journal_dir.as_ref(), Some(&own));
         assert_eq!(ed.journals().len(), 2, "{:?}", ed.journals());
+        // The refusal said is the row's own, not the window's journal's.
+        let why = ed.rows()[0]
+            .split_once("— not restored: ")
+            .map(|(_, why)| why.to_string())
+            .unwrap();
+        assert!(ed.win.status.error);
+        assert_eq!(ed.win.status.text, format!("not restored: {why}"));
     }
 
     /// 07 E18, killed mid-copy: the temp grew, so nothing proves it is sopen's. It is kept and
@@ -8857,6 +9065,71 @@ mod stream {
         );
     }
 
+    /// 07 §3.1: a Save cut off with its outcome unknown leaves its record in the window's
+    /// journal. Closing — its edit undone (nothing unsaved: closing does not ask), or after
+    /// Discard — never removes that record: the next open is what tells whether it landed.
+    #[test]
+    fn closing_after_a_save_cut_off_keeps_its_record() {
+        for discard in [false, true] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            ed.hook(|s| {
+                if s == patch::Step::Rename {
+                    patch::At::LoseReply
+                } else {
+                    patch::At::Go
+                }
+            });
+            ed.save();
+            assert_eq!(
+                ed.win.status.text, "save cut off: outcome unknown",
+                "discard={discard}"
+            );
+            ed.win.file.lock().unwrap().step_hook = None;
+            let own = ed
+                .win
+                .journal_dir
+                .clone()
+                .expect("the journal the Save recorded in");
+            assert!(own.join("save").exists(), "discard={discard}: its record");
+            if discard {
+                assert!(!ed.win.close_requested(), "discard={discard}");
+                ed.frames(2);
+                ed.drv.click_text(&mut ed.win, "[ Discard ]");
+                assert!(ed.win.discard && ed.win.close_ok, "discard={discard}");
+            } else {
+                ed.key(Key::Z, command(false));
+                ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+                assert!(!ed.win.doc.unsaved(), "discard={discard}");
+                assert!(ed.win.close_requested(), "discard={discard}");
+            }
+            let win = std::mem::replace(
+                &mut ed.win,
+                window_on(ed.tmp.path(), &ed.remote, Side::Local, None, &ed.moved).1,
+            );
+            drop(win);
+            assert!(
+                own.join("save").exists(),
+                "discard={discard}: the record went"
+            );
+            // Without the edits: discarded, or undone.
+            assert!(
+                kept_in(&own).0.is_empty(),
+                "discard={discard}: {:?}",
+                kept_in(&own)
+            );
+            // The next open reconciles it: that Save landed, and nothing is left to offer.
+            ed.reopen();
+            assert_eq!(bytes_at(&ed.remote, 0, 1), [0xAB], "discard={discard}");
+            assert!(
+                ed.journals().is_empty(),
+                "discard={discard}: {:?}",
+                ed.journals()
+            );
+        }
+    }
+
     /// 07 §3: losing the keyboard focus writes the edits at once — kept before the 250 ms a
     /// change otherwise waits.
     #[test]
@@ -9041,6 +9314,7 @@ mod stream {
     }
 
     mod questions;
+    mod restore;
 
     /// 07 §4.1: without `copy-data`, the refusal of a file above 256 MiB states the cost at the
     /// rate the viewer is getting (over `sftp-server` the stream's reads take real time, so the
