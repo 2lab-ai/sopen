@@ -1056,7 +1056,10 @@ fn a_lost_read_is_run_again() {
         endings,
         [
             Ending::Exit(0),
-            Ending::ConnectionLost { host: "box".into() }
+            Ending::ConnectionLost {
+                host: "box".into(),
+                why: None
+            }
         ]
     );
 }
@@ -1095,6 +1098,100 @@ fn a_master_that_cannot_be_revived_sends_nothing() {
     assert!(matches!(done.ending, Ending::NotSent(_)), "{}", done.ending);
     assert_eq!(faults.dispatched.load(Ordering::SeqCst), 0);
     assert_eq!(runs(&counter), 0);
+}
+
+/// F-window-refusal: a write whose master cannot be revived — the browser's `Connect` refused,
+/// as a master's start that could not ask refuses (F-ssh-tty) — is not sent, and says the
+/// refusal's status-row line first, what to do inside a 100-column row, then that the master is
+/// gone.
+#[test]
+fn a_write_whose_revive_is_refused_says_the_refusal_first() {
+    let Some(fx) = fixture() else { return };
+    let (repo, counter) = counted_repo(&fx, "unrevived-refused");
+    let (runner, faults) = fx.shell();
+    faults.master_gone.store(true, Ordering::SeqCst);
+    let asked = "box: Permission denied (publickey,password).";
+    let runner = runner.with_revive(Arc::new(move || {
+        Err(crate::remote::unasked_refusal("box", asked))
+    }));
+    let done = runner.run(&commit(&repo, "never\n"), &Handle::new());
+    assert_eq!(faults.dispatched.load(Ordering::SeqCst), 0);
+    assert_eq!(runs(&counter), 0);
+    let todo = "box: ssh cannot ask here — open it with sopen in another shell first";
+    let said = format!(
+        "not sent: {todo} · Permission denied (publickey,password). · the ssh connection to box \
+         is gone and could not be made again"
+    );
+    assert_eq!(done.ending.to_string(), said);
+    assert!(
+        said.find(todo).unwrap() + todo.chars().count() <= 98,
+        "{said}"
+    );
+}
+
+/// F-window-refusal: a read whose connection is lost and whose master cannot be revived — the
+/// browser's `Connect` refused, as a master's start that could not ask refuses (F-ssh-tty) — is
+/// not run again, and its ending says why, the refusal's status-row line first: what the git
+/// panel shows of it (the entry's status line, a read's `RunError`).
+#[test]
+fn a_lost_read_whose_revive_is_refused_says_the_refusal() {
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("lost-refused");
+    let (runner, faults) = fx.shell();
+    faults.lose.store(1, Ordering::SeqCst);
+    faults.master_gone.store(true, Ordering::SeqCst);
+    let asked = "box: Permission denied (publickey,password).";
+    let runner = runner.with_revive(Arc::new(move || {
+        Err(crate::remote::unasked_refusal("box", asked))
+    }));
+    let done = runner.run(
+        &read(repo.as_os_str(), &["rev-parse", "HEAD"]),
+        &Handle::new(),
+    );
+    assert_eq!(faults.dispatched.load(Ordering::SeqCst), 1, "not run again");
+    let row = "box: ssh cannot ask here — open it with sopen in another shell first · Permission \
+               denied (publickey,password).";
+    let said = format!("{row} · the connection to box was lost");
+    assert_eq!(done.ending.to_string(), said);
+    assert!(
+        done.entry.status_line().contains(&said),
+        "{}",
+        done.entry.status_line()
+    );
+    // The command log keeps the command's own ending.
+    let lost = Ending::ConnectionLost {
+        host: "box".into(),
+        why: None,
+    };
+    assert_eq!(runner.log().entries()[0].ending, lost);
+}
+
+/// …and a read whose master is gone with nothing refused — no `Connect` to revive it, or still
+/// gone after one connected — is not run again either, and says the loss once.
+#[test]
+fn a_lost_read_not_run_again_with_nothing_refused_says_the_loss_once() {
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("lost-gone");
+    for (lane, revive) in [("no revive", false), ("still gone", true)] {
+        let (runner, faults) = fx.shell();
+        // A revive that connects and leaves the master gone.
+        let runner = match revive {
+            true => runner.with_revive(Arc::new(|| Ok(()))),
+            false => runner,
+        };
+        faults.lose.store(1, Ordering::SeqCst);
+        faults.master_gone.store(true, Ordering::SeqCst);
+        let done = runner.run(
+            &read(repo.as_os_str(), &["rev-parse", "HEAD"]),
+            &Handle::new(),
+        );
+        assert_eq!(faults.dispatched.load(Ordering::SeqCst), 1, "{lane}");
+        assert_eq!(
+            done.ending.to_string(),
+            "the connection to box was lost",
+            "{lane}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

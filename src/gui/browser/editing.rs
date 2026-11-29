@@ -24,27 +24,34 @@
 //!   or 3 leaves for that view (§6.4); the shell's hook makes no F2 or F5 of a digit meanwhile
 //!   (E5, `gui::set_editor_keys`). The column's keys are the list's or the git panel's but for
 //!   §6.3's rows ([`Browser::column_keys`], [`Browser::git_column_keys`]).
-//! - **Saving** is `edit::file::Session`'s on the window's thread: no edit, key or frame comes
-//!   in while it runs (E24 by construction; a remote Save holds the frame meanwhile), over the
-//!   editor's `Origin` (E14): on a remote a session of its own, connected at its first use (the
-//!   first Save, Save copy or Reload — [`read_remote`], over it) and closed when the editor goes,
-//!   so the window's channels stay 06 §6's. A Save that
-//!   landed sends `FilesChanged` for the file's folder (§9.3): the column re-lists, the git panel
-//!   soft-refreshes, and the preview is made again once the editor has closed.
+//! - **Saving** is `edit::file::Session`'s, on a worker ([`job`], ED-progress): Save, Overwrite
+//!   and Save copy, with Reload and the read again of Ctrl/⌘+R, run there with their progress
+//!   on the status row and Esc to stop them where nothing has changed yet; no edit is made
+//!   meanwhile (E24) and every exit waits for them. They go over the editor's `Origin` (E14): on
+//!   a remote a session of its own, connected at its first use (the first Save, Save copy or
+//!   Reload — [`read_remote`], over it; the connect is the worker's too) and closed when the
+//!   editor goes, so the window's channels stay 06 §6's. A Save that landed sends `FilesChanged`
+//!   for the file's folder (§9.3): the column re-lists, the git panel soft-refreshes, and the
+//!   preview is made again once the editor has closed.
 //! - **sopen's own changes** (§9.4, E30): `FilesChanged` for the file's folder, `WorkTreeChanged`
 //!   over it, or a listing of it makes the editor stat the file itself by its real path — here at
 //!   once, on a remote on a worker over the browser's listing connection — and act once a change
-//!   when it differs from the baseline: a clean local editor reads the file again
+//!   when it differs from the baseline: a clean local editor reads the file again on a worker
 //!   ([`read_again`]), a clean remote one says Ctrl+R reads it, one with unsaved edits says Save
 //!   will ask; a file gone keeps the buffer and says so.
 //! - **Every exit** goes through [`EditView::leave`] (§6.4, §9.6): with unsaved edits the close
-//!   prompt asks, on Cancel; what it chose comes back as `Chosen`.
+//!   prompt asks, on Cancel; what it chose comes back as `Chosen`. Ctrl/⌘+R's is no exit: the
+//!   file is read again in place, so a read stopped or failed leaves the text as it was.
 //! - **A journal an earlier session left** (§9.5, ED-recover) is listed on the read's worker,
 //!   after the read, and offered over the editor as it opens — Restore · Later · Discard
 //!   ([`recover`]); where the read failed but a journal is kept, the editor opens on nothing
 //!   behind the row.
 
+mod job;
 mod recover;
+
+#[cfg(test)]
+pub(crate) use job::Hold;
 
 use super::*;
 use crate::edit::arm::{Backend, Command as Act, Press};
@@ -84,8 +91,10 @@ pub(crate) struct Editing {
     /// `None` once it closed or was discarded.
     pub(super) session: Option<Session>,
     /// The `Origin` its Saves go over (12 E14): on a remote a session connected at its first
-    /// use, closed when the editor goes.
-    fs: Origin,
+    /// use, closed when the editor goes. `None` while a job has it ([`job`]).
+    fs: Option<Origin>,
+    /// What runs on the editor's worker (ED-progress): a Save, a read again, Restore or Discard.
+    job: Option<job::Job>,
     /// The file as the browser names it — a link's own path; the read, the baseline and the
     /// Saves are the session's target, the file it names (12 §7.4).
     pub(crate) abs: String,
@@ -129,6 +138,14 @@ pub(crate) struct Editing {
 /// A file's stat as §9.4 compares it: size, time, and here device and inode; `None`, gone.
 type Seen = Option<(u64, std::time::SystemTime, Option<(u64, u64)>)>;
 
+impl Editing {
+    /// Nothing of the editor's is on its way — no look, no job (ED-progress): the window has
+    /// settled, so a played key waits for a Save rather than land in it.
+    pub(super) fn quiet(&self) -> bool {
+        self.looking.is_none() && self.job.is_none()
+    }
+}
+
 /// What the browser holds for the editor besides it (12 §6.2, §15): the read on its way, F4
 /// waiting for a viewer's prompt, the receipt hooks, the next F4 for VS Code / Zed, the encoding
 /// the next read takes, the viewer kept behind.
@@ -153,6 +170,10 @@ pub(crate) struct Around {
     /// The viewer of a revision or a diff F4 was pressed in (12 §6.2): kept as it is while the
     /// editor has the working file, and back on Esc or F3.
     pub(super) behind: Option<Viewer>,
+    /// The tests' hold on the editor's jobs: each worker, its operation done, waits while it is
+    /// set before it sends what it came to ([`job`]).
+    #[cfg(test)]
+    pub(super) hold_results: Option<Arc<job::Hold>>,
 }
 
 /// A whole read on its way (12 §7.4).
@@ -320,17 +341,17 @@ impl std::io::Read for Pull {
     }
 }
 
-/// A remote file's bytes whole over a connection — Reload's read, on the editor's `Origin`
-/// (§9.2; on the window's thread, ED-progress's to move) — `path` its real path and `stat` its
-/// stat: the transfer here, `read_stream` on a thread of its own. The transfer takes at most the
-/// stat's size — a byte more is a file that grew, refused — and stops at its next chunk once
-/// `cancel` is set; `read_stream` looks at `cancel` as each chunk comes and every 50 ms while
-/// none does.
+/// A remote file's bytes whole over a connection — Reload's read and Ctrl/⌘+R's, on the
+/// editor's `Origin` (§9.2, §9.4; on the editor's worker, [`job`]) — `path` its real path and
+/// `stat` its stat: the transfer here, `read_stream` on a thread of its own, `progress` told
+/// `(done, total)`. The transfer takes at most the stat's size — a byte more is a file that grew,
+/// refused — and stops at its next chunk once `cancel` is set; `read_stream` looks at `cancel` as
+/// each chunk comes and every 50 ms while none does.
 fn read_remote(
     fs: &mut dyn RemoteFs,
-    path: &str,
-    stat: Stat,
+    (path, stat): (&str, Stat),
     encoding: crate::encoding::Encoding,
+    progress: &(dyn Fn(u64, u64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Read> {
     let size = stat.size;
@@ -343,7 +364,8 @@ fn read_remote(
                 at: 0,
             };
             // Gone when it ends: the transfer's next write fails, nothing waits on it.
-            file::read_stream(&mut pull, path, stat, encoding, &mut |_, _| {}, cancel)
+            let mut told = |done, total| progress(done, total);
+            file::read_stream(&mut pull, path, stat, encoding, &mut told, cancel)
         });
         let mut out = Chunks {
             tx,
@@ -618,15 +640,17 @@ fn read_whole(
     })
 }
 
-/// The edited file read again as it is now, on the window's thread (§9.2's Reload, §9.4): its
-/// real path `path`, here through `read_local` (`fs` `None`), on a remote [`read_remote`] over
-/// the editor's `Origin`; refused once it is no regular file.
+/// The edited file read again as it is now, on the editor's worker ([`job`]: §9.2's Reload,
+/// Ctrl/⌘+R, §9.4's re-read): its real path `path`, here through `read_local` (`fs` `None`), on
+/// a remote [`read_remote`] over the editor's `Origin`; refused once it is no regular file.
+/// `progress` is told `(done, total)`; Esc (`cancel`) stops it between its chunks.
 fn read_again(
     fs: Option<&mut dyn RemoteFs>,
     path: &str,
     encoding: crate::encoding::Encoding,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    cancel: &AtomicBool,
 ) -> Result<Read> {
-    let never = AtomicBool::new(false);
     let name = crate::remote::split_parent(path).1;
     let Some(fs) = fs else {
         if !std::fs::metadata(path)
@@ -635,13 +659,14 @@ fn read_again(
         {
             bail!(not_regular(name));
         }
-        return file::read_local(path, encoding, &mut |_, _| {}, &never);
+        let mut told = |done, total| progress(done, total);
+        return file::read_local(path, encoding, &mut told, cancel);
     };
     let stat = fs.stat(path)?;
     if !stat.is_file {
         bail!(not_regular(name));
     }
-    read_remote(fs, path, stat, encoding, &never)
+    read_remote(fs, (path, stat), encoding, progress, cancel)
 }
 
 impl Browser {
@@ -1026,7 +1051,8 @@ impl Browser {
         self.editing = Some(Box::new(Editing {
             view,
             session,
-            fs,
+            fs: Some(fs),
+            job: None,
             abs: reading.abs.clone(),
             name,
             layout,
@@ -1143,8 +1169,26 @@ impl Browser {
             return;
         };
         if e.view.leave(exit.clone()) {
-            self.close_editor(ctx, exit);
+            self.editor_go(ctx, exit);
         }
+    }
+
+    /// An exit nothing holds any more, taken: the editor goes — but for Ctrl/⌘+R, which reads
+    /// the file again in place, on the editor's worker ([`job`]), so a read that is stopped or
+    /// fails leaves the text as it was (§9.4, ED-progress). An editor with no session (nothing
+    /// was read) reads it as F4 does.
+    fn editor_go(&mut self, ctx: &egui::Context, exit: Leaving) {
+        match exit {
+            Leaving::Reread if self.editing_has_session() => {
+                self.editor_read_again(ctx, job::Again::Reread)
+            }
+            exit => self.close_editor(ctx, exit),
+        }
+    }
+
+    /// The editor holds a session: it read its file, or Restore rebuilt one.
+    fn editing_has_session(&self) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.session.is_some())
     }
 
     /// The pass's part of the editor before its keys: Esc on a read on its way, the backend it
@@ -1165,6 +1209,8 @@ impl Browser {
             self.ed.close_ask = false;
             self.editor_leave(ctx, Leaving::Close);
         }
+        // The editor's job (ED-progress): what landed, and Esc on it.
+        self.editor_job_pass(ctx);
         self.editor_look_landed(ctx);
         let Some(e) = self.editing.as_mut() else {
             return;
@@ -1310,6 +1356,13 @@ impl Browser {
         let Some(e) = self.editing.as_mut() else {
             return;
         };
+        // One job at a time: a Save, Save copy or Save As… asked for while one runs is not
+        // started (its line says what runs; ED-progress) — nor while a dialog of the editor's
+        // asks (the recovery row: a switch's Save waits for its answer).
+        let busy = e.job.is_some() || e.view.asking();
+        if busy && matches!(command, Act::Save | Act::SaveCopy | Act::SaveAs) {
+            return;
+        }
         match command {
             Act::Save => self.editor_save(ctx, false),
             Act::SaveCopy => self.editor_save_copy(ctx),
@@ -1335,66 +1388,6 @@ impl Browser {
             // The window's paste: the clipboard's text comes as a `Paste` event.
             Act::PasteClipboard => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
             _ => {}
-        }
-    }
-
-    /// Save (§9.1) — or Overwrite after a conflict (E23) — and what landed (§9.3).
-    fn editor_save(&mut self, ctx: &egui::Context, overwrite: bool) {
-        let Some(e) = self.editing.as_mut() else {
-            return;
-        };
-        let Some(session) = e.session.as_mut() else {
-            return;
-        };
-        let _ = session.keep(e.view.editor());
-        // The `Origin` connects at its first use (E14), and asks what the server can do then.
-        let fs = match e.fs.fs() {
-            Ok(fs) => fs,
-            Err(why) => {
-                e.view.not_saved(crate::stream::explain(&why));
-                return;
-            }
-        };
-        let result = match overwrite {
-            false => session.save(e.view.editor_mut(), fs),
-            true => session.overwrite(e.view.editor_mut(), fs),
-        };
-        let keep = session.keep(e.view.editor());
-        e.view.set_keep(keep);
-        match result {
-            Ok(saved) => {
-                let written = matches!(saved, Saved::Written { .. });
-                e.view.landed(&saved);
-                if written {
-                    e.saved = true;
-                    self.editor_files_changed(ctx);
-                }
-            }
-            Err(why) => e.view.not_saved(format!("{why:#}")),
-        }
-    }
-
-    /// Save copy (07 §6): a new file beside it.
-    fn editor_save_copy(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.editing.as_mut() else {
-            return;
-        };
-        let Some(session) = e.session.as_mut() else {
-            return;
-        };
-        let fs = match e.fs.fs() {
-            Ok(fs) => fs,
-            Err(why) => {
-                e.view.not_saved(crate::stream::explain(&why));
-                return;
-            }
-        };
-        match session.save_copy(e.view.editor(), fs) {
-            Ok(path) => {
-                e.view.elsewhere(format!("saved a copy at {path}"));
-                self.editor_files_changed(ctx);
-            }
-            Err(why) => e.view.not_saved(format!("{why:#}")),
         }
     }
 
@@ -1451,8 +1444,19 @@ impl Browser {
                     save_as::Ended::Closed => e.view.gave_up(),
                 }
                 e.save_as = None;
+                // A job still runs (a read again began under the modal): no edit meanwhile.
+                if e.job.is_some() {
+                    e.view.set_running(true);
+                }
+                // A look asked for while the modal was up (§9.4).
+                if e.job.is_none() && std::mem::take(&mut e.look_again) {
+                    self.editor_look(ctx);
+                }
             }
         }
+        let Some(e) = self.editing.as_mut() else {
+            return;
+        };
         if e.view.take_column_click() {
             e.layout.column = !e.layout.column;
             if !e.layout.column {
@@ -1471,51 +1475,25 @@ impl Browser {
         }
         for choice in chosen {
             match choice {
-                Chosen::Go(exit) => self.close_editor(ctx, exit),
+                // Never while a job runs (its session may be on the worker, its read about to
+                // land): the job's line says what runs, and the prompt can be answered after it.
+                Chosen::Discard(_) if self.editing.as_ref().is_some_and(|e| e.job.is_some()) => {}
+                Chosen::Go(exit) => self.editor_go(ctx, exit),
+                // Ctrl/⌘+R's Discard: the edits go once the file read again lands — a read
+                // stopped or failed leaves them, kept (§9.4, ED-progress).
+                Chosen::Discard(Leaving::Reread) if self.editing_has_session() => {
+                    self.editor_read_again(ctx, job::Again::Discarded)
+                }
                 Chosen::Discard(exit) => {
                     if let Some(session) = self.editing.as_mut().and_then(|e| e.session.take()) {
                         session.discard();
                     }
                     self.close_editor(ctx, exit);
                 }
-                Chosen::Reload => self.editor_reload(),
+                Chosen::Reload => self.editor_read_again(ctx, job::Again::Reload),
                 Chosen::Overwrite => self.editor_save(ctx, true),
                 Chosen::Recover(answer) => self.recovery_answer(ctx, answer),
             }
-        }
-    }
-
-    /// §9.2's Reload: the edits discarded, the file read again as it is now, on this thread.
-    fn editor_reload(&mut self) {
-        let remote = self.label.is_some();
-        let Some(e) = self.editing.as_mut() else {
-            return;
-        };
-        let Some(session) = e.session.as_mut() else {
-            return;
-        };
-        let enc = e.view.editor().buffer().encoding();
-        let fs = match remote {
-            false => None,
-            true => match e.fs.fs() {
-                Ok(fs) => Some(fs),
-                Err(why) => {
-                    e.view.not_saved(crate::stream::explain(&why));
-                    return;
-                }
-            },
-        };
-        match read_again(fs, session.target(), enc) {
-            Ok(read) => {
-                let doubt = Doubt::of(&read.original, false);
-                session.reload(e.view.editor_mut(), read, doubt);
-                e.view.set_keep(crate::journal::Keep::Clean);
-                e.seen = None;
-                e.view.say(Said::Warned(
-                    "undo history cleared — the file was read again".to_string(),
-                ));
-            }
-            Err(why) => e.view.not_saved(format!("{why:#}")),
         }
     }
 
@@ -1545,6 +1523,11 @@ impl Browser {
         let Some(e) = self.editing.as_mut() else {
             return;
         };
+        // A job holds the session, or changes the file or the text: looked at once it ends.
+        if e.job.is_some() {
+            e.look_again = true;
+            return;
+        }
         let Some(session) = e.session.as_ref() else {
             return;
         };
@@ -1556,7 +1539,7 @@ impl Browser {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return,
             };
-            self.editor_looked(now);
+            self.editor_looked(ctx, now);
             return;
         }
         if e.looking.is_some() {
@@ -1591,7 +1574,7 @@ impl Browser {
         let again = std::mem::take(&mut e.look_again) || moved;
         // A stat that failed says nothing: the next event looks again.
         if let (Ok(stat), false) = (got, moved) {
-            self.editor_looked(stat.map(|s| (s, None)));
+            self.editor_looked(ctx, stat.map(|s| (s, None)));
         }
         if again {
             self.editor_look(ctx);
@@ -1600,10 +1583,10 @@ impl Browser {
 
     /// What the look found (`now`: the stat and here the device and inode; `None`, gone), acted
     /// on only when it is not the baseline, once a change: a clean editor here reads the file
-    /// again at its place; a clean remote one says Ctrl+R reads it again (a read on the window's
-    /// thread would hold the frame on the network); one with unsaved edits says Save will ask; a
+    /// again at its place, on the editor's worker; a clean remote one says Ctrl+R reads it again
+    /// (the owner asks for a read over the network); one with unsaved edits says Save will ask; a
     /// file gone keeps the buffer and says so.
-    fn editor_looked(&mut self, now: Option<(Stat, Option<(u64, u64)>)>) {
+    fn editor_looked(&mut self, ctx: &egui::Context, now: Option<(Stat, Option<(u64, u64)>)>) {
         let remote = self.label.is_some();
         let Some(e) = self.editing.as_mut() else {
             return;
@@ -1649,35 +1632,44 @@ impl Browser {
             )));
             return;
         }
-        // A clean local editor reads the file again at its place.
-        let target = session.target().to_string();
-        let enc = e.view.editor().buffer().encoding();
-        match read_again(None, &target, enc) {
-            Ok(read) => {
-                let caret = e.view.editor().caret();
-                let doubt = Doubt::of(&read.original, false);
-                session.reread(e.view.editor_mut(), read, doubt);
-                let len = e.view.editor().buffer().len();
-                e.view.editor_mut().place(caret.min(len), false);
-                e.seen = None;
-                e.view.say(Said::Warned(
-                    "undo history cleared — the file was read again".to_string(),
-                ));
-            }
-            Err(why) => e.view.say(Said::Warned(format!(
-                "{name} changed on disk; reading it again failed: {} — Save will ask",
-                why.root_cause()
-            ))),
+        // Under the recovery row the text is the one Restore replaces: not read again — the line
+        // says so, and Ctrl/⌘+R reads it once the row is answered.
+        if e.recovery.is_some() {
+            e.view.say(Said::Warned(format!(
+                "{name} changed on disk — Ctrl+R reads it again"
+            )));
+            return;
         }
+        // Not under Save As…'s modal, which writes the text as it is: looked at again once it
+        // has closed.
+        if e.save_as.is_some() {
+            e.seen = None;
+            e.look_again = true;
+            return;
+        }
+        // A clean local editor reads the file again at its place, on the editor's worker.
+        self.editor_read_again(ctx, job::Again::Changed);
     }
 
-    /// What the editor holds that a close or a switch would lose (07 §10).
+    /// What the editor holds that a close or a switch would lose (07 §10): a job of its that
+    /// writes running (a Save, Save copy, Restore or Discard — ED-progress) is a Save running.
     pub(super) fn editor_hold(&self) -> Option<crate::views::Hold> {
         let e = self.editing.as_ref()?;
+        if e.job.as_ref().is_some_and(job::Job::writes) {
+            return Some(crate::views::Hold::Saving);
+        }
         Some(match e.view.editor().buffer().is_saved() {
             true => crate::views::Hold::Clean,
             false => crate::views::Hold::Unsaved,
         })
+    }
+
+    /// The editor's job that writes, while it runs: the window's job a switch waits for and a
+    /// close would lose (10 §7.4; ED-progress).
+    pub(super) fn editor_writing(&self) -> Option<String> {
+        let e = self.editing.as_ref()?;
+        let writes = e.job.as_ref().is_some_and(job::Job::writes);
+        writes.then(|| format!("the save of {}", show(self.label.as_deref(), &e.abs)))
     }
 
     /// The column's keys on its Dir tab (12 §6.3): the list's, but for its own rows.
@@ -1884,6 +1876,8 @@ impl Browser {
     /// status row, the editor's dialogs over all of it.
     pub(super) fn editing_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // A job's line, after the pass's keys: where it is replaces what a key just said.
+        self.editor_job_line();
         let area = ui.max_rect();
         let grid = Grid::over(area);
         if grid.rows < 4 || grid.cols < 8 {

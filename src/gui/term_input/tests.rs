@@ -1647,6 +1647,9 @@ fn ek3_the_terminals_bytes_save_nothing_not_meant_as_save() {
         let events = translated(&mut input, events);
         drv.frame(b, events, Modifiers::NONE);
         drv.idle(b, 2);
+        // A Save the keys started runs on the editor's worker (ED-progress): waited for, so the
+        // file is looked at once nothing writes it.
+        drv.until(b, 20, |b| b.ready());
     };
     // A fresh editor on notes.txt holding an edit (`x`), the bar on it from the start.
     let fresh = |drv: &mut Driver, b: &mut Browser| {

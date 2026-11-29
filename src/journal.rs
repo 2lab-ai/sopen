@@ -38,6 +38,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -131,8 +132,13 @@ pub trait Fs: Send + Sync {
         self.read(path).map(|bytes| bytes.len() as u64)
     }
     /// The length and SHA-256 of the file at `path`, never through a link (ED-recover's
-    /// listing checks a text journal's original and chunks by it).
-    fn sha256(&self, path: &Path) -> io::Result<(u64, Sha)> {
+    /// listing checks a text journal's original and chunks by it). `stop` is looked at between
+    /// its reads: set, it ends with [`crate::remote::Cancelled`] (ED-progress: the listing's
+    /// read was cancelled).
+    fn sha256(&self, path: &Path, stop: &AtomicBool) -> io::Result<(u64, Sha)> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other(crate::remote::Cancelled));
+        }
         self.read(path)
             .map(|bytes| (bytes.len() as u64, sha256(&bytes)))
     }
@@ -199,13 +205,16 @@ impl Fs for Disk {
         Ok(out)
     }
 
-    /// Streamed in 1 MiB reads: none of it is held.
-    fn sha256(&self, path: &Path) -> io::Result<(u64, Sha)> {
+    /// Streamed in 1 MiB reads: none of it is held; `stop` looked at before each.
+    fn sha256(&self, path: &Path, stop: &AtomicBool) -> io::Result<(u64, Sha)> {
         let mut file = open_nofollow(path)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
         let mut len = 0u64;
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::Error::other(crate::remote::Cancelled));
+            }
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -2518,8 +2527,10 @@ impl Orphan {
     /// edits read, then the original and each chunk checked against what the generation names —
     /// by size first, which refuses with nothing read, then by a streamed SHA-256 that holds
     /// none of it. The generation names them by length and hash only, and a later read's
-    /// original can have the same length, so a size alone cannot tell.
-    pub fn check_text(&self) -> Result<()> {
+    /// original can have the same length, so a size alone cannot tell. `stop` (the listing's
+    /// cancel) is looked at between the hashes' reads: set, it fails with
+    /// [`crate::remote::Cancelled`].
+    pub fn check_text(&self, stop: &AtomicBool) -> Result<()> {
         let Found::Edits(gen) = &self.found else {
             bail!("these edits cannot be restored: Later or Discard");
         };
@@ -2530,7 +2541,7 @@ impl Orphan {
             if fs.size(path).map_err(|e| io_err(e, "read", path))? != len {
                 return Ok(false);
             }
-            let (n, got) = fs.sha256(path).map_err(|e| io_err(e, "read", path))?;
+            let (n, got) = fs.sha256(path, stop).map_err(|e| io_err(e, "read", path))?;
             Ok(n == len && got == *sha)
         };
         let want = &edits.original;

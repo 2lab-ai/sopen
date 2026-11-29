@@ -2721,6 +2721,58 @@ fn a_line_told_with_a_switch_joins_the_switchs_line() {
     assert_eq!(vt.row(28).trim(), shown, "{}", vt.text());
 }
 
+/// F-window-refusal, in the terminal: the folder's session died and the new one is refused — a
+/// master's start that could not ask (F-ssh-tty) — and no line is told from outside the passes:
+/// the listing's own error puts what to do on the status row, before ssh's words, in the error
+/// colour, inside a 100-column row. (The window's half: `gui::browser`'s
+/// `a_refused_reconnect_is_on_the_windows_status_row`.)
+#[test]
+fn a_refused_reconnect_is_on_the_terminals_status_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+    std::fs::create_dir_all(root.join("alpha")).unwrap();
+    let root = root.to_str().unwrap().to_string();
+    let asked = "box: Permission denied (publickey,password).";
+    let connect: Connect = Arc::new(move || Err(crate::remote::unasked_refusal("box", asked)));
+    let launch: Launch = Arc::new(|abs: &str, _| Ok(format!("opened {abs}")));
+    let b = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect,
+        label: Some("box".into()),
+        destination: Some("box".into()),
+        abs: root.clone(),
+        cache: tmp.path().join("cache"),
+        state_dir: tmp.path().join("state"),
+        launch,
+        git: None,
+    });
+    let fx = Fx {
+        _tmp: tmp,
+        root,
+        b: Rc::new(RefCell::new(b)),
+    };
+    // The first listing in, then the session dies; `..`, alpha: Enter on alpha.
+    drop(window(&fx, 100, 30));
+    fx.b.borrow_mut().session_died();
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    tape.0.borrow_mut().stop = Some(libc::SIGTERM);
+    let keys = vec![plain(KeyCode::Down), plain(KeyCode::Enter)];
+    assert_eq!(play(&mut b, &tape, &fx, keys), End::Signal(libc::SIGTERM));
+    let vt = bytes.last_screen(100, 30);
+    let todo = "box: ssh cannot ask here — open it with sopen in another shell first";
+    // The row (98 cells of text) cuts ssh's words and the old session's error after them.
+    let line = format!("left panel: {todo} · Permission denied (publickey,password).");
+    let shown = cells::fit_start(&line, 98);
+    assert!(shown.contains(todo), "{shown}");
+    assert_eq!(
+        vt.row(28).trim(),
+        shown,
+        "on the status row:\n{}",
+        vt.text()
+    );
+    assert_eq!(vt.cell(1, 28).fg, Ink::Rgb(chrome::PALETTE.error));
+}
+
 /// Bytes that cannot be written: a terminal gone.
 struct Unwritable;
 
@@ -4530,6 +4582,8 @@ fn ew1_the_editors_unsaved_edit_crosses_the_switch_and_back() {
             let cmd = crate::gui::testkit::command(false);
             drv.key(&mut switched, Key::S, cmd);
             drv.idle(&mut switched, 2);
+            // The Save runs on the editor's worker (ED-progress): waited for.
+            drv.until(&mut switched, 20, |w| w.ready());
             assert_eq!(
                 std::fs::read(&file).unwrap(),
                 b"abx\n",
