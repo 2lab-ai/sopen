@@ -14,13 +14,25 @@
 //! target resolves once a viewer is up lists that target and closes the tree (`tree_pass`). It is
 //! reachable — a git diff that lands after F10 and after that Enter — and carried out because it
 //! is the owner's own Enter, not a key the viewer was given.
+//!
+//! F-tree-status's tests, on the same fixtures: a result set while the tree is open (Esc's
+//! `cancelled; …`, a launch's, a file operation's) is said on the status row, over the tree's
+//! hint, until the tree's next key or click brings the hint back — only once the row has drawn it,
+//! so a key never takes one unseen; 05 §6.2's cap line and the F-key switch's line stay over it,
+//! the cap line says why a tree opened at the cap has no rows, and a switch's bar line not found
+//! here is said once, the editor's leaving too (`Browser::status_line`). The cap comes from the
+//! watchdog pool's own clock (`Pool::advance`), the tree's reads keeping the real 2 s.
 
 use super::s2::{small, Gx};
-use super::s5::{with_tree, Tree5};
+use super::s5::{open_tree, with_tree, Tree5};
 use super::s7::{odd_fs, Odd};
 use super::*;
 use crate::git::history::fixture;
-use crate::gui::browser::switch_state::{EditorFocus, EditorState, SwitchState, ViewerState};
+use crate::gui::browser::ops::Changed;
+use crate::gui::browser::switch_state::{
+    EditorFocus, EditorState, SwitchState, TreeState, ViewerState,
+};
+use crate::tree::watchdog::{Job, Pool, Then, MAX_CALLS};
 
 /// The status row's words, anywhere on screen.
 fn on_screen(fx: &Fx, words: &str) -> bool {
@@ -264,6 +276,11 @@ fn the_editor_over_the_tree_keeps_every_key_from_it() {
     fx.drv.idle(&mut fx.b, 2);
     assert!(fx.b.tree.is_some(), "the tree is back");
     assert_eq!(tree_bar(&fx), bar, "its bar where it was");
+    let said = fx.b.status_line().text;
+    assert!(
+        said.starts_with(TREE_HINT),
+        "nothing of the editor's left: {said}"
+    );
 }
 
 /// Esc in the editor over the tree (nothing unsaved) leaves the editor for where F4 was (12
@@ -278,6 +295,11 @@ fn esc_in_the_editor_over_the_tree_leaves_for_the_tree() {
     assert!(fx.b.viewer.is_none(), "for the tree, no viewer");
     assert!(fx.b.tree.is_some(), "the tree is open");
     assert_eq!(tree_bar(&fx), bar, "its bar where it was");
+    let said = fx.b.status_line().text;
+    assert!(
+        said.starts_with(TREE_HINT),
+        "nothing of the editor's left: {said}"
+    );
 }
 
 /// F4 in the editor over the tree shows its file in the viewer (12 §6.4), over the tree put back;
@@ -336,7 +358,7 @@ fn esc_while_f4s_viewer_opens_over_the_tree_stops_it_and_keeps_the_tree() {
     fx.drv.until(&mut fx.b, 10, |b| b.opening.is_none());
     fx.drv.idle(&mut fx.b, 2);
     assert!(fx.b.viewer.is_none(), "nothing opened");
-    // The last result, which the tree's own status row stands over while it is open.
+    // The last result, said on the status row over the tree's hint (F-tree-status).
     let said = &fx.b.status.text;
     assert!(said.starts_with("cancelled"), "{said}");
     assert!(fx.b.tree.is_some());
@@ -358,6 +380,369 @@ fn an_arrow_while_f4s_viewer_opens_over_the_tree_leaves_the_trees_bar() {
     fx.key(Key::Escape);
     assert!(fx.b.viewer.is_none() && fx.b.tree.is_some());
     assert_eq!(tree_bar(&fx), bar);
+}
+
+/// Esc stops F4's viewer on its way over the tree (its sniff held at `gate`), and the opening
+/// ends: `cancelled; …` is the window's last result, the tree still open and nothing over it.
+fn stop_it(fx: &mut Fx, gate: &Gate) {
+    fx.key(Key::Escape);
+    gate.release();
+    fx.drv.until(&mut fx.b, 10, |b| b.opening.is_none());
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.b.viewer.is_none() && fx.b.tree.is_some());
+    let said = &fx.b.status.text;
+    assert!(said.starts_with("cancelled"), "{said}");
+}
+
+/// Esc stopping an opening over the tree says so on the status row — `cancelled; …` drawn there,
+/// not the tree's hint over it.
+#[test]
+fn esc_stopping_an_opening_over_the_tree_says_so_on_the_status_row() {
+    let gate = Gate::default();
+    let (mut fx, _t5, _bar) = f4s_viewer_on_its_way(&gate);
+    stop_it(&mut fx, &gate);
+    let said = fx.b.status_line().text;
+    assert!(
+        said.starts_with("cancelled"),
+        "the result on the row: {said}"
+    );
+    assert!(on_screen(&fx, &said), "drawn: {said}");
+    assert!(!on_screen(&fx, TREE_HINT), "not the tree's hint over it");
+}
+
+/// A key in the tree after that result — ↓, which only moves the bar — brings the tree's hint
+/// back (its row says what the bar's row is, 05 §6.1).
+#[test]
+fn an_arrow_in_the_tree_after_a_result_brings_back_its_hint() {
+    let gate = Gate::default();
+    let (mut fx, _t5, bar) = f4s_viewer_on_its_way(&gate);
+    stop_it(&mut fx, &gate);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with("cancelled"), "the result first: {said}");
+    fx.key(Key::ArrowDown);
+    assert_ne!(tree_bar(&fx).1, bar.1, "↓ moved the tree's bar");
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with(TREE_HINT), "the tree's hint again: {said}");
+    assert!(on_screen(&fx, TREE_HINT));
+}
+
+/// A single click on a row of the tree after that result — it only moves the bar — brings the
+/// tree's hint back too.
+#[test]
+fn a_click_in_the_tree_after_a_result_brings_back_its_hint() {
+    let gate = Gate::default();
+    let (mut fx, _t5, bar) = f4s_viewer_on_its_way(&gate);
+    stop_it(&mut fx, &gate);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with("cancelled"), "the result first: {said}");
+    // `beta`'s row in the tree, on the left (the other side may list a `beta` too).
+    let beta = (fx.drv.texts_starting_with("beta").into_iter())
+        .find(|(r, t)| t == "beta" && r.left() < 500.0)
+        .map(|(r, _)| r.center())
+        .expect("beta's row in the tree");
+    fx.drv.click(&mut fx.b, beta);
+    fx.drv.idle(&mut fx.b, 1);
+    assert_ne!(tree_bar(&fx).1, bar.1, "the click moved the tree's bar");
+    assert!(fx.b.tree.is_some(), "a single click lists nothing");
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with(TREE_HINT), "the tree's hint again: {said}");
+}
+
+/// 05 §6.2's line at the cap.
+const CAP: &str = "4 calls not answering; the tree waits for one to return";
+
+/// Waits, without a pass, until `done` — at most 10 s, a ceiling for a hang only.
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `pool` at 05 §6.2's cap, on the test's own clock: [`MAX_CALLS`] calls that never beat, each
+/// blocked until its sender drops, take every slot — so none of the tree's reads is running — and
+/// the pool's clock moves past the watchdog (`Pool::advance`), which abandons them. The tree's
+/// reads keep the real 2 s. Dropping what this gives lets the calls return: the cap is over.
+fn at_the_cap(pool: &Pool) -> Vec<mpsc::Sender<()>> {
+    let (started, began) = mpsc::channel::<()>();
+    let held: Vec<mpsc::Sender<()>> = (0..MAX_CALLS)
+        .map(|_| {
+            let (tx, rx) = mpsc::channel::<()>();
+            let started = started.clone();
+            pool.submit(Job {
+                prio: 0,
+                dropped: Arc::new(|| false),
+                work: Box::new(move |_| {
+                    let _ = started.send(());
+                    let _ = rx.recv();
+                    Box::new(|| {}) as Then
+                }),
+                abandoned: Box::new(|| {}),
+            });
+            tx
+        })
+        .collect();
+    for _ in 0..MAX_CALLS {
+        began
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("every slot is the test's");
+    }
+    pool.advance(pool.timing().watchdog * 2);
+    wait_for("the watchdog abandons them", || pool.held().is_some());
+    held
+}
+
+/// The cap line still shows while it applies — over a result set meanwhile, which does not end
+/// what the cap says; the cap over (its calls return), that result is back, as no key of the tree
+/// came since.
+#[test]
+fn the_trees_cap_line_still_shows_over_a_result() {
+    let gate = Gate::default();
+    let (mut fx, t5, _bar) = f4s_viewer_on_its_way(&gate);
+    let held = at_the_cap(t5.pool());
+    stop_it(&mut fx, &gate);
+    let said = fx.b.status_line();
+    assert_eq!(
+        (said.text.as_str(), said.error),
+        (CAP, true),
+        "the cap line"
+    );
+    assert!(on_screen(&fx, CAP), "drawn");
+    drop(held);
+    fx.drv.until(&mut fx.b, 10, |b| {
+        b.status_line().text.starts_with("cancelled")
+    });
+}
+
+/// A key of the tree's while the cap line stands over a result leaves that result for the row —
+/// a key clears only a result the row showed: it shows once the cap is over, and the key after
+/// that brings the tree's hint back.
+#[test]
+fn a_key_under_the_cap_line_keeps_the_result_for_the_row() {
+    let gate = Gate::default();
+    let (mut fx, t5, bar) = f4s_viewer_on_its_way(&gate);
+    let held = at_the_cap(t5.pool());
+    stop_it(&mut fx, &gate);
+    assert_eq!(fx.b.status_line().text, CAP);
+    fx.key(Key::ArrowDown);
+    assert_ne!(tree_bar(&fx).1, bar.1, "↓ moved the tree's bar");
+    assert_eq!(fx.b.status_line().text, CAP, "the cap line still");
+    drop(held);
+    fx.drv.until(&mut fx.b, 10, |b| b.status_line().text != CAP);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with("cancelled"), "kept for the row: {said}");
+    fx.key(Key::ArrowDown);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with(TREE_HINT), "the tree's hint again: {said}");
+}
+
+/// The tree opened at the cap, which lets none of its reads start: the status row says why, not
+/// `reading the tree of …` (05 §6.2: opening the tree again does not reset the cap); its calls
+/// back, the tree reads.
+#[test]
+fn the_tree_opened_at_the_cap_says_so_on_the_status_row() {
+    let mut fx = fixture();
+    let root = fx.root.clone();
+    let t5 = with_tree(&mut fx, &root);
+    let held = at_the_cap(t5.pool());
+    fx.key(Key::F10);
+    // Its model is made on a thread (`open_tree`): passes until the row says the cap.
+    fx.drv.until(&mut fx.b, 10, |b| b.status_line().text == CAP);
+    assert!(fx.b.status_line().error, "said as an error");
+    let t = fx.b.tree.as_ref().expect("F10 opened the tree");
+    assert!(!t.rows_given, "none of its reads started");
+    drop(held);
+    fx.settle();
+    assert!(fx.b.tree.as_ref().is_some_and(|t| t.rows_given), "it read");
+}
+
+/// A key of the tree's in the pass the cap line goes (its calls returned since the last pass
+/// drew it) keeps the result under it: the row never showed that result.
+#[test]
+fn a_key_in_the_pass_the_cap_line_goes_keeps_the_result() {
+    let gate = Gate::default();
+    let (mut fx, t5, _bar) = f4s_viewer_on_its_way(&gate);
+    let held = at_the_cap(t5.pool());
+    stop_it(&mut fx, &gate);
+    assert_eq!(fx.b.status_line().text, CAP);
+    drop(held);
+    // The calls back with no pass since: the next pass reads the cap gone, then takes ↓.
+    wait_for("the calls return", || t5.pool().held().is_none());
+    fx.key(Key::ArrowDown);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with("cancelled"), "kept for the row: {said}");
+}
+
+/// The tree open on `fx`'s folder (its rows `~`, `alpha`, `beta`, the bar on `~`).
+fn the_tree_open(fx: &mut Fx) -> Tree5 {
+    let root = fx.root.clone();
+    let t5 = with_tree(fx, &root);
+    open_tree(fx, Modifiers::NONE);
+    t5
+}
+
+/// What an F4 launch reports, as `launch` in [`Start`] makes it.
+const LAUNCHED: &str = "opened in VS Code";
+
+/// A result that lands in the pass of a key of the tree's (a launch's report, polled first in
+/// the pass) stays for the row: the key came before the row showed it. Key repeat makes such a
+/// pass likely.
+#[test]
+fn a_result_landing_in_the_pass_of_a_tree_key_stays_for_the_row() {
+    let mut fx = fixture();
+    let _t5 = the_tree_open(&mut fx);
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(LAUNCHED.to_string())).unwrap();
+    fx.b.launches.push(rx);
+    fx.key(Key::ArrowDown);
+    assert_eq!(fx.b.status_line().text, LAUNCHED, "kept for the row");
+    assert!(on_screen(&fx, LAUNCHED), "drawn");
+    fx.key(Key::ArrowDown);
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with(TREE_HINT), "the tree's hint again: {said}");
+}
+
+/// A file operation's line, as `after_operation` sets it at the end of a pass.
+const COPIED: &str = "copied 1 item";
+
+/// The line `after_operation` sets: a job that ends after the row was drawn.
+fn a_job_ends(fx: &mut Fx) {
+    let ctx = fx.drv.ctx.clone();
+    fx.b.after_operation(
+        &ctx,
+        Changed {
+            dirs: Vec::new(),
+            bar: None,
+            said: Some(Status::info(COPIED)),
+        },
+    );
+}
+
+/// A file operation that ends after the row was drawn, then Esc closing the tree: the row never
+/// showed its line, so the list's row does.
+#[test]
+fn a_result_set_after_the_rows_draw_survives_esc_to_the_list() {
+    let mut fx = fixture();
+    let _t5 = the_tree_open(&mut fx);
+    a_job_ends(&mut fx);
+    fx.key(Key::Escape);
+    assert!(fx.b.tree.is_none(), "Esc closed the tree");
+    assert_eq!(fx.b.status_line().text, COPIED, "the list's row says it");
+    assert!(on_screen(&fx, COPIED), "drawn");
+}
+
+/// The F-key switch's line while it did not take effect (04 §6.3), as its feed puts it where the
+/// window's rows read it — `None` takes it away.
+fn fkeys_said(fx: &Fx, line: Option<&str>) {
+    let id = crate::gui::fkeys_line_id();
+    fx.drv.ctx.data_mut(|d| match line {
+        Some(line) => {
+            d.insert_temp(id, crate::gui::FkeysLine(line.to_string()));
+        }
+        None => d.remove::<crate::gui::FkeysLine>(id),
+    });
+}
+
+/// The F-key switch's line is said on the tree's row, as on the list's — over the tree's hint,
+/// and over a result, which never covers it (04 §6.3); it gone, the result is back.
+#[test]
+fn the_f_key_switchs_line_is_said_on_the_trees_row_over_a_result() {
+    let mut fx = fixture();
+    let _t5 = the_tree_open(&mut fx);
+    let line = "F1–F12 are not in effect: refused by a test";
+    fkeys_said(&fx, Some(line));
+    fx.drv.idle(&mut fx.b, 1);
+    let said = fx.b.status_line();
+    assert_eq!(
+        (said.text.as_str(), said.error),
+        (line, true),
+        "over the hint"
+    );
+    assert!(on_screen(&fx, line), "drawn");
+    a_job_ends(&mut fx);
+    fx.drv.idle(&mut fx.b, 1);
+    assert_eq!(fx.b.status_line().text, line, "over the result");
+    fkeys_said(&fx, None);
+    fx.drv.idle(&mut fx.b, 1);
+    assert_eq!(fx.b.status_line().text, COPIED, "the result again");
+}
+
+/// What a sender left out of its state, said on the receiver's row (`SwitchState::said`).
+const LEFT_OUT: &str = "the git panel of /x: its plan is left out: the line would pass 64 MiB";
+
+/// A switch's state for the tree whose bar is not here, `edit` with it.
+fn bar_gone(fx: &Fx, edit: impl FnOnce(&mut SwitchState)) -> (SwitchState, String) {
+    let gone = format!("{}/gone", fx.root);
+    let state = with_the_tree(fx, |s| {
+        s.tree = Some(TreeState {
+            bar: Some(gone.clone()),
+            hidden: false,
+            at: 0,
+            folders: Vec::new(),
+        });
+        edit(s);
+    });
+    (
+        state,
+        format!("the tree's bar was on {gone}, which is not here"),
+    )
+}
+
+/// A switch's state whose tree bar is not here, with another line said: each is said once — the
+/// tree's own line first, then, a key of the tree's having taken it, the other line without it.
+#[test]
+fn a_switchs_tree_bar_not_here_is_said_once() {
+    let mut fx = fixture();
+    let (state, bar_line) = bar_gone(&fx, |s| s.said = vec![LEFT_OUT.to_string()]);
+    let _t5 = given(&mut fx, state);
+    assert!(fx.b.tree.is_some(), "the tree is open");
+    assert_eq!(fx.b.status_line().text, bar_line, "the tree's own line");
+    // A letter: a key that asks the model something (`tree_actions`), which takes it.
+    fx.typed("a");
+    let said = fx.b.status_line().text;
+    assert_eq!(said, LEFT_OUT, "the other line, the bar's not again");
+    fx.typed("b");
+    let said = fx.b.status_line().text;
+    assert!(said.starts_with(TREE_HINT), "the tree's hint: {said}");
+}
+
+/// The same state with the editor over the tree: the tree is put away with its line, which is
+/// said once the editor leaves for the tree.
+#[test]
+fn a_switchs_tree_bar_not_here_is_said_after_the_editor() {
+    let mut fx = fixture();
+    let file = format!("{}/notes.txt", fx.root);
+    let (state, bar_line) = bar_gone(&fx, |s| s.editor = Some(editor_on(file)));
+    let _t5 = given(&mut fx, state);
+    assert!(fx.b.editing.is_some(), "the editor is open");
+    fx.key(Key::Escape);
+    assert!(
+        fx.b.editing.is_none() && fx.b.tree.is_some(),
+        "back to the tree"
+    );
+    assert_eq!(fx.b.status_line().text, bar_line, "said now");
+}
+
+/// A result that lands in the pass of a click on the tree — its release, after the row was drawn
+/// in that pass — stays for the row: the click came at the last pass's row.
+#[test]
+fn a_result_landing_in_the_pass_of_a_tree_click_stays_for_the_row() {
+    let mut fx = fixture();
+    let _t5 = the_tree_open(&mut fx);
+    let beta = (fx.drv.texts_starting_with("beta").into_iter())
+        .find(|(r, t)| t == "beta" && r.left() < 500.0)
+        .map(|(r, _)| r.center())
+        .expect("beta's row in the tree");
+    fx.drv.move_to(&mut fx.b, beta);
+    fx.drv.press(&mut fx.b, egui::PointerButton::Primary);
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(LAUNCHED.to_string())).unwrap();
+    fx.b.launches.push(rx);
+    fx.drv.release(&mut fx.b, egui::PointerButton::Primary);
+    fx.drv.idle(&mut fx.b, 1);
+    assert_eq!(tree_bar(&fx).1, 2, "the click put the bar on beta");
+    assert_eq!(fx.b.status_line().text, LAUNCHED, "kept for the row");
 }
 
 /// The tree open on a remote's folder (posing as `box`) and the editor's whole read of
@@ -393,9 +778,10 @@ fn esc_while_the_editor_reads_over_the_tree_stops_the_read_and_keeps_the_tree() 
     let (mut fx, _t5, bar, odd) = editors_read_on_its_way();
     fx.key(Key::Escape);
     assert!(fx.b.ed.reading.is_none(), "Esc stopped the read");
-    // The last result, which the tree's own status row stands over while it is open.
+    // The last result, said on the status row over the tree's hint (F-tree-status).
     let said = &fx.b.status.text;
     assert!(said.starts_with("cancelled; notes.txt"), "{said}");
+    assert_eq!(fx.b.status_line().text, *said);
     assert!(fx.b.tree.is_some(), "Esc kept the tree");
     assert_eq!(tree_bar(&fx), bar, "its bar where it was");
     odd.connects_held.store(false, Ordering::Relaxed);
