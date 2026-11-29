@@ -621,6 +621,13 @@ impl Views {
         self.means.in_place
     }
 
+    /// The file whose bytes the views show: for a diff or a file at a revision its `.revisions`
+    /// copy (D13), never the working file F4 opens.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it.
+    pub(super) fn path(&self) -> &str {
+        &self.means.path
+    }
+
     /// Nothing is on its way: no view being made, `view=` chosen.
     pub(super) fn settled(&self) -> bool {
         self.making.is_none() && self.wanted.is_none()

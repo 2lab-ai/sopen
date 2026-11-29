@@ -51,7 +51,7 @@ changes: a folder still opens in a window.
   - the git panel's history planner (its rows, bar, scroll bar, note, buttons and keys' hint);
   - the git panel's Find field with its `Aa` toggle and the history search (a letter typed in the graph or Cmd/Ctrl+F; Cmd/Ctrl+Shift+F);
   - the git panel's command log and Backups list (Cmd/Ctrl+L and B: their rows, bar, scroll bar and buttons, and the log's entry shown whole);
-  - the git panel's menu (F10, Shift+F10 or a right click: every action of what is under the bar, and in the repository's menu each Ctrl+Shift key of the panel's, which a terminal without the kitty protocol cannot send);
+  - the git panel's menu (F10, Shift+F10 or a right click: every action of what is under the bar, and in the repository's menu each Ctrl+Shift key of the panel's and in a file row's menu Shift+F3's file at this revision, which a terminal without the kitty protocol cannot send);
   - the git panel's filters (Ctrl+K);
   - the git panel's action dialogs, their result (and a read's failure, a tag's details) and "Stop git?" (their fields, choices, plan and buttons);
   - a commit's quick edit's dialog (Reword's and Squash's message, Author and date's fields, Drop's and the rest of the history row's: its plan and buttons);

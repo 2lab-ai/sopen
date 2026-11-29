@@ -652,8 +652,9 @@ struct TreeSide {
     target: Option<(String, Receiver<Result<String>>, Closed)>,
     /// Set when the tree goes: its connect, if still running, builds nothing.
     closed: Closed,
-    /// What the tree says on its status row until the next key (a link whose target does not
-    /// resolve).
+    /// What the tree says on its status row (a link whose target does not resolve, a switch's bar
+    /// not found here) until a key of the tree's asks something of the model or Esc stops the
+    /// owner's listing; bar keys and clicks leave it.
     said: Option<Status>,
     /// The filesystem figure each boundary row showed last (the status row keeps it once a
     /// scan replaces the size, 05 §6.1).
@@ -931,6 +932,10 @@ pub(crate) struct Browser {
     viewer: Option<Viewer>,
     exit: Exit,
     status: Status,
+    /// The status row as the last pass drew it (nothing while the editor draws its own): what
+    /// the owner saw when this pass's key or click came — a key or a click of the tree's clears
+    /// the last result only if it was there ([`Browser::tree_took`]).
+    drawn: Status,
     launches: Vec<Receiver<Result<String>>>,
     leftover: Rc<RefCell<Leftover>>,
     /// A text field had the keyboard at the end of the last pass: an Esc that took it away was
@@ -1138,6 +1143,7 @@ impl Browser {
             viewer: None,
             exit: Exit::List,
             status: Status::default(),
+            drawn: Status::default(),
             launches: Vec::new(),
             leftover: Rc::default(),
             focused_before: false,
@@ -2254,12 +2260,9 @@ impl Browser {
     /// listing has brought it; then, once 05 §5 is done (it may centre the bar) and no listing of
     /// those is on its way, the bar on its folder's row (or that folder's `· N hidden folders`
     /// one), as far down the screen as it was. `true` once that is done; a folder no listing
-    /// brings is left as the tree has it; a bar that finds no row here is said in `said`.
-    pub(super) fn give_tree_part(
-        &mut self,
-        part: &mut switch_state::TreeState,
-        said: &mut Vec<String>,
-    ) -> bool {
+    /// brings is left as the tree has it; a bar that finds no row here is said on the tree's own
+    /// row (`TreeSide::said`).
+    pub(super) fn give_tree_part(&mut self, part: &mut switch_state::TreeState) -> bool {
         let Some(t) = self.tree.as_mut() else {
             return true;
         };
@@ -2297,10 +2300,11 @@ impl Browser {
             }
             None => Some(format!("the tree's bar was on {shown}, which is not here")),
         };
-        // Said on the tree's own status row too, which stands over the browser's while it is open.
+        // Said on the tree's own row, once: not with the state's other lines too, which show on
+        // the tree's row as well (F-tree-status) once it is taken. The tree's own line goes with
+        // the tree, put away under the editor too, so it is said when the tree shows.
         if let Some(line) = line {
-            t.said = Some(Status::error(line.clone()));
-            said.push(line);
+            t.said = Some(Status::error(line));
         }
         true
     }
@@ -2447,15 +2451,35 @@ impl Browser {
         };
         // Esc first stops an owner's whole listing or Space's scan (05 §6.3); else it closes the
         // tree, as F10 does.
+        let mut stopped = false;
         if let TreeModel::Open(model) = &mut t.model {
             if model.owner_busy() && ctx.input_mut(|i| keys::take(i, Key::Escape, keys::Mods::None))
             {
                 model.stop_owner();
                 t.said = None;
+                stopped = true;
             }
         }
         let actions = tree::keys(ctx, &mut t.view);
+        // A key of the tree's, a bar key too: before the actions, so a line one of them says
+        // stays.
+        let took = t.view.took();
+        if took || stopped {
+            self.tree_took();
+        }
         self.tree_actions(ctx, actions);
+    }
+
+    /// A key or a click reached the tree (F-tree-status): the last result gives way to the tree's
+    /// row if the row the owner saw then — the last pass's ([`Browser::drawn`]) — showed it. One
+    /// the row has not shown yet stays for it: one that landed in this pass or after the last
+    /// draw, or that a line of the tree's own stood over (what it said, the cap line, its
+    /// reading), even one gone since that draw ([`Browser::status_line`]).
+    fn tree_took(&mut self) {
+        let shown = &self.drawn;
+        if shown.text == self.status.text && shown.error == self.status.error {
+            self.status = Status::default();
+        }
     }
 
     /// Carries out what the tree's keys and clicks ask of the model (05 §1).
@@ -2568,8 +2592,10 @@ impl Browser {
             return;
         };
         let mut actions = tree::draw(ui, grid, side, &mut t.view, true, &under);
-        if self.ops.holds_keyboard() {
-            // A file operation's dialog is the owner's now, as in the list.
+        // A file operation's dialog is the owner's now, as in the list: a click is not the tree's.
+        let held = self.ops.holds_keyboard();
+        let clicked = t.view.took() && !held;
+        if held {
             actions.clear();
         }
         if let TreeModel::Open(model) = &mut t.model {
@@ -2581,6 +2607,10 @@ impl Browser {
                     t.told = Some(now);
                 }
             }
+        }
+        // A click on the tree, as a key: before the actions.
+        if clicked {
+            self.tree_took();
         }
         self.tree_actions(ui.ctx(), actions);
     }
@@ -2950,6 +2980,19 @@ impl Browser {
     /// it did not take effect (04 §6.3: said until it does, so no last result covers it), else
     /// the last result, else the keys. Over a viewer (over the tree too): an operation's
     /// question, else the switch's line, else the viewer's result, else its keys.
+    ///
+    /// The tree open (F-tree-status): what the tree said (a link whose target does not resolve, a
+    /// switch's bar not found here — until a key of the tree's asks something of the model or Esc
+    /// stops the owner's listing), else a link being resolved, else a running file operation, else
+    /// 05 §6.2's cap line while it applies (before the tree has rows too: at the cap none of its
+    /// reads starts), else its reading, else the F-key switch's line, as on the list's row; then
+    /// the last result — one set while the tree is open, as Esc's `cancelled; …`, a file
+    /// operation's line or a switch's other lines — until a newer one replaces it or a key or
+    /// click of the tree's clears it, once the row has drawn it ([`Browser::tree_took`]); else
+    /// what the bar's row says (a mount point's figure, 05 §6.1), else the tree's keys. The tree's
+    /// own lines stand over the result as the list's listing, operation and failed listing do; but
+    /// where the list's bar keys leave the result, any key of the tree clears it: the tree's row
+    /// follows its bar.
     fn status_line(&self) -> Status {
         // A switch to another machine waits for a job that writes (10 §7.4).
         if let Some(Switching {
@@ -3002,6 +3045,7 @@ impl Browser {
                 },
             };
         }
+        // The tree: its own lines, then the last result, then its bar's row (the doc above).
         if let Some(t) = &self.tree {
             if let Some(said) = &t.said {
                 return said.clone();
@@ -3012,10 +3056,19 @@ impl Browser {
             if let Some(said) = self.ops.status() {
                 return said;
             }
-            return match &t.model {
-                TreeModel::Open(model) if model.ready() => t.view.status_line(),
-                _ => Status::info(format!("reading the tree of {}…", t.view.title)),
-            };
+            if let Some(said) = &t.view.status {
+                return said.clone();
+            }
+            if !matches!(&t.model, TreeModel::Open(model) if model.ready()) {
+                return Status::info(format!("reading the tree of {}…", t.view.title));
+            }
+            if let Some(line) = &self.fkeys_line {
+                return Status::error(line.clone());
+            }
+            if !self.status.text.is_empty() {
+                return self.status.clone();
+            }
+            return t.view.status_line();
         }
         if let Some(listing) = self.listing.first() {
             return Status::info(format!("listing {}…", listing.dir));
@@ -3656,6 +3709,9 @@ impl Window for Browser {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.focused_before = ctx.text_edit_focused();
+        // The row this pass drew, for the next pass's keys and clicks — kept until the pass is
+        // over, as this pass's click (`tree_ui`, after the draw) came at the last pass's row.
+        self.drawn = if own_rows { status } else { Status::default() };
         self.painted = true;
     }
 

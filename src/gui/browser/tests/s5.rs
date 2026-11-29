@@ -129,6 +129,13 @@ pub(super) struct Tree5 {
     host: String,
 }
 
+impl Tree5 {
+    /// The tree's watchdog pool.
+    pub(super) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+}
+
 impl Drop for Tree5 {
     fn drop(&mut self) {
         self.disk.hold(false);
