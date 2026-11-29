@@ -321,6 +321,26 @@ impl std::fmt::Display for Unasked {
 
 impl std::error::Error for Unasked {}
 
+/// The status row's line for a connect's error `e` when a master's start that could not ask
+/// refused it ([`Unasked`]: what to do before ssh's words, as [`take_refusals`] keeps it); `None`
+/// for any other error. For a caller that says the error itself ([`crate::remote::refused_line`]:
+/// a listing's or a git command's reconnect refused while a window has the screen,
+/// F-window-refusal), whose status row cuts its end.
+pub(crate) fn refusal_row(e: &anyhow::Error) -> Option<String> {
+    (e.chain())
+        .find_map(|c| c.downcast_ref::<Unasked>())
+        .map(Unasked::row)
+}
+
+/// Tests elsewhere (the browser's): the error a master's start that never asked returns when ssh
+/// said `said` on its standard error and exited 255 — [`Unasked`] itself, as [`ensure_master`]
+/// returns it.
+#[cfg(test)]
+pub(crate) fn unasked_refusal(dest: &str, said: &str) -> anyhow::Error {
+    use std::os::unix::process::ExitStatusExt as _;
+    Unasked::new(dest, ExitStatus::from_raw(255 << 8), said).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +498,25 @@ mod tests {
         let err = held(&ssh, "box", tmp.path(), &mut Vec::new()).expect_err("it refuses");
         let row = err.downcast_ref::<Unasked>().expect("unasked").row();
         assert_eq!(row, "ssh could not connect to box (exit status: 255)");
+    }
+
+    /// F-window-refusal: a connect's error that a master's start which could not ask refused has
+    /// that refusal's row for a caller's status row (`refusal_row`) — under a context too — and so
+    /// has the browser tests' stand-in of it (`unasked_refusal`); any other error has none.
+    #[test]
+    fn a_refused_connects_error_has_the_refusals_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = stand_in(tmp.path(), ":");
+        let err = held(&ssh, "box", tmp.path(), &mut Vec::new()).expect_err("it refuses");
+        let row = err.downcast_ref::<Unasked>().expect("unasked").row();
+        assert!(row.starts_with("box: ssh cannot ask here"), "{row}");
+        assert_eq!(refusal_row(&err), Some(row.clone()));
+        let wrapped = err.context("cannot open box");
+        assert_eq!(refusal_row(&wrapped), Some(row.clone()));
+        let stand_in = unasked_refusal("box", "box: Permission denied (publickey,password).");
+        assert_eq!(refusal_row(&stand_in), Some(row));
+        let other = anyhow::anyhow!("cannot start sftp on box: Session open refused by peer");
+        assert_eq!(refusal_row(&other), None);
     }
 
     /// F5: only a refusal ssh would have asked about — the server's `Permission denied`, a host

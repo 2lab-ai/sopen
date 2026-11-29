@@ -1490,7 +1490,9 @@ impl Browser {
 
     /// The listing of `dir` for `panel` failed with `e`: if it was the given state's, the
     /// panel lists its parent instead (`true`), the bar on the folder it came from — unless
-    /// `dir` is the root, which is said as any listing that fails (`false`).
+    /// `dir` is the root, or `e` is a dead session's refused reconnect (F-window-refusal,
+    /// [`super::ReconnectRefused`]: no parent lists on a session that is not there, and each
+    /// would be one more refused connect), which is said as any listing that fails (`false`).
     pub(super) fn given_unlisted(
         &mut self,
         ctx: &egui::Context,
@@ -1505,7 +1507,8 @@ impl Browser {
             return false;
         }
         let (parent, name) = crate::remote::split_parent(dir);
-        if dir == "/" || parent == dir || !parent.starts_with('/') {
+        let refused = e.downcast_ref::<super::ReconnectRefused>().is_some();
+        if dir == "/" || parent == dir || !parent.starts_with('/') || refused {
             given.listing[i] = None;
             return false;
         }

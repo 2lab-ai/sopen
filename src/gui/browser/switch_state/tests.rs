@@ -629,6 +629,205 @@ fn a_gone_folder_shows_its_nearest_parent() {
     );
 }
 
+/// A `Connect` to host `box` refused as a master's start that could not ask refuses
+/// (F-ssh-tty), and how many times it was called.
+fn refused_counted() -> (Connect, Arc<std::sync::atomic::AtomicU32>) {
+    let connects = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = connects.clone();
+    let connect: Connect = Arc::new(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let asked = "box: Permission denied (publickey,password).";
+        Err(crate::remote::unasked_refusal("box", asked))
+    });
+    (connect, connects)
+}
+
+/// A browser on `root` on host `box` over `fs`, opening more through `connect` — not drawn, given
+/// nothing yet.
+fn on_box(
+    tmp: tempfile::TempDir,
+    root: &str,
+    fs: Box<dyn RemoteFs + Send>,
+    connect: Connect,
+) -> Side {
+    let browser = Browser::new(Start {
+        fs,
+        connect,
+        label: Some("box".into()),
+        destination: Some("box".into()),
+        abs: root.to_string(),
+        cache: tmp.path().join("cache"),
+        state_dir: tmp.path().join("state"),
+        launch: Arc::new(|abs: &str, _| Ok(format!("opened {abs}"))),
+        git: None,
+    });
+    let size = (f32::from(COLS) * CELL.x, f32::from(ROWS) * CELL.y);
+    Side {
+        _tmp: tmp,
+        drv: Driver::new(size.0, size.1),
+        b: browser,
+    }
+}
+
+/// A state of host `box`: the left panel on `left`, the right on `{root}/many`.
+fn state_on_box(left: &str, root: &str) -> SwitchState {
+    let line = format!(
+        r#"{{"v":1,"host":"box","panels":[{{"folder":"{left}"}},{{"folder":"{root}/many"}}]}}"#
+    );
+    read(&line, "HOST").unwrap()
+}
+
+/// F-window-refusal: the state's folders on host `box`, whose session died before they listed and
+/// whose new one is refused (a master's start that could not ask, F-ssh-tty). No panel walks up
+/// to `/` — each parent would be one more refused ssh start — : one connect for each panel's
+/// listing, and the refusal said once on the status row.
+#[test]
+fn a_refused_reconnect_stops_the_walk_up_to_the_parents() {
+    let (tmp, root) = root();
+    let (connect, connects) = refused_counted();
+    let mut b = on_box(tmp, &root, Box::new(LocalFs::new()), connect);
+    // The first listing in, on the live session; then it dies, before the state is given.
+    let first = b.b.listing.remove(0);
+    first.rx.recv().unwrap().expect("the first listing");
+    b.b.session_died();
+    let state = state_on_box(&format!("{root}/alpha"), &root);
+    b.b.give_state(state).expect("the state is this host's");
+    b.settle();
+    assert_eq!(
+        connects.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one connect for each panel's listing, none for a parent"
+    );
+    let todo = "box: ssh cannot ask here — open it with sopen in another shell first";
+    let said = b.b.status_line().text;
+    assert!(
+        said.starts_with(&format!("{todo} · Permission denied (publickey,password).")),
+        "{said}"
+    );
+    assert_eq!(said.matches(todo).count(), 1, "said once: {said}");
+}
+
+/// What [`Denies`] answers for a path it refuses.
+const DENIED: &str = "Permission denied";
+
+/// This machine's files over a live session that refuses some paths (`denied`): a folder's
+/// listing and its own stat fail, as a folder the account may not read does, and `/` there is a
+/// server that refuses `stat /`; every other path answers.
+struct Denies {
+    inner: LocalFs,
+    denied: Vec<String>,
+}
+
+impl Denies {
+    fn check(&self, path: &str) -> anyhow::Result<()> {
+        if self.denied.iter().any(|d| d == path) {
+            anyhow::bail!("cannot list {path}: {DENIED}");
+        }
+        Ok(())
+    }
+}
+
+impl RemoteFs for Denies {
+    fn stat_opt(&mut self, path: &str) -> anyhow::Result<Option<crate::remote::Stat>> {
+        self.check(path)?;
+        self.inner.stat_opt(path)
+    }
+    fn lstat_opt(&mut self, path: &str) -> anyhow::Result<Option<crate::remote::Stat>> {
+        self.check(path)?;
+        self.inner.lstat_opt(path)
+    }
+    fn realpath(&mut self, path: &str) -> anyhow::Result<String> {
+        self.inner.realpath(path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+        self.inner.read_head(path, max)
+    }
+    fn list_dir(&mut self, path: &str) -> anyhow::Result<Vec<String>> {
+        self.check(path)?;
+        self.inner.list_dir(path)
+    }
+    fn list_entries(&mut self, path: &str) -> anyhow::Result<Vec<crate::remote::Entry>> {
+        self.check(path)?;
+        self.inner.list_entries(path)
+    }
+    fn read_to(
+        &mut self,
+        path: &str,
+        out: &mut dyn std::io::Write,
+        progress: &mut dyn FnMut(u64),
+    ) -> anyhow::Result<u64> {
+        self.inner.read_to(path, out, progress)
+    }
+    fn create_from(
+        &mut self,
+        local: &std::path::Path,
+        path: &str,
+        like: Option<crate::remote::Like>,
+    ) -> std::result::Result<crate::remote::Uploaded, crate::remote::CreateError> {
+        self.inner.create_from(local, path, like)
+    }
+    fn set_mode(&mut self, path: &str, mode: u32) -> anyhow::Result<()> {
+        self.inner.set_mode(path, mode)
+    }
+    fn rename_over(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.inner.rename_over(from, to)
+    }
+    fn link_new(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.inner.link_new(from, to)
+    }
+    fn remove(&mut self, path: &str) -> anyhow::Result<()> {
+        self.inner.remove(path)
+    }
+}
+
+/// F-window-refusal's review: on a live session a given folder that does not list — its listing
+/// and its own stat refused (permission), `/` answering — is the folder's fault, not the
+/// session's. No connect is tried (sshd may refuse one more session, MaxSessions); the walk up
+/// reaches the parent that lists, and the folder's own error is said.
+#[test]
+fn a_folder_that_does_not_list_on_a_live_session_walks_up_without_a_connect() {
+    let (tmp, root) = root();
+    let (connect, connects) = refused_counted();
+    let denied = format!("{root}/alpha");
+    let fs = Denies {
+        inner: LocalFs::new(),
+        denied: vec![denied.clone()],
+    };
+    let mut b = on_box(tmp, &root, Box::new(fs), connect);
+    b.b.give_state(state_on_box(&denied, &root))
+        .expect("the state is this host's");
+    b.settle();
+    assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(b.b.panels[0].dir, root, "the parent that lists");
+    let said = b.b.status_line().text;
+    let fell = format!("box:{denied}: cannot list {denied}: {DENIED} — showing box:{root}");
+    assert!(said.starts_with(&fell), "{said}");
+}
+
+/// …and on a server that refuses `stat /` while it answers everything else, a given folder that
+/// is gone (its listing fails, its own stat says not found) is not taken for a dead session
+/// either: no connect, the walk up goes on to the parent, which lists, and the folder's error is
+/// said — as before the fix, on every server.
+#[test]
+fn a_gone_folder_on_a_server_that_refuses_stat_of_the_root_walks_up_without_a_connect() {
+    let (tmp, root) = root();
+    let (connect, connects) = refused_counted();
+    let gone = format!("{root}/gone");
+    let fs = Denies {
+        inner: LocalFs::new(),
+        denied: vec!["/".to_string()],
+    };
+    let mut b = on_box(tmp, &root, Box::new(fs), connect);
+    b.b.give_state(state_on_box(&gone, &root))
+        .expect("the state is this host's");
+    b.settle();
+    assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(b.b.panels[0].dir, root, "the parent that lists");
+    let said = b.b.status_line().text;
+    assert!(said.starts_with(&format!("box:{gone}: ")), "{said}");
+    assert!(said.contains(&format!(" — showing box:{root}")), "{said}");
+}
+
 /// A state of another host is not given to this window: nothing changes.
 #[test]
 fn a_state_of_another_host_is_refused() {
