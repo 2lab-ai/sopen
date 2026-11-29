@@ -599,12 +599,11 @@ fn video_edits_preview_at_once_without_running_ffmpeg() {
 /// kept from the start. Returns it and the file a line is written to as each run starts: where
 /// it reads from (its `-ss`).
 fn held_decoder(fx: &Fx, seed: Option<(Tick, Arc<Vec<u8>>)>) -> (Scrubber, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = fx.tmp.path();
     let runs = dir.join("runs");
     let (w, h) = fx.win.media.decode_size().unwrap();
     let stub = dir.join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &stub,
         format!(
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\necho \"$6\" >> '{runs}'\n\
@@ -615,10 +614,13 @@ fn held_decoder(fx: &Fx, seed: Option<(Tick, Arc<Vec<u8>>)>) -> (Scrubber, PathB
             runs = runs.display(),
             dir = dir.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&stub).arg("-version"));
+    );
+    // Started once first: the first start of a new executable can be slow (macOS checks it), and
+    // the decodes are timed.
+    std::process::Command::new(&stub)
+        .arg("-version")
+        .output()
+        .unwrap();
     let mut media = (*fx.win.media).clone();
     media.tools = Tools {
         ffmpeg: stub.clone(),
@@ -1361,13 +1363,12 @@ fn in_and_out_labels_never_meet() {
 /// slot); a decode without a frame limit gives pictures (bytes of `x`).
 #[test]
 fn a_failing_seek_inside_the_picture_is_no_frame_not_the_last_one() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(fx) = video() else { return };
     let (w, h) = fx.win.media.decode_size().unwrap();
     let key = 40;
     let at = fx.win.media.origin() + (key as f64 - 0.5) / fx.win.media.fps;
     let stub = fx.tmp.path().join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &stub,
         format!(
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\n\
@@ -1377,10 +1378,13 @@ fn a_failing_seek_inside_the_picture_is_no_frame_not_the_last_one() {
             3 * w * h * 4,
             one = w * h * 4
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&stub).arg("-version"));
+    );
+    // Started once first: the first start of a new executable can be slow (macOS checks it), and
+    // the decodes are timed.
+    std::process::Command::new(&stub)
+        .arg("-version")
+        .output()
+        .unwrap();
     let mut media = (*fx.win.media).clone();
     media.tools = Tools {
         ffmpeg: stub.clone(),
@@ -1549,13 +1553,12 @@ impl Drop for Sentinel {
 /// sentinel file exists (the test ending removes it: nothing it started outlives it).
 #[test]
 fn a_paused_frame_that_never_comes_is_given_up_within_its_budget() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(fx) = video() else { return };
     let pids = fx.tmp.path().join("pids");
     let args = fx.tmp.path().join("args");
     let alive = Sentinel::new(fx.tmp.path().join("alive"));
     let stub = fx.tmp.path().join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &stub,
         format!(
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\necho $$ >> '{}'\n\
@@ -1564,10 +1567,13 @@ fn a_paused_frame_that_never_comes_is_given_up_within_its_budget() {
             args.display(),
             alive.0.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&stub).arg("-version"));
+    );
+    // Started once first: the first start of a new executable can be slow (macOS checks it), and
+    // the decodes are timed.
+    std::process::Command::new(&stub)
+        .arg("-version")
+        .output()
+        .unwrap();
     let mut media = (*fx.win.media).clone();
     media.tools = Tools {
         ffmpeg: stub.clone(),

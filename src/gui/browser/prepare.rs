@@ -1332,6 +1332,12 @@ impl Preview {
         self.card.as_ref()
     }
 
+    /// The stream it reads through (a remote text, hex rows, a sound or a video; 06 §13): what
+    /// the editor's whole read is lent (12 E15), the preview kept as it is.
+    pub fn stream(&self) -> Option<&Stream> {
+        self.shared.stream.as_ref()
+    }
+
     /// The window is drawn this pass, or held without being drawn (the browser shows a viewer
     /// over the panels): told to the window when it changes ([`Window::set_shown`]), so a
     /// streamed preview nobody sees does not poll its file (06 §5).

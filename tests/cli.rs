@@ -4,6 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../src/testutil/stub.rs"]
+mod stub;
+use stub::write_stub;
+
 /// The binary with cache, state and config under `home`, and nothing from the caller's
 /// environment that would forward the run (a default target) or change it (a receipt hook).
 fn sopen_command(home: &Path) -> Command {
@@ -686,9 +690,9 @@ fn a_folder_opens_in_the_browser_not_the_editor() {
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let record = tmp.path().join("code-record");
-    executable(
+    write_stub(
         &code,
-        &format!(
+        format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
             record.display()
         ),
@@ -825,9 +829,9 @@ fn a_folder_without_a_display_opens_in_the_editor() {
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let record = tmp.path().join("code-record");
-    executable(
+    write_stub(
         &code,
-        &format!(
+        format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
             record.display()
         ),
@@ -859,22 +863,19 @@ fn a_folder_without_a_display_opens_in_the_editor() {
 
 #[test]
 fn code_takes_priority_over_zed_for_text() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let zed = tmp.path().join("zed");
     let code_record = tmp.path().join("code-record");
     let zed_record = tmp.path().join("zed-record");
     for (exe, record) in [(&code, &code_record), (&zed, &zed_record)] {
-        std::fs::write(
+        write_stub(
             exe,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
                 record.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     let dir = tmp.path().join("project # % 한글");
     std::fs::create_dir(&dir).unwrap();
@@ -916,16 +917,12 @@ fn code_takes_priority_over_zed_for_text() {
 /// (the usual 3 s once ran out first and the run "succeeded"); the wait ends at its exit.
 #[test]
 fn code_failure_does_not_open_zed() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let zed = tmp.path().join("zed");
     let marker = tmp.path().join("zed-opened");
-    std::fs::write(&code, "#!/bin/sh\nexit 42\n").unwrap();
-    std::fs::write(&zed, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-    for exe in [&code, &zed] {
-        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_stub(&code, "#!/bin/sh\nexit 42\n");
+    write_stub(&zed, format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
     let file = tmp.path().join("notes.txt");
     std::fs::write(&file, "text").unwrap();
     let out = sopen(
@@ -952,9 +949,9 @@ fn an_editor_cli_that_never_exits_is_waited_for_a_bounded_time() {
     let alive = tmp.path().join("alive");
     std::fs::write(&alive, b"").unwrap();
     let code = tmp.path().join("code");
-    executable(
+    write_stub(
         &code,
-        &format!(
+        format!(
             "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.1; done\n",
             alive.display()
         ),
@@ -982,16 +979,13 @@ fn text_goes_to_the_editor_command() {
     // A stand-in Zed CLI that records its argument.
     let record = tmp.path().join("zed-args");
     let fake = tmp.path().join("fake-zed");
-    std::fs::write(
+    write_stub(
         &fake,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
             record.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let dir = tmp.path().join("proj");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("Makefile"), "all:\n\ttrue\n").unwrap();
@@ -1039,9 +1033,9 @@ fn fake_busctl(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let calls = home.join("busctl-calls");
     let script = home.join("busctl-script");
     let busctl = bin.join("busctl");
-    executable(
+    write_stub(
         &busctl,
-        &format!(
+        format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              case $6 in\n\
              unloadScript) printf 'b true\\n';;\n\
@@ -1055,7 +1049,7 @@ fn fake_busctl(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
     );
     // Run once first: the first start of a new executable can be slow (macOS checks it), and
     // each call has a deadline.
-    run_fresh(Command::new(&busctl).arg("warm"));
+    Command::new(&busctl).arg("warm").output().unwrap();
     std::fs::remove_file(&calls).unwrap();
     (bin, calls, script)
 }
@@ -1148,7 +1142,7 @@ fn the_editor_window_is_brought_to_the_user_on_kde_only() {
     let (bin, calls, script) = fake_busctl(tmp.path());
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let code = tmp.path().join("code");
-    executable(&code, "#!/bin/sh\nexit 0\n");
+    write_stub(&code, "#!/bin/sh\nexit 0\n");
     let dir = tmp.path().join("project");
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join("notes.txt");
@@ -1238,7 +1232,7 @@ fn app_selection_does_not_open_code() {
     let tmp = tempfile::tempdir().unwrap();
     let code = tmp.path().join("code");
     let marker = tmp.path().join("code-opened");
-    executable(&code, &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+    write_stub(&code, format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
     let file = tmp.path().join("notes.txt");
     std::fs::write(&file, "text").unwrap();
     let out = sopen(
@@ -1498,36 +1492,6 @@ struct FakeSsh {
     sopen: std::path::PathBuf,
 }
 
-fn executable(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// Runs `cmd` to its end, for a stub executable this test has just written. On Linux such a file
-/// can be "busy" (ETXTBSY) for a moment: a child that another test thread forked meanwhile still
-/// holds its write descriptor until that child execs. A busy start is retried, up to 50 times
-/// 20 ms apart; any other error, or the last busy one, panics. (The lib's tests have the same
-/// helper, tested, in src/testutil.rs.)
-fn run_fresh(cmd: &mut Command) -> Output {
-    retry_busy(|| cmd.output()).unwrap_or_else(|e| panic!("cannot run {cmd:?}: {e}"))
-}
-
-/// `attempt` until it is not refused as busy (ETXTBSY), at most 50 retries 20 ms apart; then
-/// whatever it gave.
-fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut retries = 0;
-    loop {
-        match attempt() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 50 => {
-                retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            other => return other,
-        }
-    }
-}
-
 impl FakeSsh {
     fn new(home: &Path) -> Self {
         let dir = home.join("fake-ssh");
@@ -1541,9 +1505,9 @@ impl FakeSsh {
             .iter()
             .map(|p| format!(" -e 's|{p}|{}/not-installed{p}|g'", dir.display()))
             .collect();
-        executable(
-            &dir.join("ssh"),
-            &format!(
+        write_stub(
+            dir.join("ssh"),
+            format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" = -G ]; then printf 'controlpath {CONTROL_PATH}\\nconnecttimeout none\\n'; exit 0; fi\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{dir}/argv'\n\
@@ -1569,16 +1533,16 @@ impl FakeSsh {
         );
         // A sopen on this machine's PATH (first on it, beside the fake ssh) that the target must
         // never run: it leaves `decoy-ran` behind.
-        executable(
-            &dir.join("sopen"),
-            &format!("#!/bin/sh\n: > '{}/decoy-ran'\n", dir.display()),
+        write_stub(
+            dir.join("sopen"),
+            format!("#!/bin/sh\n: > '{}/decoy-ran'\n", dir.display()),
         );
         let sopen = dir.join("target-sopen");
         // The target's PATH has no `sleep`: the pace runs this machine's, by its path.
         let sleep = which("sleep").expect("sleep is not on PATH");
-        executable(
+        write_stub(
             &sopen,
-            &format!(
+            format!(
                 "#!/bin/sh\n\
                  if [ -n \"${{FAKE_SOPEN_UNKNOWN:-}}\" ]; then for a in \"$@\"; do \
                  if [ \"$a\" = \"$FAKE_SOPEN_UNKNOWN\" ]; then printf \"error: unexpected argument \
@@ -2065,9 +2029,9 @@ fn a_target_that_did_something_before_the_line_is_not_run_again() {
         let _ = std::fs::remove_file(&ran);
         let _ = std::fs::remove_file(ssh.dir.join("calls"));
         // On the second run (no `--gui`) it opens as a newer sopen would: exit 0.
-        executable(
+        write_stub(
             &wrapper,
-            &format!(
+            format!(
                 "#!/bin/sh\nprintf 'x\\n' >> '{ran}'\n\
                  for a in \"$@\"; do if [ \"$a\" = --gui ]; then {said}; exit 2; fi; done\nexit 0\n",
                 ran = ran.display()
@@ -2107,9 +2071,9 @@ fn hosts_no_display_line_passes_as_it_came() {
         "sopen: no display here — sopen config target <host>, or --target, opens the window \
                 on another machine";
     let wrapper = tmp.path().join("no-display-sopen");
-    executable(
+    write_stub(
         &wrapper,
-        &format!("#!/bin/sh\nprintf '%s\\n' '{line}' >&2\nexit 1\n"),
+        format!("#!/bin/sh\nprintf '%s\\n' '{line}' >&2\nexit 1\n"),
     );
     let out = sopen(
         tmp.path(),
@@ -2913,22 +2877,10 @@ fn stems_fixture(args: &[&str], what: &str) -> bool {
 }
 
 fn fixture_with(ffmpeg: &str, args: &[&str], what: &str, required: bool) -> bool {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(args);
-    fixture_from(&mut || cmd.output(), ffmpeg, what, required)
-}
-
-/// [`fixture_with`]'s judgement on one way of running ffmpeg: a start refused as busy
-/// (ETXTBSY, a script just written while another test thread forks) is retried; what ffmpeg
-/// printed is kept for the failure.
-fn fixture_from(
-    run: &mut dyn FnMut() -> std::io::Result<Output>,
-    ffmpeg: &str,
-    what: &str,
-    required: bool,
-) -> bool {
-    let out = retry_busy(run);
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(args)
+        .output();
     let why = match out {
         Ok(out) if out.status.success() => return true,
         Ok(out) => format!(
@@ -2961,7 +2913,7 @@ fn tone_wav(path: &Path, seconds: u32) -> bool {
 fn a_fixture_ffmpeg_cannot_make_fails_required_runs_with_its_stderr() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = tmp.path().join("ffmpeg");
-    executable(&fake, "#!/bin/sh\necho 'boom: no lavfi here' >&2\nexit 1\n");
+    write_stub(&fake, "#!/bin/sh\necho 'boom: no lavfi here' >&2\nexit 1\n");
     let fake = fake.to_str().unwrap();
     // Not required: a skip.
     assert!(!fixture_with(fake, &["x"], "a tone", false));
@@ -2973,42 +2925,6 @@ fn a_fixture_ffmpeg_cannot_make_fails_required_runs_with_its_stderr() {
         .unwrap_or_default();
     assert!(message.contains("cannot make a tone"), "{message}");
     assert!(message.contains("boom: no lavfi here"), "{message}");
-}
-
-/// A start refused as busy (ETXTBSY — on Linux, a script just written while another test
-/// thread forks) is retried inside the helper, required or not, and the failure then reported
-/// is ffmpeg's own, with its stderr.
-#[test]
-fn a_busy_fixture_ffmpeg_is_retried_and_its_own_failure_reported() {
-    use std::os::unix::process::ExitStatusExt;
-    // Two starts refused as busy, then ffmpeg runs and fails with "boom".
-    let calls = std::cell::Cell::new(0);
-    let attempt = || {
-        calls.set(calls.get() + 1);
-        if calls.get() <= 2 {
-            Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
-        } else {
-            Ok(Output {
-                status: std::process::ExitStatus::from_raw(1 << 8),
-                stdout: Vec::new(),
-                stderr: b"boom: no lavfi here\n".to_vec(),
-            })
-        }
-    };
-    assert!(!fixture_from(&mut { attempt }, "ffmpeg", "a tone", false));
-    assert_eq!(calls.get(), 3, "two busy starts, then ffmpeg's own failure");
-    calls.set(0);
-    let required = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fixture_from(&mut { attempt }, "ffmpeg", "a tone", true)
-    }));
-    assert_eq!(calls.get(), 3, "required: retried the same way");
-    let message = required
-        .unwrap_err()
-        .downcast::<String>()
-        .map(|m| *m)
-        .unwrap_or_default();
-    assert!(message.contains("boom: no lavfi here"), "{message}");
-    assert!(!message.contains("busy"), "{message}");
 }
 
 /// The child's stderr, line by line, from a thread that reads it to its end (so the child never
@@ -3753,9 +3669,9 @@ fn no_secrets(text: &str) {
 fn stand_in_browser(dir: &Path) -> (PathBuf, PathBuf) {
     let browser = dir.join("browser");
     let calls = dir.join("browser-calls");
-    executable(
+    write_stub(
         &browser,
-        &format!(
+        format!(
             "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; echo ---; }} >> '{}'\n",
             calls.display()
         ),
@@ -3840,7 +3756,7 @@ fn an_address_opens_in_this_machines_browser_once_and_sopen_ends() {
     assert_eq!(browser_calls(&calls).len(), 4);
     assert!(ssh.argv().is_none(), "ssh ran");
     // A browser that fails is said, as an error, without the secrets.
-    executable(&browser, "#!/bin/sh\nexit 4\n");
+    write_stub(&browser, "#!/bin/sh\nexit 4\n");
     let out = sopen(tmp.path(), &["--browser", SECRET_URL], &env);
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
@@ -5275,9 +5191,9 @@ fn a_build_brew_did_not_install_refuses_update_and_switch_and_runs_no_brew() {
     let bin = tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let record = tmp.path().join("brew-calls");
-    executable(
-        &bin.join("brew"),
-        &format!(
+    write_stub(
+        bin.join("brew"),
+        format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
             record.display()
         ),

@@ -1186,10 +1186,7 @@ fn holder(dir: &Path) -> Tools {
         exec 3<>\"/dev/tcp/127.0.0.1/$port\"\n\
         printf 'GET %s HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\n\\r\\n' \"$path\" \"$port\" >&3\n\
         exec sleep 3600\n";
-    std::fs::write(&path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&path).arg("-version"));
+    crate::testutil::write_stub(&path, script);
     Tools {
         ffmpeg: path.clone(),
         ffprobe: path,
@@ -2434,10 +2431,7 @@ fn slow_reader(dir: &Path) -> Tools {
         printf 'GET %s HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\n\\r\\n' \"$path\" \"$port\" >&3\n\
         for i in $(seq 1 200); do head -c 65536 <&3 >/dev/null; sleep 0.02; done\n\
         exit 0\n";
-    std::fs::write(&path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(std::process::Command::new(&path).arg("-version"));
+    crate::testutil::write_stub(&path, script);
     Tools {
         ffmpeg: path.clone(),
         ffprobe: path,

@@ -991,23 +991,24 @@ fn an_edit_keeps_ten_bits_colour_tags_and_crops_the_whole_output() {
 /// does while stuck) is stopped and the error says so — it does not hang the save.
 #[test]
 fn a_stuck_ffmpeg_is_stopped_by_the_watchdog() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let fake = tmp.path().join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &fake,
         "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\n\
          while :; do printf 'frame=3\\nout_time_us=120000\\nprogress=continue\\n'; \
          sleep 0.05; done\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let tools = Tools {
         ffmpeg: fake.clone(),
         ffprobe: fake,
     };
-    // A stand-in just written can be busy for a moment (Linux): started once to its end first.
-    crate::testutil::run_fresh(Command::new(&tools.ffmpeg).arg("-version"));
+    // Started once to its end first: the first start of a new executable can be slow (macOS
+    // checks it), longer than the 300 ms limit below, and the stall must be the one it prints.
+    Command::new(&tools.ffmpeg)
+        .arg("-version")
+        .output()
+        .unwrap();
     let err = ffmpeg::run_watched(
         &tools,
         &["out.mp4".into()],
@@ -1028,22 +1029,18 @@ fn a_stuck_ffmpeg_is_stopped_by_the_watchdog() {
 /// ([`ffmpeg::ErrorTail`]).
 #[test]
 fn a_noisy_render_fails_with_its_last_words_bounded() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let fake = tmp.path().join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &fake,
         "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\n\
          i=0; while [ $i -lt 2000 ]; do echo \"noise $i\" >&2; i=$((i+1)); done\n\
          head -c 3000000 /dev/zero | tr '\\0' x >&2\nprintf '\\nthe end' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let tools = Tools {
         ffmpeg: fake.clone(),
         ffprobe: fake,
     };
-    crate::testutil::run_fresh(Command::new(&tools.ffmpeg).arg("-version"));
     let err = ffmpeg::run_export(&tools, &["out.mp4".into()], 4.0, &mut |_| {}).unwrap_err();
     let text = format!("{err:#}");
     assert!(
@@ -1898,11 +1895,10 @@ fn a_render_s_ffmpeg_dies_with_its_sopen_even_on_sigkill() {
         );
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let fake = tmp.path().join("ffmpeg");
     let pid_file = tmp.path().join("pid");
-    std::fs::write(
+    crate::testutil::write_stub(
         &fake,
         format!(
             "#!/bin/sh\n[ \"$1\" = -version ] && exit 0\ntrap '' PIPE\necho $$ > '{}'\n\
@@ -1910,10 +1906,7 @@ fn a_render_s_ffmpeg_dies_with_its_sopen_even_on_sigkill() {
              sleep 0.05; done\n",
             pid_file.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    crate::testutil::run_fresh(Command::new(&fake).arg("-version"));
+    );
     let test = "cut::edit_tests::a_render_s_ffmpeg_dies_with_its_sopen_even_on_sigkill";
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture", "--test-threads=1"])

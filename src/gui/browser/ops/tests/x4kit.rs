@@ -1006,7 +1006,8 @@ fn x4kit_a_message_shown_again_starts_afresh() {
 }
 
 /// On a window too short for the dialog, a message field's rows and a list's give way first,
-/// the most first, down to what fits; the box and its shadow stay inside the window.
+/// the most first, down to what fits; the box and its shadow stay inside the window. A text shown
+/// whole ([`Part::Whole`], F-lost-line) lays the box out exactly as a plain one, one row or two.
 #[test]
 fn x4kit_a_short_window_cuts_the_message_and_the_list_first() {
     let items: Vec<String> = (0..10).map(|k| format!("item {k}")).collect();
@@ -1047,6 +1048,24 @@ fn x4kit_a_short_window_cuts_the_message_and_the_list_first() {
             );
         }
         same_in_a_terminal(&drv);
+        // Its text shown whole lays the box out exactly as a plain one where no text is cut: one
+        // row, or two that the message and the list give way to (F-lost-line).
+        let grid = dialog::grid(&drv.ctx);
+        let two = "Pick one of the items in the list below, write the message above it, and then \
+                   press Run to go on.";
+        for (text, n) in [("Pick one.", 1), (two, 2)] {
+            let with = |part: Part| {
+                let mut all = parts.clone();
+                all[0] = part;
+                dialog::layout(grid, "Short", 40, &all)
+            };
+            let plain = with(Part::Text(text.into(), Ink::Text));
+            let whole = with(Part::Whole(text.into(), Ink::Text));
+            assert_eq!(format!("{whole:?}"), format!("{plain:?}"), "{w}x{h_px}");
+            let rows = dialog::wrap(text, whole.width());
+            assert_eq!(rows.len(), n, "{rows:?}");
+            assert_eq!(&whole.texts()[..n], &rows[..], "{w}x{h_px}: uncut");
+        }
     }
 }
 
@@ -1977,4 +1996,94 @@ fn x4kit_a_space_on_choices_the_screen_has_not_shown_chooses_nothing() {
     assert_eq!(h.one, None, "not shown when the Space came");
     drv.key(&mut h, Key::Space, Modifiers::NONE);
     assert_eq!(h.one, Some(1));
+}
+
+// ---------------------------------------------------------------------------------------------
+// F-lost-line: a text shown whole.
+
+/// A text longer than a narrow grid's row: three rows at 32 cells inside (a 40-column grid).
+const LONG: &str =
+    "`feature/long-name` has 12 commits on no other branch; 3 files lose their changes";
+
+/// [`LONG`] shown whole, a blank, a row of any of several over two rows at 32 cells, a blank and
+/// the buttons: eight rows inside at 40 columns, or seven with the choices scrolling in one.
+fn whole_dialog() -> Host {
+    let parts = vec![
+        Part::Whole(LONG.into(), Ink::Text),
+        Part::Blank,
+        any_of("On", &["origin", "backup", "mirror"]),
+        Part::Blank,
+        buttons(),
+    ];
+    Host::new("Delete", 40, parts)
+}
+
+/// The box's inside, its rows' texts without the frame and the blanks at their ends, one line:
+/// a text wrapped over rows reads as it was written.
+fn inside(l: &Layer) -> String {
+    (rows(l).iter())
+        .map(|r| r.trim().trim_matches('║').trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `h`'s box laid out on the window's grid now.
+fn laid(drv: &Driver, h: &Host) -> Layout {
+    dialog::layout(dialog::grid(&drv.ctx), &h.title, h.nominal, &h.parts)
+}
+
+/// F-lost-line: a text shown whole takes its rows from a run of choices before it is ever cut.
+/// On a 40×11 grid [`LONG`] wraps over its three rows, every word shown, and the choices scroll in
+/// one row (the wheel brings the next); the box stands whole. A text in its place loses its rows
+/// there instead (`…`). The same cells in a terminal.
+#[test]
+fn x4kit_a_whole_text_takes_rows_from_a_run_before_it_is_cut() {
+    let mut h = whole_dialog();
+    let mut drv = Driver::new(40.0 * CELL.x, 11.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Delete");
+    assert!(inside(&l).contains(LONG), "cut:\n{:#?}", rows(&l));
+    assert!(laid(&drv, &h).fits(), "{:#?}", rows(&l));
+    let all = rows(&l).join("\n");
+    assert!(all.contains("[ ] origin"), "{all}");
+    assert!(!all.contains("[ ] mirror"), "the choices scroll:\n{all}");
+    same_in_a_terminal(&drv);
+    let first = place(&l, "[ ] origin");
+    drv.wheel(&mut h, at_cell(first.x + 2, first.y), -1.0);
+    let l = boxed(&drv, "Delete");
+    let all = rows(&l).join("\n");
+    assert!(all.contains("[ ] mirror"), "the wheel scrolls them:\n{all}");
+    assert!(inside(&l).contains(LONG), "{all}");
+
+    // A plain text gives its rows first, as ever: the choices stand whole.
+    h.parts[0] = Part::Text(LONG.into(), Ink::Text);
+    drv.idle(&mut h, 2);
+    let l = boxed(&drv, "Delete");
+    assert!(
+        rows(&l).join("\n").contains("[ ] mirror"),
+        "{:#?}",
+        rows(&l)
+    );
+    assert!(!inside(&l).contains(LONG), "{:#?}", rows(&l));
+}
+
+/// F-lost-line: on a grid too small for a text shown whole beside one row of each part that
+/// gives way (40×10) the box does not stand whole ([`Layout::fits`]) and the text keeps every row;
+/// a row more (40×11) and it stands whole. The same cells in a terminal.
+#[test]
+fn x4kit_a_grid_too_small_for_a_whole_text_does_not_fit() {
+    let mut h = whole_dialog();
+    let mut drv = Driver::new(40.0 * CELL.x, 10.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    let layout = laid(&drv, &h);
+    assert!(!layout.fits(), "{:#?}", rows(&boxed(&drv, "Delete")));
+    let whole = dialog::wrap(LONG, 32);
+    assert_eq!(&layout.texts()[..whole.len()], &whole[..], "never cut");
+    same_in_a_terminal(&drv);
+    drv.resize(40.0 * CELL.x, 11.0 * CELL.y);
+    drv.idle(&mut h, 2);
+    assert!(laid(&drv, &h).fits());
+    assert!(inside(&boxed(&drv, "Delete")).contains(LONG));
+    same_in_a_terminal(&drv);
 }

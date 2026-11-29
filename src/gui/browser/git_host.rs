@@ -2023,6 +2023,11 @@ impl Browser {
         if self.ops.holds_keyboard() || self.viewer.is_some() || self.tree.is_some() {
             return;
         }
+        // The editor's menu, field or prompt — its recovery row too — has every key, Esc its
+        // Cancel (12 E6), even with the column's Git tab holding the keyboard.
+        if (self.editing.as_ref()).is_some_and(|e| e.view.asking()) {
+            return;
+        }
         let Some(i) = self.git_focused() else {
             return;
         };

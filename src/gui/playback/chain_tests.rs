@@ -160,16 +160,14 @@ fn sound_on_fractional_frame_pieces_does_not_drift_from_the_picture() {
 
 /// A stand-in ffmpeg (a shell script) written to `dir`: `body` runs with its arguments.
 fn stand_in(dir: &Path, body: &str) -> Tools {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("ffmpeg");
-    std::fs::write(
+    crate::testutil::write_stub(
         &path,
         format!("#!/bin/sh\n[ \"$1\" = -version ] && exit 0\n{body}\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Just written, it can be busy for a moment (Linux): started once to its end first.
-    crate::testutil::run_fresh(Command::new(&path).arg("-version"));
+    );
+    // Started once to its end first: the first start of a new executable can be slow (macOS
+    // checks it), and the chains' waits are timed.
+    Command::new(&path).arg("-version").output().unwrap();
     Tools {
         ffmpeg: path.clone(),
         ffprobe: path,

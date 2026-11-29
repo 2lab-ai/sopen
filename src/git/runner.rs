@@ -3073,15 +3073,10 @@ mod stop_lane_tests {
     /// The identity `id_fn!` reads for a pid with `ps` a stand-in, first on `PATH`, that prints
     /// a start time and exits `code` (a pid no `/proc` has, so Linux takes the `ps` branch too).
     fn identity_with_ps(code: i32) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let ps = dir.path().join("ps");
         let stand_in = format!("#!/bin/sh\necho 'Mon Nov 23 10:00:00 2026'\nexit {code}\n");
-        std::fs::write(&ps, stand_in).unwrap();
-        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Run once now: a just-written stand-in can be "busy" for a moment on Linux (testutil),
-        // and the shell below would fail to start it.
-        crate::testutil::run_fresh(&mut Command::new(&ps));
+        crate::testutil::write_stub(&ps, stand_in);
         let path = format!(
             "{}:{}",
             dir.path().display(),
@@ -3209,10 +3204,7 @@ mod stop_lane_tests {
     fn session_stand_in(dir: &Path) -> (PathBuf, PathBuf) {
         let (ssh, session) = (dir.join("ssh"), dir.join("session"));
         let words = crate::testutil::record_session(&session);
-        std::fs::write(&ssh, format!("#!/bin/sh\n{words}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::testutil::run_fresh(&mut Command::new(&ssh));
+        crate::testutil::write_stub(&ssh, format!("#!/bin/sh\n{words}\n"));
         (ssh, session)
     }
 

@@ -16,7 +16,8 @@
 //! - **The exits**: the bar on another file, a folder or `..`, F9, Tab — the display changes,
 //!   the preparation is cancelled and the preview dropped (a remote one's stream gives its
 //!   connection back for the next preparation, 06 §13; nothing of it is on disk); F4 on a text
-//!   file hands the side to xtools's editor (12 §6), which drops the preview until it closes;
+//!   file lends the preview's stream to the editor's whole read ([`Host::stream`], 12 E15) and
+//!   hands the side to xtools's editor once it opens, which drops the preview until it closes;
 //!   Enter or F3 takes the preview away as a viewer ([`Host::take`]); the window closing cancels
 //!   and does not wait ([`Host::cancel`]).
 //! - **Held, not drawn** (a viewer covers the panels): the preview is told
@@ -479,6 +480,19 @@ impl Host {
                 Taken::Nothing
             }
             None => Taken::Nothing,
+        }
+    }
+
+    /// F4 on the file at `path` (12 §7.4, E15): the stream of its preview on screen, which the
+    /// editor's whole read is lent — the preview is not taken: it stays as it is, so a read that
+    /// fails or is cancelled leaves it so, and it goes as any preview does once the editor opens
+    /// (its stream's session back to the window, 06 §13). `None`: no preview of it is ready, or
+    /// it reads through none (a local file, an image read whole).
+    pub fn stream(&self, path: &str) -> Option<prepare::Stream> {
+        let shows = self.display.as_ref().is_some_and(|w| w.path == path);
+        match &self.shown {
+            Some(Shown::Ready(preview)) if shows => preview.stream().cloned(),
+            _ => None,
         }
     }
 

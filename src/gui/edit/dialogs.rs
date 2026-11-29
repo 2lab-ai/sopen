@@ -15,7 +15,9 @@
 //!   pass). Each opens with the keyboard on `[ Cancel ]` (E6): Enter presses the button that has
 //!   it, Esc is Cancel, ← → Tab and Shift+Tab move it — but not in the pass it opens in, nor
 //!   when the same box opens again from outside — and a letter answers nothing. One opened from
-//!   outside (an exit, a Save's end) disarms a waiting `^K` or `^S`.
+//!   outside (an exit, a Save's end) disarms a waiting `^K` or `^S`. The recovery row (§9.5,
+//!   ED-recover: Restore · Later · Discard for a journal an earlier session left, the binding's
+//!   at F4) is one of them, its keyboard on Later and Esc Later.
 //! - **The menus** (F10, or a click on a name in the title row): the bar on a name — ← →, a
 //!   name's letter, Enter or ↓ drops its items — then the items as a box under the name (the
 //!   kit's, laid on a grid of its own size there), the bar's row with the keyboard (↑ ↓; ← → the
@@ -86,6 +88,31 @@ pub enum Chosen {
     Reload,
     /// The conflict dialog's Overwrite (`Session::overwrite`, E23).
     Overwrite,
+    /// The recovery row's answer (§9.5, ED-recover): what becomes of the journal it offers.
+    Recover(Recover),
+}
+
+/// The recovery row's choices (07 §3): Restore rebuilds the edits from the journal
+/// (`edit::file::restore`), Later keeps it for the next F4, Discard removes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recover {
+    Restore,
+    Later,
+    Discard,
+}
+
+/// The recovery row (§9.5, 07 §3; ED-recover): a journal an earlier session left, offered at F4
+/// over the file as it is, from the binding's listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// What it is: its date, its size on the disk, where it is kept.
+    pub line: String,
+    /// Why Restore is not offered — the model refuses the journal — and what to do instead, in
+    /// the error colour; `None`: Restore is offered.
+    pub refused: Option<String>,
+    /// What else to read first: the file that cannot be read now, a cut-off Save, the journals
+    /// still to come.
+    pub notes: Vec<String>,
 }
 
 /// What the prompts say of the file and offer, from the binding's `Session`.
@@ -113,6 +140,10 @@ const REPLACE_ASK: &str = "Replace this one? Y replaces it · N skips it · Esc 
 /// The close prompt's title and nominal width, the hex window's (07 §10).
 const PROMPT_TITLE: &str = "Unsaved changes";
 const WIDE: usize = 52;
+
+/// The recovery row's title, and what its buttons do (cells have no hover; ED-recover).
+const RECOVER_TITLE: &str = "Unsaved edits kept";
+const RECOVER_HINT: &str = "Later (Esc) keeps them for the next F4; Discard deletes them";
 
 /// Find's options field, in cells: Turbo's five letters and the caret.
 const OPTIONS_CELLS: u16 = 7;
@@ -154,6 +185,8 @@ pub(super) enum Up {
     },
     /// §9.2's Reload, asked first.
     Reload,
+    /// §9.5's recovery row (ED-recover).
+    Recover(Kept),
 }
 
 /// Find's fields as typed.
@@ -555,16 +588,20 @@ enum Choice {
     Overwrite,
     Type,
     Item(usize),
+    Restore,
+    Later,
 }
 
 /// A box laid out: its id, its layout, where its grid's corner is on the editor's grid, and
-/// its buttons in their order — whether each is on, and what it does.
+/// its buttons in their order — whether each is on, and what it does; `first`: the button that
+/// has the keyboard when it opens, where that is not the last (Cancel's place, E6).
 struct Boxed {
     id: egui::Id,
     layout: dialog::Layout,
     at: (u16, u16),
     buttons: Vec<(egui::Id, Choice, bool)>,
     menu: bool,
+    first: Option<Choice>,
 }
 
 impl EditView {
@@ -692,6 +729,14 @@ impl EditView {
         self.dialogs.copied = None;
     }
 
+    /// The recovery row over the editor (§9.5, ED-recover): the binding's, at F4 on a file whose
+    /// journal an earlier session left. It opens with the keyboard on Later — E6's rule, Later
+    /// being the choice that changes nothing — and Esc, or a click outside it, is Later. What it
+    /// chose comes back as [`Chosen::Recover`].
+    pub fn recover(&mut self, kept: Kept) {
+        self.prompt(Up::Recover(kept));
+    }
+
     /// The dialog a command opens: F10's bar, Find's or Go to's field, Find again; and the
     /// encoding question a typed character raised (E37), whose box is the editor's question.
     pub(super) fn open(&mut self, command: &Command) {
@@ -774,7 +819,7 @@ impl EditView {
     fn title_clicks(&mut self, ui: &mut egui::Ui, grid: &Grid, y: u16, wide: bool) {
         let prompt = matches!(
             self.dialogs.up,
-            Up::Close(_) | Up::Conflict { .. } | Up::Reload
+            Up::Close(_) | Up::Conflict { .. } | Up::Reload | Up::Recover(_)
         );
         if prompt || self.ed.question().is_some() {
             return;
@@ -1457,6 +1502,7 @@ impl EditView {
                 at,
                 buttons: all,
                 menu: false,
+                first: None,
             }
         };
         let text = |t: String| Part::Text(t, Ink::Text);
@@ -1518,6 +1564,23 @@ impl EditView {
                 let buttons = vec![("Reload", Choice::Reload), ("Cancel", Choice::Cancel)];
                 prompt("reload", "Reload", vec![text(ask)], buttons, vec![])
             }
+            Up::Recover(kept) => {
+                let mut parts = vec![text(kept.line.clone())];
+                if let Some(why) = &kept.refused {
+                    parts.push(Part::Text(why.clone(), Ink::Error));
+                }
+                parts.extend(kept.notes.iter().map(|n| Part::Text(n.clone(), Ink::Weak)));
+                let mut buttons = Vec::new();
+                if kept.refused.is_none() {
+                    buttons.push(("Restore", Choice::Restore));
+                }
+                buttons.extend([("Later", Choice::Later), ("Discard", Choice::Discard)]);
+                // Cells have no hover: what Later and Discard do is a row under the buttons.
+                let after = vec![Part::Text(RECOVER_HINT.to_string(), Ink::Weak)];
+                let mut b = prompt("recover", RECOVER_TITLE, parts, buttons, after);
+                b.first = Some(Choice::Later);
+                b
+            }
             Up::None => {
                 let ask = self.ed.question()?;
                 let buttons = vec![("Type", Choice::Type), ("Cancel", Choice::Cancel)];
@@ -1577,6 +1640,7 @@ impl EditView {
             at,
             buttons,
             menu: true,
+            first: None,
         }
     }
 
@@ -1611,9 +1675,15 @@ impl EditView {
             // (E6); Enter there presses Cancel.
             let new = self.dialogs.shown != Some(b.id);
             let has = on.iter().position(|id| ctx.memory(|m| m.has_focus(*id)));
+            // The recovery row's is on Later, the choice that changes nothing (ED-recover).
+            let first = (b.first)
+                .and_then(|want| {
+                    (b.buttons.iter().filter(|(.., on)| *on)).position(|(_, c, _)| *c == want)
+                })
+                .unwrap_or(on.len() - 1);
             let mut i = match has {
                 Some(i) if !new => i,
-                _ => on.len() - 1,
+                _ => first,
             };
             // The box places the keyboard: egui's own arrow move is not made — nor, in its
             // first pass, Tab's.
@@ -1673,6 +1743,20 @@ impl EditView {
     /// What a box's button (or Esc, or a click outside it: `closed`) chose.
     fn answer(&mut self, choice: Option<Choice>, closed: bool) {
         let up = std::mem::take(&mut self.dialogs.up);
+        if let Up::Recover(_) = up {
+            let answer = match choice {
+                None if !closed => {
+                    self.dialogs.up = up;
+                    return;
+                }
+                Some(Choice::Restore) => Recover::Restore,
+                Some(Choice::Discard) => Recover::Discard,
+                // Esc, a click outside it, Later: the journal stays for the next F4.
+                _ => Recover::Later,
+            };
+            self.dialogs.chosen.push(Chosen::Recover(answer));
+            return;
+        }
         let question = up == Up::None && self.ed.question().is_some();
         let choice = match choice {
             None if !closed => {

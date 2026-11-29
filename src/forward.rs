@@ -2255,9 +2255,6 @@ mod tests {
              printf 'sopen-xtools-st'; sleep 0.2; printf 'ate {\"v\":1}\\n'\n\
              head -c 10000 /dev/zero | tr '\\000' b >&2; echo >&2\n",
         );
-        // Run once now (it writes no file): a just-written stand-in can be "busy" for a moment on
-        // Linux (testutil), and the switch would fail to start it.
-        crate::testutil::run_fresh(&mut Command::new(&ssh));
         let switch = Switch {
             ssh: ssh.as_os_str(),
             connection: vec![],
@@ -2329,7 +2326,6 @@ mod tests {
         let session = tmp.path().join("session");
         let words = crate::testutil::record_session(&session);
         executable(&ssh, &format!("#!/bin/sh\n{words}\n"));
-        crate::testutil::run_fresh(&mut Command::new(&ssh));
         let switch = Switch {
             ssh: ssh.as_os_str(),
             connection: vec![],
@@ -2776,7 +2772,6 @@ mod tests {
             &ssh,
             &format!(
                 "#!/bin/sh\n\
-                 [ \"$1\" = warm ] && exit 0\n\
                  printf '%s %s\\n' \"$$\" \"$PPID\" >> {pids}\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> {calls}\n\
                  echo --- >> {calls}\n\
@@ -2787,9 +2782,6 @@ mod tests {
                 calls = file("calls"),
             ),
         );
-        // Run once now (`warm` ends it before it records anything): a just-written stand-in can
-        // be "busy" for a moment on Linux (testutil), and the tunnel would fail to start it.
-        crate::testutil::run_fresh(Command::new(&ssh).arg("warm"));
         ssh
     }
 
@@ -3453,8 +3445,7 @@ tcp4       0      0  127.0.0.1.1234         *.*                    LISTEN       
 
     fn executable(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_stub(path, body);
     }
 
     /// A stand-in for HOST: a home, and a `bin` that is the whole PATH — links to [`TOOLS`], a

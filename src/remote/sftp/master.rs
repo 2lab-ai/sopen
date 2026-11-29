@@ -357,7 +357,7 @@ mod tests {
         let ssh = dir.join("ssh");
         let d = dir.display();
         let session = crate::testutil::record_session(&dir.join("session"));
-        std::fs::write(
+        crate::testutil::write_stub(
             &ssh,
             format!(
                 "#!/bin/sh\n\
@@ -380,13 +380,7 @@ mod tests {
                  esac\n\
                  exit 1\n"
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Started once while Linux may still call it busy (ETXTBSY), so the calls under test
-        // start it at once.
-        crate::testutil::run_fresh(Command::new(&ssh).arg("warm"));
+        );
         ssh
     }
 

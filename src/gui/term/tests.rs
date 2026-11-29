@@ -1002,6 +1002,22 @@ fn tmux_skip(why: &str) -> Option<Vt> {
     None
 }
 
+/// A private tmux server by its socket, killed when this goes, whatever way its test leaves.
+struct TmuxServer(std::path::PathBuf);
+
+impl Drop for TmuxServer {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&self.0)
+            .arg("kill-server")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 /// The screen a private tmux server shows after `bytes` (`capture-pane -e`, its SGR read here),
 /// `cols` × `rows`, and its cursor while it shows (10 §15's second emulator); `None` — skipped —
 /// without tmux, or with one whose output this reader does not know.
@@ -1013,19 +1029,35 @@ fn tmux_screen(bytes: &[u8], cols: u16, rows: u16) -> Option<Vt> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("screen.bin");
     std::fs::write(&file, bytes).unwrap();
-    let server = format!("sopen-term-test-{}", std::process::id());
-    let tmux = |args: &[&str]| {
-        let out = std::process::Command::new("tmux")
-            .args(["-L", &server, "-f", "/dev/null"])
+    // A server of this call's own: two tests of this process asking at once would otherwise
+    // share one (a name per process), and one would read or kill the other's pane. Its socket is
+    // in a short folder of its own under /tmp, not under TMPDIR: a socket's path has at most 104
+    // bytes on macOS, 108 on Linux. Killed when this returns, a panic included, before that
+    // folder goes.
+    let sockets = tempfile::Builder::new()
+        .prefix("st")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = sockets.path().join("tmux.sock");
+    let killed = TmuxServer(socket.clone());
+    let run = |args: &[&str]| {
+        std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(["-f", "/dev/null"])
             .args(args)
             .env("TERM", "xterm-256color")
             .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
+            .unwrap()
     };
+    let tmux = |args: &[&str]| String::from_utf8(run(args).stdout).unwrap();
     let shell = format!("cat '{}'; sleep 60", file.display());
     let (w, h) = (cols.to_string(), rows.to_string());
-    tmux(&["new-session", "-d", "-x", &w, "-y", &h, "-s", "t", &shell]);
+    let made = run(&["new-session", "-d", "-x", &w, "-y", &h, "-s", "t", &shell]);
+    if !made.status.success() {
+        let said = String::from_utf8_lossy(&made.stderr);
+        return tmux_skip(&format!("tmux new-session failed: {}", said.trim()));
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && !tmux(&["capture-pane", "-t", "t", "-p"]).contains("1Help") {
         std::thread::sleep(Duration::from_millis(50));
@@ -1033,7 +1065,7 @@ fn tmux_screen(bytes: &[u8], cols: u16, rows: u16) -> Option<Vt> {
     let screen = tmux(&["capture-pane", "-t", "t", "-p", "-e", "-N"]);
     let format = "#{cursor_x},#{cursor_y},#{cursor_flag}";
     let cursor = tmux(&["display", "-p", "-t", "t", format]);
-    tmux(&["kill-server"]);
+    drop(killed);
     // The reader is strict (any sequence it does not know panics): a tmux that writes another
     // one is a skip, not a failure, unless tmux is required.
     let read = std::panic::catch_unwind(|| {

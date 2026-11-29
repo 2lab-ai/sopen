@@ -17,7 +17,7 @@ use crate::remote::exec;
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -973,15 +973,10 @@ fn counted_repo(fx: &Fixture, name: &str) -> (PathBuf, PathBuf) {
     let repo = fx.repo(name);
     let counter = fx.root.join(format!("{name}-counter"));
     let hook = repo.join(".git/hooks/post-commit");
-    std::fs::write(
+    crate::testutil::write_stub(
         &hook,
         format!("#!/bin/sh\necho ran >> {}\n", sh_word(&counter)),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Run once now: a just-written hook can be "busy" for a moment on Linux (testutil).
-    crate::testutil::run_fresh(&mut Command::new(&hook));
-    std::fs::remove_file(&counter).unwrap();
+    );
     (repo, counter)
 }
 
@@ -1394,10 +1389,7 @@ fn no_git_is_said_as_such() {
     let bin = fx.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     for (name, body) in [("uname", "echo Darwin"), ("xcode-select", "exit 2")] {
-        let p = bin.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::testutil::run_fresh(&mut Command::new(&p));
+        crate::testutil::write_stub(bin.join(name), format!("#!/bin/sh\n{body}\n"));
     }
     for tool in ["env", "sh"] {
         std::os::unix::fs::symlink(which(tool).unwrap(), bin.join(tool)).unwrap();
@@ -1415,8 +1407,7 @@ fn which_local_git() {
     let bin = tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let git = bin.join("git");
-    std::fs::write(&git, "").unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::write_stub(&git, "");
     let env = |sopen_git: Option<&str>, path: &Path| {
         let path = path.as_os_str().to_os_string();
         let sopen_git = sopen_git.map(OsString::from);
