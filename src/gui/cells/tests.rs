@@ -298,10 +298,10 @@ fn each_glyph_is_painted_at_its_own_cell() {
     assert_painted_as_seen(&shapes, &layer);
 }
 
-/// Only a glyph wider than its cells is cut to them — `⇧` is 9.6 points in egui's own font, a
-/// cell wide by unicode-width (an emoji drawn over two cells is the same case) — so a full
-/// 100×30 screen of text, Hangul and emoji is one draw call, and with that glyph three; nothing
-/// of it is seen outside its cell.
+/// Only a glyph wider than its cells is cut to them — `ﬀ` is 10 points in egui's own Ubuntu
+/// Light (neither JetBrains Mono nor the VGA font has it), a cell wide by unicode-width (an emoji
+/// drawn over two cells is the same case) — so a full 100×30 screen of text, Hangul and emoji is
+/// one draw call, and with that glyph three; nothing of it is seen outside its cell.
 #[test]
 fn only_a_glyph_wider_than_its_cells_is_cut_to_them() {
     let ctx = skin();
@@ -315,12 +315,12 @@ fn only_a_glyph_wider_than_its_cells_is_cut_to_them() {
     assert!(glyphs(&shapes).len() > 2900);
     assert_eq!(ctx.tessellate(shapes, 1.0).len(), 1, "one draw call");
 
-    let arrow = ctx.fonts_mut(|f| {
-        f.layout_no_wrap("⇧".to_string(), chrome::font(), Color32::WHITE)
+    let ligature = ctx.fonts_mut(|f| {
+        f.layout_no_wrap("ﬀ".to_string(), chrome::font(), Color32::WHITE)
             .size()
     });
-    assert_eq!((width("⇧"), arrow.x > CELL.x), (1, true), "{arrow:?}");
-    put(&mut buf, 40, 7, "⇧", 1, body());
+    assert_eq!((width("ﬀ"), ligature.x > CELL.x), (1, true), "{ligature:?}");
+    put(&mut buf, 40, 7, "ﬀ", 1, body());
     let (shapes, layers) = pass(&ctx, size, |p| paint(p, Pos2::ZERO, &buf, None));
     let cell = layers[0].rect(Cells::new(40, 7, 1, 1));
     let own: Vec<Rect> = glyphs(&shapes)
@@ -472,15 +472,19 @@ fn hangul_and_emoji_take_two_cells_each() {
     assert_painted_as_seen(&shapes, &layer);
 }
 
-/// With the fonts a window has (the system font provider for Hangul), the name's glyphs still
-/// stand at their cells: the font's Hangul fits a glyph's two cells (13.84 pt on the Mac, 14.72
-/// on Linux, 10 §10), and laid out as one text — egui's own layout — the name would end before
-/// its 18th cell, off the grid.
+/// With the fonts a window has (the system font provider, the Hangul face it gives pinned:
+/// `fonts::install_window`), the name's glyphs still stand at their cells: a Hangul syllable at
+/// `FONT_SIZE` is narrower than its two cells (11.53 points in Apple SD Gothic Neo, 12.27 in Noto
+/// Sans Mono CJK KR, 13.33 in WenQuanYi Zen Hei, 10 §10) and centred in them, and laid out as one
+/// text — egui's own layout — the name would end before its 18th cell, off the grid.
 #[test]
 fn the_grid_never_drifts_with_the_installed_fonts() {
+    use crate::gui::fonts;
     use egui_system_font_provider::SystemFontProvider;
-    let ctx = skin();
+    let ctx = egui::Context::default();
     ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+    fonts::install_window(&ctx, fonts::window_hangul());
+    set_recording(&ctx, true);
     let name = "한글 문서 초안.txt";
     let mut buf = empty(20, 1);
     put(&mut buf, 0, 0, name, 20, body());
@@ -499,29 +503,42 @@ fn the_grid_never_drifts_with_the_installed_fonts() {
         vec![0.0, 2.0, 5.0, 7.0, 10.0, 12.0, 14.0, 15.0, 16.0, 17.0]
     );
     let f = chrome::font();
-    let han = ctx.fonts_mut(|fonts| {
-        fonts
-            .has_glyph(&f, '한')
-            .then(|| fonts.glyph_width(&f, '한'))
-    });
-    let Some(han) = han else {
+    if !ctx.fonts_mut(|fonts| fonts.has_glyph(&f, '한')) {
         eprintln!("skipping the font's measures: no installed font with Hangul");
         return;
-    };
-    // A font whose Hangul is a full em (16 points) may measure a hair over it.
-    assert!(han <= 2.0 * CELL.x + 0.05, "한 is {han} pt");
+    }
+    // Narrower than its two cells, and centred in them to the nearest point: its galley stands
+    // at the cells' corner, the glyph after a leading space of half the room (`laid_out`).
+    let mut hangul = 0;
+    for c in &shapes {
+        let egui::Shape::Text(t) = &c.shape else {
+            continue;
+        };
+        let glyph = &t.galley.rows[0].glyphs[0];
+        if !('\u{AC00}'..='\u{D7A3}').contains(&glyph.chr) {
+            continue;
+        }
+        hangul += 1;
+        let room = 2.0 * CELL.x - glyph.advance_width;
+        assert!(room >= 1.0, "{:?} is {} pt", glyph.chr, glyph.advance_width);
+        let off_centre = glyph.pos.x - room / 2.0;
+        assert!(
+            off_centre.abs() <= 0.5,
+            "{:?} {off_centre} pt off",
+            glyph.chr
+        );
+    }
+    assert_eq!(hangul, 6);
     let one_text = ctx.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(name.to_string(), f.clone(), Color32::WHITE)
             .size()
             .x
     });
-    if han < 2.0 * CELL.x {
-        assert!(
-            one_text < 18.0 * CELL.x,
-            "laid out as one text: {one_text} pt"
-        );
-    }
+    assert!(
+        one_text < 18.0 * CELL.x,
+        "laid out as one text: {one_text} pt"
+    );
 }
 
 /// The caret is the two scan lines at its cell's foot in the cell's foreground, after the

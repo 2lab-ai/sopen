@@ -272,11 +272,15 @@ Under construction — see [`.prd/01-spec.md`](.prd/01-spec.md).
 
 ## Credits
 
-The windows' font is PxPlus IBM VGA 8x16 (`assets/fonts/PxPlus_IBM_VGA_8x16.ttf`) from
+The windows' font is JetBrains Mono NL (`assets/fonts/JetBrainsMonoNL-Regular.ttf`) by
+[The JetBrains Mono Project Authors](https://github.com/JetBrains/JetBrainsMono), licensed under the
+[SIL Open Font License 1.1](https://scripts.sil.org/OFL) (`assets/fonts/OFL-JetBrainsMono.txt`). The
+frames and the code page 437 glyphs it lacks are PxPlus IBM VGA 8x16
+(`assets/fonts/PxPlus_IBM_VGA_8x16.ttf`) from
 [The Ultimate Oldschool PC Font Pack](https://int10h.org/oldschool-pc-fonts/) by VileR, licensed
 under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
-(`assets/fonts/LICENSE-PxPlus_IBM_VGA_8x16.txt`); `sopen --version` and `sopen --help` print the
-credit too. The look follows PC Tools by Central Point Software.
+(`assets/fonts/LICENSE-PxPlus_IBM_VGA_8x16.txt`). `sopen --version` and `sopen --help` print both
+credits too. The look follows PC Tools by Central Point Software.
 
 Voice/music separation: UVR-MDX-NET-Voc_FT from Ultimate Vocal Remover (Anjok07 & aufr33, MIT —
 credit requested by its authors); ONNX conversion and engine: k2-fsa/sherpa-onnx (Apache-2.0).
@@ -290,4 +294,4 @@ If you are an AI agent working on this repository, read [`AGENTS.md`](AGENTS.md)
 
 ## License
 
-MIT (the font and the libraries named in [Credits](#credits) keep their own licences).
+MIT (the fonts and the libraries named in [Credits](#credits) keep their own licences).

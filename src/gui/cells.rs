@@ -521,15 +521,17 @@ fn slots(buf: &Buffer, y: u16) -> Vec<Slot<'_>> {
 }
 
 /// Paints `buf` with its cell (0, 0) at `origin`: per row one rectangle per run of a background,
-/// then each glyph at its own cell's corner in the skin's font, and the caret as the two scan
-/// lines at its cell's foot in the cell's foreground. A glyph wider than the cells it takes (an
-/// emoji in a font that draws it over two, 10 §10) is cut to them; only such a glyph gets a clip
-/// of its own, as each clip is a draw call of its own and the rest of the screen stays one. A cell
-/// with no RGB background is not painted (what is under it shows); a glyph with no RGB
-/// foreground is in the skin's text colour. Recorded as a [`Layer`] when recording is on.
+/// then each glyph at its own cell's corner in the skin's font — a frame's glyph and `↔` in the
+/// frames' ([`in_frame_font`]) — and the caret as the two scan lines at its cell's foot in the
+/// cell's foreground. A wide glyph narrower than its cells (a Hangul syllable in most fonts) is
+/// centred in them ([`laid_out`]). A glyph wider than the cells it takes (an emoji in a font that
+/// draws it over two, 10 §10) is cut to them; only such a glyph gets a clip of its own, as each
+/// clip is a draw call of its own and the rest of the screen stays one. A cell with no RGB
+/// background is not painted (what is under it shows); a glyph with no RGB foreground is in the
+/// skin's text colour. Recorded as a [`Layer`] when recording is on.
 pub fn paint(painter: &egui::Painter, origin: Pos2, buf: &Buffer, caret: Option<Position>) {
     let a = buf.area;
-    let font = chrome::font();
+    let (font, frames) = (chrome::font(), chrome::frame_font());
     let fg_of = |s: &Slot| s.fg.unwrap_or(chrome::PALETTE.text);
     for y in a.top()..a.bottom() {
         let row = slots(buf, y);
@@ -548,7 +550,12 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, buf: &Buffer, caret: Option<
             .filter(|s| s.width > 0 && !s.symbol.trim().is_empty())
         {
             let cells = rect_at(origin, Cells::new(s.x, y, s.width, 1));
-            let galley = painter.layout_no_wrap(s.symbol.to_string(), font.clone(), fg_of(s));
+            let font = if s.symbol.chars().any(in_frame_font) {
+                &frames
+            } else {
+                &font
+            };
+            let galley = laid_out(painter, s.symbol, font, fg_of(s), s.width);
             if cells.contains_rect(Rect::from_min_size(cells.min, galley.size())) {
                 painter.galley(cells.min, galley, fg_of(s));
             } else {
@@ -568,6 +575,28 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, buf: &Buffer, caret: Option<
         painter.rect_filled(foot, 0.0, fg);
     }
     record(painter, origin, buf, caret);
+}
+
+/// `symbol` laid out alone in `font`, for `cells` cells from their corner: a glyph of two or more
+/// cells narrower than them by two points or more is centred in them by whole points, laid out
+/// after a leading space, so its galley still stands at the cells' corner (the read-back and the
+/// test kit find it there) and inside them.
+fn laid_out(
+    painter: &egui::Painter,
+    symbol: &str,
+    font: &egui::FontId,
+    color: Color32,
+    cells: u16,
+) -> Arc<egui::Galley> {
+    let galley = painter.layout_no_wrap(symbol.to_string(), font.clone(), color);
+    let room = f32::from(cells) * CELL.x - galley.size().x;
+    if cells < 2 || room < 2.0 {
+        return galley;
+    }
+    let mut job =
+        egui::text::LayoutJob::simple(symbol.to_string(), font.clone(), color, f32::INFINITY);
+    job.sections[0].leading_space = (room / 2.0).round();
+    painter.layout_job(job)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1201,6 +1230,14 @@ pub fn colors(l: &Layer, cells: Cells) -> Vec<Color32> {
 /// A frame's or a scroll bar's glyph (box drawing, blocks and shades): never part of a text.
 pub fn frame_glyph(c: char) -> bool {
     matches!(c, '\u{2500}'..='\u{259F}')
+}
+
+/// Whether [`paint`] draws `c` in the frames' font (`chrome::frame_font`, the VGA font's, whose
+/// glyphs keep to their cell): a [`frame_glyph`], whose lines join row to row, and `↔` — the git
+/// panel's `main↔origin` (`chrome::git::BOTH`) — which JetBrains Mono draws 1.07 points into the
+/// cell on each side (−80..680 of its 600-unit advance). Every other glyph is the skin's font's.
+pub fn in_frame_font(c: char) -> bool {
+    frame_glyph(c) || c == '↔'
 }
 
 /// Whether a cell showing `symbol` in `fg` on `bg` is a frame's or a scroll bar's, never part of

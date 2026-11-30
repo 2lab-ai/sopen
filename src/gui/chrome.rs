@@ -1,6 +1,6 @@
 //! The skin: every xtools window looks like PC Shell, the file manager of PC Tools Deluxe 5.5 / 6
-//! (Central Point Software) — the VGA text font on a grid of 8×16 cells, light grey text on DOS
-//! blue, windows framed in box lines (a white double line around the active one, a light grey
+//! (Central Point Software) — text on a grid of 8×16 cells, light grey on DOS blue, windows
+//! framed in the VGA font's box lines (a white double line around the active one, a light grey
 //! single line around the others) with their title in the top border, the white-on-light-red
 //! highlight bar, the red program block on a cyan title row with the clock at its right end, the
 //! F-key row (the digit on black, the label black on cyan, ten slots across), the scroll bar on a
@@ -11,12 +11,22 @@
 //! [`install`] puts the look into a window's context: the shell does it before the first frame
 //! of every window, and the test kit's driver does the same, so tests lay out what the owner sees.
 //!
-//! The font is "PxPlus IBM VGA 8x16" from The Ultimate Oldschool PC Font Pack by VileR
-//! (<https://int10h.org/oldschool-pc-fonts/>), CC BY-SA 4.0 (`assets/fonts/`). Its outlines are
-//! the VGA glyphs' pixels, so it is crisp at 16 points: one font pixel is one point (one or two
-//! screen pixels). It has the 256 CP437 glyphs at their Unicode points — box lines, `░`, the
-//! ☺♥▲ control glyphs the hex window shows — and no Hangul: those come from the installed font
-//! eframe's system font provider finds (see [`super::fonts`]).
+//! The font (owner, 2026-11-30) is JetBrains Mono NL Regular 2.304 — JetBrains Mono without
+//! ligatures, since egui shapes a run of text and a ligature would not match the cells — by The
+//! JetBrains Mono Project Authors (<https://github.com/JetBrains/JetBrainsMono>), SIL Open Font
+//! License 1.1 (`assets/fonts/`, the upstream file unmodified). At [`FONT_SIZE`] its advance is a
+//! cell's 8 points; its line is set to the cell's 16 in memory ([`LINE`]), so every text egui lays
+//! out, the cells' and the labels' and the fields', keeps a cell's row.
+//!
+//! The second face is "PxPlus IBM VGA 8x16" from The Ultimate Oldschool PC Font Pack by VileR
+//! (<https://int10h.org/oldschool-pc-fonts/>), CC BY-SA 4.0 (`assets/fonts/`), at 16 points: its
+//! outlines are the VGA glyphs' pixels, one font pixel a point (one or two screen pixels). It has
+//! the 256 CP437 glyphs at their Unicode points: it draws the ones JetBrains Mono lacks (the
+//! ☺♥◘ control glyphs the hex window shows), and the frames — box lines, blocks and shades — and
+//! `↔` come from it alone ([`frame_font`]): its `│` is exactly a row and joins the next, its `↔`
+//! keeps to its cell. Neither has Hangul: it comes from the installed font eframe's system font
+//! provider finds, pinned into the window on a baseline that keeps its foot in the row (see
+//! [`super::fonts`]).
 
 pub mod git;
 pub mod tree;
@@ -49,17 +59,42 @@ pub mod cga {
 
 use cga::*;
 
-/// One character cell, in points: the VGA font's 8×16 at [`FONT_SIZE`].
+/// One character cell, in points: JetBrains Mono's advance at [`FONT_SIZE`] by its row
+/// ([`LINE`]), and the VGA font's 8×16.
 pub const CELL: Vec2 = Vec2::new(8.0, 16.0);
 
-/// Every text sopen shows is this size: the font's own pixel grid, so it is never blurred.
-pub const FONT_SIZE: f32 = 16.0;
+/// Every text sopen shows is this size: 40/3 points, the em at which JetBrains Mono's advance,
+/// 600 of its 1000 units, is a cell's 8 points — as the f32 one step over the nearest to 40/3
+/// (13.333333), at which egui's advance (600 × size / 1000, epaint `fonts.rs:704`) is exactly
+/// 8.0 points, and 16.0 pixels at 2 pixels per point, where the nearest gives 7.9999995.
+pub const FONT_SIZE: f32 = 13.333_334;
+
+/// JetBrains Mono NL Regular (see the module docs for its source and licence).
+pub(crate) const JETBRAINS_MONO: &[u8] =
+    include_bytes!("../../assets/fonts/JetBrainsMonoNL-Regular.ttf");
+
+/// The name JetBrains Mono goes by in egui's font definitions.
+pub const JETBRAINS_MONO_FONT: &str = "JetBrains Mono NL";
+
+/// JetBrains Mono's line in its units: 1008 over the baseline and 192 under it, 1.2 em — the
+/// cell's 16 points at [`FONT_SIZE`] — where its own is 1020 and 300 (17.6 points). egui's row
+/// is the family's first face's ascent less its descent, each rounded to 1/32 point
+/// (epaint 0.37 `font_face.rs:596-624`): 13.4375 + 2.5625. The baseline is that ascent on a
+/// whole pixel (`text_layout.rs:1100-1112`): 13 at 1 pixel per point, 13.5 at 2. There `g`'s tail
+/// (180 under it, 2.4 points) ends inside the row; at 2 so does the ring of `Å` (994 over it,
+/// 13.25 points), which at 1 reaches a pixel line over the row's top — no whole-pixel baseline
+/// keeps both, and the foot is the one the next row's background would cut.
+const LINE: [i16; 2] = [1008, -192];
 
 /// The VGA font (see the module docs for its source and licence).
-const VGA: &[u8] = include_bytes!("../../assets/fonts/PxPlus_IBM_VGA_8x16.ttf");
+pub(crate) const VGA: &[u8] = include_bytes!("../../assets/fonts/PxPlus_IBM_VGA_8x16.ttf");
 
 /// The name the VGA font goes by in egui's font definitions.
 pub const VGA_FONT: &str = "PxPlus IBM VGA 8x16";
+
+/// The family the frames are drawn in ([`frame_font`]): the VGA font, then JetBrains Mono for
+/// the box glyphs code page 437 lacks (`━`, `╭`, `▁`, … in a file's own text).
+pub const FRAME_FAMILY: &str = "frames";
 
 /// An F-key the bottom row lists: its number and what it does here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,9 +435,19 @@ impl Palette {
     }
 }
 
-/// The font of everything sopen writes: the VGA font at [`FONT_SIZE`].
+/// The font of everything sopen writes: JetBrains Mono at [`FONT_SIZE`].
 pub fn font() -> FontId {
     FontId::monospace(FONT_SIZE)
+}
+
+/// The font a frame's glyph is drawn in (`cells::frame_glyph`: box lines, blocks and shades),
+/// and `↔` (`cells::in_frame_font`): the VGA font's, at 16 points like every VGA glyph, whose `│`
+/// is exactly a row, so frames join with nothing over the row above or below (JetBrains Mono's
+/// `│` spans −2.1 to 18.1 points of it), and whose `↔` keeps to its cell.
+pub fn frame_font() -> FontId {
+    static FAMILY: OnceLock<egui::FontFamily> = OnceLock::new();
+    let family = FAMILY.get_or_init(|| egui::FontFamily::Name(FRAME_FAMILY.into()));
+    FontId::new(FONT_SIZE, family.clone())
 }
 
 /// The font of the list and the text viewer.
@@ -410,23 +455,73 @@ pub fn mono(ui: &egui::Ui) -> FontId {
     egui::TextStyle::Monospace.resolve(ui.style())
 }
 
-/// The fonts: the VGA font first in both families, then egui's own for anything it lacks; the
-/// system font provider eframe adds comes after (Hangul).
+/// JetBrains Mono with its line set to [`LINE`] in memory: in `hhea` and in OS/2's typographic
+/// metrics, which it uses (its USE_TYPO_METRICS flag, as skrifa reads it, `metrics.rs:143-161`).
+/// The file in `assets/` stays the upstream one.
+fn jetbrains_mono() -> &'static [u8] {
+    static WITH_LINE: OnceLock<Vec<u8>> = OnceLock::new();
+    WITH_LINE.get_or_init(|| with_line(JETBRAINS_MONO, LINE))
+}
+
+/// `font` (one face) with its line — ascent, descent, no gap — set to `line` in `hhea` and OS/2;
+/// unchanged where it has neither table. Nothing reads the tables' checksums.
+fn with_line(font: &[u8], [ascent, descent]: [i16; 2]) -> Vec<u8> {
+    let mut out = font.to_vec();
+    let be16 = |at: usize| {
+        font.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let table = |tag: &[u8; 4]| {
+        let count = usize::from(be16(4)?);
+        let record = (0..count)
+            .map(|i| 12 + 16 * i)
+            .find(|&r| font.get(r..r + 4) == Some(tag))?;
+        let at = font.get(record + 8..record + 12)?;
+        Some(u32::from_be_bytes([at[0], at[1], at[2], at[3]]) as usize)
+    };
+    // hhea: ascender, descender, lineGap at 4; OS/2: sTypoAscender, …Descender, …LineGap at 68.
+    for (tag, at) in [(b"hhea", 4), (b"OS/2", 68)] {
+        if let Some(start) = table(tag).map(|t| t + at).filter(|s| s + 6 <= out.len()) {
+            for (k, v) in [ascent, descent, 0].into_iter().enumerate() {
+                out[start + 2 * k..start + 2 * k + 2].copy_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// The fonts: JetBrains Mono first in both families, then the VGA font for the code page 437
+/// glyphs it lacks, then egui's own; the system font provider eframe adds comes after, and a
+/// window pins its Hangul face before that (`fonts::pin_hangul`). The frames' family
+/// ([`frame_font`]) is the VGA font, then JetBrains Mono.
 pub fn fonts() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
+    let jetbrains = egui::FontData::from_static(jetbrains_mono()).tweak(egui::FontTweak {
+        // Unhinted, as drawn: egui's hinting lifts the accent of `É` a pixel line over the row
+        // at 1 pixel per point (13.33 px), where the outline keeps it inside.
+        hinting: Some(false),
+        ..Default::default()
+    });
     let vga = egui::FontData::from_static(VGA).tweak(egui::FontTweak {
+        // 16 points at FONT_SIZE, its own pixel grid: one font pixel a point.
+        scale: 16.0 / FONT_SIZE,
         // Pixel outlines on whole points: nothing to grid-fit, no sub-pixel positions.
         hinting: Some(false),
         subpixel_binning: Some(false),
         ..Default::default()
     });
+    defs.font_data
+        .insert(JETBRAINS_MONO_FONT.to_string(), Arc::new(jetbrains));
     defs.font_data.insert(VGA_FONT.to_string(), Arc::new(vga));
     for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
-        defs.families
-            .entry(family)
-            .or_default()
-            .insert(0, VGA_FONT.to_string());
+        let faces = defs.families.entry(family).or_default();
+        faces.insert(0, VGA_FONT.to_string());
+        faces.insert(0, JETBRAINS_MONO_FONT.to_string());
     }
+    defs.families.insert(
+        egui::FontFamily::Name(FRAME_FAMILY.into()),
+        vec![VGA_FONT.to_string(), JETBRAINS_MONO_FONT.to_string()],
+    );
     defs
 }
 
@@ -1350,12 +1445,11 @@ pub fn scroll_bar(painter: &egui::Painter, column: Rect, at: Option<f32>) -> Rec
         column.min + Vec2::new(0.0, CELL.y),
         Pos2::new(column.right(), column.top() + CELL.y * (rows - 1) as f32),
     );
-    let mut text = String::from("↑");
-    for _ in 1..rows - 1 {
-        text.push_str("\n░");
-    }
-    text.push_str("\n↓");
-    painter.text(column.min, egui::Align2::LEFT_TOP, text, font(), p.track);
+    let track_text = vec!["░"; rows - 2].join("\n");
+    let left_top = egui::Align2::LEFT_TOP;
+    painter.text(column.min, left_top, "↑", font(), p.track);
+    painter.text(track.min, left_top, track_text, frame_font(), p.track);
+    painter.text(track.left_bottom(), left_top, "↓", font(), p.track);
     if rows < 3 {
         // The arrows alone: no cell for a thumb.
         return track;

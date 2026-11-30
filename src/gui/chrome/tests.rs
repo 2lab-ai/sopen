@@ -74,18 +74,27 @@ fn installed_visuals_are_the_palette() {
     assert_eq!(light.interaction.interact_radius, 0.0);
 }
 
-/// The font is the VGA font on its 8×16 grid: every glyph a cell wide, a row a cell tall.
+/// The font sits on the 8×16 grid: every glyph a cell wide — JetBrains Mono's and the VGA
+/// font's where it has none (`☺`) — a row a cell tall.
 #[test]
-fn text_sits_on_the_vga_cell_grid() {
+fn text_sits_on_the_cell_grid() {
     let mut drv = Driver::new(640.0, 400.0);
     drv.idle(&mut Parts { active: true }, 1);
     drv.ctx.fonts_mut(|f| {
         assert_eq!(f.row_height(&font()), CELL.y);
+        // Laid out, as drawn: `glyph_width` leaves out a face's FontTweak scale (epaint 0.37
+        // `fonts.rs:704`), and the VGA font's is 16 / FONT_SIZE.
+        let mut width = |font: &FontId, c: char| {
+            f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
         for c in ['0', 'W', 'i', '.', '…', '—', '×', '░', '═', '☺'] {
-            assert_eq!(f.glyph_width(&font(), c), CELL.x, "{c:?}");
+            assert_eq!(width(&font(), c), CELL.x, "{c:?}");
         }
         let proportional = FontId::proportional(FONT_SIZE);
-        assert_eq!(f.glyph_width(&proportional, 'i'), CELL.x, "both families");
+        assert_eq!(width(&proportional, 'i'), CELL.x, "both families");
+        assert_eq!(width(&frame_font(), '═'), CELL.x, "the frames' family");
     });
 }
 
@@ -131,7 +140,8 @@ fn the_parts_are_drawn_in_the_palette() {
 }
 
 /// Code page 437, as the hex window's ASCII column and the text viewer show bytes: printable
-/// ASCII as itself, every other byte a glyph of its own that the VGA font has, one cell wide.
+/// ASCII as itself, every other byte a glyph of its own that the VGA font has, one cell wide in
+/// the skin's font (JetBrains Mono's, or the VGA font's where it has none).
 #[test]
 fn cp437_gives_every_byte_a_glyph_of_the_font() {
     use ab_glyph::Font as _;
@@ -167,7 +177,12 @@ fn cp437_gives_every_byte_a_glyph_of_the_font() {
     for b in 0..=255u8 {
         let c = cp437(b);
         assert_ne!(vga.glyph_id(c).0, 0, "{b:#04X} {c:?} is in the font");
-        let width = drv.ctx.fonts_mut(|f| f.glyph_width(&font(), c));
+        // Laid out, as drawn (`glyph_width` leaves out the VGA font's FontTweak scale).
+        let width = drv.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(c.to_string(), font(), Color32::WHITE)
+                .size()
+                .x
+        });
         assert_eq!(width, CELL.x, "{b:#04X} {c:?} is one cell");
         // Only 0x00 shares its glyph (a blank) with the space.
         if b != 0x00 {

@@ -79,7 +79,7 @@ viewer for its kind in the same window — a read-only text viewer with syntax h
 still goes to VS Code / Zed. The browser views: copy, move, delete and rename are not part of it
 (§9), and the viewers keep exactly their edits. Its item 4 asks for the PC Tools look: the browser
 is laid out where PC Shell puts things (§3a), and every sopen window wears PC Shell 5.5 / 6's skin
-(§3a: palette, VGA font, frames, title and F-key rows, dialogs). Message 13's item 3 makes the
+(§3a: palette, font, frames, title and F-key rows, dialogs). Message 13's item 3 makes the
 browser's text viewer wrap lines by default — every line whole, in rows — still reading the file a
 chunk at a time, never whole, a line of hundreds of megabytes too (A11, §3a); W or F2 goes back to
 one row per line. It adds no edit. Its items 1 and 2 are about the media window (§7).
@@ -213,7 +213,8 @@ free space gives way first, then the end of the total. Every cell fits its colum
 boundary (a name or an extension too long ends in "…"; a size too long for its column is said in
 the smallest unit that fits, KB to EB, never cut). All drawing of those rows, the frames, the bar and every colour sits in
 one module (`gui::chrome`): the PC Tools skin (msg 12 item 4) of every sopen window — light grey
-on DOS blue, the VGA font (PxPlus IBM VGA 8x16, CC BY-SA 4.0) on its 8×16 grid, the active
+on DOS blue, JetBrains Mono NL (SIL OFL 1.1; owner, 2026-11-30) on the 8×16 grid, the VGA font
+(PxPlus IBM VGA 8x16, CC BY-SA 4.0) for the frames and the code page 437 glyphs it lacks, the active
 window's double frame, the white-on-light-red bar, the red program block on the cyan title row
 with the clock, digit-on-black / label-on-cyan F-keys, the ░ scroll bar with its red thumb, cyan
 dialogs with a 2×1 shadow, a sixteen-colour syntax theme, and the hex window's `dddd(hhhh)`

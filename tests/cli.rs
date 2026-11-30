@@ -143,22 +143,32 @@ fn version_line() {
     assert!(line.ends_with(')'), "{all}");
 }
 
-/// The windows' font is CC BY-SA 4.0: its credit travels with the binary (a Homebrew install
-/// has nothing else), in `--version` and the long help; `-V` stays the one version line.
+/// The windows' fonts are JetBrains Mono (SIL OFL 1.1) and the VGA font (CC BY-SA 4.0): their
+/// credits travel with the binary (a Homebrew install has nothing else), a line each, in
+/// `--version` and the long help; `-V` stays the one version line.
 #[test]
-fn version_and_help_credit_the_font() {
+fn version_and_help_credit_the_fonts() {
     let tmp = tempfile::tempdir().unwrap();
-    let credit = "Font: PxPlus IBM VGA 8x16 by VileR (The Ultimate Oldschool PC Font Pack, \
-                  https://int10h.org/oldschool-pc-fonts/), CC BY-SA 4.0";
+    let credits = [
+        "Font: JetBrains Mono NL by The JetBrains Mono Project Authors \
+         (https://github.com/JetBrains/JetBrainsMono), SIL OFL 1.1",
+        "Font: PxPlus IBM VGA 8x16 by VileR (The Ultimate Oldschool PC Font Pack, \
+         https://int10h.org/oldschool-pc-fonts/), CC BY-SA 4.0",
+    ];
     for args in [&["--version"][..], &["--help"][..]] {
         let out = sopen(tmp.path(), args, &[]);
         assert!(out.status.success(), "{args:?}");
         let said = text(&out.stdout);
-        assert!(said.lines().any(|l| l.trim() == credit), "{args:?}: {said}");
+        for credit in credits {
+            assert!(said.lines().any(|l| l.trim() == credit), "{args:?}: {said}");
+        }
     }
     let short = text(&sopen(tmp.path(), &["-V"], &[]).stdout);
     assert_eq!(short.lines().count(), 1, "{short}");
-    assert!(!short.contains("VileR"), "{short}");
+    assert!(
+        !short.contains("VileR") && !short.contains("JetBrains"),
+        "{short}"
+    );
 }
 
 #[test]

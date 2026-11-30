@@ -76,9 +76,12 @@ pub fn version_text() -> String {
     format!("{} ({channel} {rev12})", env!("CARGO_PKG_VERSION"))
 }
 
-/// The credit the windows' font asks for (CC BY-SA 4.0, `assets/fonts/`): it travels with the
-/// binary, in `--version` and the long help — a Homebrew install has nothing else.
-pub const FONT_CREDIT: &str = "Font: PxPlus IBM VGA 8x16 by VileR (The Ultimate Oldschool PC \
+/// The credits the windows' two fonts ask for (`assets/fonts/`): JetBrains Mono's (SIL OFL 1.1)
+/// and the VGA font's (CC BY-SA 4.0), a line each. They travel with the binary, in `--version`
+/// and the long help — a Homebrew install has nothing else.
+pub const FONT_CREDIT: &str = "Font: JetBrains Mono NL by The JetBrains Mono Project Authors \
+                               (https://github.com/JetBrains/JetBrainsMono), SIL OFL 1.1\n\
+                               Font: PxPlus IBM VGA 8x16 by VileR (The Ultimate Oldschool PC \
                                Font Pack, https://int10h.org/oldschool-pc-fonts/), CC BY-SA 4.0";
 
 /// `--version`: the version line, then [`credits`] (`-V` is the version line alone).
@@ -86,7 +89,7 @@ pub fn long_version_text() -> String {
     format!("{}\n{}", version_text(), credits())
 }
 
-/// The credits that travel with the binary (`--version`, the long help): the font's, and in a
+/// The credits that travel with the binary (`--version`, the long help): the fonts', and in a
 /// build that separates voice from music the model's, whose authors ask for it
 /// ([`stems::CREDIT`]).
 pub fn credits() -> String {

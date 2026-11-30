@@ -65,7 +65,9 @@ zsh, fish, node or OpenSSH's `sftp-server` skip with a note when it is missing; 
 runners, `sftp-server` on macOS) and sets `SOPEN_REQUIRE_FFMPEG=1`, `SOPEN_REQUIRE_SHELLS=1`,
 `SOPEN_REQUIRE_NODE=1`, `SOPEN_REQUIRE_SFTP_SERVER=1` and, from S2, `SOPEN_REQUIRE_GIT=1` (git is on the
 runners; the git tests skip without it locally), so there they fail instead. On macOS CI also sets
-`SOPEN_REQUIRE_WEBKIT=1`: the page view's window tests run there, and skip locally without it. The
+`SOPEN_REQUIRE_WEBKIT=1`: the page view's window tests run there, and skip locally without it. On
+Linux CI installs `fonts-noto-cjk` and sets `SOPEN_REQUIRE_CJK=1`: the Hangul ink test's Noto Sans
+CJK faces run there, and skip locally where the font is not installed. The
 separation tests (`sopen stems`) need the model: they skip unless `SOPEN_STEMS_MODEL` names it; CI downloads it (cached, its
 SHA-256 checked) and sets `SOPEN_REQUIRE_STEMS=1`. The default build links sherpa-onnx (feature `stems`,
 downloaded and checked by build.rs; `SHERPA_ONNX_LIB_DIR` for offline builds); `cargo build
@@ -162,8 +164,10 @@ downloaded and checked by build.rs; `SHERPA_ONNX_LIB_DIR` for offline builds); `
   commits, receipts or docs. Commit identity `Z <z@2lab.ai>`.
 - **One look, one place.** Every window wears the PC Tools (PC Shell 5.5 / 6) skin from
   `src/gui/chrome.rs`: colours, the font, frames, the title and F-key rows, dialogs and the syntax
-  theme. Windows never pick a colour or a font size themselves. The VGA font in `assets/fonts/` is
-  CC BY-SA 4.0, not MIT: its licence file and the README credit stay with it.
+  theme. Windows never pick a colour or a font size themselves. The fonts in `assets/fonts/` are
+  not MIT: JetBrains Mono NL, the windows' font, is SIL OFL 1.1 and the VGA font (the frames, the
+  code page 437 glyphs JetBrains Mono lacks) CC BY-SA 4.0; their licence files and the README
+  credits stay with them.
 
 ## Where the code is
 
@@ -213,6 +217,7 @@ prompts on close.
 | `SOPEN_LIST=git` | A folder in a work tree (local or remote): print its git panel's first page instead of opening the window — the title line (the top level, with ` (worktree of …)`, ` (submodule of …)`, ` (shallow)`), one line per row (lanes in ASCII: `*` a commit, `@` the checked-out one, `=` a stash, `o` the uncommitted row, `\|` `/` `\` lines; the labels in brackets; subject, author, date, hash), then the paging line. Any other folder: the `SOPEN_LIST=1` listing and one `git panel: …` line saying why (bare, not a work tree, not a repository, no git). |
 | `SOPEN_GIT=<path>` | This machine's git for the git panel instead of `git` on PATH (03 §2.4); a path that names nothing is "no git". A local setting, not forwarded by `--target`. |
 | `SOPEN_REQUIRE_GIT=1` | Tests that need git fail instead of skipping when it is missing (CI sets it). |
+| `SOPEN_REQUIRE_CJK=1` | The Hangul ink test's Noto Sans CJK faces (`gui::fonts`, `hangul_stays_in_its_row_in_each_face_measured`: the face the owner saw cut at the foot, 2026-11-30) fail instead of skipping when no `NotoSansCJK-Regular.ttc` is installed where the test looks — `/usr/share/fonts/noto-cjk/` (Arch Linux) or `/usr/share/fonts/opentype/noto/` (Ubuntu's `fonts-noto-cjk`). Linux CI installs that package and sets it. |
 | `SOPEN_REQUIRE_TMUX=1` | The terminal backend's tmux test (`gui::term`, `.prd/10-tui.md` §15's second emulator: the backend's bytes in a private tmux server, `capture-pane -e` against the window's cells) fails instead of skipping when tmux is missing (CI does not set it yet). |
 | `SOPEN_REQUIRE_WEBKIT=1` | The page view's engine tests run (`.prd/09-web-view.md` §11; macOS: `src/gui/web/mac/tests.rs`): each opens a WebKit window — borderless, off every screen, in a child process that never becomes the active app — and a failure fails; without it they skip with a note, since WebKit is always on a Mac and the window is what the variable asks for. macOS CI sets it. Linux (`src/gui/web/gtk/tests.rs`): WebKitGTK offscreen on its GTK thread, never a mapped window, but GTK connects to the display it is given — so only under a private compositor (`env -i`, a private runtime folder and bus, `kwin_wayland --virtual`, or `xvfb-run`), never the session's; there a missing WebKitGTK, display or sandbox fails. Without it a test build starts no GTK at all. Linux CI does not set it. |
 | `SOPEN_SAVE_TO=<path>` | Where the dialog's "Save to…" saves (the path field's first value; a folder gets the file's name), instead of the download folder — no native dialog. |
