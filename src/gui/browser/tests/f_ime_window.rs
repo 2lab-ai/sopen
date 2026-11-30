@@ -3,225 +3,19 @@
 //! editor's keys and its draw — with a text file opened by F4. Hangul is typed the way the
 //! platform sends it: winit 0.30.13's macOS view turns the input method's calls for each key into
 //! `Ime` events, and between two passes egui-winit 0.37 acts on the pass's `PlatformOutput::ime`
-//! ([`Mac`]). The input method is on while the editor's text or a text field has the keys, never
-//! interrupted by a pass that moved nothing; it is off while a menu, an arming, Find's `Options:`
-//! or a prompt waits for a letter (E10).
+//! (the test kit's [`Mac`]). The input method is on while the editor's text or a text field has
+//! the keys, never interrupted by a pass that moved nothing; it is off while a menu, an arming,
+//! Find's `Options:` or a prompt waits for a letter (E10).
 
 use super::*;
 use crate::gui::cells;
-use eframe::egui::output::IMEOutput;
-use eframe::egui::ImeEvent;
-
-fn preedit(text: &str) -> Event {
-    let n = text.chars().count();
-    Event::Ime(ImeEvent::Preedit {
-        text: text.into(),
-        active_range_chars: (n > 0).then_some(n..n),
-    })
-}
-
-fn commit(text: &str) -> Event {
-    Event::Ime(ImeEvent::Commit(text.into()))
-}
-
-/// What the input method does with a key in `interpretKeyEvents` (winit's `view.rs:460-475`):
-/// marks text, inserts it, or hands the key back (`doCommandBySelector:`).
-#[derive(Debug, Clone, Copy)]
-enum Call {
-    Mark(&'static str),
-    Insert(&'static str),
-    Command,
-}
-
-use Call::{Command as Back, Insert, Mark};
-
-/// A key, the text it types without the input method, and the input method's calls for it.
-type Stroke = (Key, &'static str, &'static [Call]);
-
-/// `한글 ` on the 2-set (두벌식) Korean input source: G K S R M F, then Space. Each finished
-/// syllable is inserted as the next key starts another, which is marked; Space inserts the
-/// last one and then itself. (The calls are what a composing input method makes; Apple's own
-/// order of them is not read here.)
-const HANGUL: [Stroke; 7] = [
-    (Key::G, "g", &[Mark("ㅎ")]),
-    (Key::K, "k", &[Mark("하")]),
-    (Key::S, "s", &[Mark("한")]),
-    (Key::R, "r", &[Insert("한"), Mark("ㄱ")]),
-    (Key::M, "m", &[Mark("그")]),
-    (Key::F, "f", &[Mark("글")]),
-    (Key::Space, " ", &[Insert("글"), Insert(" ")]),
-];
-
-/// winit 0.30.13's macOS view's input method state (`view.rs:47-62`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum State {
-    #[default]
-    Disabled,
-    Ground,
-    Preedit,
-    Committed,
-}
-
-/// The platform between the passes, as far as the input method goes: egui-winit 0.37's
-/// `handle_platform_output` on each pass's `ime` (`src/lib.rs:1258-1283`) and winit 0.30.13's
-/// macOS view (`src/platform_impl/macos/view.rs`) making the next pass's events of each key.
-/// `heeds`: off, the input method stays allowed whatever the passes say — the events winit sends
-/// while nothing interrupts it.
-struct Mac {
-    heeds: bool,
-    /// egui-winit's `allow_ime`, and the view's `ime_allowed` with it.
-    allowed: bool,
-    /// The view's `marked_text`.
-    marked: String,
-    state: State,
-    /// What egui-winit queued for the next pass.
-    queued: Vec<Event>,
-}
-
-impl Mac {
-    fn new(heeds: bool) -> Mac {
-        Mac {
-            heeds,
-            allowed: !heeds,
-            marked: String::new(),
-            state: State::Disabled,
-            queued: Vec::new(),
-        }
-    }
-
-    /// After a pass (`lib.rs:1258-1283`): the input method allowed while `ime` is set; an
-    /// interruption, asked for by a pass that did not toggle it, is off and on again.
-    fn after(&mut self, ime: Option<&IMEOutput>) {
-        if !self.heeds {
-            return;
-        }
-        let allow = ime.is_some();
-        let toggling = self.allowed != allow;
-        if toggling {
-            self.set_allowed(allow);
-        }
-        if ime.is_some_and(|i| !toggling && i.should_interrupt_composition) {
-            self.set_allowed(false);
-            self.set_allowed(true);
-        }
-    }
-
-    /// `set_ime_allowed` (`view.rs:880-896`): off forgets the marked text. (The `Ime::Disabled`
-    /// it queues egui-winit drops, `lib.rs:786`.)
-    fn set_allowed(&mut self, on: bool) {
-        if self.allowed == on {
-            return;
-        }
-        self.allowed = on;
-        if !on {
-            self.marked.clear();
-            self.state = State::Disabled;
-        }
-    }
-
-    /// `keyDown:` (`view.rs:442-498`) of `key` with `mods`: the input method's `calls` while it
-    /// is allowed; the key itself, with the text it types (`latin`), unless the input method took
-    /// it (egui-winit's key then its text, `lib.rs:1155-1183`).
-    fn down(&mut self, key: Key, mods: Modifiers, latin: &str, calls: &[Call]) {
-        let old = self.state;
-        let mut back = false;
-        if self.allowed {
-            for call in calls {
-                match *call {
-                    Mark(text) => self.mark(text),
-                    Insert(text) => self.insert(text),
-                    Back => back |= self.command(),
-                }
-            }
-            if self.state == State::Committed {
-                self.marked.clear();
-            }
-        }
-        let had_ime_input = match self.state {
-            State::Committed => {
-                self.state = State::Ground;
-                true
-            }
-            State::Preedit => true,
-            now => now != old,
-        };
-        if !had_ime_input || back {
-            self.queued.push(Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers: mods,
-            });
-            if !latin.is_empty() && !mods.command && !mods.ctrl {
-                self.queued.push(Event::Text(latin.into()));
-            }
-        }
-    }
-
-    /// `keyUp:` (`view.rs:501-518`): a release only out of a composition.
-    fn up(&mut self, key: Key, mods: Modifiers) {
-        if matches!(self.state, State::Ground | State::Disabled) {
-            self.queued.push(Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: false,
-                repeat: false,
-                modifiers: mods,
-            });
-        }
-    }
-
-    /// `setMarkedText:` (`view.rs:270-335`).
-    fn mark(&mut self, text: &str) {
-        self.marked = text.to_string();
-        self.state = match text.is_empty() {
-            true => State::Ground,
-            false => State::Preedit,
-        };
-        self.queued.push(preedit(text));
-    }
-
-    /// `insertText:` (`view.rs:393-416`): a commit only while there is marked text.
-    fn insert(&mut self, text: &str) {
-        let control = text.chars().next().is_some_and(char::is_control);
-        if !self.marked.is_empty() && self.state != State::Disabled && !control {
-            self.queued.push(preedit(""));
-            self.queued.push(commit(text));
-            self.state = State::Committed;
-        }
-    }
-
-    /// `doCommandBySelector:` (`view.rs:421-437`): whether the key goes on to the window.
-    fn command(&mut self) -> bool {
-        if self.state == State::Committed {
-            return false;
-        }
-        if !self.marked.is_empty() && self.state == State::Preedit {
-            self.state = State::Ground;
-        }
-        true
-    }
-}
-
-/// A pass as the test saw it: its events and what it put out for the input method.
-struct Seen {
-    events: Vec<Event>,
-    ime: Option<IMEOutput>,
-}
-
-impl std::fmt::Debug for Seen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ime = self
-            .ime
-            .map(|i| (i.cursor_rect.min, i.should_interrupt_composition));
-        write!(f, "{:?} → ime {ime:?}", self.events)
-    }
-}
+use crate::gui::testkit::ime::{
+    interrupting, listed, Back, Insert, Mac, Mark, Seen, Stroke, HANGUL,
+};
 
 impl Fx {
     /// F4 on `name`, the editor open and drawn; the platform as that pass left it.
-    fn ime_open(&mut self, name: &str, mac: &mut Mac) {
+    pub(super) fn ime_open(&mut self, name: &str, mac: &mut Mac) {
         self.select(name);
         self.drv.idle(&mut self.b, 12);
         self.settle();
@@ -235,27 +29,23 @@ impl Fx {
     }
 
     /// One pass with what the platform queued, then the platform hears its output.
-    fn ime_pass(&mut self, mac: &mut Mac, seen: &mut Vec<Seen>) {
-        let events = std::mem::take(&mut mac.queued);
-        self.drv.frame(&mut self.b, events.clone(), Modifiers::NONE);
-        let ime = self.drv.ime;
-        mac.after(ime.as_ref());
-        seen.push(Seen { events, ime });
+    pub(super) fn ime_pass(&mut self, mac: &mut Mac, seen: &mut Vec<Seen>) {
+        mac.pass(&mut self.drv, &mut self.b, seen);
     }
 
     /// Each stroke pressed, released and an idle pass after it.
-    fn ime_type(&mut self, mac: &mut Mac, strokes: &[Stroke], seen: &mut Vec<Seen>) {
-        for &(key, latin, calls) in strokes {
-            mac.down(key, Modifiers::NONE, latin, calls);
-            self.ime_pass(mac, seen);
-            mac.up(key, Modifiers::NONE);
-            self.ime_pass(mac, seen);
-            self.ime_pass(mac, seen);
-        }
+    pub(super) fn ime_type(&mut self, mac: &mut Mac, strokes: &[Stroke], seen: &mut Vec<Seen>) {
+        mac.type_in(&mut self.drv, &mut self.b, strokes, seen);
     }
 
     /// A key the input method hands back, with `mods`: pressed, released, an idle pass.
-    fn ime_key(&mut self, mac: &mut Mac, key: Key, mods: Modifiers, seen: &mut Vec<Seen>) {
+    pub(super) fn ime_key(
+        &mut self,
+        mac: &mut Mac,
+        key: Key,
+        mods: Modifiers,
+        seen: &mut Vec<Seen>,
+    ) {
         mac.down(key, mods, "", &[Back]);
         self.ime_pass(mac, seen);
         mac.up(key, mods);
@@ -263,13 +53,13 @@ impl Fx {
         self.ime_pass(mac, seen);
     }
 
-    fn ime_doc(&self) -> String {
+    pub(super) fn ime_doc(&self) -> String {
         let (bytes, _) = self.b.editing_doc().expect("the editor is open");
         String::from_utf8(bytes).unwrap()
     }
 
     /// The screen as the terminal lays it out, a string per row.
-    fn ime_rows(&self) -> Vec<String> {
+    pub(super) fn ime_rows(&self) -> Vec<String> {
         let layers = cells::layers(&self.drv.ctx);
         let grid = Grid::over(self.drv.ctx.content_rect());
         let screen = crate::gui::term::compose(&self.drv.ctx, &layers, grid.cols, grid.rows);
@@ -277,22 +67,6 @@ impl Fx {
             .map(|y| cells::row_text(&screen.buf, y).0)
             .collect()
     }
-}
-
-/// The passes, one a line.
-fn listed(seen: &[Seen]) -> String {
-    (seen.iter().enumerate())
-        .map(|(n, s)| format!("{n:2}: {s:?}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The passes that interrupted the composition.
-fn interrupting(seen: &[Seen]) -> Vec<usize> {
-    (seen.iter().enumerate())
-        .filter(|(_, s)| s.ime.is_some_and(|i| i.should_interrupt_composition))
-        .map(|(n, _)| n)
-        .collect()
 }
 
 /// E20: `한글 ` as winit sends it while nothing interrupts the input method — each composition,

@@ -1889,16 +1889,29 @@ impl Browser {
         // input method's composition (egui-winit turns the input method off and on), and a
         // Hangul commit then never arrives (12 E20). It senses no click: clicks stay the text's
         // and the column's.
-        let resp = ui.interact(area, list_id(), Sense::focusable_noninteractive());
         let git_modal = self
             .git_focused()
             .is_some_and(|i| self.git.panels[i].view.dialog_up());
-        // The editor's own dialogs and Save As hold their own keyboard (E6's Cancel).
+        // The editor's own dialogs and Save As hold their own keyboard (E6's Cancel); the Git
+        // tab's Find holds it while it types, as in `panels_ui`.
         let modal = git_modal
             || (self.editing.as_ref()).is_some_and(|e| e.save_as.is_some() || e.view.asking());
+        let git_find =
+            (self.git_focused()).is_some_and(|i| self.git.panels[i].view.find_has_keys(&ctx));
+        let holds = !modal && !git_find && !self.ops.holds_keyboard();
+        // While it holds the keyboard a click elsewhere leaves it there, as egui's completion
+        // popup keeps its field's (`text_edit/completion.rs`): egui's surrender on a click,
+        // asked back at once, would interrupt the composition, and winit's marked text — the
+        // syllable — would be gone with it (`set_ime_allowed`). A field clicked still takes it.
+        let surrender = ctx.options(|o| o.input_options.surrender_focus_on);
+        if holds {
+            ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never);
+        }
+        let resp = ui.interact(area, list_id(), Sense::focusable_noninteractive());
+        ctx.options_mut(|o| o.input_options.surrender_focus_on = surrender);
         if modal {
             ctx.memory_mut(|m| m.surrender_focus(list_id()));
-        } else if !self.ops.holds_keyboard() && ctx.memory(|m| m.focused()) != Some(list_id()) {
+        } else if holds && ctx.memory(|m| m.focused()) != Some(list_id()) {
             resp.request_focus();
         }
         ctx.memory_mut(|m| {
@@ -1966,6 +1979,15 @@ impl Browser {
                 Some(Cells::new(column_w, 1, grid.cols - column_w, middle.height))
             }
         };
+        // A dialog of the window's over the editor holds the keys — Save As, a file operation's
+        // (the Dir tab's F7, F2, `+`, its question or report), the Git tab's, F12's question:
+        // what is composed is the dialog's field's, so the text draws none and sets no input
+        // method (E20). A press in the edit window still gives the text the keys, for the pass
+        // after the dialog its backdrop's click closes.
+        let held = self.ops.holds_keyboard()
+            || self.git_dialog_up(None)
+            || self.switch_asking()
+            || (self.editing.as_ref()).is_some_and(|e| e.save_as.is_some());
         // A press in the column gives it the keyboard; one in the edit window, the editor.
         if let (Some(pos), Some(e)) = (pressed_at, self.editing.as_mut()) {
             let in_rect = |c: Cells| on_pane(grid.rect(c), pos);
@@ -1982,6 +2004,7 @@ impl Browser {
         let Some(e) = self.editing.as_mut() else {
             return;
         };
+        e.view.set_covered(held);
         let mut buf = Buffer::empty(grid.all());
         // The editor's menus and views on the title row, left of where chrome's row put its
         // mode button (`chrome::mode_clock_rect`, the cells a receipt leaves blank): the editor

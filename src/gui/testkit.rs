@@ -13,6 +13,7 @@
 //! to the end of its run; a prefix in the middle of a run answers only when nothing starts with
 //! it. [`Driver::column`] reads cells by where they stand.
 
+pub mod ime;
 mod meter;
 
 pub use meter::Meter;

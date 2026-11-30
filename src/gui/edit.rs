@@ -32,7 +32,11 @@
 //! - **The input method** (E10, E20): the window's preedit is drawn over the cells at the caret,
 //!   and the IME rectangle set there — held to the text's edges while the caret is scrolled
 //!   away — whenever the editor has the keyboard, but not while an arming waits for a letter,
-//!   which then matches the physical key (`edit::arm`'s rule).
+//!   which then matches the physical key (`edit::arm`'s rule), nor while a field — the editor's
+//!   own or the host's over it ([`EditView::set_covered`]) — has the keys. The preedit is winit's
+//!   marked text only while the text sets the rectangle: in any other pass the input method is
+//!   off (winit forgets its marked text, egui-winit drops the `Disabled` it sends) or a field's,
+//!   so the text neither reads the pass's composition nor keeps one.
 //! - **Keys** go through `edit::arm::Keys` ([`EditView::press`]): edits are made here, the rest
 //!   (Save, leaving, the switch) handed back to the binding (ED-layout), as are the frame's `[↕]`
 //!   and the `^S` prompt's `[Save]` clicked ([`EditView::take_commands`]). F10's menus, Find, Go
@@ -809,6 +813,9 @@ pub struct EditView {
     said: Option<Said>,
     /// The editor has the keyboard: a double frame, the caret, the input method.
     focused: bool,
+    /// A dialog of the host's over the editor has the keys ([`EditView::set_covered`]): no caret
+    /// and no input method here (E20), as under the editor's own dialogs.
+    covered: bool,
     strip: Option<Strip>,
     /// The first line and column on screen, and the text's rows and columns last laid out.
     top: u64,
@@ -864,6 +871,7 @@ impl EditView {
             keep: Keep::Clean,
             said: None,
             focused: true,
+            covered: false,
             strip: Some(Strip {
                 slots: [Some("Text"), Some("Hex"), Some("Raw")],
                 on: Some("Text"),
@@ -917,6 +925,13 @@ impl EditView {
     /// The editor has the keyboard (`true`), or the column has it (ED-layout).
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+    }
+
+    /// A dialog of the host's over the editor has the keys (`true`: Save As, a file operation's,
+    /// the git panel's, the switch's question), the frame still the editor's: what the input
+    /// method composes is that dialog's field's, so the text draws none and sets none (E20).
+    pub fn set_covered(&mut self, covered: bool) {
+        self.covered = covered;
     }
 
     /// The keys come from `backend` from now on (ED-layout: the switch moved the editor to the
@@ -1350,7 +1365,12 @@ impl EditView {
         (self.rows, self.cols) = laid;
         self.wide = cells::ambiguous_wide(&ctx);
         self.ed.set_page(self.rows);
-        self.mouse(ui, grid, frame, text);
+        // While a menu, a field or a prompt has the keys, no caret here and no input method at
+        // it: a menu's letter matches the physical key (E10), a field sets its own. An arming
+        // keeps the caret, the input method off.
+        let keys = self.focused && !self.covered && !self.asking() && !text.is_empty();
+        let composing = keys && self.keys.armed() == Armed::None;
+        self.mouse(ui, grid, frame, text, composing);
         let (line, col, w) = self.caret_place();
         self.caret_w = w.min(2) as u16;
         if std::mem::take(&mut self.follow) {
@@ -1388,9 +1408,7 @@ impl EditView {
         let max_top = lines.saturating_sub(self.rows);
         let thumb = (max_top > 0).then(|| self.top.min(max_top) as f32 / max_top as f32);
         cells::scroll_bar(buf, inner.right(), inner.y, inner.height, thumb);
-        // While a menu, a field or a prompt has the keys, no caret here and no input method at
-        // it: a menu's letter matches the physical key (E10), a field sets its own.
-        if !self.focused || self.asking() || text.width == 0 || text.height == 0 {
+        if !keys {
             return None;
         }
         // The caret's cell — else its place held to the text's edges, where the input method
@@ -1571,12 +1589,23 @@ impl EditView {
     }
 
     /// A click or a drag in the text (the caret, a block), the wheel (scrolling), the frame's
-    /// `[■]` (F3) and `[↕]` (the column); the input method's preedit.
-    fn mouse(&mut self, ui: &mut egui::Ui, grid: &Grid, frame: Cells, text: Cells) {
+    /// `[■]` (F3) and `[↕]` (the column); the input method's preedit while the text is what it
+    /// composes for (`composing`), else none.
+    fn mouse(
+        &mut self,
+        ui: &mut egui::Ui,
+        grid: &Grid,
+        frame: Cells,
+        text: Cells,
+        composing: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let id = ui.scope_id().with("sopen-edit");
+        if !composing {
+            self.preedit.clear();
+        }
         ctx.input(|i| {
-            for e in &i.events {
+            for e in i.events.iter().filter(|_| composing) {
                 match e {
                     egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                         // A new composition is brought into view with the caret (R1 MUST 4).

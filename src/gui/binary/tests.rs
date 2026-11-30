@@ -429,6 +429,26 @@ fn browse_saves_where_the_system_dialog_says() {
     assert_eq!(fx.win.path, tilde(&picked));
 }
 
+/// The path field takes Hangul through the platform (12 E20, F-ime-rest's sweep): clicked, its
+/// text selected, `한글 ` replaces it, every pass sets its rectangle and none interrupts the
+/// composition (x3's test types the text as plain text events).
+#[test]
+fn the_path_field_takes_hangul_through_the_platform() {
+    use crate::gui::testkit::ime::{interrupting, listed, Mac, HANGUL};
+    let mut fx = dialog();
+    fx.focus_path();
+    fx.drv
+        .key(&mut fx.win, Key::A, crate::gui::testkit::command(false));
+    let mut mac = Mac::new(true);
+    mac.after(fx.drv.ime.as_ref());
+    let mut seen = Vec::new();
+    mac.type_in(&mut fx.drv, &mut fx.win, &HANGUL, &mut seen);
+    let all = listed(&seen);
+    assert_eq!(fx.win.path, "한글 ", "{all}");
+    assert!(seen.iter().all(|s| s.ime.is_some()), "{all}");
+    assert_eq!(interrupting(&seen), Vec::<usize>::new(), "{all}");
+}
+
 /// No path from the system dialog (cancelled, or none here): one line says the field still
 /// works; nothing is saved.
 #[test]
