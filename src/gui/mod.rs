@@ -1863,9 +1863,9 @@ fn attempt<A: eframe::App + 'static>(
                 "sopen",
                 options,
                 Box::new(|cc| {
-                    // The look, before the first frame; `⌘` in one face (fonts.rs).
-                    chrome::install(&cc.egui_ctx);
-                    fonts::pin_symbols(&cc.egui_ctx);
+                    // The look, before the first frame; Hangul in one face, its foot in the
+                    // row (fonts.rs).
+                    fonts::install_window(&cc.egui_ctx, fonts::window_hangul());
                     let app = slot
                         .borrow_mut()
                         .take()
@@ -2088,8 +2088,8 @@ pub fn run_window_sized<W: Window + 'static>(
     hooks: &Hooks,
 ) -> Result<()> {
     let choice = renderer_choice()?;
-    // The installed fonts are enumerated while the window starts: its first frame pins `⌘`'s
-    // face (`fonts::pin_symbols`).
+    // The installed fonts are enumerated while the window starts: its first frame pins its
+    // Hangul face (`fonts::pin_hangul`).
     fonts::prefetch();
     let shot_done = Arc::new(AtomicBool::new(false));
     // The watchdog's word: set once the window is gone, however it went (a window that closed

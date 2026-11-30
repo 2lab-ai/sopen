@@ -1213,9 +1213,9 @@ fn history_search_shows_a_flat_list() {
     assert_eq!(fx.bar(), RowKey::Commit(oid(5)), "on the result's commit");
 }
 
-/// 03 §4.4: the glyphs are one cell of the VGA font each.
+/// 03 §4.4: the glyphs are code page 437's (`lanes::tests`), one cell each in the skin's font.
 #[test]
-fn the_glyphs_are_one_cell_of_the_vga_font() {
+fn the_glyphs_are_one_cell_each() {
     let fx = Fx::new(1000.0, 500.0, fixture_view());
     for c in [
         look::COMMIT,
@@ -1231,7 +1231,9 @@ fn the_glyphs_are_one_cell_of_the_vga_font() {
     ] {
         fx.drv.ctx.fonts_mut(|f| {
             assert!(f.has_glyph(&chrome::font(), c), "{c:?}");
-            assert_eq!(f.glyph_width(&chrome::font(), c), chrome::CELL.x, "{c:?}");
+            // Laid out, as drawn (`glyph_width` leaves out the VGA font's FontTweak scale).
+            let laid = f.layout_no_wrap(c.to_string(), chrome::font(), Color32::WHITE);
+            assert_eq!(laid.size().x, chrome::CELL.x, "{c:?}");
         });
     }
 }

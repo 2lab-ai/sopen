@@ -262,7 +262,8 @@ fn the_progress_line_is_cells_with_its_percentage_then_its_ellipsis() {
 }
 
 /// Why there is no preview is said in cells, wrapped by cells at the frame's inner width — never
-/// by the font's advance, which egui's layout measured (a syllable 13.84 points of a Mac's 16).
+/// by the font's advance, which egui's layout measured (a syllable is narrower than its two
+/// cells: 11.53 points of a Mac's 16 at `chrome::FONT_SIZE`, 10 §10).
 #[test]
 fn a_failure_line_is_cells_wrapped_by_cells() {
     let mut pane = pane_at("/d/a.txt", slim);

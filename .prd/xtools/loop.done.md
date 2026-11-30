@@ -685,3 +685,15 @@ Three PRs merged one at a time, each with its own prerelease: X6's first cut, an
 | F-ime-window | ✅ done 2026-11-30 | Hangul typed in the window's editor lands: the key holder keeps egui's focus (#212 · fe006606a87f · preview-2026-11-30-0644-fe006606a87f) | coder |
 | F-ime-rest | ✅ done 2026-11-30 | Hangul survives a click in the text, takes git Find, and shows once with any host field over the editor (Save As, an ops field, a git dialog's field, F12's question); driven through the platform model, the real window is the owner's check (the PR this ledger rides in) | coder |
 | F-ime-list | ⚫ closed 2026-11-30 | The list's and the git rows' first letter comes as Latin under the Korean source: no pass turns the input method on while they hold the keys (egui-winit `lib.rs:1258-1273`, winit `view.rs:466`). Kept so: there a letter is a command (a jump, Find by a letter), as in a menu (12 E10); Find's own field takes Hangul. No PR | orchestrator |
+
+## R1 (part 15) — the font, 2026-11-30
+
+One PR, the owner's report after #212: "한글 입력은 잘되는데 디폴트 한글 폰트 하단이 좀 짤림 … 디폴트 폰트를 젯브레인폰트로 써줘" (Hangul's foot is cut a little; make JetBrains Mono the default font). It carries part 14 of this ledger: F-ime-rest's PR is #213 · b13d2aafcdc1 · preview-2026-11-30-0935-b13d2aafcdc1.
+
+- **F-font** (this ledger's PR): the cause, read from the laptop's 1× screenshot and re-measured on its face (Noto Sans Mono CJK KR): egui centres a fallback face's line in the row, and Noto CJK's 1.448 em line put the baseline so low that 구's stem and ㅇ's round ran a pixel line into the next row, whose background the cell painter draws over it. JetBrains Mono NL is now the first face at 40/3 points (its advance a cell's 8), with its line set to the cell's 16 in memory (the shipped file is upstream's); the VGA font stays second for the CP437 glyphs it lacks and draws every frame, so box lines still join row to row. A window pins the Hangul face the system gives the cells' family, lifted by whole points until its ink keeps a point clear of the row's foot at 1× and 2×, and a wide glyph is centred in its cells. Before and after were drawn from egui's meshes at 1× on the laptop's own font file: line 7's 구 reached the row's last pixel line before, and stops a line short after.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| F-font | ✅ done 2026-11-30 | JetBrains Mono NL is the default font in the 8×16 cell; the VGA font draws frames and the CP437 glyphs it lacks; Hangul's foot stays in its row on Noto CJK, WenQuanYi Zen Hei and Apple SD Gothic Neo at 1× and 2×, centred in its two cells; fonts' notices ship in THIRD-PARTY-NOTICES (the PR this ledger rides in) | coder |

@@ -974,15 +974,18 @@ fn a_wheel_in_points_scrolls_by_cells() {
     assert_eq!((fx.host.view.top, fx.host.view.bar), (16, 0));
 }
 
-/// Every glyph of the tree is a VGA font glyph, one cell wide (05:82–83).
+/// Every glyph of the tree is one the VGA font has (05:82–83), one cell wide in the skin's font.
 #[test]
-fn the_glyphs_are_one_cell_of_the_vga_font() {
+fn the_glyphs_are_one_cell_each() {
     use crate::gui::chrome::tree::{CLOSED, HIDDEN, LINK, OPEN};
     let fx = sample_fx(0);
     fx.drv.ctx.fonts_mut(|f| {
         for c in [OPEN, CLOSED, LINK, HIDDEN].into_iter().chain(SCAN_MARKS) {
             assert!(f.has_glyph(&chrome::font(), c), "{c:?}");
-            assert_eq!(f.glyph_width(&chrome::font(), c), CELL.x, "{c:?}");
+            // Laid out, as drawn (`glyph_width` leaves out the VGA font's FontTweak scale).
+            let laid =
+                f.layout_no_wrap(c.to_string(), chrome::font(), eframe::egui::Color32::WHITE);
+            assert_eq!(laid.size().x, CELL.x, "{c:?}");
         }
     });
 }

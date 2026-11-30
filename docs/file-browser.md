@@ -155,7 +155,8 @@ there.
 
 ## The look
 
-Every xtools window looks like PC Shell from the DOS PC Tools 5.5 / 6: the VGA text font, blue
-windows framed in box lines (a double line around the active one) with their title in the frame,
-the light-red highlight bar, the title row with the clock, the F-key row at the bottom (only the
-keys that work there are labelled), cyan dialogs with a shadow.
+Every xtools window looks like PC Shell from the DOS PC Tools 5.5 / 6: text in JetBrains Mono on a
+grid of 8×16 cells, blue windows framed in the VGA font's box lines (a double line around the
+active one) with their title in the frame, the light-red highlight bar, the title row with the
+clock, the F-key row at the bottom (only the keys that work there are labelled), cyan dialogs with
+a shadow.

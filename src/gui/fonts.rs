@@ -1,20 +1,23 @@
-//! Fonts for text sopen draws into pixels itself — pasted text in the image window — kept
-//! small so a later window (the file browser) can use the same faces.
+//! The installed fonts sopen uses: the face a window draws Hangul in, and the faces for text
+//! sopen draws into pixels itself (pasted text in the image window).
 //!
-//! The windows' own labels need nothing from here: eframe's default `system_fonts` feature puts
-//! `egui_system_font_provider` into every sopen window (`NativeOptions::system_font_fallback`,
-//! on by default), and it loads an installed font the first time egui meets a character its
-//! built-in fonts lack — Hangul included.
+//! The skin's own faces (`chrome::fonts`: JetBrains Mono, then the VGA font) have no Hangul.
+//! eframe's default `system_fonts` feature puts `egui_system_font_provider` into every sopen
+//! window (`NativeOptions::system_font_fallback`, on by default), and it loads an installed font
+//! the first time egui meets a character the window's fonts lack. For Hangul a window does not
+//! wait for that: before its first frame it pins the face that provider gives the cells' family
+//! ([`install_window`]: [`window_hangul`], [`pin_hangul`]), with a tweak that keeps its ink inside
+//! a cell's row — so the cells, the labels and the fields draw Hangul in one face on one baseline,
+//! whatever the window met first. Not in the terminal (no font is loaded on its path, 10 §4) nor
+//! in the test kit's contexts.
 //!
-//! [`hangul`] asks that same provider for a font with Hangul, so pasted text is drawn in the
-//! font the window shows; [`fallback`] is egui's built-in proportional font (Latin, no Hangul),
-//! for a system that has no such font.
-//!
-//! The one exception is sopen's own `⌘` ([`SYMBOLS`]), which no built-in font has: the face a
-//! lazy fallback brings depends on what a window met first (the browser on Korean names drew
-//! it from the Hangul face, the hex window from another), so every window pins one face for
-//! it before the fallbacks ([`symbols`], [`pin_symbols`]).
+//! [`hangul`] asks that same provider for a font with Hangul in the proportional family, to draw
+//! pasted text in — where the system gives that family another face than the monospace one
+//! (fontconfig's `sans-serif` against its `monospace`), not the one the window pins;
+//! [`fallback`] is egui's built-in proportional font (Latin, no Hangul), for a system that has no
+//! such font.
 
+use super::chrome;
 use eframe::egui::{FallbackRequest, FontData, FontDefinitions, FontFamily, FontProvider as _};
 use egui_system_font_provider::SystemFontProvider;
 use std::sync::OnceLock;
@@ -66,69 +69,46 @@ pub fn hangul() -> Option<&'static Face> {
         .as_ref()
 }
 
-/// The one character sopen writes itself (the key help's `Ctrl/⌘`) that the VGA font and
-/// egui's built-in fonts lack; the rest of its symbols (`… · ← ↑ → ↓ ░ —`, the box glyphs) are
-/// the VGA font's.
-pub const SYMBOLS: &str = "⌘";
-
-/// The face [`SYMBOLS`] are drawn in, in every window: of the installed faces a window loads
-/// anyway — the one for Hangul ([`hangul`]: the browser on Korean names) and the one the system
-/// gives for `⌘` itself — the one whose `⌘` is narrowest, as a cell is 8 points wide and the
-/// cell painter cuts a glyph to its cell (on a Mac: Apple SD Gothic Neo's 11.6 points against
-/// the system font's 14.7). `None` where no installed font has it. The first call waits for
-/// the enumeration [`prefetch`] started.
-pub fn symbols() -> Option<&'static Face> {
-    static SYMBOLS_FACE: OnceLock<Option<Face>> = OnceLock::new();
-    SYMBOLS_FACE
+/// The installed face a window draws Hangul in: the one the system font provider gives the
+/// skin's monospace family — the cells' — for `한` (on the owner's laptop, KDE in ko_KR, Noto
+/// Sans Mono CJK KR); `None` where there is none. The first call waits for the enumeration
+/// [`prefetch`] started.
+pub fn window_hangul() -> Option<&'static Face> {
+    static WINDOW_HANGUL: OnceLock<Option<Face>> = OnceLock::new();
+    WINDOW_HANGUL
         .get_or_init(|| {
-            let asked = FallbackRequest {
-                cluster: SYMBOLS,
+            let request = FallbackRequest {
+                cluster: "한",
                 family: &FontFamily::Monospace,
             };
-            let system = provider().font_for(&asked).map(|found| Face {
+            provider().font_for(&request).map(|found| Face {
                 name: found.name,
                 data: found.data,
-            });
-            let hangul = hangul().map(|f| Face {
-                name: f.name.clone(),
-                data: f.data.clone(),
-            });
-            [hangul, system]
-                .into_iter()
-                .flatten()
-                .filter_map(|face| widest(&face).map(|w| (w, face)))
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, face)| face)
+            })
         })
         .as_ref()
 }
 
-/// The widest advance of [`SYMBOLS`] in `face`, in ems; `None` when it lacks one of them.
-fn widest(face: &Face) -> Option<f32> {
-    use ab_glyph::Font as _;
-    let font = ab_glyph::FontRef::try_from_slice_and_index(face.bytes(), face.index()).ok()?;
-    let em = font.units_per_em()?;
-    SYMBOLS
-        .chars()
-        .map(|c| {
-            let id = font.glyph_id(c);
-            (id.0 != 0).then(|| font.h_advance_unscaled(id) / em)
-        })
-        .try_fold(0.0f32, |most, w| w.map(|w| most.max(w)))
+/// A window's fonts, before its first frame: the skin's ([`chrome::install`]), then `hangul` —
+/// the face the system font provider gives ([`window_hangul`]; a test's stand-in) — pinned
+/// ([`pin_hangul`]). The shell sets every window up with it (`gui::attempt`), and so do the tests
+/// that lay out what a window shows.
+pub fn install_window(ctx: &eframe::egui::Context, hangul: Option<&Face>) {
+    chrome::install(ctx);
+    if let Some(face) = hangul {
+        pin_hangul(ctx, face);
+    }
 }
 
-/// A window's fonts beside the skin's (`chrome::install`): [`symbols`]'s face after the skin's
-/// faces and before the system fallbacks eframe adds as a window meets characters, so `⌘` is
-/// one glyph in every window, whatever the window met first. Not in the terminal (no font is
-/// loaded on its path, 10 §4) nor in the tests' contexts.
-pub fn pin_symbols(ctx: &eframe::egui::Context) {
+/// Puts `face` into a window's two families after the skin's faces and before the fallbacks
+/// eframe adds as the window meets characters, at [`hangul_tweak`]: every Hangul glyph of the
+/// window, the cells' and egui's own, is that face on one baseline (a provider asked again for
+/// it later finds it installed under the same name).
+pub fn pin_hangul(ctx: &eframe::egui::Context, face: &Face) {
     use eframe::egui::{FontInsert, FontPriority, InsertFontFamily};
-    let Some(face) = symbols() else {
-        return;
-    };
     ctx.add_font(FontInsert {
         name: face.name.clone(),
-        data: face.data.clone(),
+        data: face.data.clone().tweak(hangul_tweak(face)),
         families: [FontFamily::Monospace, FontFamily::Proportional]
             .map(|family| InsertFontFamily {
                 family,
@@ -136,6 +116,59 @@ pub fn pin_symbols(ctx: &eframe::egui::Context) {
             })
             .to_vec(),
     });
+}
+
+/// The syllables a face's Hangul ink is measured on: the deep and the tall of each vowel's
+/// shape and the finals (뷁, 릏, 쀍, 훿, …), and the jamo ㅇ, whose round is the lowest.
+const INK_SAMPLE: &str = "한글구뷁릏값궯쀍훿됐힣ㅇ";
+
+/// Where `face`'s Hangul sits in a cell's row: the em of the Latin ([`chrome::FONT_SIZE`]), as
+/// code editors draw it, on a baseline of its own lifted by whole points until the ink of
+/// [`INK_SAMPLE`] keeps a point clear of the row's foot at 1 and 2 pixels per point — one lift
+/// for the face, not one per syllable; scaled down only where that ink is taller than the row
+/// less the point.
+///
+/// egui puts a face that is not its family's first at its ascent plus half of what the row
+/// (`CELL.y`, the first face's) and its own line differ by, each rounded to 1/32 point, the
+/// baseline on a whole pixel (epaint 0.37 `font_face.rs:596-624`, `text_layout.rs:1100-1112`):
+/// Noto Sans CJK's line (1.448 em) centred so puts 구's foot under the next row (the owner's
+/// laptop, 2026-11-30), and a lift of a point brings it back; WenQuanYi Zen Hei and Apple SD
+/// Gothic Neo keep theirs.
+pub fn hangul_tweak(face: &Face) -> eframe::egui::FontTweak {
+    use ab_glyph::Font as _;
+    use chrome::{CELL, FONT_SIZE};
+    let plain = eframe::egui::FontTweak::default();
+    let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(face.bytes(), face.index()) else {
+        return plain;
+    };
+    let Some(em) = font.units_per_em() else {
+        return plain;
+    };
+    // Over and under the baseline, in units: the sample's highest and lowest ink.
+    let (over, under) = (INK_SAMPLE.chars())
+        .filter_map(|c| font.outline(font.glyph_id(c)))
+        .fold((0.0f32, 0.0f32), |(over, under), o| {
+            (over.max(o.bounds.min.y), under.max(-o.bounds.max.y))
+        });
+    if over <= 0.0 {
+        return plain;
+    }
+    let room = CELL.y - 1.0;
+    let scale = (room / ((over + under) * FONT_SIZE / em)).min(1.0);
+    let size = FONT_SIZE * scale;
+    let ui = |units: f32| (units * size / em * 32.0).round() / 32.0;
+    let (ascent, descent) = (ui(font.ascent_unscaled()), ui(font.descent_unscaled()));
+    let baseline = ascent + 0.5 * (CELL.y - (ascent - descent + ui(font.line_gap_unscaled())));
+    let lift = [1.0f32, 2.0]
+        .map(|ppp| (baseline * ppp).round() / ppp + under * size / em - room)
+        .into_iter()
+        .fold(0.0f32, f32::max)
+        .ceil();
+    eframe::egui::FontTweak {
+        scale,
+        y_offset: 0.0 - lift,
+        ..plain
+    }
 }
 
 /// egui's built-in proportional font — always there; it has no Hangul.
@@ -150,83 +183,4 @@ pub fn fallback() -> &'static Face {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use eframe::egui;
-
-    /// What eframe does for every window (`add_font_provider(SystemFontProvider::new())` in
-    /// its native integration): egui then has a glyph for Hangul — on a machine with a Hangul
-    /// font, which is also what [`hangul`] finds.
-    #[test]
-    fn a_window_draws_hangul_with_the_font_hangul_finds() {
-        let Some(face) = hangul() else {
-            eprintln!("skipping: no installed font with Hangul");
-            return;
-        };
-        assert!(face.name.starts_with("system:"), "{}", face.name);
-        let font = ab_glyph::FontRef::try_from_slice_and_index(face.bytes(), face.index())
-            .expect("the face parses");
-        use ab_glyph::Font as _;
-        assert_ne!(font.glyph_id('한').0, 0, "{} has 한", face.name);
-
-        let font_id = egui::FontId::proportional(14.0);
-        let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            ui.fonts_mut(|f| assert!(!f.has_glyph(&font_id, '한'), "built-in fonts lack it"));
-        });
-        out.textures_delta.clear();
-        ctx.add_font_provider(std::sync::Arc::new(SystemFontProvider::new()));
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            ui.fonts_mut(|f| assert!(f.has_glyph(&font_id, '한'), "found on demand"));
-        });
-        out.textures_delta.clear();
-    }
-
-    /// The width of `⌘` in the skin's font in a context set up as a window's is — the skin
-    /// ([`crate::gui::chrome::install`]), eframe's system fallback, [`pin_symbols`] — after the
-    /// window has laid out `first`: what a lazy fallback adds must not decide it.
-    fn command_width(first: &str) -> f32 {
-        let ctx = egui::Context::default();
-        crate::gui::chrome::install(&ctx);
-        ctx.add_font_provider(std::sync::Arc::new(SystemFontProvider::new()));
-        pin_symbols(&ctx);
-        let font = crate::gui::chrome::font();
-        let mut width = 0.0;
-        for text in [first, first, "⌘", "⌘"] {
-            let mut out = ctx.run_ui(Default::default(), |ui| {
-                width = (ui.fonts_mut(|f| {
-                    f.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE)
-                }))
-                .size()
-                .x;
-            });
-            out.textures_delta.clear();
-        }
-        width
-    }
-
-    /// sopen's own symbol the VGA font lacks (`⌘`, every help's `Ctrl/⌘`) is the same glyph in
-    /// every window: a window that met Hangul first (the browser on Korean names) and one that
-    /// met `⌘` first (the hex window) draw it alike — the system's fallback picked by what came
-    /// first gave the one a 11.6 pt glyph and the other a 14.7 pt one on a Mac.
-    #[test]
-    fn every_window_draws_the_command_symbol_in_one_face() {
-        if hangul().is_none() || symbols().is_none() {
-            eprintln!("skipping: no installed font with Hangul, or none with ⌘");
-            return;
-        }
-        let (after_hangul, alone) = (command_width("한"), command_width("⌘"));
-        assert!(alone > 0.0);
-        assert_eq!(after_hangul, alone, "one face for ⌘ whatever came first");
-    }
-
-    #[test]
-    fn the_fallback_is_egui_s_built_in_font_without_hangul() {
-        let face = fallback();
-        let font = ab_glyph::FontRef::try_from_slice_and_index(face.bytes(), face.index())
-            .expect("the face parses");
-        use ab_glyph::Font as _;
-        assert_ne!(font.glyph_id('a').0, 0);
-        assert_eq!(font.glyph_id('한').0, 0);
-    }
-}
+mod tests;
