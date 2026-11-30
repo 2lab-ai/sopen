@@ -1645,7 +1645,8 @@ fn fc_typed_letters_before_f10_are_not_the_bars() {
 }
 
 /// MUST 1: with the last search a Replace, Y typed then Ctrl+L in one pass types the y and asks
-/// at the next match — the Y is not its answer.
+/// at the next match — the Y is not its answer. The y goes over the match left shown, a
+/// selection (E41).
 #[test]
 fn fc_a_typed_y_before_ctrl_l_does_not_answer_the_replace() {
     let mut b = Bound(view("a b a\n"), vec![]);
@@ -1662,8 +1663,8 @@ fn fc_a_typed_y_before_ctrl_l_does_not_answer_the_replace() {
     let mut events = typing(Key::Y, "y");
     events.push(down(Key::L, Modifiers::COMMAND));
     drv.frame(&mut b, events, Modifiers::NONE);
-    assert_eq!(doc(&b.0), b"ay b a\n", "y typed, nothing replaced");
-    assert!(matches!(&b.0.dialogs.up, Up::Replace { at, .. } if *at == (5..6)));
+    assert_eq!(doc(&b.0), b"y b a\n", "y typed over the selection, no A");
+    assert!(matches!(&b.0.dialogs.up, Up::Replace { at, .. } if *at == (4..5)));
 }
 
 /// MUST 1: Enter typed, then Ctrl+Q in one pass: the newline is typed and the close prompt

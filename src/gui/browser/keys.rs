@@ -546,11 +546,13 @@ const EXTERNAL: &str = "In VS Code or Zed (as F4 was before xtools's editor)";
 const CARET: &str = "The caret: a character, the line's start or end, a page";
 const WORD: &str = "The caret a word left or right";
 const ENDS: &str = "The file's start (after a BOM) or end";
-const EXTEND: &str = "Those with Shift: extend the block";
+const EXTEND: &str = "Those with Shift: select, or extend the selection (a marked block gives way)";
 const ED_SAVE: &str = "Save (in a terminal Ctrl+S asks first until Shift is known)";
 const ED_UNDO: &str = "Undo";
 const ED_REDO: &str = "Redo (a legacy terminal sends Ctrl+Shift+Z as Ctrl+Z: F10 E R)";
-const ED_LEAVE: &str = "Leave the editor for where F4 was pressed (asks first when unsaved)";
+/// F3 and Esc (12 §6.4, E41).
+const ED_LEAVE: &str =
+    "Leave the editor for where F4 was pressed (asks first when unsaved); Esc with a selection only ends it";
 const ED_PASTE: &str = "Paste (in a terminal: the terminal's own paste, ⌘V or Ctrl+Shift+V)";
 const ED_CLOSE: &str = "sopen's close (asks first when unsaved)";
 
@@ -724,21 +726,21 @@ pub const TABLE: &[Row] = &[
     key(EditorSide, K::End, CmdShift, C::Editor(Ed::Move), "", EXTEND, 1),
     key(EditorSide, K::Insert, Plain, C::Editor(Ed::ToggleInsert), "", "Insert ↔ Overwrite", 1),
     key(EditorSide, K::Enter, Plain, C::Editor(Ed::NewLine), "", "A new line, indented as the line above while Indent is on", 1),
-    key(EditorSide, K::Tab, Plain, C::Editor(Ed::Tab), "", "A tab, or spaces to the next stop", 1),
-    key(EditorSide, K::Tab, Shift, C::Editor(Ed::Unindent), "", "Unindent the line or the block", 1),
-    key(EditorSide, K::Delete, Plain, C::Editor(Ed::DeleteRight), "", "Delete right (the block, when one is shown)", 1),
-    key(EditorSide, K::Backspace, Plain, C::Editor(Ed::DeleteLeft), "", "Delete left (the block, when one is shown)", 1),
+    key(EditorSide, K::Tab, Plain, C::Editor(Ed::Tab), "", "A tab, or spaces to the next stop; with the selection or block over lines, or a whole line selected, indent them; a selection of part of a line: replaced by the indent", 1),
+    key(EditorSide, K::Tab, Shift, C::Editor(Ed::Unindent), "", "Unindent the line, or the lines of the selection or block", 1),
+    key(EditorSide, K::Delete, Plain, C::Editor(Ed::DeleteRight), "", "Delete right (the selection, when one is shown; a marked block stays)", 1),
+    key(EditorSide, K::Backspace, Plain, C::Editor(Ed::DeleteLeft), "", "Delete left (the selection, when one is shown; a marked block stays)", 1),
     key(EditorSide, K::Y, Cmd, C::Editor(Ed::DeleteLine), "", "Delete the line", 1),
     key(EditorSide, K::T, Cmd, C::Editor(Ed::DeleteWord), "", "Delete the word right", 1),
     key(EditorSide, K::N, Cmd, C::Editor(Ed::InsertLine), "", "Insert a line", 1),
-    key(EditorSide, K::K, Cmd, C::Editor(Ed::ArmBlock), "", "Then B K C V Y H I U L T S: the block's commands, S saves", 1),
+    key(EditorSide, K::K, Cmd, C::Editor(Ed::ArmBlock), "", "Then B K L T mark a block (begin, end, line, word); V moves the marked block to the caret; C Y H I U copy to the caret, delete, hide, indent or unindent the selection or block; S saves", 1),
     key(EditorSide, K::Insert, Cmd, C::Editor(Ed::Copy), "", "Copy", 1),
     key(EditorSide, K::C, Cmd, C::Editor(Ed::Copy), "", "Copy", 1),
     key(EditorSide, K::Delete, Shift, C::Editor(Ed::Cut), "", "Cut", 1),
     key(EditorSide, K::X, Cmd, C::Editor(Ed::Cut), "", "Cut", 1),
     key(EditorSide, K::Insert, Shift, C::Editor(Ed::PasteClipboard), "", ED_PASTE, 1),
     key(EditorSide, K::V, Cmd, C::Editor(Ed::PasteClipboard), "", ED_PASTE, 1),
-    key(EditorSide, K::Delete, Cmd, C::Editor(Ed::DeleteBlock), "", "Delete the block", 1),
+    key(EditorSide, K::Delete, Cmd, C::Editor(Ed::DeleteBlock), "", "Delete the selection or block", 1),
     key(EditorSide, K::S, CmdShift, C::Editor(Ed::SaveCopy), "", "Save copy: a new file beside it, never over it", 1),
     key(EditorSide, K::S, CmdAlt, C::Editor(Ed::SaveAs), "", "Save As… (a new local file)", 1),
     key(EditorSide, K::S, Cmd, C::Editor(Ed::Save), "", ED_SAVE, 1),

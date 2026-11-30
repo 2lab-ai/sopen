@@ -1120,9 +1120,10 @@ fn pointer_on_pane(ui: &egui::Ui, pane: Rect) -> bool {
 /// The keys the status row names when nothing else is to be said.
 const LIST_HINT: &str =
     "Enter open · Tab other panel · Backspace up · a letter jumps to a name · F1 the keys";
-const VIEWER_HINT: &str = "Esc or F3 back to the list · F4 VS Code / Zed";
+/// F4 in a viewer is xtools's editor on the file and Shift+F4 VS Code / Zed (12 E3).
+const VIEWER_HINT: &str = "Esc or F3 back to the list · F4 edit · Shift+F4 VS Code / Zed";
 /// The viewer's over the tree, where Esc and F3 go back to.
-const VIEWER_HINT_TREE: &str = "Esc or F3 back to the tree · F4 VS Code / Zed";
+const VIEWER_HINT_TREE: &str = "Esc or F3 back to the tree · F4 edit · Shift+F4 VS Code / Zed";
 
 impl Browser {
     pub(crate) fn new(start: Start) -> Self {

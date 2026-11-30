@@ -148,11 +148,11 @@ fn root() -> (tempfile::TempDir, String) {
     (tmp, root.to_str().unwrap().to_string())
 }
 
-/// The state through its line: one line, `"v":4` first, read back as it was.
+/// The state through its line: one line, `"v":5` first, read back as it was.
 pub(crate) fn through_the_line(state: &SwitchState) -> SwitchState {
     let line = state.line();
     assert!(!line.contains('\n'), "one line: {line}");
-    assert!(line.starts_with(r#"{"v":4,"#), "{line}");
+    assert!(line.starts_with(r#"{"v":5,"#), "{line}");
     let read = read(&line, "HOST").expect("its own line reads");
     assert_eq!(&read, state, "{line}");
     read
@@ -475,7 +475,7 @@ fn a_sparse_line_reads_and_other_versions_are_refused() {
     assert_eq!(
         state,
         SwitchState {
-            v: 4,
+            v: 5,
             host: None,
             mode: Mode::Preview,
             active: 0,
@@ -490,8 +490,8 @@ fn a_sparse_line_reads_and_other_versions_are_refused() {
         }
     );
     assert_eq!(
-        read(r#"{"v":5,"panels":"a later shape"}"#, "laptop"),
-        Err("laptop sent switch state v5; this sopen reads up to v4 — update one of them".into())
+        read(r#"{"v":6,"panels":"a later shape"}"#, "laptop"),
+        Err("laptop sent switch state v6; this sopen reads up to v5 — update one of them".into())
     );
     let zero = r#"{"v":0,"panels":[{"folder":"/a"},{"folder":"/b"}]}"#;
     assert_eq!(
@@ -1308,7 +1308,7 @@ fn v2s_parts_are_checked_where_they_come_in() {
     );
     assert!(read(&both, "HOST").is_ok(), "{both}");
     let v1 = read(&format!(r#"{{"v":1,{panels}}}"#), "HOST").expect("a v1 line");
-    assert_eq!((v1.v, v1.tree, v1.git), (4, None, Vec::new()));
+    assert_eq!((v1.v, v1.tree, v1.git), (5, None, Vec::new()));
     // A v2 tree without its later fields: their defaults.
     let tree = read(
         &format!(r#"{{"v":2,{panels},"tree":{{"bar":"/a/x","folders":[]}}}}"#),
@@ -1673,19 +1673,19 @@ fn what_the_sender_left_out_is_said_here() {
 /// A v2 line, with its git part, reads as a v3 state, the new fields at their defaults; a v4 line
 /// is refused with §7.4's line.
 #[test]
-fn a_v2_line_reads_and_v5_is_refused() {
+fn a_v2_line_reads_and_v6_is_refused() {
     let panels = r#""panels":[{"folder":"/a"},{"folder":"/b"}]"#;
     let search = r#""dialog":{"search":{"fields":["msg","","","","",""],"case":true}}"#;
     let v2 = format!(r#"{{"v":2,{panels},"git":[{{"top":"/a",{search}}}]}}"#);
     let state = read(&v2, "laptop").expect("a v2 line");
-    assert_eq!(state.v, 4);
+    assert_eq!(state.v, 5);
     assert!(
         matches!(&state.git[0].dialog, Some(GitDialog::Search { fields, case: true }) if fields[0] == "msg"),
         "{state:?}"
     );
     assert_eq!(
-        read(&format!(r#"{{"v":5,{panels}}}"#), "laptop"),
-        Err("laptop sent switch state v5; this sopen reads up to v4 — update one of them".into())
+        read(&format!(r#"{{"v":6,{panels}}}"#), "laptop"),
+        Err("laptop sent switch state v6; this sopen reads up to v5 — update one of them".into())
     );
 }
 
@@ -1881,6 +1881,7 @@ fn ew2_v4_carries_where_the_editor_stood_never_its_text() {
         guessed: true,
         caret: 7,
         anchor: Some(2),
+        range: None,
         top: 3,
         ovr: true,
         tab: crate::gui::browser::view::Tab::Git,
@@ -1944,4 +1945,67 @@ fn ew2_v4_carries_where_the_editor_stood_never_its_text() {
         Some("/w/a.rs")
     );
     assert_eq!(out.host.as_deref(), Some("mac"));
+}
+
+/// v5 (ED-sel, 12 E41): the editor's range crosses with its kind, wherever the caret is — a
+/// marked block and a selection, a hidden one too — and round-trips as one line. A selection's
+/// ends are put in order, a marked block's kept as they are. A v4 line's anchor still reads, a
+/// selection from it to the caret; a v4 line without one, no range.
+#[test]
+fn ed_sel_v5_carries_the_range_and_its_kind() {
+    let panels = r#""panels":[{"folder":"/w"},{"folder":"/w"}]"#;
+    let editor = r#""editor":{"file":"/w/a.rs","caret":9,"range":{"begin":2,"end":5,"hidden":true,"kind":"marked"}}"#;
+    let state = read(&format!(r#"{{"v":5,{panels},{editor}}}"#), "laptop").expect("a v5 line");
+    let e = state.editor.clone().expect("an editor");
+    let marked = Block {
+        begin: 2,
+        end: 5,
+        hidden: true,
+        kind: Kind::Marked,
+    };
+    assert_eq!(e.block(), Some(marked));
+    assert_eq!(RangeState::of(marked), e.range.unwrap());
+    assert_eq!(
+        read(&state.line(), "laptop"),
+        Ok(state.clone()),
+        "out and back"
+    );
+    // A selection, its kind the default; its ends in order.
+    let selection = r#""editor":{"file":"/w/a.rs","caret":2,"range":{"begin":6,"end":2}}"#;
+    let e = read(&format!(r#"{{"v":5,{panels},{selection}}}"#), "x")
+        .unwrap()
+        .editor
+        .unwrap();
+    assert_eq!(
+        e.block().map(|b| (b.begin, b.end, b.hidden, b.kind)),
+        Some((2, 6, false, Kind::Selection))
+    );
+    // A marked block's ends as Ctrl+K B and K set them, its begin past its end too: no block made.
+    let reversed =
+        r#""editor":{"file":"/w/a.rs","caret":0,"range":{"begin":3,"end":0,"kind":"marked"}}"#;
+    let e = read(&format!(r#"{{"v":5,{panels},{reversed}}}"#), "x")
+        .unwrap()
+        .editor
+        .unwrap();
+    let block = e.block().expect("the markers");
+    assert_eq!(
+        (block.begin, block.end, block.kind, block.shown()),
+        (3, 0, Kind::Marked, None)
+    );
+    // v4: the anchor's selection to the caret; none without one.
+    let v4 = r#""editor":{"file":"/w/a.rs","caret":7,"anchor":2}"#;
+    let e = read(&format!(r#"{{"v":4,{panels},{v4}}}"#), "x")
+        .unwrap()
+        .editor
+        .unwrap();
+    assert_eq!(
+        e.block().map(|b| (b.begin, b.end, b.kind)),
+        Some((2, 7, Kind::Selection))
+    );
+    let bare = r#""editor":{"file":"/w/a.rs","caret":7}"#;
+    let e = read(&format!(r#"{{"v":4,{panels},{bare}}}"#), "x")
+        .unwrap()
+        .editor
+        .unwrap();
+    assert_eq!(e.block(), None);
 }

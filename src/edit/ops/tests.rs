@@ -329,7 +329,7 @@ fn eb5_a_word_a_backspace_run_a_paste_and_a_block_move_are_four_steps() {
     assert_eq!(ed.delete_left(), None);
     let s2 = ed.sel();
     assert_eq!(ed.paste("xy", None), None);
-    select(&mut ed, 12, 14);
+    mark_block(&mut ed, 12, 14);
     ed.move_caret(Motion::FileStart, false);
     let s3 = ed.sel();
     assert_eq!(ed.block(BlockOp::Move), None);
@@ -387,14 +387,14 @@ fn eb6_a_block_over_an_undecodable_byte_moves_and_pastes_unchanged() {
     let doc = b"a\xFFb\ncd";
     // Ctrl+K V: the byte unchanged at its new place.
     let mut ed = open(doc, Utf8);
-    select(&mut ed, 1, 2);
+    mark_block(&mut ed, 1, 2);
     ed.move_caret(Motion::FileEnd, false);
     assert_eq!(ed.block(BlockOp::Move), None);
     assert_eq!(bytes_of(&ed), b"ab\ncd\xFF");
     assert_eq!(ed.shown(), Some(5..6));
     // Ctrl+K C copies it.
     let mut ed = open(doc, Utf8);
-    select(&mut ed, 1, 2);
+    mark_block(&mut ed, 1, 2);
     ed.move_caret(Motion::FileEnd, false);
     assert_eq!(ed.block(BlockOp::Copy), None);
     assert_eq!(bytes_of(&ed), b"a\xFFb\ncd\xFF");
@@ -473,7 +473,7 @@ fn eb6_each_block_command() {
     assert_eq!(ed.block(BlockOp::Unindent), None);
     assert_eq!(bytes_of(&ed), b"a\nb\n\nc");
     assert_eq!(ed.buffer().steps(), 2, "one step each");
-    // Del and Backspace with a block shown delete it; Ctrl+Del too.
+    // Del and Backspace with a selection shown delete it; Ctrl+Del too.
     for delete in [
         Editor::delete_right,
         Editor::delete_left,
@@ -487,11 +487,11 @@ fn eb6_each_block_command() {
     }
     // Ctrl+K V into the block itself does nothing.
     let mut ed = open(b"abcd", Utf8);
-    select(&mut ed, 1, 3);
+    mark_block(&mut ed, 1, 3);
     at(&mut ed, 2);
     assert_eq!(ed.block(BlockOp::Move), None);
     assert_eq!(bytes_of(&ed), b"abcd");
-    // Typing does not replace a shown block (Turbo's persistent blocks).
+    // Typing does not replace a marked block (Turbo's persistent blocks, E41).
     assert_eq!(ed.type_text("x"), None);
     assert_eq!(bytes_of(&ed), b"abxcd");
     assert_eq!(ed.shown(), Some(1..4));
@@ -567,7 +567,7 @@ fn a_line_break_after_a_lone_cr_leaves_the_caret_past_the_pair() {
     // and the block's begin past the pair.
     for op in [BlockOp::Copy, BlockOp::Move] {
         let mut ed = open(b"x\ry\nz", Utf8);
-        select(&mut ed, 3, 5);
+        mark_block(&mut ed, 3, 5);
         at(&mut ed, 2);
         assert_eq!(ed.block(op), None, "{op:?}");
         let caret = ed.caret();
@@ -774,6 +774,376 @@ fn eb8_cr_lf_is_one_in_utf8_and_utf16le() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// EB-9: a selection and a marked block (E41); EB-3's Tab over a range's lines (E42).
+
+/// A marked block from `from` to `to` (Ctrl+K B there, then Ctrl+K K here), the caret at `to`.
+fn mark_block(ed: &mut Editor, from: u64, to: u64) {
+    at(ed, from);
+    ed.block(BlockOp::Begin);
+    at(ed, to);
+    ed.block(BlockOp::End);
+}
+
+/// `n` lines `l001 abc` … each of 9 bytes: line `k` (from 1) starts at `9 * (k - 1)`.
+fn numbered(n: usize) -> Vec<u8> {
+    (1..=n)
+        .flat_map(|k| format!("l{k:03} abc\n").into_bytes())
+        .collect()
+}
+
+/// A Shift block on line 2, a plain move to line 100, then Backspace: one character goes at
+/// line 100 and line 2 stays whole (before, that Backspace deleted the block off screen and
+/// moved the caret there).
+#[test]
+fn eb9_backspace_after_a_plain_move_deletes_one_character_not_the_old_block() {
+    let doc = numbered(120);
+    let mut ed = open(&doc, Utf8);
+    ed.move_caret(Motion::Down, false);
+    for _ in 0..3 {
+        ed.move_caret(Motion::Right, true);
+    }
+    assert_eq!(ed.shown(), Some(9..12), "Shift+→ three times on line 2");
+    for _ in 0..98 {
+        ed.move_caret(Motion::Down, false);
+    }
+    ed.move_caret(Motion::End, false);
+    assert_eq!(ed.caret(), 9 * 99 + 8, "line 100's end");
+    assert_eq!(ed.delete_left(), None);
+    let now = String::from_utf8(bytes_of(&ed)).unwrap();
+    assert_eq!(&now[9..18], "l002 abc\n", "line 2 whole");
+    assert_eq!(ed.caret(), 9 * 99 + 7, "the caret stays at line 100");
+    assert_eq!(
+        &now[9 * 99..9 * 101 - 1],
+        "l100 ab\nl101 abc\n",
+        "its last character gone"
+    );
+    let mut want = doc.clone();
+    want.remove(9 * 99 + 7);
+    assert_eq!(bytes_of(&ed), want, "nothing else changed");
+}
+
+/// Typing over a Shift selection replaces it in one undo step, Overwrite or not; one Undo gives
+/// back the text, the selection and the caret.
+#[test]
+fn eb9_typing_over_a_shift_selection_replaces_it_in_one_step() {
+    for overwrite in [false, true] {
+        let mut ed = open(b"hello world\n", Utf8);
+        if overwrite {
+            ed.toggle_insert();
+        }
+        at(&mut ed, 6);
+        ed.move_caret(Motion::End, true);
+        assert_eq!(ed.shown(), Some(6..11));
+        let before = ed.sel();
+        for c in ["t", "h", "e", "r", "e"] {
+            assert_eq!(ed.type_text(c), None);
+        }
+        assert_eq!(bytes_of(&ed), b"hello there\n", "overwrite {overwrite}");
+        assert_eq!(ed.shown(), None, "the selection went with its text");
+        assert_eq!(ed.buffer().steps(), 1, "one step");
+        assert!(ed.undo());
+        assert_eq!(bytes_of(&ed), b"hello world\n");
+        assert_eq!(ed.sel(), before, "the selection and the caret back");
+        assert_eq!(ed.shown(), Some(6..11));
+        assert!(ed.redo());
+        assert_eq!(bytes_of(&ed), b"hello there\n");
+    }
+}
+
+/// Enter and a paste over a selection replace it, one undo step each; Del and Backspace delete
+/// it; a selection made by a drag, Shift+click or Ctrl/⌘+A is one too.
+#[test]
+fn eb9_enter_paste_del_and_backspace_over_a_selection() {
+    // Enter: the line's ending (and its indent) in place of the selection.
+    let mut ed = open(b"  ab cd\n", Utf8);
+    at(&mut ed, 4);
+    ed.move_caret(Motion::Right, true);
+    assert_eq!(ed.enter(), None);
+    assert_eq!(bytes_of(&ed), b"  ab\n  cd\n");
+    assert_eq!(ed.caret(), 7);
+    assert_eq!(ed.buffer().steps(), 1);
+    assert!(ed.undo());
+    assert_eq!(
+        (bytes_of(&ed), ed.shown()),
+        (b"  ab cd\n".to_vec(), Some(4..5))
+    );
+    // A paste.
+    let mut ed = open(b"one two\n", Utf8);
+    select(&mut ed, 4, 7);
+    assert_eq!(ed.paste("2\n2", None), None);
+    assert_eq!(bytes_of(&ed), b"one 2\n2\n");
+    assert_eq!((ed.caret(), ed.shown()), (7, None));
+    assert_eq!(ed.buffer().steps(), 1);
+    assert!(ed.undo());
+    assert_eq!(
+        (bytes_of(&ed), ed.shown()),
+        (b"one two\n".to_vec(), Some(4..7))
+    );
+    // Ctrl/⌘+A, then typing: the whole text replaced.
+    let mut ed = open(b"abc\ndef", Utf8);
+    ed.select_all();
+    assert_eq!(ed.type_text("x"), None);
+    assert_eq!(bytes_of(&ed), b"x");
+    // Del and Backspace delete it.
+    for delete in [Editor::delete_right, Editor::delete_left] {
+        let mut ed = open(b"abcd", Utf8);
+        select(&mut ed, 1, 3);
+        assert_eq!(delete(&mut ed), None);
+        assert_eq!((bytes_of(&ed), ed.caret()), (b"ad".to_vec(), 1));
+    }
+}
+
+/// A marked block (Ctrl+K B K, L, T) stays through typing, a paste, Del, Backspace, a plain
+/// move and a click: those act at the caret, one character for Del and Backspace.
+#[test]
+fn eb9_a_marked_block_stays_through_typing_backspace_and_a_move() {
+    let mut ed = open(b"abcdef\nghij\n", Utf8);
+    mark_block(&mut ed, 1, 4);
+    assert_eq!(ed.shown(), Some(1..4));
+    assert_eq!(ed.type_text("x"), None);
+    assert_eq!(bytes_of(&ed), b"abcdxef\nghij\n", "typed at the caret");
+    assert_eq!(ed.shown(), Some(1..4), "the block stays");
+    assert_eq!(ed.delete_left(), None);
+    assert_eq!(bytes_of(&ed), b"abcdef\nghij\n", "one character");
+    assert_eq!(ed.shown(), Some(1..4));
+    ed.move_caret(Motion::Down, false);
+    ed.move_caret(Motion::Left, false);
+    ed.move_caret(Motion::Left, false);
+    assert_eq!(ed.shown(), Some(1..4), "plain moves");
+    assert_eq!(ed.delete_right(), None);
+    assert_eq!(bytes_of(&ed), b"abcdef\nghj\n");
+    assert_eq!(ed.paste("Z", None), None);
+    assert_eq!(bytes_of(&ed), b"abcdef\nghZj\n");
+    at(&mut ed, 0);
+    assert_eq!(ed.shown(), Some(1..4), "a click");
+    assert_eq!(ed.delete_right(), None);
+    assert_eq!(bytes_of(&ed), b"bcdef\nghZj\n");
+    assert_eq!(
+        ed.shown(),
+        Some(0..3),
+        "the block's markers follow the text"
+    );
+    // Ctrl+K L and T make one too.
+    let mut ed = open(b"foo bar\nbaz\n", Utf8);
+    at(&mut ed, 1);
+    ed.block(BlockOp::MarkWord);
+    ed.move_caret(Motion::Down, false);
+    ed.move_caret(Motion::Home, false);
+    assert_eq!(ed.delete_left(), None);
+    assert_eq!(
+        (bytes_of(&ed), ed.shown()),
+        (b"foo barbaz\n".to_vec(), Some(0..3))
+    );
+    ed.block(BlockOp::MarkLine);
+    ed.move_caret(Motion::End, false);
+    assert_eq!(ed.delete_left(), None);
+    assert_eq!(bytes_of(&ed), b"foo barba\n");
+    assert_eq!(ed.shown(), Some(0..10), "the line marked stays");
+}
+
+/// Find's match is a selection: a plain → ends it, and typing over it replaces it.
+#[test]
+fn eb9_find_match_is_a_selection() {
+    let mut ed = open(b"cat dog cat\n", Utf8);
+    assert_eq!(ed.find(&search("dog", ""), false), Some(4..7));
+    assert_eq!(ed.shown(), Some(4..7));
+    ed.move_caret(Motion::Right, false);
+    assert_eq!(ed.shown(), None, "a plain → ended it");
+    assert_eq!(ed.find(&search("cat", ""), false), Some(8..11));
+    assert_eq!(ed.type_text("cow"), None);
+    assert_eq!(bytes_of(&ed), b"cat dog cow\n");
+}
+
+/// Shift extends a selection only: with a marked block shown, Shift+→ at its end starts a new
+/// selection at the caret, which replaces the block.
+#[test]
+fn eb9_shift_with_a_marked_block_starts_a_new_selection() {
+    let mut ed = open(b"abcdef\n", Utf8);
+    mark_block(&mut ed, 1, 3);
+    ed.move_caret(Motion::Right, true);
+    assert_eq!(ed.shown(), Some(3..4), "a new selection, from the caret");
+    assert_eq!(ed.delete_left(), None);
+    assert_eq!(
+        bytes_of(&ed),
+        b"abcef\n",
+        "the selection deleted, not the old block"
+    );
+}
+
+/// Rule 7: a selection shown, then Ctrl+K K (or B), is a marked block with that end at the
+/// caret: it stays through a plain move and a Backspace. Ctrl+K C, Y, H and Ctrl+Del act on a
+/// selection as on a block.
+#[test]
+fn eb9_ctrl_k_k_turns_a_selection_into_a_marked_block() {
+    let mut ed = open(b"abcdef\n", Utf8);
+    select(&mut ed, 1, 4);
+    ed.block(BlockOp::End);
+    ed.move_caret(Motion::End, false);
+    assert_eq!(ed.shown(), Some(1..4), "marked now: a plain move leaves it");
+    assert_eq!(ed.delete_left(), None);
+    assert_eq!(
+        (bytes_of(&ed), ed.shown()),
+        (b"abcde\n".to_vec(), Some(1..4))
+    );
+    // Ctrl+K B with the caret at the selection's start: begin there, the selection's end kept.
+    let mut ed = open(b"abcdef\n", Utf8);
+    select(&mut ed, 4, 1);
+    ed.block(BlockOp::Begin);
+    ed.move_caret(Motion::End, false);
+    assert_eq!(ed.shown(), Some(1..4));
+    // The commands on a selection: Ctrl+K H hides it, Ctrl+K C copies it, Ctrl+Del deletes it.
+    let mut ed = open(b"abcdef\n", Utf8);
+    select(&mut ed, 1, 3);
+    ed.block(BlockOp::Hide);
+    assert_eq!(ed.shown(), None);
+    ed.block(BlockOp::Hide);
+    assert_eq!(ed.block(BlockOp::Copy), None);
+    assert_eq!(bytes_of(&ed), b"abcbcdef\n");
+    assert_eq!(ed.selection(), Some(3..5), "the copy, a selection still");
+    assert_eq!(ed.delete_block(), None);
+    assert_eq!(bytes_of(&ed), b"abcdef\n");
+}
+
+/// E42: with a range over three lines Tab indents the three, Shift+Tab unindents them, one step
+/// each, the range kept — a selection or a marked block alike. A range ending at a line's start
+/// leaves that line out.
+#[test]
+fn eb3_tab_with_a_three_line_block_indents_the_three_lines() {
+    let doc = b"a\nb\nc\nd\n";
+    for marked in [false, true] {
+        let mut ed = open(doc, Utf8);
+        match marked {
+            false => select(&mut ed, 0, 5),
+            true => mark_block(&mut ed, 0, 5),
+        }
+        assert_eq!(ed.tab(), None);
+        assert_eq!(
+            bytes_of(&ed),
+            b"    a\n    b\n    c\nd\n",
+            "marked {marked}"
+        );
+        assert_eq!(ed.shown(), Some(0..17), "marked {marked}: the range kept");
+        assert_eq!(ed.buffer().steps(), 1);
+        assert_eq!(ed.unindent(), None);
+        assert_eq!(bytes_of(&ed), doc);
+        assert_eq!(ed.shown(), Some(0..5), "marked {marked}: the range kept");
+        assert_eq!(ed.buffer().steps(), 2);
+        // Ending at line 3's start: lines 1 and 2.
+        let mut ed = open(doc, Utf8);
+        match marked {
+            false => select(&mut ed, 0, 4),
+            true => mark_block(&mut ed, 0, 4),
+        }
+        assert_eq!(ed.tab(), None);
+        assert_eq!(bytes_of(&ed), b"    a\n    b\nc\nd\n", "marked {marked}");
+        assert_eq!(ed.shown(), Some(0..12));
+    }
+}
+
+/// E42's one-line cases: a range that holds a line break — a whole line, Shift+↓ from its start
+/// or Ctrl+K L — indents its line; a selection within a line is replaced by one indent unit (the
+/// spaces Tab would type where it starts), and Shift+Tab unindents its line; a marked block
+/// within a line takes Tab at the caret and stays.
+#[test]
+fn eb3_tab_with_a_range_within_one_line() {
+    let doc = b"ab\ncd\n";
+    let mut ed = open(doc, Utf8);
+    ed.move_caret(Motion::Down, true);
+    assert_eq!(ed.tab(), None);
+    assert_eq!(bytes_of(&ed), b"    ab\ncd\n", "Shift+↓: its line indented");
+    assert_eq!(ed.shown(), Some(0..7));
+    let mut ed = open(doc, Utf8);
+    ed.block(BlockOp::MarkLine);
+    assert_eq!(ed.tab(), None);
+    assert_eq!(
+        bytes_of(&ed),
+        b"    ab\ncd\n",
+        "Ctrl+K L: its line indented"
+    );
+    // A selection within a line: replaced by the spaces to the next stop from where it starts.
+    let mut ed = open(b"abcdef\n", Utf8);
+    select(&mut ed, 1, 3);
+    let before = ed.sel();
+    assert_eq!(ed.tab(), None);
+    assert_eq!(bytes_of(&ed), b"a   def\n");
+    assert_eq!((ed.caret(), ed.shown()), (4, None));
+    assert_eq!(ed.buffer().steps(), 1);
+    assert!(ed.undo());
+    assert_eq!((bytes_of(&ed), ed.sel()), (b"abcdef\n".to_vec(), before));
+    // Shift+Tab with a selection within a line unindents the line.
+    let mut ed = open(b"    abc\n", Utf8);
+    select(&mut ed, 5, 6);
+    assert_eq!(ed.unindent(), None);
+    assert_eq!(bytes_of(&ed), b"abc\n");
+    // A marked block within a line: Tab at the caret, the block kept.
+    let mut ed = open(b"abcdef\n", Utf8);
+    mark_block(&mut ed, 1, 3);
+    at(&mut ed, 5);
+    assert_eq!(ed.tab(), None);
+    assert_eq!(bytes_of(&ed), b"abcde   f\n");
+    assert_eq!(ed.shown(), Some(1..3));
+}
+
+/// E42: a selection of a whole line, its start to its end without the break — Home, Shift+End;
+/// Ctrl/⌘+A in a one-line file, after a BOM — is indented, not replaced, the range kept; part
+/// of the line is still replaced.
+#[test]
+fn eb3_tab_with_a_selection_of_its_whole_line_indents_it() {
+    let mut ed = open(b"ab\ncd\n", Utf8);
+    ed.move_caret(Motion::Down, false);
+    ed.move_caret(Motion::End, true);
+    assert_eq!(ed.shown(), Some(3..5));
+    assert_eq!(ed.tab(), None);
+    assert_eq!(bytes_of(&ed), b"ab\n    cd\n", "Home, Shift+End: indented");
+    assert_eq!(ed.selection(), Some(3..9), "the range kept, a selection");
+    assert_eq!(ed.buffer().steps(), 1);
+    let mut doc = Utf8.bom().to_vec();
+    doc.extend(b"one line");
+    let mut ed = open(&doc, Utf8);
+    ed.select_all();
+    assert_eq!(ed.tab(), None);
+    assert_eq!(
+        &bytes_of(&ed)[3..],
+        b"    one line",
+        "Ctrl/⌘+A: indented after the BOM"
+    );
+    assert_eq!(ed.selection(), Some(3..15));
+    // Part of it: replaced.
+    let mut ed = open(b"ab\ncd\n", Utf8);
+    select(&mut ed, 3, 4);
+    assert_eq!(ed.tab(), None);
+    assert_eq!(bytes_of(&ed), b"ab\n    d\n");
+}
+
+/// E41: a Shift+motion that does not move the caret — at the file's start or end, a Shift+click
+/// on the caret — leaves the range as it is: a marked block stays shown, a selection too.
+#[test]
+fn eb9_a_shift_that_does_not_move_leaves_the_range() {
+    let mut ed = open(b"abcdef", Utf8);
+    mark_block(&mut ed, 1, 3);
+    ed.move_caret(Motion::FileEnd, false);
+    for motion in [Motion::Right, Motion::Down, Motion::End, Motion::FileEnd] {
+        ed.move_caret(motion, true);
+        assert_eq!(
+            ed.sel().block.map(|b| (b.begin, b.end, b.kind)),
+            Some((1, 3, Kind::Marked)),
+            "{motion:?} at the end"
+        );
+    }
+    ed.place(6, true);
+    assert_eq!(ed.shown(), Some(1..3), "a Shift+click on the caret");
+    ed.move_caret(Motion::FileStart, false);
+    ed.move_caret(Motion::Left, true);
+    ed.move_caret(Motion::Up, true);
+    assert_eq!(ed.shown(), Some(1..3), "at the start");
+    // A selection at the file's end stays a selection.
+    let mut ed = open(b"abcdef", Utf8);
+    select(&mut ed, 2, 6);
+    ed.move_caret(Motion::Right, true);
+    assert_eq!(ed.selection(), Some(2..6));
+}
+
+// ---------------------------------------------------------------------------------------------
 // ED-ops's carried hazards (12 §16).
 
 /// Whole units: a 5-byte UTF-16LE file takes nothing past its last whole unit (ED-buf's
@@ -798,7 +1168,7 @@ fn a_5_byte_utf16le_file_takes_nothing_past_its_last_whole_unit() {
     assert_eq!(bytes_of(&ed), [0x61, 0x00, 0x62, 0x00, 0x78, 0x00, 0x63]);
     // The partial unit, moved inside the text: refused.
     let mut ed = open(&doc, Utf16Le);
-    select(&mut ed, 4, 5);
+    mark_block(&mut ed, 4, 5);
     ed.move_caret(Motion::FileStart, false);
     assert!(matches!(ed.block(BlockOp::Move), Some(Said::Refused(_))));
     assert!(matches!(ed.block(BlockOp::Copy), Some(Said::Refused(_))));
@@ -1210,6 +1580,7 @@ impl Model<'_> {
         ) {
             self.goal = None;
         }
+        // Every range here is a selection: a move without Shift ends it (E41).
         if extend {
             let anchor = match self.block {
                 Some((b, e)) if b < e && e == i => b,
@@ -1217,6 +1588,8 @@ impl Model<'_> {
                 _ => i,
             };
             self.block = Some((anchor.min(to), anchor.max(to)));
+        } else {
+            self.block = None;
         }
         self.caret = to;
     }
@@ -1331,7 +1704,7 @@ fn random_block_operations_match_the_model() {
             k = fragments[rng.below(fragments.len())] + 1;
         }
         let mut ed = open(&doc, e);
-        select(&mut ed, off(i), off(j));
+        mark_block(&mut ed, off(i), off(j));
         assert_eq!(ed.shown(), Some(off(i)..off(j)));
         at(&mut ed, off(k));
         let block: Vec<Tok> = toks[i..j].to_vec();
@@ -1972,7 +2345,7 @@ fn a_cross_file_clip_takes_this_files_ends_for_a_lone_cr_too() {
 #[test]
 fn after_replace_all_the_caret_is_after_the_last_replacement() {
     let mut ed = open(b"a1b1c1d", Utf8);
-    select(&mut ed, 2, 4);
+    mark_block(&mut ed, 2, 4);
     ed.move_caret(Motion::FileStart, false);
     assert_eq!(ed.replace_all(&search("1", "gn"), "XY"), (3, None));
     assert_eq!(bytes_of(&ed), b"aXYbXYcXYd");

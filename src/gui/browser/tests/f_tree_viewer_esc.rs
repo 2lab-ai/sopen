@@ -46,7 +46,7 @@ fn on_screen(fx: &Fx, words: &str) -> bool {
 const TREE_HINT: &str = "Enter list it · → open · ← close";
 
 /// The viewer's status-row hint over the tree: Esc and F3 go back to the tree.
-const BACK_TO_THE_TREE: &str = "Esc or F3 back to the tree · F4 VS Code / Zed";
+const BACK_TO_THE_TREE: &str = "Esc or F3 back to the tree · F4 edit · Shift+F4 VS Code / Zed";
 
 /// The tree's bar as the owner sees it: the row's id, its index and the first row on screen.
 fn tree_bar(fx: &Fx) -> (usize, usize, usize) {
@@ -297,6 +297,7 @@ fn editor_on(file: String) -> EditorState {
         guessed: false,
         caret: 0,
         anchor: None,
+        range: None,
         top: 0,
         ovr: false,
         tab: view::Tab::Dir,

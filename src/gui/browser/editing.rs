@@ -56,7 +56,7 @@ pub(crate) use job::Hold;
 use super::*;
 use crate::edit::arm::{Backend, Command as Act, Press};
 use crate::edit::file::{self, Read, Saved, Session};
-use crate::edit::ops::{Doubt, Editor, Said};
+use crate::edit::ops::{Doubt, Editor, Said, Sel};
 use crate::gui::cells::{Buffer, Cells, Pen};
 use crate::gui::edit::{Chosen, EditView, Exit as Leaving, FileState};
 use crate::gui::{save_as, Origin, Placeholder};
@@ -974,10 +974,12 @@ impl Browser {
             if g.ovr {
                 ed.toggle_insert();
             }
-            if let Some(anchor) = g.anchor {
-                let caret = ed.caret();
-                ed.place(anchor.min(ed.buffer().len()), false);
-                ed.place(caret, true);
+            // The range and its kind (12 E41): `place` could only make a selection.
+            if let Some(block) = g.block() {
+                ed.set_sel(Sel {
+                    caret: ed.caret(),
+                    block: Some(block),
+                });
             }
         }
         let backend = match crate::gui::in_terminal(ctx) {
@@ -2163,23 +2165,18 @@ impl Browser {
         self.ed.external = false;
     }
 
-    /// The switch's part of the editor (10 §7.4, v4): its file and where it stood.
+    /// The switch's part of the editor (10 §7.4, v4): its file and where it stood — from v5 its
+    /// range with its kind (12 E41), wherever the caret is.
     pub(super) fn editor_part(&self) -> Option<switch_state::EditorState> {
         let e = self.editing.as_ref()?;
         let ed = e.view.editor();
-        let sel = ed.sel();
         Some(switch_state::EditorState {
             file: e.abs.clone(),
             encoding: Some(ed.buffer().encoding().label().to_string()),
             guessed: e.guessed,
             caret: ed.caret(),
-            anchor: sel.block.map(|b| {
-                if b.begin == ed.caret() {
-                    b.end
-                } else {
-                    b.begin
-                }
-            }),
+            anchor: None,
+            range: ed.sel().block.map(switch_state::RangeState::of),
             top: e.view.top(),
             ovr: ed.overwrite(),
             tab: e.layout.tab,

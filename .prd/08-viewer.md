@@ -107,10 +107,10 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
   either mode. A read-only hex view (a revision, `hex.rs:2270-2275`) never edits: Enter says so. A hex
   window on its own (`--hex`, the binary dialog) keeps today's typing.
 - **The editor** (12 §3, ED-ops: `State::Editing`) keeps Esc and F3: Esc first closes its innermost
-  arming, else each leaves the editor for where F4 was pressed (12 §6.4), and the rest of that input
-  meets a view not known yet. Enter and Insert are its own (a new line, Insert ↔ Overwrite). While its
-  own Ctrl+K or `^S` waits (12 §5.4), every key is the editor's, which drops or cancels it — F9 too —
-  and an armed F9 is disarmed, as a question's is.
+  arming, then ends a shown selection (12 E41), else each leaves the editor for where F4 was pressed
+  (12 §6.4), and the rest of that input meets a view not known yet. Enter and Insert are its own (a
+  new line, Insert ↔ Overwrite). While its own Ctrl+K or `^S` waits (12 §5.4), every key is the
+  editor's, which drops or cancels it — F9 too — and an armed F9 is disarmed, as a question's is.
 - **Armed** (D4): the next key decides — 1, 2 or 3 chooses that view; Esc or F9 disarms; any other key
   disarms and is dropped, never typed. No timeout (D33).
 - **Leave wins**: a view key and Esc or F3 in the same input leave the viewer; no view is made (the race

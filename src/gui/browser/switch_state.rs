@@ -7,11 +7,12 @@
 //! marks, label cursor, details pane, filters, Find's field, an open dialog with what is typed in
 //! it, the planner's plan (`git_panel::state`); from v3 (X4-state2) what is typed in a history
 //! edit's own dialog — a quick edit's (reword, squash, author) and the planner's message and
-//! author dialogs; from v4 (ED-layout) xtools's editor — its file, encoding, caret, block, top
-//! row, Overwrite, and the column's tab, keyboard, shown and wide ([`EditorState`]), never its
-//! text: unsaved edits cross one process as they are and ask before another machine (§7.4), so
-//! what crosses is a saved file and where the editor stood. No caches, streams or jobs: the
-//! receiver opens them again.
+//! author dialogs; from v4 (ED-layout) xtools's editor — its file, encoding, caret, a selection's
+//! other end, top row, Overwrite, and the column's tab, keyboard, shown and wide
+//! ([`EditorState`]), never its text: unsaved edits cross one process as they are and ask before
+//! another machine (§7.4), so what crosses is a saved file and where the editor stood; from v5
+//! (ED-sel) its range and the range's kind, a selection or a marked block (12 E41), wherever the
+//! caret is ([`RangeState`]). No caches, streams or jobs: the receiver opens them again.
 //!
 //! - **Taking** ([`Browser::take_state`]) reads the browser and changes nothing; taken while a
 //!   given state is still being put back, the parts not back yet are the given ones.
@@ -47,6 +48,7 @@
 
 use super::keys::Command;
 use super::{show, view, Browser, GitAction, GitView, Paging, Status};
+use crate::edit::ops::{Block, Kind};
 use crate::git::actions::ActionId;
 use crate::git::history::{self, Git as _, RunnerGit};
 use crate::git::model::Oid;
@@ -62,8 +64,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 /// screen adds that screen's fields and bumps it). v2 (X4-state) adds the tree's bar and the
 /// folders the owner opened or closed ([`TreeState`]) and the git panels' parts ([`GitState`]);
 /// v3 (X4-state2) a history edit's own dialogs ([`GitDialog::Reword`] to
-/// [`GitDialog::PlanAuthor`]); v4 (ED-layout) the editor ([`EditorState`]).
-pub(crate) const VERSION: u64 = 4;
+/// [`GitDialog::PlanAuthor`]); v4 (ED-layout) the editor ([`EditorState`]); v5 (ED-sel) the
+/// editor's range and its kind ([`RangeState`]).
+pub(crate) const VERSION: u64 = 5;
 
 /// The switch's state, as its line carries it (10 §7.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,7 +106,8 @@ pub(crate) struct SwitchState {
 
 /// xtools's editor (12 §9.6, v4): the file and where the editor stood on it. Its text never
 /// crosses (the module's header): the receiver reads the file again and puts the caret, the
-/// block and the top row back, held to the file it reads.
+/// range with its kind (v5; a v4 line's anchor, a selection) and the top row back, held to the
+/// file it reads ([`EditorState::block`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EditorState {
     /// The file (absolute).
@@ -115,11 +119,16 @@ pub(crate) struct EditorState {
     /// guess may be wrong about, there as here.
     #[serde(default)]
     pub guessed: bool,
-    /// The caret's byte, and the block's other end.
+    /// The caret's byte.
     #[serde(default)]
     pub caret: u64,
+    /// v4: a selection's other end, the caret its first (12 E41) — what a v4 line carries of the
+    /// range; v5 writes [`EditorState::range`] instead.
     #[serde(default)]
     pub anchor: Option<u64>,
+    /// v5: the range, of either kind, shown or not, wherever the caret is.
+    #[serde(default)]
+    pub range: Option<RangeState>,
     /// The first line on screen.
     #[serde(default)]
     pub top: u64,
@@ -140,6 +149,68 @@ pub(crate) struct EditorState {
 
 fn shown() -> bool {
     true
+}
+
+/// The editor's range (12 E41, v5): its two ends, whether Ctrl+K H hid it, and what made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RangeState {
+    pub begin: u64,
+    pub end: u64,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub kind: RangeKind,
+}
+
+/// What made the range: a selection (Shift, a drag, Ctrl/⌘+A, Find) or a marked block (Ctrl+K).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RangeKind {
+    #[default]
+    Selection,
+    Marked,
+}
+
+impl RangeState {
+    /// The editor's range as it crosses.
+    pub(crate) fn of(b: Block) -> RangeState {
+        RangeState {
+            begin: b.begin,
+            end: b.end,
+            hidden: b.hidden,
+            kind: match b.kind {
+                Kind::Selection => RangeKind::Selection,
+                Kind::Marked => RangeKind::Marked,
+            },
+        }
+    }
+}
+
+impl EditorState {
+    /// The range to put back, not yet held to the file read (the editor's `set_sel` places each
+    /// end): v5's range, else a v4 anchor's selection to the caret. A selection's ends are put
+    /// in order; a marked block's stay as Ctrl+K B and K set them, so one whose begin is past
+    /// its end still shows nothing and Ctrl+K Y deletes nothing (12 E41).
+    pub(crate) fn block(&self) -> Option<Block> {
+        if let Some(r) = self.range {
+            let (begin, end, kind) = match r.kind {
+                RangeKind::Selection => (r.begin.min(r.end), r.begin.max(r.end), Kind::Selection),
+                RangeKind::Marked => (r.begin, r.end, Kind::Marked),
+            };
+            return Some(Block {
+                begin,
+                end,
+                hidden: r.hidden,
+                kind,
+            });
+        }
+        self.anchor.map(|a| Block {
+            begin: a.min(self.caret),
+            end: a.max(self.caret),
+            hidden: false,
+            kind: Kind::Selection,
+        })
+    }
 }
 
 /// Where the keyboard was: the editor, or the column.
@@ -1690,7 +1761,7 @@ impl Browser {
                 Step::Viewer
             }
             // The viewer as `SOPEN_STATE` opens one: at its place, in its encoding, then its view.
-            // The editor (v4) as F4 opens it, at its caret.
+            // The editor (v4) as F4 opens it, at its caret, its range of its kind (v5).
             Step::Viewer => {
                 if let Some(e) = state.editor.clone().filter(|_| at_source) {
                     self.give_editor(ctx, e);
