@@ -668,3 +668,20 @@ Twenty-four PRs (#187 to #210) merged one at a time, each with its own prereleas
 | F-wide-rest | ✅ done 2026-11-30 | An ambiguous-wide terminal prints titles, rows and fields whole; its rest is F-wide-sites (#210 · feaf3a835bf2 · preview-2026-11-30-0230-feaf3a835bf2) | coder |
 | F-timing-tree | ✅ done 2026-11-30 | F-timing's tree family: a state's viewer waits for the tree it covers (#210 · feaf3a835bf2 · preview-2026-11-30-0230-feaf3a835bf2) | coder |
 | F-git-kill | ✅ done 2026-11-30 | Children start with `posix_spawn` on macOS, never by forking sopen (`spawn::start`) (#210 · feaf3a835bf2 · preview-2026-11-30-0230-feaf3a835bf2) | coder |
+
+## R1 (part 14) — X6's regions and Hangul in the window, 2026-11-30
+
+Three PRs merged one at a time, each with its own prerelease: X6's first cut, and the window's Hangul input, which the owner reported broken the same morning ("지금 sopen 안 에디터에서 한글 입력이 되지 않음"). #212's first macOS CI run failed on a media test it does not touch (F-timing's row); the rerun passed.
+
+- **X6-regions** (#211): `cells::Kind` and `cells::Region` say which cells hold a picture, a video or a page. The window lays each region in painting order and makes its rect a click target; the terminal stands a row in for a page (`the page is drawn in the window — F12`) and a hand-off box for a picture or a video, until X7 draws them. It carries part 13 of this ledger: F-tui-row3's PR is #211 · c301c59d7199 · preview-2026-11-30-0459-c301c59d7199.
+- **F-ime-window** (#212): the editor's key holder is focusable (`Sense::focusable_noninteractive()`), so egui keeps its focus from pass to pass. Before, the holder lost focus at every pass and asked for it again, `request_focus` interrupted the composition, egui-winit turned the input method off and on, and winit dropped the commit of each finished syllable. A platform model of egui-winit's and winit's rules drives the tests.
+- **F-ime-rest** (this ledger's PR): while the holder has the keys, a click elsewhere does not take its focus (`SurrenderFocusOn::Never` for its pass, as egui's own completion popup does), so the composition survives a click in the text. The text shows no composition, and reads none of the pass's input-method events, while a host field over the editor (Save As, an ops field, a git dialog's field, F12's question) has the keys; a click that closes such a dialog moves the keys as on main (to the text for an ops dialog, to the Git tab for a git dialog). The list's and the editor's key holders leave the focus to git Find while its field has it (`GitView::find_has_keys`). The platform model moved to `testkit::ime`; the list's, the git panel's and the binary dialog's fields take Hangul through it. Enter right after a syllable is winit's (F-ime-enter).
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| X6-regions | ✅ done 2026-11-30 | 10 §17: cells name their picture, video and page regions; the window lays and hit-tests them, the terminal stands rows in (#211 · c301c59d7199 · preview-2026-11-30-0459-c301c59d7199) | coder |
+| F-ime-window | ✅ done 2026-11-30 | Hangul typed in the window's editor lands: the key holder keeps egui's focus (#212 · fe006606a87f · preview-2026-11-30-0644-fe006606a87f) | coder |
+| F-ime-rest | ✅ done 2026-11-30 | Hangul survives a click in the text, takes git Find, and shows once with any host field over the editor (Save As, an ops field, a git dialog's field, F12's question); driven through the platform model, the real window is the owner's check (the PR this ledger rides in) | coder |
+| F-ime-list | ⚫ closed 2026-11-30 | The list's and the git rows' first letter comes as Latin under the Korean source: no pass turns the input method on while they hold the keys (egui-winit `lib.rs:1258-1273`, winit `view.rs:466`). Kept so: there a letter is a command (a jump, Find by a letter), as in a menu (12 E10); Find's own field takes Hangul. No PR | orchestrator |

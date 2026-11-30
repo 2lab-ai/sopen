@@ -197,7 +197,7 @@ pub(super) fn panel_key() -> egui::Id {
 }
 
 /// The id of Find's field in the panel keyed `panel` ([`panel_key`]).
-fn find_id(panel: egui::Id) -> egui::Id {
+pub(super) fn find_id(panel: egui::Id) -> egui::Id {
     panel.with("sopen-git-find")
 }
 

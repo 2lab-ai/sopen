@@ -2997,9 +2997,16 @@ impl Browser {
         let git_modal = self
             .git_focused()
             .is_some_and(|i| self.git.panels[i].view.dialog_up());
+        // Nor while the git panel's Find has it (12 E20): asked back every pass, from Find which
+        // asks too, the focus moves twice a pass and each move interrupts the input method.
+        let git_find =
+            (self.git_focused()).is_some_and(|i| self.git.panels[i].view.find_has_keys(&ctx));
         if git_modal {
             ctx.memory_mut(|m| m.surrender_focus(list_id()));
-        } else if !self.ops.holds_keyboard() && ctx.memory(|m| m.focused()) != Some(list_id()) {
+        } else if !git_find
+            && !self.ops.holds_keyboard()
+            && ctx.memory(|m| m.focused()) != Some(list_id())
+        {
             resp.request_focus();
         }
         ctx.memory_mut(|m| {

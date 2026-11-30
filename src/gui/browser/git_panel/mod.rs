@@ -1609,6 +1609,13 @@ impl GitView {
         self.other_dialog_up() || self.planner.as_ref().is_some_and(|p| p.dialog_up())
     }
 
+    /// Find is open and its field has the keyboard (egui's focus): the window's keyboard holder
+    /// leaves it there, so only one widget keeps the focus while Find types — each focus asked
+    /// for again interrupts the input method's composition (12 E20).
+    pub fn find_has_keys(&self, ctx: &egui::Context) -> bool {
+        self.find.is_some() && ctx.memory(|m| m.has_focus(find::find_id(self.find_key)))
+    }
+
     /// Whether this pass's draw may open a box of the panel's after a side drawn before the panel
     /// was painted (F-menu-own): a choice in the open menu (its dialog), a right click on a row
     /// (the row's menu), or a key after text typed into Find (an Esc there hands the pass's rest
