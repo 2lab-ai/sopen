@@ -169,7 +169,8 @@ fn the_program_runs_from_the_childs_path_with_its_environment() {
 
 /// As execvp: a file that is not a program (no `#!`) runs under `/bin/sh`; past a `PATH` entry
 /// that is not there, a loop of links, or a file not ours to run, the next entry; every entry
-/// refused is "permission denied".
+/// refused is "permission denied". macOS only: on Linux `start` is std's, and so is its lookup.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_path_lookup_is_execvps() {
     use std::os::unix::fs::PermissionsExt as _;
