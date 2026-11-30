@@ -62,6 +62,9 @@ pub struct Driver {
     pub focused: bool,
     /// What the last pass painted in cells, in the order it was painted.
     layers: Vec<Arc<Layer>>,
+    /// The last pass's input method output (`PlatformOutput::ime`), as eframe hands it to
+    /// egui-winit: the input method is allowed while it is set (12 E10).
+    pub ime: Option<egui::output::IMEOutput>,
 }
 
 /// The last pass's cell layers as they reached the screen.
@@ -177,6 +180,7 @@ impl Driver {
             window_closed: false,
             focused: true,
             layers: Vec::new(),
+            ime: None,
         }
     }
 
@@ -232,6 +236,7 @@ impl Driver {
         self.shapes = std::mem::take(&mut out.shapes);
         self.layers = cells::layers(&self.ctx);
         self.commands.append(&mut out.platform_output.commands);
+        self.ime = out.platform_output.ime;
         let mut sent = Vec::new();
         for (_, viewport) in std::mem::take(&mut out.viewport_output) {
             sent.extend(viewport.commands);

@@ -1884,8 +1884,12 @@ impl Browser {
             return;
         }
         // The list keeps the keyboard: Tab, the arrows and Esc reach the keys as events, as in
-        // `panels_ui`.
-        let resp = ui.interact(area, list_id(), Sense::hover());
+        // `panels_ui`. Focusable, so egui keeps the focus there from pass to pass (a widget that
+        // cannot take it loses it as it is made): every focus asked for again interrupts the
+        // input method's composition (egui-winit turns the input method off and on), and a
+        // Hangul commit then never arrives (12 E20). It senses no click: clicks stay the text's
+        // and the column's.
+        let resp = ui.interact(area, list_id(), Sense::focusable_noninteractive());
         let git_modal = self
             .git_focused()
             .is_some_and(|i| self.git.panels[i].view.dialog_up());
