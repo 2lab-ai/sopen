@@ -290,6 +290,7 @@ fn wr_a_one_cell_box_line_ends_no_run() {
             buf,
             caret: None,
             hand_offs: vec![],
+            regions: vec![],
         };
         let shown = printed_rows(&screen);
         assert!(prints_whole(&screen.buf, 0), "{g}: {:?}", shown[0]);
@@ -346,6 +347,7 @@ fn wr_a_letter_its_screen_lays_in_two_cells_moves_nothing() {
             buf,
             caret: Some(Position::new(4, 0)),
             hand_offs: vec![],
+            regions: vec![],
         }
     };
     let screen = row(true);
@@ -378,6 +380,7 @@ fn wr_a_letter_its_screen_lays_in_two_cells_moves_nothing() {
             buf: composed,
             caret: screen.caret,
             hand_offs: vec![],
+            regions: vec![],
         },
         None,
     );
@@ -435,6 +438,7 @@ fn wr_a_mark_a_later_write_leaves_alone_prints_as_a_blank() {
         buf: screen,
         caret: Some(Position::new(2, 0)),
         hand_offs: vec![],
+        regions: vec![],
     };
     let (shown, sent, vt) = printed_vt(&screen);
     assert_eq!(shown[(1, 0)].symbol(), " ");
@@ -477,6 +481,7 @@ fn wr_a_mark_its_layers_clip_leaves_alone_prints_as_a_blank() {
         buf: screen,
         caret: None,
         hand_offs: vec![],
+        regions: vec![],
     };
     let (shown, sent, vt) = printed_vt(&screen);
     assert_eq!(
@@ -503,6 +508,7 @@ fn wr_a_laid_letter_prints_at_its_cells_after_a_resize_and_at_the_edge() {
             buf,
             caret: Some(Position::new(2, 0)),
             hand_offs: vec![],
+            regions: vec![],
         }
     };
     let bytes = Bytes::default();
@@ -528,6 +534,7 @@ fn wr_a_laid_letter_prints_at_its_cells_after_a_resize_and_at_the_edge() {
         buf,
         caret: Some(Position::new(3, 0)),
         hand_offs: vec![],
+        regions: vec![],
     };
     let (shown, _, vt) = printed_vt(&edge);
     let row: Vec<&str> = (0..4).map(|x| shown[(x, 0)].symbol()).collect();

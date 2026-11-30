@@ -828,9 +828,10 @@ at its cell rectangle. In a terminal a page file keeps 08's slots and opens on i
 runs inside a window (§2). The terminal form of every key here is 10's. `sopen URL` with only a
 terminal: §4's no-display rule.
 
-**The page view in a terminal** (WV-D, VM-8) is a hand-off box (10 §11) — its frame and rows are
-cells; no engine is asked in a terminal — until 10's X6 draws its one-row hand-off (`the page is
-drawn in the window — F12`). In a terminal the opening and the preview make the source and nothing
+**The page view in a terminal** (WV-D, VM-8, 10 X6-regions) is 10 §8's one-row hand-off — its
+frame and rows are cells, and the page's cells are its `Web` region (10 §4), which a terminal shows
+as `the page is drawn in the window — F12` on the region's first row, the rest of it blank; no
+engine is asked in a terminal. In a terminal the opening and the preview make the source and nothing
 of the page (`Pages::here`: no server, no connection for it), so the viewer opens on 3; a page
 file's preview made before a switch is made again, so a hand-over opens as a fresh open does in
 either backend; `1` makes the page view, its server connecting on its own, and F12's window makes the view there; a window that goes takes its view

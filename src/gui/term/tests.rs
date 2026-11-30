@@ -1176,6 +1176,7 @@ fn a_screen_printed_whole_hides_a_cursor_it_has_no_caret_for() {
         buf: buf.clone(),
         caret: Some(Position::new(1, 1)),
         hand_offs: vec![],
+        regions: vec![],
     };
     term.draw(&with).unwrap();
     let mut vt = Vt::new(4, 2);
@@ -1187,6 +1188,7 @@ fn a_screen_printed_whole_hides_a_cursor_it_has_no_caret_for() {
         buf,
         caret: None,
         hand_offs: vec![],
+        regions: vec![],
     };
     term.draw(&without).unwrap();
     let mut vt = Vt::new(4, 2);
@@ -3337,6 +3339,7 @@ fn the_cells_receipt_keys_hold_any_number_of_colours() {
         buf: buf.clone(),
         caret: Some(Position::new(3, 1)),
         hand_offs: vec![],
+        regions: vec![],
     };
     let text = cells_text(&screen, None);
     let d = read_cells(&text);
@@ -3954,6 +3957,7 @@ fn ts6_a_letter_laid_in_two_cells_leaves_no_stale_cell_in_either_table() {
             buf,
             caret: None,
             hand_offs: vec![],
+            regions: vec![],
         }
     };
     let bytes = Bytes::default();
@@ -4139,6 +4143,7 @@ fn one_row(width: u16, parts: &[(&str, Pen)]) -> Screen {
         buf,
         caret: None,
         hand_offs: vec![],
+        regions: vec![],
     }
 }
 
@@ -4630,6 +4635,7 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
 }
 
 mod questions;
+mod regions;
 mod save_lines;
 mod text;
 mod wide_rest;

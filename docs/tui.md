@@ -57,9 +57,11 @@ changes: a folder still opens in a window.
   - a commit's quick edit's dialog (Reword's and Squash's message, Author and date's fields, Drop's and the rest of the history row's: its plan and buttons);
   - the git panel's history planner's own dialogs (a row's message, the author and dates, Esc's question and the run's confirmation: their fields, options, plan and buttons).
 - **Not drawn in the terminal yet**, each a box saying `F12 shows it in the window` (inside the git
-  panel's frame for its parts; a click on it is F12):
+  panel's frame for its parts; a click on it is F12) — but a page, whose view 1 (`1` in a page
+  file's viewer; it opens on its source, 3) is one row in its frame, `the page is drawn in the
+  window — F12`, the rest of it blank (a click on it is F12 too):
   - the preview of a picture, a video or a sound, and the info card;
-  - the other viewers;
+  - the other viewers (a picture's and a video's are boxes);
   - the viewers' dialogs.
 - **Keys**: where the terminal offers the kitty keyboard protocol sopen turns it on and every key
   arrives as in the window. Elsewhere Ctrl+digits and some Ctrl+Shift chords cannot arrive, so

@@ -20,12 +20,17 @@
 //!   inside its clip, a cell with no RGB background and no glyph leaving what is under it, as the
 //!   window paints them. The cursor stands at the caret's cell (a field's: the terminal draws a
 //!   Hangul composition there, 10 §4), else it is hidden.
-//! - **Hand-off boxes** (T17, 10 §11): cells no layer covers are a pane the window draws in egui
-//!   (a viewer not yet in cells; the preview side of an image, a video, a sound or the info card;
-//!   the git panel) — in the terminal a frame saying `F12 shows it in the window`; a click on it
-//!   is the switch. The text viewer (X3-text), the hex view (X3-hex), the preview side around
-//!   them (X3-preview) and the directory tree (X4-tree) are cells, so they are drawn here as in
-//!   the window.
+//! - **Hand-off boxes** (T17, 10 §11): cells no layer and no region covers are a pane the window
+//!   draws in egui (a viewer not yet in cells; the preview side of an image, a video, a sound or
+//!   the info card; the git panel) — in the terminal a frame saying `F12 shows it in the window`;
+//!   a click on it is the switch. The text viewer (X3-text), the hex view (X3-hex), the preview
+//!   side around them (X3-preview) and the directory tree (X4-tree) are cells, so they are drawn
+//!   here as in the window.
+//! - **Regions** (10 §4, §8): the cells a screen declared pixels ([`cells::region`]) have a
+//!   stand-in here until X7 ([`region_stand_in`]), laid at its place in the painting order — a
+//!   cell layer above it covers it as it covers cells — and are no hand-off box: a page (`Web`) is
+//!   §8's one-row hand-off, `the page is drawn in the window — F12` ([`PAGE_HAND_OFF`]), a
+//!   picture or a video a hand-off box titled with its kind. A click where it shows is the switch.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
@@ -51,7 +56,7 @@
 mod remote;
 
 use super::browser::{self, Browser};
-use super::cells::{self, Buffer, Cells, Layer, Pen, Position};
+use super::cells::{self, Buffer, Cells, Kind, Layer, Pen, Position, Region};
 use super::chrome::{self, FKey, CELL};
 use super::term_input::TermInput;
 use super::{Hooks, Outcome, Window};
@@ -85,6 +90,8 @@ pub(crate) const IN_A_WINDOW: &str =
     "xtools is in a window now — close it, or press F12 there, to come back here.";
 /// What a hand-off box says (10 §11).
 pub(crate) const HAND_OFF: &str = "F12 shows it in the window";
+/// What a page's region says in the terminal, on its first row: §8's one-row hand-off.
+pub(crate) const PAGE_HAND_OFF: &str = "the page is drawn in the window — F12";
 /// The status line while a dialog egui draws (not yet cells) is open.
 pub(crate) const MODAL_LINE: &str =
     "a dialog the terminal does not draw yet: F12 shows it in the window, Esc closes it";
@@ -624,13 +631,15 @@ pub(crate) fn truecolor(colorterm: Option<&str>) -> bool {
 // ---------------------------------------------------------------------------------------------
 // The screen.
 
-/// What the terminal shows: the grid as the layers lay it, the cursor's cell, and the hand-off
-/// boxes (a click on one is the switch).
+/// What the terminal shows: the grid as the layers lay it, the cursor's cell, the hand-off boxes
+/// and the cells the regions' stand-ins show in ([`region_stand_in`]) — a click on any of them is
+/// the switch.
 #[derive(Debug, Clone)]
 pub(crate) struct Screen {
     pub buf: Buffer,
     pub caret: Option<Position>,
     pub hand_offs: Vec<Cells>,
+    pub regions: Vec<Cells>,
 }
 
 /// The cell under `p` (points) on a grid whose cell (0, 0) is at the screen's corner.
@@ -639,12 +648,12 @@ fn cell_at(p: Pos2) -> (i32, i32) {
 }
 
 /// The screen of the pass just run in `ctx` on a `cols` × `rows` grid, as the terminal shows it
-/// and the window's receipt lays its own ([`window_receipt`]): its `layers` laid out
-/// ([`compose`]); where no layer is, a hand-off box titled with the text egui drew in its top line
-/// (`titles`: a pane's frame title); a dialog egui draws (not yet in cells) a hand-off box where it
-/// stands — its keys still go to it, Esc closing it as in the window — under what is in cells
-/// above it in egui's painting order; `said` (the backend's line), or that dialog's, on the status
-/// row.
+/// and the window's receipt lays its own ([`window_receipt`]): its `layers` and its regions'
+/// stand-ins laid out ([`compose`]); where nothing is, a hand-off box titled with the text egui
+/// drew in its top line (`titles`: a pane's frame title); a dialog egui draws (not yet in cells)
+/// a hand-off box where it stands — its keys still go to it, Esc closing it as in the window —
+/// under what is in cells above it in egui's painting order; `said` (the backend's line), or that
+/// dialog's, on the status row.
 fn screen_of(
     ctx: &egui::Context,
     layers: &[Arc<Layer>],
@@ -682,33 +691,69 @@ fn screen_of(
     screen
 }
 
-/// The grid of `cols` × `rows` as `layers` (one pass's, [`cells::layers`]) lay it: the skin's
-/// body under everything; then each layer in egui's painting order — its layer order (the
-/// areas' order of `ctx`, back to front), then the order of the calls — each cell whose centre
-/// is inside the layer's clip. A cell with no RGB background and a blank keeps what is under it
-/// (the window paints nothing there); no RGB foreground is the skin's text colour. A wide glyph
-/// takes its second cell too, and a glyph written over half of one erases the rest of it, as a
-/// terminal does. Cells no layer covers are hand-off boxes.
+/// The grid of `cols` × `rows` as `layers` (one pass's, [`cells::layers`]) lay it with the
+/// pass's regions ([`cells::regions`]): the skin's body under everything; then each layer, and
+/// each region's stand-in ([`region_stand_in`]) as a layer of its own, in egui's painting order
+/// — its layer order (the areas' order of `ctx`, back to front), then the order of the calls —
+/// each cell whose centre is inside the layer's clip. A cell with no RGB background and a blank
+/// keeps what is under it (the window paints nothing there); no RGB foreground is the skin's text
+/// colour. A wide glyph takes its second cell too, and a glyph written over half of one erases
+/// the rest of it, as a terminal does. A layer above a region covers its stand-in as it covers
+/// cells; the cells the stand-in still shows in are the screen's `regions`. Cells nothing covers
+/// are hand-off boxes.
 pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, rows: u16) -> Screen {
     let p = chrome::PALETTE;
     let all = Cells::new(0, 0, cols, rows);
     let mut buf = Buffer::empty(all);
     cells::fill(&mut buf, all, Pen::new(p.text, p.back));
-    let mut covered = vec![false; usize::from(cols) * usize::from(rows)];
+    let wide = cells::ambiguous_wide(ctx);
+    let n = usize::from(cols) * usize::from(rows);
+    let mut covered = vec![false; n];
     let mut caret = None;
-    for l in painting_order(ctx, layers) {
-        if let Some(at) = lay_layer(&mut buf, &mut covered, l, cols, rows) {
-            caret = Some(at);
+    let regions = cells::regions(ctx);
+    // Per region laid so far, the cells its stand-in still shows in; what a later layer laid.
+    let mut shows: Vec<Vec<bool>> = vec![];
+    let mut laid = vec![false; n];
+    for item in painting_order_of(ctx, layers, &regions) {
+        match item {
+            Laid::Layer(l) if shows.is_empty() => {
+                if let Some(at) = lay_layer(&mut buf, &mut covered, l, cols, rows) {
+                    caret = Some(at);
+                }
+            }
+            Laid::Layer(l) => {
+                laid.fill(false);
+                if let Some(at) = lay_layer(&mut buf, &mut laid, l, cols, rows) {
+                    caret = Some(at);
+                }
+                for (at, _) in laid.iter().enumerate().filter(|&(_, &took)| took) {
+                    covered[at] = true;
+                    shows.iter_mut().for_each(|s| s[at] = false);
+                }
+            }
+            Laid::Region(r) => {
+                let mut mine = vec![false; n];
+                lay_layer(&mut buf, &mut mine, &region_stand_in(r, wide), cols, rows);
+                for (cell, &took) in covered.iter_mut().zip(&mine) {
+                    *cell |= took;
+                }
+                shows.push(mine);
+            }
         }
     }
     let hand_offs = uncovered(&covered, cols, rows);
     for &r in &hand_offs {
-        hand_off(&mut buf, r, "", cells::ambiguous_wide(ctx));
+        hand_off(&mut buf, r, "", wide);
     }
+    // As rectangles, from a mask of the cells each does not show in.
+    let regions = (shows.iter())
+        .flat_map(|s| uncovered(&s.iter().map(|&m| !m).collect::<Vec<_>>(), cols, rows))
+        .collect();
     Screen {
         buf,
         caret,
         hand_offs,
+        regions,
     }
 }
 
@@ -719,6 +764,31 @@ fn painting_order<'a>(ctx: &egui::Context, layers: &'a [Arc<Layer>]) -> Vec<&'a 
     let mut sorted: Vec<(usize, &Arc<Layer>)> = layers.iter().enumerate().collect();
     sorted.sort_by_key(|&(call, l)| (place(l.layer), call));
     sorted.into_iter().map(|(_, l)| l).collect()
+}
+
+/// A layer of the pass, or one of its regions, in egui's painting order ([`painting_order_of`]).
+enum Laid<'a> {
+    Layer(&'a Arc<Layer>),
+    Region(&'a Region),
+}
+
+/// `layers` and `regions` in egui's painting order, as [`painting_order`]: a region declared
+/// after the first `after` layers of the pass ([`Region::after`]) goes after them and before the
+/// next, regions declared together in the order they were.
+fn painting_order_of<'a>(
+    ctx: &egui::Context,
+    layers: &'a [Arc<Layer>],
+    regions: &'a [Arc<Region>],
+) -> Vec<Laid<'a>> {
+    let place = area_place(ctx);
+    let mut sorted: Vec<((egui::Order, usize), usize, Laid<'a>)> = (layers.iter().enumerate())
+        .map(|(call, l)| (place(l.layer), 2 * call + 1, Laid::Layer(l)))
+        .collect();
+    sorted
+        .extend((regions.iter()).map(|r| (place(r.layer), 2 * r.after, Laid::Region(r.as_ref()))));
+    // Stable: regions with one place keep the order they were declared in.
+    sorted.sort_by_key(|&(place, call, _)| (place, call));
+    sorted.into_iter().map(|(_, _, laid)| laid).collect()
 }
 
 /// Where egui paints a layer: its order, then its area's place in the areas of `ctx` (back to
@@ -879,6 +949,36 @@ fn hand_off(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     let x = inner.x + (inner.width - w) / 2;
     let y = inner.y + (inner.height - 1) / 2;
     cells::put(buf, x, y, &shown, w.into(), Pen::new(p.text, p.back));
+}
+
+/// What region `r` is in the terminal until X7 draws pictures (10 §8, T17), laid out after the
+/// pass for the screen's own terminal (`wide`: an ambiguous-wide one): a layer of its own at the
+/// region's cells, origin, egui layer and clip, laid as the pass's layers are ([`compose`]). A
+/// page is §8's one-row hand-off — [`PAGE_HAND_OFF`] on its first row from its first cell, cut by
+/// the cells that terminal lays it in as the status row's line is ([`say`]), the rest blank; a
+/// picture or a video is a hand-off box titled with its kind ([`hand_off`]).
+fn region_stand_in(r: &Region, wide: bool) -> Layer {
+    let p = chrome::PALETTE;
+    let pen = Pen::new(p.text, p.back);
+    let mut buf = Buffer::empty(r.cells);
+    match r.kind {
+        Kind::Web => {
+            cells::fill(&mut buf, r.cells, pen);
+            let room = usize::from(r.cells.width);
+            let line = cells::shown_in(PAGE_HAND_OFF, wide);
+            let shown = cells::fit_start_in(&line, room, wide);
+            cells::put_in(&mut buf, r.cells.x, r.cells.y, &shown, room, pen, wide);
+        }
+        Kind::Picture => hand_off(&mut buf, r.cells, "picture", wide),
+        Kind::Video => hand_off(&mut buf, r.cells, "video", wide),
+    }
+    Layer {
+        origin: r.origin,
+        layer: r.layer,
+        clip: r.clip,
+        buf,
+        caret: None,
+    }
 }
 
 /// The texts egui itself drew in `shapes` (a cell's glyph is one grapheme a shape), where they
@@ -1783,7 +1883,8 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     /// The backend's own line on the status row (a switch that did not happen), until the next
     /// key or click.
     said: Option<String>,
-    /// The hand-off boxes the last screen showed.
+    /// The hand-off boxes the last screen showed, and the cells its regions' stand-ins showed
+    /// in: a click on one is the switch.
     hand_offs: Vec<Cells>,
     /// The texts egui itself drew in the last pass (not a cell's glyph), where: a hand-off box's
     /// title is the pane's or the dialog's own.
@@ -1996,7 +2097,9 @@ impl<T: Tty, O: Write> Backend<T, O> {
     /// Prints the last pass's screen.
     pub fn draw(&mut self) -> io::Result<()> {
         let screen = self.screen();
-        self.hand_offs = screen.hand_offs.clone();
+        self.hand_offs = (screen.hand_offs.iter().chain(&screen.regions))
+            .copied()
+            .collect();
         self.term.draw(&screen)
     }
 
