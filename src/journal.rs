@@ -267,11 +267,12 @@ impl Fs for Disk {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
+        // Let go by unlocking, on every way out from here: a child another thread is starting
+        // holds a copy of the descriptor until its exec, and a lock only closed would stay taken
+        // by it — the next listing would count the journal a live session's (§3 "Recovery").
+        let Some(file) = crate::cache::Locked::try_take(file)? else {
+            return Ok(None);
+        };
         // The name may have been removed (a journal being retired) or replaced since it was
         // opened: a lock on a file no longer at `path` holds nothing.
         let held = file.metadata()?;
@@ -2200,9 +2201,10 @@ pub fn orphans(fs: &Arc<dyn Fs>, cache: &Path, host: &str, path: &str) -> Result
         }
         let lock = match fs.lock(&dir.join(LOCK), false) {
             Ok(Some(held)) => Some(held),
-            // Taken: a live session's — or, for a moment, a copy of the descriptor in a child
-            // another thread is starting (from its fork until its exec). A caller that lists
-            // right after it dropped a journal lists again (§3 "Recovery").
+            // Taken: a live session's — or, for a moment, a dead sopen's whose child, being
+            // started as it died, holds a copy of the descriptor (from the child's fork until its
+            // exec). A lock this process lets go is unlocked first (`cache::Locked`): free at
+            // once. The windows list again for a while (§3 "Recovery").
             Ok(None) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => match fs.lock(&dir.join(LOCK), true) {
                 Ok(Some(held)) => Some(held),
@@ -2421,12 +2423,8 @@ impl Orphan {
         let SaveFile::Intent(intent) = &self.save else {
             bail!("no save is recorded");
         };
-        let (saved, started) = (intent.saved.n, intent.started);
-        let newest = match &self.found {
-            Found::Edits(gen) => Some(gen.at.n),
-            Found::Unusable { generation, .. } => generation.as_ref().map(|g| g.at.n),
-        };
-        if newest.is_some_and(|n| n > saved) {
+        let started = intent.started;
+        if self.after_the_save() {
             self.clear_save()?;
             self.notes.push(format!(
                 "the save at {} landed (found on reopen); the edits made later are kept",
@@ -2436,6 +2434,30 @@ impl Orphan {
         }
         self.remove()?;
         Ok(None)
+    }
+
+    /// Whether the journal holds a generation later than the one its recorded Save saved: what
+    /// [`Orphan::landed`] keeps once that Save is found landed.
+    fn after_the_save(&self) -> bool {
+        let SaveFile::Intent(intent) = &self.save else {
+            return false;
+        };
+        let newest = match &self.found {
+            Found::Edits(gen) => Some(gen.at.n),
+            Found::Unusable { generation, .. } => generation.as_ref().map(|g| g.at.n),
+        };
+        newest.is_some_and(|n| n > intent.saved.n)
+    }
+
+    /// Whether it holds edits made after its recorded Save: a later generation
+    /// ([`Orphan::landed`] keeps it) with an edit in it.
+    pub fn later_edits(&self) -> bool {
+        self.after_the_save() && !self.holds_no_edit()
+    }
+
+    /// Whether the generation found holds no edit ([`Generation::holds_no_edit`]).
+    pub fn holds_no_edit(&self) -> bool {
+        matches!(&self.found, Found::Edits(gen) if gen.holds_no_edit())
     }
 
     /// Removes the `save` record (once reconciled and acted on), durably.
@@ -2891,6 +2913,15 @@ fn when(t: SystemTime) -> String {
     format!("{} {} UTC", &r[..10], &r[11..16])
 }
 
+/// What a not-landed Save's line says of the edits ([`Outcome::NotLanded`]).
+const EDITS_KEPT: &str = "; your edits are kept";
+
+/// A not-landed Save's line ([`Reconciled::line`]) said of a journal that holds no edit — one a
+/// window removes, or keeps only for a question: none were left to keep.
+pub fn none_left(line: &str) -> String {
+    line.replace(EDITS_KEPT, "; no edits were left to keep")
+}
+
 /// Decides whether the Save `intent` records landed, from fresh reads of the remote (§3.1):
 /// landed when the target matches the reconciliation evidence, not landed when it still matches
 /// the pre-save evidence, unknown otherwise; a write in place run by run. A temp is removed only
@@ -2965,7 +2996,7 @@ pub fn reconcile(intent: &SaveIntent, host: &str, inspect: &mut dyn Inspect) -> 
             named(&verdict)
         ),
         Outcome::NotLanded => format!(
-            "the save at {} did not land; your edits are kept{}",
+            "the save at {} did not land{EDITS_KEPT}{}",
             when(intent.started),
             named(&verdict)
         ),
@@ -3120,7 +3151,7 @@ fn reconcile_exchange(intent: &SaveIntent, host: &str, inspect: &mut dyn Inspect
             when(intent.started)
         ),
         Outcome::NotLanded => format!(
-            "the save at {} did not land; your edits are kept",
+            "the save at {} did not land{EDITS_KEPT}",
             when(intent.started)
         ),
         Outcome::InPart | Outcome::Unknown => format!(
@@ -3294,7 +3325,7 @@ fn reconcile_in_place(
             when(intent.started)
         ),
         Outcome::NotLanded => format!(
-            "the save at {} did not land; your edits are kept",
+            "the save at {} did not land{EDITS_KEPT}",
             when(intent.started)
         ),
         Outcome::InPart => {
@@ -4069,6 +4100,38 @@ impl Generation {
     /// The generation as its file holds it (readable text).
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+
+    /// Whether it holds no edit ([`edits_hold_none`]).
+    pub fn holds_no_edit(&self) -> bool {
+        edits_hold_none(self.head.kind, &self.edits)
+    }
+}
+
+/// Whether a generation's `edits` of `kind` hold no edit, by that kind's own words: a hex one
+/// without a run, an image one without an operation, a media one whose list is the whole
+/// source as it is (no cut, no Mono → Stereo, no crop; In and Out are no edits). What a window
+/// publishes beside the record of a Save whose outcome is unknown when its edits go (Discard, or
+/// nothing unsaved). A text generation always holds its read: never.
+pub fn edits_hold_none(kind: Kind, edits: &str) -> bool {
+    let mut lines = edits.lines().map(str::trim).filter(|l| !l.is_empty());
+    match kind {
+        Kind::Hex => lines.all(|l| l.starts_with('#')),
+        Kind::Image => lines.next().is_none(),
+        Kind::Media => {
+            let (mut source, mut clips, mut edited) = (None, Vec::new(), false);
+            for line in lines {
+                match line.split_once(' ') {
+                    Some(("source", n)) => source = Some(n),
+                    Some(("clip", clip)) => clips.push(clip),
+                    Some(("stereo", on)) => edited |= on != "0",
+                    Some(("crop", crop)) => edited |= crop != "none",
+                    _ => {}
+                }
+            }
+            !edited && source.is_some_and(|n| clips == [format!("0 {n}")])
+        }
+        Kind::Text => false,
     }
 }
 

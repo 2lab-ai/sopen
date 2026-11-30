@@ -791,9 +791,9 @@ fn cell_row(ui: &mut egui::Ui) -> (Rect, cells::Grid, cells::Buffer) {
 }
 
 /// The top row, in cells: the tool's name ([`PROGRAM`]) in its red block, then where the browser
-/// is, black on cyan — its end kept, after "…", when it is cut (the whole on hover) — the mode
-/// button where a backend set one ([`set_mode_button`]), and the clock at the right end after a
-/// `│`.
+/// is, black on cyan — its end kept, after "…", when it is cut (the whole on hover), by the cells
+/// an ambiguous-wide terminal lays it in there (F-wide-rest) — the mode button where a backend
+/// set one ([`set_mode_button`]), and the clock at the right end after a `│`.
 pub fn title_row(ui: &mut egui::Ui, place: &str) {
     title_row_with(ui, place, None);
 }
@@ -895,11 +895,15 @@ pub fn title_row_with(ui: &mut egui::Ui, place: &str, strip: Option<&Strip>) {
             }
         }
     }
+    // In an ambiguous-wide terminal cut by the cells it lays the place in and put so, the blanks
+    // its letters take in its own pen before the line or button that ends its run (F-wide-rest).
     let room = end.saturating_sub(x + 1);
-    let shown = cells::fit_left(place, room);
-    cells::put(&mut buf, x as u16, 0, &shown, room, pen);
+    let wide = cells::ambiguous_wide(ui.ctx());
+    let sent = cells::shown_in(place, wide);
+    let shown = cells::fit_left_in(&sent, room, wide);
+    cells::put_in(&mut buf, x as u16, 0, &shown, room, pen, wide);
     cells::paint(&ui.painter_at(rect), grid.origin, &buf, None);
-    if shown != place {
+    if shown != sent {
         ui.interact(rect, ui.scope_id().with("title"), egui::Sense::hover())
             .on_hover_text(place);
     }
@@ -1047,19 +1051,25 @@ pub fn status_row(ui: &mut egui::Ui, status: &Status) {
 
 /// The status row in cells, one row tall (10 §6): from the second cell, in the text's colour
 /// or the error colour on the body, cut with "…" to the row less a cell at either end (the whole
-/// on hover) — a status row keeps its height, or what is above it moves.
+/// on hover) — a status row keeps its height, or what is above it moves. In an ambiguous-wide
+/// terminal it is cut by the cells that terminal lays it in and put so, the blanks its letters
+/// take in its own colour — an error's is a run of its own there — so its printer cuts nothing
+/// of it (`cells::put_in`, F-wide-rest).
 pub fn status_cells(ui: &mut egui::Ui, status: &Status) {
     let p = PALETTE;
+    let wide = cells::ambiguous_wide(ui.ctx());
     let (rect, grid, mut buf) = cell_row(ui);
     cells::fill(&mut buf, grid.all(), cells::Pen::new(p.text, p.back));
     // A line break or a tab is a blank: the row is one line.
     let text: String = (status.text.chars())
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
+    let text = cells::shown_in(&text, wide);
     let room = usize::from(grid.cols).saturating_sub(2);
-    let shown = cells::fit_start(&text, room);
+    let shown = cells::fit_start_in(&text, room, wide);
     let color = if status.error { p.error } else { p.text };
-    cells::put(&mut buf, 1, 0, &shown, room, cells::Pen::new(color, p.back));
+    let pen = cells::Pen::new(color, p.back);
+    cells::put_in(&mut buf, 1, 0, &shown, room, pen, wide);
     cells::paint(&ui.painter_at(rect), grid.origin, &buf, None);
     if shown != text {
         ui.interact(rect, ui.scope_id().with("status"), egui::Sense::hover())

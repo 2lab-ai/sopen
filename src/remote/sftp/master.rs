@@ -10,7 +10,7 @@
 //! screen, asked on a terminal nobody looks at. So from then on, for the rest of the process (the
 //! latch is never let go), the master's start never asks: `-o BatchMode=yes`,
 //! `SSH_ASKPASS_REQUIRE=never` (as the remote switch's ssh, 10 §7.3 T29) and a session of its own
-//! ([`own_session`]), so neither ssh nor anything it starts has a terminal to ask on — BatchMode
+//! ([`crate::spawn`]), so neither ssh nor anything it starts has a terminal to ask on — BatchMode
 //! does not reach a jump host. A host key it would have asked about is refused: BatchMode takes
 //! away the question, never the check (sopen sets no host-key option; the owner's
 //! `StrictHostKeyChecking` decides as for plain ssh). Its refusal is the connect's error with
@@ -52,25 +52,6 @@ pub(crate) fn terminal_latched() -> bool {
 /// the status row says them — the latest [`REFUSALS_KEPT`], oldest first, each once; taken.
 pub fn take_refusals() -> Vec<String> {
     REFUSALS.take()
-}
-
-/// `cmd` runs in a session of its own: no controlling terminal, so neither it nor anything it
-/// starts can open `/dev/tty`; the signals a stop sends at their defaults (an ignored one would be
-/// handed on across exec), as `git::runner` starts its commands.
-pub(crate) fn own_session(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    // SAFETY: setsid and signal are async-signal-safe, as `pre_exec` requires.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-            Ok(())
-        });
-    }
 }
 
 /// The latch: the thread of the TUI that first held the terminal, kept for good.
@@ -212,12 +193,17 @@ fn start_unasked(
     config: &SshConfig,
     passed_on: &mut dyn std::io::Write,
 ) -> Result<()> {
+    use crate::spawn::{Stream, Streams};
     let mut cmd = master_command(ssh, dest, config, true);
-    cmd.env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped());
-    own_session(&mut cmd);
-    let mut child = cmd.spawn().context("cannot run ssh")?;
+    cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    // In a session of its own: no controlling terminal, so neither ssh nor anything it starts
+    // can open `/dev/tty`.
+    let streams = Streams {
+        stdin: Stream::Null,
+        stdout: Stream::Null,
+        stderr: Stream::Piped,
+    };
+    let mut child = crate::spawn::start(cmd, streams, true).context("cannot run ssh")?;
     let listening = child.stderr.take().and_then(super::listen);
     let status = child.wait().context("cannot wait for ssh")?;
     // What ssh left behind (a process of its own) may hold the pipe: read for a bounded time.

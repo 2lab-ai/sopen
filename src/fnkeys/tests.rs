@@ -7,6 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::io::BufRead;
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -642,6 +643,33 @@ fn a_killed_process_does_not_run_zombie_or_reaped() {
 
 // ---------------------------------------------------------------------------------------------
 // The watchdog, in this process.
+
+/// The watchdog's first act ignores SIGTERM, SIGINT and SIGHUP, which its start (`posix_spawn` on
+/// macOS) cannot: a `killall sopen` leaves it to restore. Alone in a child process: a
+/// disposition is the whole process's.
+#[test]
+fn the_watchdog_ignores_the_stop_signals_itself() {
+    let test = "fnkeys::tests::the_watchdog_ignores_the_stop_signals_itself";
+    if crate::testutil::rerun_alone(test) {
+        return;
+    }
+    let ignored = |signal| {
+        // SAFETY: a null new action only reads the current one.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    for signal in signals {
+        // SAFETY: this process runs this test alone.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    assert!(!signals.into_iter().any(ignored));
+    deafen();
+    assert!(signals.into_iter().all(ignored));
+}
 
 /// The watchdog ends at the end of its input, and also — the pipe still open, as when another
 /// child kept a copy of its write end — once its holder no longer runs; either way it releases.
@@ -1532,4 +1560,52 @@ fn r6_a_state_from_another_boot_is_dropped_whatever_it_records() {
         assert_eq!(hid.value(), ON, "{path}");
         assert!(!dir.join(STATE).exists(), "{path}: the file is removed");
     }
+}
+
+/// A switch that forks a child held before its exec ([`crate::testutil::HeldChild`]) at its
+/// first set: the protocol holds the lock then, so the child holds a copy of its descriptor.
+struct Forking {
+    hid: Fake,
+    child: Option<crate::testutil::HeldChild>,
+}
+
+impl Switch for Forking {
+    fn read(&mut self) -> Result<i64> {
+        self.hid.read()
+    }
+
+    fn write(&mut self, value: i64) -> Result<()> {
+        if self.child.is_none() {
+            self.child = Some(crate::testutil::HeldChild::fork());
+        }
+        self.hid.write(value)
+    }
+}
+
+/// The lock an acquisition let go is free at once, though a child forked while it was held — a
+/// child any thread of sopen starts (ssh, git, ffmpeg) — still has a copy of its descriptor: it is
+/// let go by unlocking, not only by closing, so the next taker (a watchdog's release, which never
+/// waits for it) is not refused for that moment. It runs alone in a child process
+/// ([`crate::testutil::rerun_alone`]): its held child would hold every other test's descriptors.
+#[test]
+fn the_lock_let_go_is_free_while_a_child_has_a_copy_of_it() {
+    if crate::testutil::rerun_alone(
+        "fnkeys::tests::the_lock_let_go_is_free_while_a_child_has_a_copy_of_it",
+    ) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let procs = Procs::default();
+    let me = procs.start(1);
+    let mut switch = Forking {
+        hid: Fake::at(OFF),
+        child: None,
+    };
+    let got = acquire(&dir, &mut switch, me, &procs.machine()).unwrap();
+    assert_eq!(got, Acquired::Set);
+    let child = switch.child.take().expect("forked while the lock was held");
+    let next = take_lock(&dir, Take::Try).map(drop);
+    drop(child);
+    next.unwrap();
 }

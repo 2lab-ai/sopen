@@ -189,9 +189,12 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// What [`kept_in`] reads back: a generation's edit lines and its evidence.
+type KeptIn = (Vec<String>, Vec<(u64, crate::journal::Sha)>);
+
 /// The edits of the current generation of the journal at `dir` (their lines) and its evidence
 /// (page → SHA-256), read back through `CURRENT` as a reopen reads them.
-fn kept_in(dir: &Path) -> (Vec<String>, Vec<(u64, crate::journal::Sha)>) {
+fn kept_in(dir: &Path) -> KeptIn {
     let current =
         crate::journal::parse_current(&std::fs::read(dir.join("CURRENT")).unwrap()).unwrap();
     let gen = std::fs::read(dir.join(format!("gen-{}", current.n))).unwrap();
@@ -208,6 +211,88 @@ fn kept_in(dir: &Path) -> (Vec<String>, Vec<(u64, crate::journal::Sha)>) {
         crate::journal::Seen::Pending => panic!("no evidence"),
     };
     (edits, seen)
+}
+
+/// Every file of the journal folder at `dir` with its bytes, but its lock (it holds nothing):
+/// what "the journal stays exactly as it was" compares.
+fn journal_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != "lock")
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+/// A journal an earlier session left for `host:<remote>` under `cache`, written as a session
+/// writes one: `edits` (offset → byte) its current generation over the file as it is now, each
+/// edited page's evidence that page now. With `record`, a Save of other bytes at the same
+/// offsets came first and was cut off with its outcome unknown (its pre-save evidence names
+/// another modification time): its `save` record and the generation it names stay beside the
+/// current one. Its folder and its files.
+fn left_journal(
+    cache: &Path,
+    host: &str,
+    remote: &Path,
+    edits: &[(u64, u8)],
+    record: bool,
+) -> (PathBuf, BTreeMap<String, Vec<u8>>) {
+    use crate::journal as j;
+    let abs = remote.to_str().unwrap();
+    let body = std::fs::read(remote).unwrap();
+    let at = LocalFs::new().stat(abs).unwrap();
+    let seen: BTreeMap<u64, j::Sha> = (edits.iter())
+        .map(|&(at, _)| {
+            let page = (at / PAGE * PAGE) as usize;
+            let end = (page + PAGE as usize).min(body.len());
+            (page as u64, j::sha256(&body[page..end]))
+        })
+        .collect();
+    let snap = |baseline, delta: u8| {
+        let pairs = (edits.iter())
+            .map(|&(at, b)| (at, (b.wrapping_add(delta), body[at as usize])))
+            .collect();
+        j::Snapshot {
+            baseline,
+            seen: j::Seen::pages(seen.clone()),
+            edits: file::edits_text(&pairs),
+            pastes: Vec::new(),
+        }
+    };
+    let mut journal = j::Journal::create(j::disk(), cache, host, abs, j::Kind::Hex).unwrap();
+    if record {
+        let mut before = at.fingerprint();
+        before.mtime += Duration::from_secs(5);
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = remote.file_name().unwrap().to_string_lossy();
+        let temp = remote.with_file_name(format!(".{name}.sopen-{:016x}", stamp as u64));
+        let plan = j::Plan::Temp {
+            route: j::Route::ServerCopy,
+            target: abs.to_string(),
+            temp: temp.to_str().unwrap().to_string(),
+        };
+        journal.begin_save(&snap(before, 1), plan).unwrap();
+        journal.save_unknown();
+    }
+    journal.publish(&snap(at.fingerprint(), 0)).unwrap();
+    let dir = journal.dir().to_path_buf();
+    drop(journal);
+    let files = journal_files(&dir);
+    if record {
+        let gens = files.keys().filter(|n| n.starts_with("gen-")).count();
+        assert!(
+            gens >= 2 && files.contains_key("save"),
+            "{:?}",
+            files.keys()
+        );
+    }
+    (dir, files)
 }
 
 /// The SHA-256 of the 4 KiB page at `page` of `path` (shorter at the end).
@@ -791,6 +876,109 @@ fn an_undo_after_a_save_in_place_is_kept() {
     fx.drv.idle(&mut fx.win, 2);
     assert_eq!(fx.win.doc.byte(0), Some(b's'), "the undo, restored");
     assert!(fx.win.doc.unsaved());
+}
+
+/// 07 §3: a Restore of a local file whose bytes cannot all be put in — the page under two of
+/// them can no longer be read, after the row's checks passed — puts in the one that can, says
+/// how many were not, and gives the journal back exactly as it was, file for file: its two
+/// generations and the record of the Save cut off before them. A line under the grid names it.
+/// The window keeps the byte that went in in a journal of its own; after a kill, the next open
+/// offers the row again, under its own checks. The row's edits: "EF" at 0x10, "ABCD" at 0x2005,
+/// off the first screen.
+#[test]
+fn a_restore_not_all_put_in_gives_its_journal_back_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("local.bin");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &body).unwrap();
+    let cache = tmp.path().join("cache");
+    let edits = [(0x10, 0xEF), (0x2005, 0xAB), (0x2006, 0xCD)];
+    let (row, whole) = left_journal(&cache, crate::cache::LOCAL_HOST, &path, &edits, true);
+    // A kill, and a new window on the file, its rows listed.
+    let reopen = |fx: &mut Fx| {
+        let abs = path.to_str().unwrap().to_string();
+        let at = LocalFs::new().stat(&abs).unwrap();
+        let origin = Origin::new(Box::new(LocalFs::new()), None, None, abs, at);
+        let again = window_for(HexFile::open(origin, &path, None, &cache).unwrap());
+        std::mem::replace(&mut fx.win, again).crash();
+        fx.drv = Driver::new(1000.0, 600.0);
+        fx.drv.until(&mut fx.win, 20, |w| w.ready());
+        fx.drv.idle(&mut fx.win, 2);
+    };
+    let kept = |fx: &mut Fx| {
+        fx.drv
+            .until(&mut fx.win, 20, |w| w.schedule.status() == Keep::Kept)
+    };
+    let mut fx = in_place(&path, tmp, 1000.0, 600.0);
+    fx.drv.until(&mut fx.win, 20, |w| w.ready());
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.win.rows.len(), 1, "one journal to restore");
+    assert!(
+        matches!(
+            &fx.win.rows[0],
+            Row::Edits {
+                check: crate::journal::Restore::Apply { .. },
+                ..
+            }
+        ),
+        "its checks passed"
+    );
+    // After the checks: the page under 0x2005 can no longer be read.
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0x2000)
+        .unwrap();
+    fx.win.row_action(0, RowAction::Restore);
+    fx.drv.idle(&mut fx.win, 3);
+    assert!(fx.win.status.error);
+    assert_eq!(
+        fx.win.status.text,
+        "cannot read the file at 0x2005; 2 bytes not put in — the restore's journal stays on disk \
+         for the next open"
+    );
+    assert_eq!(
+        fx.win.doc.byte(0x10),
+        Some(0xEF),
+        "the byte that could go in"
+    );
+    assert_eq!(journal_files(&row), whole, "the restore's journal changed");
+    let notice = format!(
+        "2 bytes not put in — the restore's journal stays on disk at {} for the next open",
+        crate::gui::binary::tilde(&row)
+    );
+    assert!(
+        crate::gui::browser::shown_wrapped(&fx.drv, &notice),
+        "not under the grid: {notice}"
+    );
+    // The byte that went in, in a journal of the window's own.
+    kept(&mut fx);
+    let own = fx.win.journal_dir.clone().expect("a journal of its own");
+    assert_ne!(own, row);
+    assert_eq!(kept_in(&own).0, ["0x10: EF was 10"]);
+    assert_eq!(journal_files(&row), whole, "the restore's journal changed");
+    // The next open offers both: the row again, refused by its own checks now (the file
+    // under it changed), and the window's own journal.
+    reopen(&mut fx);
+    assert_eq!(journal_files(&row), whole, "the kill");
+    let lines: Vec<String> = (fx.win.rows.iter())
+        .filter_map(|r| match r {
+            Row::Edits { line, .. } => Some(line.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("(3 bytes changed)") && l.contains("— not restored: ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("(1 byte changed)")),
+        "{lines:?}"
+    );
 }
 
 /// 07 §11: the edits of one window are at most 100 000 changed offsets (with the undo steps,
@@ -5458,12 +5646,24 @@ mod stream {
         origin: Option<Origin>,
         moved: &Moved,
     ) -> (Source, HexWindow) {
+        window_with(tmp, remote, side, origin, moved, |t| t)
+    }
+
+    /// [`window_on`], its stream's transport wrapped by `wrap` (tests: reads held on their way).
+    fn window_with(
+        tmp: &Path,
+        remote: &Path,
+        side: Side,
+        origin: Option<Origin>,
+        moved: &Moved,
+        wrap: impl FnOnce(Box<dyn crate::remote::Ranged>) -> Box<dyn crate::remote::Ranged>,
+    ) -> (Source, HexWindow) {
         let abs = remote.to_str().unwrap().to_string();
         let view: Box<dyn RemoteFs + Send> = match side {
             Side::Local => Box::new(LocalFs::new()),
             Side::Sftp => Box::new(SftpRemote::local_server().unwrap()),
         };
-        let transport = view.into_ranged(&abs).map_err(|r| r.error).unwrap();
+        let transport = wrap(view.into_ranged(&abs).map_err(|r| r.error).unwrap());
         let again = abs.clone();
         let repaint = Repaint::default();
         let source = Source::open(
@@ -6907,11 +7107,11 @@ mod stream {
             crate::journal::this_files_journals(&cache, "host", &abs),
             vec![ours.clone()]
         );
-        // Our journal's lock is free before the look. A child another test forks holds a copy
-        // of every descriptor until its exec, so a lock let go a moment ago can look taken for
-        // a while — what the retry is for (07 §3 Recovery). Waited out here: a retry below can
-        // only be for a journal that is not this file's. The look's own lock is let go by
-        // `unlock`, not by closing: a child forked while it is held keeps its copy of the
+        // Our journal's lock is free before the look: the crash let it go by unlocking it, so a
+        // child another test forks meanwhile cannot keep it (`cache::Locked`). Waited for
+        // here all the same: a retry below can only be for a journal that is not this file's
+        // (07 §3 Recovery). The look's own lock is let go by unlocking too (`cache::Locked`), not
+        // by closing, for the same reason: a child forked while it is held keeps its copy of the
         // descriptor, and the lock with it, until its exec — unlocking releases it for both.
         let freed = Instant::now();
         loop {
@@ -6922,13 +7122,10 @@ mod stream {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(ours.join("lock"))
                 .unwrap();
-            match lock.try_lock() {
-                Ok(()) => {
-                    lock.unlock().unwrap();
-                    break;
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => panic!("our journal's lock: {e}"),
+            match crate::cache::Locked::try_take(lock) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) => panic!("our journal's lock: {e}"),
             }
             assert!(
                 freed.elapsed() < Duration::from_secs(30),
@@ -7382,6 +7579,7 @@ mod stream {
 
     /// The window closed while its question is open — after Discard, or with nothing unsaved:
     /// the record stays (the edits do not), and the next open asks again, the temp untouched.
+    /// Answered, the journal goes: it held the record and the question, no edit.
     #[test]
     fn closing_with_the_question_open_keeps_it_for_the_next_open() {
         for side in sides() {
@@ -7420,8 +7618,14 @@ mod stream {
                 );
                 assert_eq!(std::fs::read(&temp).unwrap(), grown, "{tag}: the temp");
                 assert!(std::fs::read(&ed.remote).unwrap() == body, "{tag}");
+                // Answered: the record ends, and with it all the journal held (no edit).
                 ed.press_row("could not verify", RowAction::Keep);
-                ed.press_row("record is kept", RowAction::Discard);
+                assert!(
+                    ed.rows().iter().all(|l| !l.contains("record is kept")),
+                    "{tag}: {:?}",
+                    ed.rows()
+                );
+                assert!(ed.journals().is_empty(), "{tag}: {:?}", ed.journals());
                 ed.reopen();
                 assert!(ed.rows().is_empty(), "{tag}: {:?}", ed.rows());
                 assert!(temp.exists(), "{tag}: kept");
@@ -8113,7 +8317,8 @@ mod stream {
     }
 
     /// A Restore its row's checks refuse (the bytes under the edits changed) removes nothing:
-    /// the window's own journal of an undone edit stays, as the row does.
+    /// the window's own journal of an undone edit stays, as the row does, and the refusal said
+    /// is the row's.
     #[test]
     fn a_restore_its_checks_refuse_removes_nothing() {
         let mut ed = ed(&body());
@@ -8141,6 +8346,13 @@ mod stream {
         assert!(own.exists(), "the window's own journal went");
         assert_eq!(ed.win.journal_dir.as_ref(), Some(&own));
         assert_eq!(ed.journals().len(), 2, "{:?}", ed.journals());
+        // The refusal said is the row's own, not the window's journal's.
+        let why = ed.rows()[0]
+            .split_once("— not restored: ")
+            .map(|(_, why)| why.to_string())
+            .unwrap();
+        assert!(ed.win.status.error);
+        assert_eq!(ed.win.status.text, format!("not restored: {why}"));
     }
 
     /// 07 E18, killed mid-copy: the temp grew, so nothing proves it is sopen's. It is kept and
@@ -8860,6 +9072,447 @@ mod stream {
         );
     }
 
+    /// 07 §3.1: a Save cut off with its outcome unknown leaves its record in the window's
+    /// journal. Closing — its edit undone (nothing unsaved: closing does not ask), or after
+    /// Discard — never removes that record: the next open is what tells whether it landed.
+    #[test]
+    fn closing_after_a_save_cut_off_keeps_its_record() {
+        for discard in [false, true] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            ed.hook(|s| {
+                if s == patch::Step::Rename {
+                    patch::At::LoseReply
+                } else {
+                    patch::At::Go
+                }
+            });
+            ed.save();
+            assert_eq!(
+                ed.win.status.text, "save cut off: outcome unknown",
+                "discard={discard}"
+            );
+            ed.win.file.lock().unwrap().step_hook = None;
+            let own = ed
+                .win
+                .journal_dir
+                .clone()
+                .expect("the journal the Save recorded in");
+            assert!(own.join("save").exists(), "discard={discard}: its record");
+            if discard {
+                assert!(!ed.win.close_requested(), "discard={discard}");
+                ed.frames(2);
+                ed.drv.click_text(&mut ed.win, "[ Discard ]");
+                assert!(ed.win.discard && ed.win.close_ok, "discard={discard}");
+            } else {
+                ed.key(Key::Z, command(false));
+                ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+                assert!(!ed.win.doc.unsaved(), "discard={discard}");
+                assert!(ed.win.close_requested(), "discard={discard}");
+            }
+            let win = std::mem::replace(
+                &mut ed.win,
+                window_on(ed.tmp.path(), &ed.remote, Side::Local, None, &ed.moved).1,
+            );
+            drop(win);
+            assert!(
+                own.join("save").exists(),
+                "discard={discard}: the record went"
+            );
+            // Without the edits: discarded, or undone.
+            assert!(
+                kept_in(&own).0.is_empty(),
+                "discard={discard}: {:?}",
+                kept_in(&own)
+            );
+            // The next open reconciles it: that Save landed, and nothing is left to offer.
+            ed.reopen();
+            assert_eq!(bytes_at(&ed.remote, 0, 1), [0xAB], "discard={discard}");
+            assert!(
+                ed.journals().is_empty(),
+                "discard={discard}: {:?}",
+                ed.journals()
+            );
+        }
+    }
+
+    /// The recovery rows that are notes alone.
+    fn notes_of(ed: &Ed) -> Vec<String> {
+        ed.win
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Note(line) => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the row of a Save found landed on reopen says: `the save at <its start> landed
+    /// (found on reopen)`, its start read from the record at `dir`.
+    fn landed_line(dir: &Path) -> String {
+        let intent = crate::journal::parse_save(&std::fs::read(dir.join("save")).unwrap()).unwrap();
+        let r = crate::cache::rfc3339(intent.started);
+        format!(
+            "the save at {} {} UTC landed (found on reopen)",
+            &r[..10],
+            &r[11..16]
+        )
+    }
+
+    /// 07 §3.1 on reopen: a Save cut off with its outcome unknown, then its edit undone — or
+    /// Discarded — so the journal's newest generation, later than the one the Save recorded,
+    /// holds no edit. That Save landed: the row says so in the words it has when the saved
+    /// generation is the newest, and the journal goes.
+    #[test]
+    fn a_landed_save_is_said_when_nothing_was_edited_after_it() {
+        for discard in [true, false] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            ed.hook(|s| {
+                if s == patch::Step::Rename {
+                    patch::At::LoseReply
+                } else {
+                    patch::At::Go
+                }
+            });
+            ed.save();
+            assert_eq!(
+                ed.win.status.text, "save cut off: outcome unknown",
+                "discard={discard}"
+            );
+            ed.win.file.lock().unwrap().step_hook = None;
+            let own = ed.win.journal_dir.clone().expect("the Save's journal");
+            if discard {
+                assert!(!ed.win.close_requested(), "discard={discard}");
+                ed.frames(2);
+                ed.drv.click_text(&mut ed.win, "[ Discard ]");
+                assert!(ed.win.discard && ed.win.close_ok, "discard={discard}");
+            } else {
+                ed.key(Key::Z, command(false));
+                ed.drv.until(&mut ed.win, 60, |w| w.writing.is_none());
+                assert!(!ed.win.doc.unsaved(), "discard={discard}");
+            }
+            let win = std::mem::replace(
+                &mut ed.win,
+                window_on(ed.tmp.path(), &ed.remote, Side::Local, None, &ed.moved).1,
+            );
+            drop(win);
+            // The state: the record, and a generation after the one it saved that holds nothing.
+            let saved = crate::journal::parse_save(&std::fs::read(own.join("save")).unwrap())
+                .unwrap()
+                .saved
+                .n;
+            let newest =
+                crate::journal::parse_current(&std::fs::read(own.join("CURRENT")).unwrap())
+                    .unwrap()
+                    .n;
+            assert!(newest > saved, "discard={discard}: {newest} after {saved}");
+            assert!(kept_in(&own).0.is_empty(), "discard={discard}");
+            let want = landed_line(&own);
+            ed.reopen();
+            assert_eq!(notes_of(&ed), [want], "discard={discard}: {:?}", ed.rows());
+            assert!(
+                ed.journals().is_empty(),
+                "discard={discard}: {:?}",
+                ed.journals()
+            );
+        }
+    }
+
+    /// 07 §3.1 on reopen: a Save that did not land, cut off so that its record stayed — its
+    /// copy's fsync and then its temp's removal got no reply (the temp gone, the record
+    /// `created`), or its create got no reply (the temp made, the record `naming`) — and its
+    /// edit then Discarded, so the journal's newest generation holds none. The row says the Save
+    /// did not land and that no edits were left to keep, never that they are kept: with the
+    /// record ended the journal goes — its `CURRENT` torn, the note says that first; with the
+    /// temp's question it stays for the answer, record and all, and the answer retires it.
+    #[test]
+    fn a_save_that_did_not_land_with_no_edits_left_says_none_were_kept() {
+        for (asked, torn) in [(false, false), (false, true), (true, false)] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            ed.hook(move |s| match s {
+                patch::Step::Fsync | patch::Step::RemoveTemp if !asked => patch::At::LoseReply,
+                patch::Step::Create if asked => patch::At::LoseReply,
+                _ => patch::At::Go,
+            });
+            ed.save();
+            ed.win.file.lock().unwrap().step_hook = None;
+            let own = ed.win.journal_dir.clone().expect("the Save's journal");
+            assert!(own.join("save").exists(), "asked={asked}: its record");
+            ed.frames(2);
+            assert!(!ed.win.close_requested(), "asked={asked}");
+            ed.frames(2);
+            ed.drv.click_text(&mut ed.win, "[ Discard ]");
+            assert!(ed.win.discard && ed.win.close_ok, "asked={asked}");
+            let win = std::mem::replace(
+                &mut ed.win,
+                window_on(ed.tmp.path(), &ed.remote, Side::Local, None, &ed.moved).1,
+            );
+            drop(win);
+            assert!(own.join("save").exists(), "asked={asked}: the record went");
+            assert!(kept_in(&own).0.is_empty(), "asked={asked}");
+            let intent =
+                crate::journal::parse_save(&std::fs::read(own.join("save")).unwrap()).unwrap();
+            let r = crate::cache::rfc3339(intent.started);
+            let said = format!(
+                "the save at {} {} UTC did not land; no edits were left to keep",
+                &r[..10],
+                &r[11..16]
+            );
+            if torn {
+                std::fs::write(own.join("CURRENT"), b"torn").unwrap();
+            }
+            ed.reopen();
+            assert_eq!(
+                bytes_at(&ed.remote, 0, 1),
+                [0x00],
+                "asked={asked}: not landed"
+            );
+            let rows = ed.rows();
+            assert!(
+                rows.iter().all(|l| !l.contains("your edits are kept")),
+                "asked={asked}: {rows:?}"
+            );
+            if asked {
+                let row = rows
+                    .iter()
+                    .find(|l| l.starts_with("an interrupted save's record is kept at "))
+                    .unwrap_or_else(|| panic!("{rows:?}"));
+                assert!(row.contains(&format!("; {said}")), "{row}");
+                assert_eq!(
+                    ed.journals(),
+                    std::slice::from_ref(&own),
+                    "kept for the question"
+                );
+                assert!(own.join("save").exists(), "its record stays");
+                assert!(kept_in(&own).0.is_empty(), "without edits");
+                assert!(
+                    ed.win.rows.iter().all(|r| !matches!(r, Row::Edits { .. })),
+                    "nothing to restore: {rows:?}"
+                );
+                // Answered: the record ends, and with it all the journal held.
+                ed.press_row("an interrupted save's record is kept at ", RowAction::Keep);
+                assert!(
+                    ed.rows()
+                        .iter()
+                        .all(|l| !l.starts_with("an interrupted save's record")),
+                    "{:?}",
+                    ed.rows()
+                );
+                assert!(ed.journals().is_empty(), "retired: {:?}", ed.journals());
+            } else if torn {
+                let notes = notes_of(&ed);
+                assert!(
+                    notes.len() == 1
+                        && notes[0].starts_with("CURRENT cannot be read")
+                        && notes[0].ends_with(&format!("; {said}")),
+                    "{rows:?}"
+                );
+                assert!(ed.journals().is_empty(), "{:?}", ed.journals());
+            } else {
+                assert_eq!(notes_of(&ed), [said], "{rows:?}");
+                assert!(ed.journals().is_empty(), "{:?}", ed.journals());
+            }
+        }
+    }
+
+    /// A journal of the "remote" file another window left, as that window leaves it after a
+    /// Save cut off at its create (the record `naming`, its temp never made) and its edits then
+    /// Discarded: the generation the Save saved, the record, and a newer generation of the same
+    /// kind that holds no edit. `same`: the record's evidence is the file as it is (that Save
+    /// did not land); otherwise the file's size differs from it (how it went cannot be told).
+    fn left_without_edits(
+        ed: &Ed,
+        kind: crate::journal::Kind,
+        (edits, none): (&str, &str),
+        same: bool,
+    ) -> PathBuf {
+        use crate::journal::{Journal, Plan, Route, Seen, Snapshot};
+        let abs = ed.abs();
+        let mut at = LocalFs::new().stat(&abs).unwrap();
+        if !same {
+            at.size += 1;
+        }
+        let sha = crate::journal::sha256(&std::fs::read(&ed.remote).unwrap());
+        let snap = |edits: &str| Snapshot {
+            baseline: at.fingerprint(),
+            seen: Seen::whole(sha),
+            edits: edits.to_string(),
+            pastes: Vec::new(),
+        };
+        let cache = ed.tmp.path().join("cache");
+        let mut j = Journal::create(crate::journal::disk(), &cache, "host", &abs, kind).unwrap();
+        let temp = format!(
+            "{}/.model.bin.sopen-0123456789abcdef",
+            ed.remote.parent().unwrap().display()
+        );
+        let plan = Plan::Temp {
+            route: Route::Upload,
+            target: abs.clone(),
+            temp,
+        };
+        j.begin_save(&snap(edits), plan).unwrap();
+        j.save_unknown();
+        j.publish(&snap(none)).unwrap();
+        j.dir().to_path_buf()
+    }
+
+    /// 07 §3.1, a journal of another window's that this change leaves holding a record and a
+    /// generation without edits (an image window's: its Save cut off, its edits Discarded),
+    /// listed by the hex window on the same file. Its row never says edits are kept — neither
+    /// the other window's line nor the not-landed Save's — and offers nothing to restore: that
+    /// Save did not land and the journal goes, said in a note; or how it went cannot be told and
+    /// the record is what is kept. A journal of the hex window's own beside it, with edits, is
+    /// offered as ever.
+    #[test]
+    fn another_windows_journal_without_edits_says_what_it_holds() {
+        for same in [true, false] {
+            let mut ed = ed(&body());
+            ed.typed("AB");
+            ed.kept();
+            let own = ed
+                .win
+                .journal_dir
+                .clone()
+                .expect("the window's own journal");
+            let image =
+                left_without_edits(&ed, crate::journal::Kind::Image, ("crop 0 0 8 8", ""), same);
+            let intent =
+                crate::journal::parse_save(&std::fs::read(image.join("save")).unwrap()).unwrap();
+            let r = crate::cache::rfc3339(intent.started);
+            let at = format!("{} {} UTC", &r[..10], &r[11..16]);
+            ed.reopen();
+            let rows = ed.rows();
+            assert!(
+                rows.iter()
+                    .all(|l| !l.contains("edits made in the image window are kept")
+                        && !l.contains("your edits are kept")),
+                "same={same}: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|l| l.starts_with("unsaved edits from ")
+                    && l.contains("(1 byte changed)")),
+                "same={same}: its own: {rows:?}"
+            );
+            if same {
+                assert_eq!(
+                    notes_of(&ed),
+                    [format!(
+                        "the save at {at} did not land; no edits were left to keep"
+                    )],
+                    "{rows:?}"
+                );
+                assert_eq!(
+                    ed.journals(),
+                    std::slice::from_ref(&own),
+                    "the image window's went"
+                );
+            } else {
+                let row = rows
+                    .iter()
+                    .find(|l| l.contains(&image.display().to_string()))
+                    .unwrap_or_else(|| panic!("{rows:?}"));
+                assert!(
+                    row.starts_with("an interrupted save's record is kept at ")
+                        && row.contains("; a save was cut off; check host:"),
+                    "{row}"
+                );
+                assert!(image.join("save").exists(), "its record stays");
+                let edits_rows = ed
+                    .win
+                    .rows
+                    .iter()
+                    .filter(|r| matches!(r, Row::Edits { .. }))
+                    .count();
+                assert_eq!(edits_rows, 1, "only its own offers a Restore: {rows:?}");
+            }
+        }
+    }
+
+    /// 07 §3.1: a Save whose rename landed with its reply lost, its edit then Discarded, and
+    /// the file changed by another writer before the next open: how that Save went cannot be
+    /// told. The journal holds its record and no edit: the row says the record is kept and
+    /// offers no Restore — not `(0 bytes changed)`.
+    #[test]
+    fn a_record_without_edits_offers_nothing_to_restore() {
+        let mut ed = ed(&body());
+        ed.typed("AB");
+        ed.kept();
+        ed.hook(|s| {
+            if s == patch::Step::Rename {
+                patch::At::LoseReply
+            } else {
+                patch::At::Go
+            }
+        });
+        ed.save();
+        ed.win.file.lock().unwrap().step_hook = None;
+        let own = ed.win.journal_dir.clone().expect("the Save's journal");
+        ed.frames(2);
+        assert!(!ed.win.close_requested());
+        ed.frames(2);
+        ed.drv.click_text(&mut ed.win, "[ Discard ]");
+        let win = std::mem::replace(
+            &mut ed.win,
+            window_on(ed.tmp.path(), &ed.remote, Side::Local, None, &ed.moved).1,
+        );
+        drop(win);
+        assert!(kept_in(&own).0.is_empty());
+        // Another writer: neither the saved bytes nor the ones before.
+        write_back(&ed.remote, 0x10, &[0x77]);
+        ed.reopen();
+        let rows = ed.rows();
+        let row = rows
+            .iter()
+            .find(|l| l.starts_with("an interrupted save's record is kept at "))
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert!(row.contains("; a save was cut off"), "{row}");
+        assert!(
+            ed.win.rows.iter().all(|r| !matches!(r, Row::Edits { .. })),
+            "{rows:?}"
+        );
+        assert!(own.join("save").exists(), "its record stays");
+        assert!(kept_in(&own).0.is_empty(), "without edits");
+    }
+
+    /// A landed Save's row says what recovery worked around too: the journal's `CURRENT` torn,
+    /// the newest whole generation — the one the Save recorded — read instead. The one row says
+    /// both, the note first, and the journal goes.
+    #[test]
+    fn a_landed_saves_row_says_what_recovery_worked_around() {
+        let mut ed = ed(&body());
+        ed.typed("AB");
+        ed.kept();
+        ed.hook(|s| {
+            if s == patch::Step::Rename {
+                patch::At::LoseReply
+            } else {
+                patch::At::Go
+            }
+        });
+        ed.save();
+        assert_eq!(ed.win.status.text, "save cut off: outcome unknown");
+        ed.win.file.lock().unwrap().step_hook = None;
+        let own = ed.win.journal_dir.clone().expect("the Save's journal");
+        let want = landed_line(&own);
+        std::fs::write(own.join("CURRENT"), b"torn").unwrap();
+        ed.reopen();
+        let notes = notes_of(&ed);
+        assert_eq!(notes.len(), 1, "{:?}", ed.rows());
+        assert!(
+            notes[0].starts_with("CURRENT cannot be read")
+                && notes[0].contains("the newest whole generation; ")
+                && notes[0].ends_with(&format!("; {want}")),
+            "{notes:?}"
+        );
+        assert!(ed.journals().is_empty(), "{:?}", ed.journals());
+    }
+
     /// 07 §3: losing the keyboard focus writes the edits at once — kept before the 250 ms a
     /// change otherwise waits.
     #[test]
@@ -9044,6 +9697,7 @@ mod stream {
     }
 
     mod questions;
+    mod restore;
 
     /// 07 §4.1: without `copy-data`, the refusal of a file above 256 MiB states the cost at the
     /// rate the viewer is getting (over `sftp-server` the stream's reads take real time, so the

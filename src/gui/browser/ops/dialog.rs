@@ -64,10 +64,33 @@
 //! cells there). [`prints_whole`] asks that printer whether a row drawn as [`show`] draws it is
 //! cut all the same (a box line taken for a frame ends its run early). Laid out for any other
 //! screen — every window, a terminal that draws such a glyph in one cell — a box is exactly as
-//! before. What a field or a message field holds is still drawn by the grid's cells.
+//! before.
+//!
+//! In that terminal (F-wide-rest) a box line its printer takes for a frame's — not between two
+//! letters — is drawn as the stand-in the printer sends for it there anyway (`cells::shown_in`),
+//! so it ends no run early: in the box's title, its texts ([`Part::Text`], the delete question,
+//! a value and its name), its rows that scroll, its controls' and choices' words, its labels and
+//! its lists' rows. The line of what is lost is judged for Run as written ([`prints_whole`]: Run
+//! is on only where the printer lays that very text whole) and drawn as written, in a box that
+//! runs ([`Part::Whole`]) and one that does not ([`Part::Lost`]), so [`dialogs`]' `CUT_HERE` is
+//! true of what shows; the rows that scroll are judged as drawn ([`prints_whole_shown`]). A control
+//! wider than its cells (a choice wider than its row) is cut to them with "…" as that terminal
+//! lays it. A field and a message field lay what they hold at that terminal's cells
+//! ([`field_glyphs`]): a letter of ambiguous width in two, its second marked as a printed wide
+//! glyph's is (`cells::put_laid`), which the printer takes as one glyph and moves nothing for —
+//! so their engine has every glyph, the selection, the caret, a click and how far they scroll
+//! where that terminal shows them.
+//!
+//! [`dialogs`]: crate::gui::browser::git_panel
 
 use crate::gui::browser::keys::Mods;
+use crate::gui::cells::fit_left_in;
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
+/// The cells a text takes on the screen it is laid out for, and its start that fits there
+/// (`cells`, F-wide-cut): the git panel's dialogs cut so too, to the plan's width and never past
+/// the box, a plan's row there only while its reads are on their way, so it never widens the box
+/// (F-box-jump).
+pub use crate::gui::cells::{fit_start_in, width_in};
 use crate::gui::chrome::{self, cga, CELL};
 use crate::gui::term;
 use eframe::egui::{self, Color32, Key, Sense};
@@ -131,6 +154,12 @@ pub enum Part {
     /// A text that holds the keyboard for a dialog without a field (the delete dialog's
     /// question): an egui focus holder over its cells.
     Held(String, Ink, egui::Id),
+    /// The line of what is lost in a box that does not run (where it runs it is a
+    /// [`Part::Whole`], F-lost-line): a [`Part::Text`] in every way but one — in an
+    /// ambiguous-wide terminal its box lines are drawn as written, never as the stand-ins the
+    /// other texts take (F-wide-rest), as a [`Part::Whole`]'s are, so a box that says its terminal
+    /// cuts the line shows it as that terminal's printer lays it, cut (F-wide-cut).
+    Lost(String, Ink),
     Blank,
     /// The dialog's field, `label` before it (empty: the field takes the row).
     Field {
@@ -311,9 +340,9 @@ impl Wrapped {
     }
 
     /// Whether every row, wrapped at `width` for an ambiguous-wide terminal ([`Wrapped::at`]),
-    /// prints whole there ([`prints_whole`], a row without a glyph laid in two cells needing no
-    /// asking): judged once a width and kept, so a pass that changes nothing measures none of the
-    /// rows (F-wide-cut, F-dialog-wrap).
+    /// prints whole there as drawn ([`prints_whole_shown`], a row without a glyph laid in two cells
+    /// needing no asking): judged once a width and kept, so a pass that changes nothing measures
+    /// none of the rows (F-wide-cut, F-dialog-wrap, F-wide-rest).
     pub fn whole_at(&self, width: usize) -> bool {
         let mut kept = self.whole.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, whole)) = *kept {
@@ -323,7 +352,7 @@ impl Wrapped {
         }
         let rows = self.at(width, true);
         let whole = (rows.iter()).all(|(row, ink)| {
-            width_in(row, true) == cells::width(row) || prints_whole(row, *ink, width)
+            width_in(row, true) == cells::width(row) || prints_whole_shown(row, *ink, width)
         });
         *kept = Some((width, whole));
         whole
@@ -622,24 +651,15 @@ fn wrap_measured_in(text: &str, room: usize, wide: bool) -> (Vec<String>, usize)
     (rows, measured)
 }
 
-/// The cells `text` takes in a dialog's row: as the grid has it ([`cells::width`]), or — `wide`
-/// — as an ambiguous-wide terminal lays it, a glyph of ambiguous width in two cells
-/// ([`term::laid_cells`], F-wide-cut).
-pub fn width_in(text: &str, wide: bool) -> usize {
-    if !wide {
-        return cells::width(text);
-    }
-    (text.graphemes(true))
-        .map(|g| term::laid_cells(g, cells::width(g)))
-        .sum()
-}
-
 /// How many cells a part wants in a row to stand whole: its texts' as [`width_in`] measures them,
 /// `wide` or not.
 fn wants(part: &Part, wide: bool) -> usize {
     let w = |t: &str| width_in(t, wide);
     match part {
-        Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => width_in(text, wide),
+        Part::Text(text, _)
+        | Part::Whole(text, _)
+        | Part::Held(text, _, _)
+        | Part::Lost(text, _) => width_in(text, wide),
         Part::Named { value, at, .. } => at + width_in(value, wide),
         Part::Blank => 0,
         Part::Field { label, .. } if label.is_empty() => FIELD,
@@ -735,56 +755,6 @@ fn cut_short(row: &str, room: usize, wide: bool) -> String {
     s
 }
 
-/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
-/// longest start before "…" ([`cells::fit_start`], a name's cut). The git panel's dialogs cut so,
-/// to the plan's width and never past the box, a plan's row there only while its reads are on
-/// their way, so it never widens the box (F-box-jump).
-pub fn fit_start_in(text: &str, room: usize, wide: bool) -> String {
-    if !wide {
-        return cells::fit_start(text, room);
-    }
-    if width_in(text, true) <= room {
-        return text.to_string();
-    }
-    if room == 0 {
-        return String::new();
-    }
-    let mut used = 1;
-    let mut out: String = (text.graphemes(true))
-        .take_while(|g| {
-            used += width_in(g, true);
-            used <= room
-        })
-        .collect();
-    out.push('…');
-    out
-}
-
-/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
-/// longest end after "…" ([`cells::fit_left`], a title's cut).
-fn fit_left_in(text: &str, room: usize, wide: bool) -> String {
-    if !wide || width_in(text, true) <= room {
-        return match wide {
-            false => cells::fit_left(text, room),
-            true => text.to_string(),
-        };
-    }
-    if room == 0 {
-        return String::new();
-    }
-    let all: Vec<&str> = text.graphemes(true).collect();
-    let mut used = 1;
-    let kept = (all.iter().rev())
-        .take_while(|g| {
-            used += width_in(g, true);
-            used <= room
-        })
-        .count();
-    std::iter::once("…")
-        .chain(all[all.len() - kept..].iter().copied())
-        .collect()
-}
-
 /// The most cells a dialog's inside takes on a wide window, unless its nominal width is more: a
 /// longer text wraps by cells — a box as wide as the window buys nothing where a path still
 /// wraps, and looks loose.
@@ -865,9 +835,10 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
     // Each part's rows: texts wrapped, rows that scroll as many as they may show.
     let mut texts: Vec<Vec<String>> = (parts.iter())
         .map(|part| match part {
-            Part::Text(text, _) | Part::Whole(text, _) | Part::Held(text, _, _) => {
-                wrap_in(text, width, wide)
-            }
+            Part::Text(text, _)
+            | Part::Whole(text, _)
+            | Part::Held(text, _, _)
+            | Part::Lost(text, _) => wrap_in(text, width, wide),
             Part::Named { value, .. } => match room_of(part) {
                 0 => vec![],
                 room => wrap_in(value, room, wide),
@@ -905,7 +876,7 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
     // A part's own rows: none for the rows that scroll, a list's and a message field's (`give`).
     let tall = |i: usize, texts: &[Vec<String>]| -> usize {
         match &parts[i] {
-            Part::Text(..) | Part::Whole(..) | Part::Held(..) => texts[i].len(),
+            Part::Text(..) | Part::Whole(..) | Part::Held(..) | Part::Lost(..) => texts[i].len(),
             part @ Part::Named { .. } => texts[i].len() + usize::from(under(part)),
             Part::Wrapped { .. } | Part::List { .. } => 0,
             Part::Message { label, .. } => usize::from(!label.is_empty()),
@@ -1000,8 +971,16 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
     let width = width as u16;
     // Each part placed, with the row it stands on.
     let mut placed: Vec<(usize, Placed)> = vec![];
+    // A text, a label, a name: in an ambiguous-wide terminal as its printer sends it, a box line
+    // it takes for a frame's its stand-in, so the run goes on to the blanks after
+    // (`cells::shown_in`, F-wide-rest) — but the line of what is lost in a box that does not run
+    // ([`Part::Lost`]), as written.
+    let own = |text: String| match cells::shown_in(&text, wide) {
+        std::borrow::Cow::Owned(shown) => shown,
+        std::borrow::Cow::Borrowed(_) => text,
+    };
     let label_at = |placed: &mut Vec<(usize, Placed)>, y: usize, label: &str| {
-        let label = cells::fit_start(label, usize::from(width));
+        let label = fit_start_in(&cells::shown_in(label, wide), usize::from(width), wide);
         let text = Placed::Text(Position::new(x0, cell(y)), label, Ink::Text.pen());
         placed.push((y, text));
     };
@@ -1076,19 +1055,34 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
             open = Some((r.end, (placed.len(), y, *all, *shows, id)));
         }
         match part {
-            Part::Text(_, ink) | Part::Whole(_, ink) | Part::Held(_, ink, _) => {
+            Part::Text(_, ink)
+            | Part::Whole(_, ink)
+            | Part::Held(_, ink, _)
+            | Part::Lost(_, ink) => {
+                // The line of what is lost as written (F-wide-rest): in a box that runs the printer
+                // lays that text itself whole (Run's judgment), and in one that does not it is cut
+                // as `CUT_HERE` says.
+                let written = matches!(part, Part::Lost(..) | Part::Whole(..));
                 if let Part::Held(_, _, id) = part {
                     let cells = Cells::new(x0, cell(y), width, cell(rows.len()));
                     placed.push((y, Placed::Held(cells, *id)));
                 }
                 for row in rows {
+                    let row = if written { row } else { own(row) };
                     placed.push((y, Placed::Text(Position::new(x0, cell(y)), row, ink.pen())));
                     y += 1;
                 }
                 continue;
             }
             Part::Named { name, at, .. } => {
-                let name = cells::fit_start(name, usize::from(width));
+                // In an ambiguous-wide terminal a name beside its value is cut to the cells
+                // before it, as that terminal lays it: the blanks its letters take are its own,
+                // not the value's (F-wide-rest).
+                let room = match under(part) || !wide {
+                    true => usize::from(width),
+                    false => at.saturating_sub(1),
+                };
+                let name = fit_start_in(&cells::shown_in(name, wide), room, wide);
                 let text = Placed::Text(Position::new(x0, cell(y)), name, Ink::Weak.pen());
                 placed.push((y, text));
                 // Beside the name, from cell `at`; else on the rows under it, from the left.
@@ -1100,7 +1094,7 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
                     false => x0 + u16::try_from(*at).unwrap_or(u16::MAX),
                 };
                 for row in rows {
-                    let text = Placed::Text(Position::new(x, cell(y)), row, Ink::Text.pen());
+                    let text = Placed::Text(Position::new(x, cell(y)), own(row), Ink::Text.pen());
                     placed.push((y, text));
                     y += 1;
                 }
@@ -1110,7 +1104,8 @@ pub fn layout_in(grid: Grid, title: &str, nominal: usize, parts: &[Part], wide: 
             Part::Field { label, id } => {
                 let mut at = x0;
                 if !label.is_empty() {
-                    let label = fit_start_in(label, usize::from(width), wide);
+                    let label =
+                        fit_start_in(&cells::shown_in(label, wide), usize::from(width), wide);
                     at += width_in(&label, wide) as u16 + 1;
                     let text = Placed::Text(Position::new(x0, cell(y)), label, Ink::Text.pen());
                     placed.push((y, text));
@@ -1246,7 +1241,7 @@ fn choice_runs(parts: &[Part]) -> Vec<Range<usize>> {
         let start = i;
         i += 1;
         let goes_on = |part: Option<&Part>| match part {
-            Some(Part::Text(_, ink)) => *ink != Ink::Error,
+            Some(Part::Text(_, ink) | Part::Lost(_, ink)) => *ink != Ink::Error,
             Some(Part::Choices { .. }) => true,
             _ => false,
         };
@@ -1438,12 +1433,13 @@ fn frame(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     for (x, y, corner) in [(l, t, "╔"), (rt, t, "╗"), (l, b, "╚"), (rt, b, "╝")] {
         glyph(buf, x, y, corner);
     }
-    let shown = fit_left_in(title, usize::from(r.width).saturating_sub(6), wide);
+    let title = cells::shown_in(title, wide);
+    let shown = fit_left_in(&title, usize::from(r.width).saturating_sub(6), wide);
     if !shown.is_empty() {
         let w = width_in(&shown, wide) as u16;
         let x = l + (r.width - w) / 2;
         cells::fill(buf, Cells::new(x - 1, t, w + 2, 1), pen);
-        cells::put(buf, x, t, &shown, w.into(), pen);
+        cells::put_in(buf, x, t, &shown, w.into(), pen, wide);
     }
 }
 
@@ -1691,11 +1687,14 @@ fn list_cells(buf: &mut Buffer, cells: Cells, rows: &[Row], bar: Bar, (border, w
             _ => width.saturating_sub(key + 4),
         };
         // In an ambiguous-wide terminal cut by the cells it lays the label in, so the blanks
-        // before the key hold its letters laid in two cells (F-wide-cut).
-        let label = fit_start_in(&row.label, room, wide);
-        cells::put(buf, cells.x + 1, y, &label, room, pen);
+        // before the key hold its letters laid in two cells (F-wide-cut), a box line its printer
+        // takes for a frame's its stand-in; the key right-aligned by those cells, so the
+        // blanks after its letters are its own, before the row's last (F-wide-rest).
+        let label = fit_start_in(&cells::shown_in(&row.label, wide), room, wide);
+        cells::put_in(buf, cells.x + 1, y, &label, room, pen, wide);
         if key > 0 && key + 2 <= width {
-            cells::put_right(buf, cells.right() - 1, y, &row.key, pen);
+            let at = cells.right() - 1 - key as u16;
+            cells::put_in(buf, at, y, &row.key, key, pen, wide);
         }
     }
     let max_top = rows.len().saturating_sub(shown);
@@ -1804,6 +1803,14 @@ pub fn prints_whole(row: &str, ink: Ink, width: usize) -> bool {
     term::prints_whole(&buf, 1)
 }
 
+/// [`prints_whole`] for a row as [`show`] draws a box's texts and rows that scroll there: a box
+/// line its printer takes for a frame's as the stand-in it sends ([`cells::shown_in`],
+/// F-wide-rest). The line of what is lost is judged as written ([`prints_whole`]): Run is on only
+/// where the printer lays the text itself whole.
+pub fn prints_whole_shown(row: &str, ink: Ink, width: usize) -> bool {
+    prints_whole(&cells::shown_in(row, true), ink, width)
+}
+
 /// Where each part's state is in [`Inputs::by_id`], by its id (the first where two share one):
 /// made once a pass, so a row of choices' state is found without walking the others' — a restore
 /// has a row per entry.
@@ -1889,12 +1896,17 @@ fn choice_cells(
 /// A control's text (a choice, a check box, a button) in its cells `at`, in `pen`: in an
 /// ambiguous-wide terminal (`wide`) its cells after the text in its pen too — one run with it,
 /// which that terminal's printer moves its letters laid in two cells into ([`choice_places`],
-/// F-wide-cut); else the text alone, as ever.
+/// F-wide-cut) — a box line the printer takes for a frame's its stand-in, and one wider than
+/// its cells (a choice wider than its row) cut to them as that terminal lays it, with "…"
+/// (F-wide-rest); else the text alone, clipped to its cells, as ever.
 fn control_cells(buf: &mut Buffer, at: Cells, text: &str, pen: Pen, wide: bool) {
-    if wide {
-        cells::fill(buf, at, pen);
+    if !wide {
+        cells::put(buf, at.x, at.y, text, at.width.into(), pen);
+        return;
     }
-    cells::put(buf, at.x, at.y, text, at.width.into(), pen);
+    cells::fill(buf, at, pen);
+    let shown = fit_start_in(&cells::shown_in(text, true), at.width.into(), true);
+    cells::put_in(buf, at.x, at.y, &shown, at.width.into(), pen, true);
 }
 
 /// Where a run of choices that scrolls stood as a pass painted it: the first of its rows it
@@ -2505,9 +2517,12 @@ pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) 
                             // In an ambiguous-wide terminal as `text_cells` draws a text's row —
                             // the blanks after it in its pen, which its letters laid in two cells
                             // move into — the very draw `prints_whole` asks the printer of.
+                            // A box line its printer takes for a frame's as its stand-in there
+                            // (F-wide-rest), as `prints_whole_shown` judges the row.
                             let at = Position::new(cells.x, y);
                             if layout.wide {
-                                text_cells(&mut buf, frame_cells, at, text, pen);
+                                let text = cells::shown_in(text, true);
+                                text_cells(&mut buf, frame_cells, at, &text, pen);
                             } else {
                                 cells::put(&mut buf, at.x, y, text, cells.width.into(), pen);
                             }
@@ -2737,8 +2752,9 @@ struct TextRow {
 /// with nothing dropped: the blanks at a break end the row above, past `room` if they must (no
 /// cell shows them there), so every character is on a row; each row says where the glyphs on
 /// the field's `room + 1` cells end. One pass over the text, each line's glyphs held only while
-/// it is cut.
-fn cut_rows(text: &str, room: usize) -> Vec<TextRow> {
+/// it is cut. Each glyph's cells are those a field lays it in on its screen (`wide`, an
+/// ambiguous-wide terminal: [`field_glyph`], F-wide-rest).
+fn cut_rows(text: &str, room: usize, wide: bool) -> Vec<TextRow> {
     let room = room.max(1);
     let mut out = vec![];
     let (mut at, mut before) = (0, 0);
@@ -2748,7 +2764,7 @@ fn cut_rows(text: &str, room: usize) -> Vec<TextRow> {
         let mut all = vec![];
         let mut chars = 0;
         for (i, g) in line.grapheme_indices(true) {
-            all.push((i, chars, cells::width(g), g == " "));
+            all.push((i, chars, field_glyph(g, wide).1, g == " "));
             chars += g.chars().count();
         }
         count(Work::Cut, all.len());
@@ -2798,20 +2814,36 @@ fn cut_rows(text: &str, room: usize) -> Vec<TextRow> {
 }
 
 /// The glyphs of `row` of `text` — all of them, or (`drawn`) those on the field's cells: each
-/// grapheme, the characters before it in the text, its cell in the row and its cells.
+/// grapheme as the field's screen shows it (`wide`, [`field_glyph`]), the characters before it in
+/// the text, its cell in the row and its cells.
 fn row_glyphs<'a>(
     text: &'a str,
     row: &TextRow,
-    drawn: bool,
+    (drawn, wide): (bool, bool),
 ) -> impl Iterator<Item = (&'a str, usize, usize, usize)> + 'a {
     let (mut chars, mut x) = (row.first, 0);
     let end = if drawn { row.ink } else { row.bytes.end };
     text[row.bytes.start..end].graphemes(true).map(move |g| {
         count(Work::Cut, 1);
-        let (w, glyph) = (cells::width(g), (g, chars, x, cells::width(g)));
+        let (shown, w) = field_glyph(g, wide);
+        let glyph = (shown, chars, x, w);
         (chars, x) = (chars + g.chars().count(), x + w);
         glyph
     })
+}
+
+/// One glyph `g` as a field lays it on its screen ([`field_glyphs`]): itself and its cells, or —
+/// `wide`, an ambiguous-wide terminal — a box line or block as its stand-in, a letter of
+/// ambiguous width in two cells.
+fn field_glyph(g: &str, wide: bool) -> (&str, usize) {
+    if !wide {
+        return (g, cells::width(g));
+    }
+    let shown = match term::stand_in(g) {
+        Some(stand_in) => stand_in,
+        None => g,
+    };
+    (shown, term::laid_cells(shown, cells::width(shown)))
 }
 
 /// A message field's text as last laid on cells, kept by its field while its text and room stay:
@@ -2822,6 +2854,8 @@ fn row_glyphs<'a>(
 struct Laid {
     text: Arc<str>,
     room: usize,
+    /// Laid for an ambiguous-wide terminal ([`field_glyph`], F-wide-rest).
+    wide: bool,
     rev: u64,
     rows: Arc<Vec<TextRow>>,
     galley: Option<Arc<egui::Galley>>,
@@ -2832,12 +2866,15 @@ fn laid_id(field: egui::Id) -> egui::Id {
 }
 
 /// The rows of `text` for the message field `id`, `room` cells wide: the ones it keeps while
-/// they are this very text's at this room — the kept text compared with it byte for byte, never
-/// by a hash two texts can share — else cut again ([`cut_rows`]) and kept.
+/// they are this very text's at this room and for this terminal (ambiguous-wide or not) — the
+/// kept text compared with it byte for byte, never by a hash two texts can share — else cut
+/// again ([`cut_rows`]) and kept.
 fn laid(ctx: &egui::Context, id: egui::Id, text: &str, room: usize) -> Laid {
+    let wide = cells::ambiguous_wide(ctx);
     let kept: Option<Laid> = ctx.data(|d| d.get_temp(laid_id(id)));
     let rev = kept.as_ref().map_or(0, |k| k.rev + 1);
-    if let Some(kept) = kept.filter(|k| k.room == room && k.text.len() == text.len()) {
+    let same = |k: &Laid| k.room == room && k.wide == wide && k.text.len() == text.len();
+    if let Some(kept) = kept.filter(same) {
         count(Work::Checked, text.len());
         if *kept.text == *text {
             return kept;
@@ -2846,8 +2883,9 @@ fn laid(ctx: &egui::Context, id: egui::Id, text: &str, room: usize) -> Laid {
     let fresh = Laid {
         text: Arc::from(text),
         room,
+        wide,
         rev,
-        rows: Arc::new(cut_rows(text, room)),
+        rows: Arc::new(cut_rows(text, room, wide)),
         galley: None,
     };
     ctx.data_mut(|d| d.insert_temp(laid_id(id), fresh.clone()));
@@ -2884,7 +2922,7 @@ fn message_galley(ui: &egui::Ui, id: egui::Id, text: &str, room: usize) -> Arc<e
     let mut right = 0.0f32;
     for (k, r) in kept.rows.iter().enumerate() {
         let mut row = template.clone();
-        for (g, _, x, w) in row_glyphs(text, r, false) {
+        for (g, _, x, w) in row_glyphs(text, r, (false, kept.wide)) {
             for (c, chr) in g.chars().enumerate() {
                 let mut glyph = glyph0;
                 (glyph.chr, glyph.first_vertex) = (chr, 0);
@@ -2922,7 +2960,8 @@ fn message_galley(ui: &egui::Ui, id: egui::Id, text: &str, room: usize) -> Arc<e
 
 /// The message field at cells `at` of `buf`, as its engine `id` holds `text`: black cells, the
 /// rows it shows of the text in white (its kept rows, [`laid`], from the first it shows; only
-/// those cut again into glyphs), the selection
+/// those cut again into glyphs; in an ambiguous-wide terminal laid at that terminal's cells, a
+/// letter in two, [`field_glyph`]), the selection
 /// in the bar's colours while `focused`; while `focused`, the caret's cell when its row shows.
 pub fn message_cells(
     ctx: &egui::Context,
@@ -2948,7 +2987,7 @@ pub fn message_cells(
     let kept = laid(ctx, id, text, room_of(at));
     for (k, row) in kept.rows.iter().enumerate().skip(view.top).take(shown) {
         let y = at.y + (k - view.top) as u16;
-        for (g, first, x, w) in row_glyphs(text, row, true) {
+        for (g, first, x, w) in row_glyphs(text, row, (true, kept.wide)) {
             if w == 0 || x + w > width {
                 continue;
             }
@@ -2957,7 +2996,7 @@ pub fn message_cells(
             } else {
                 plain
             };
-            cells::put(buf, at.x + x as u16, y, g, w, pen);
+            cells::put_laid(buf, at.x + x as u16, y, g, w, pen);
         }
     }
     let (row, col) = view.caret.filter(|_| focused)?;
@@ -2974,7 +3013,9 @@ pub fn message_cells(
 /// of its cell, a glyph as wide as its cells, so egui's click, drag, scroll and IME rectangle
 /// agree with what the cells show; its text area is a cell narrower than the field, so the caret
 /// after the last character it shows is on the field's last cell. How far egui scrolled its
-/// galley is what the cells then show ([`field_cells`]): the two views are one.
+/// galley is what the cells then show ([`field_cells`]): the two views are one. In an
+/// ambiguous-wide terminal its cells are that terminal's ([`field_glyphs`]), so egui scrolls by
+/// the cells the text takes there (F-wide-rest).
 pub fn field(
     ui: &mut egui::Ui,
     grid: &Grid,
@@ -2983,6 +3024,7 @@ pub fn field(
     text: &mut String,
     tweak: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
 ) {
+    let wide = cells::ambiguous_wide(ui.ctx());
     let rect = grid.rect(at);
     let mut engine = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     engine.set_opacity(0.0);
@@ -2995,7 +3037,7 @@ pub fn field(
         let mut job =
             egui::text::LayoutJob::simple_singleline(buf.as_str().to_string(), font, cga::WHITE);
         job.keep_trailing_whitespace = true;
-        on_cells(ui.fonts_mut(|f| f.layout_job(job)))
+        on_cells(ui.fonts_mut(|f| f.layout_job(job)), wide)
     };
     let edit = egui::TextEdit::singleline(text)
         .id(id)
@@ -3010,12 +3052,14 @@ pub fn field(
 }
 
 /// `galley` (one row) with each character at its cell: a glyph at the x of the cells before it,
-/// as wide as its cells; a character after the first of a glyph (a combining mark) at the glyph's
-/// end and of no width. Only egui's interaction reads it — the field's engine paints nothing.
-fn on_cells(galley: std::sync::Arc<egui::Galley>) -> std::sync::Arc<egui::Galley> {
+/// as wide as its cells, on the screen it is laid out for (`wide`, [`field_glyphs`]); a character
+/// after the first of a glyph (a combining mark) at the glyph's end and of no width. Only egui's
+/// interaction reads it — the field's engine paints nothing.
+fn on_cells(galley: std::sync::Arc<egui::Galley>, wide: bool) -> std::sync::Arc<egui::Galley> {
     let mut laid = (*galley).clone();
     let text = laid.job.text.clone();
-    let mut places = glyphs(&text).into_iter().flat_map(|(g, _, x, w)| {
+    let places = field_glyphs(&text, wide);
+    let mut places = places.into_iter().flat_map(|(g, _, x, w)| {
         (g.chars().enumerate()).map(move |(k, _)| if k == 0 { (x, w) } else { (x + w, 0) })
     });
     let mut right = 0.0f32;
@@ -3047,9 +3091,32 @@ fn glyphs(text: &str) -> Vec<(&str, usize, usize, usize)> {
     out
 }
 
-/// The cells of `text` before character `at` (a glyph that starts before it counts whole).
-fn cells_before(text: &str, at: usize) -> usize {
-    (glyphs(text).into_iter())
+/// Each glyph of `text` as a field lays it — itself as drawn, the characters before it, the cells
+/// before it, its cells: the grid's ([`glyphs`]); or — `wide`, an ambiguous-wide terminal — that
+/// terminal's: a box line or block as its stand-in (`term::stand_in`: a typed text has no frame
+/// around it, so each is its own), a letter of ambiguous width two cells, its second marked
+/// ([`cells::put_laid`]). Laid so, its printer moves nothing in a field, and the field's engine
+/// has each glyph where that terminal shows it: a click, the caret, the selection and how far it
+/// scrolls are that terminal's cells (F-wide-rest).
+fn field_glyphs(text: &str, wide: bool) -> Vec<(&str, usize, usize, usize)> {
+    if !wide {
+        return glyphs(text);
+    }
+    let (mut chars, mut x) = (0, 0);
+    let mut out = vec![];
+    for g in text.graphemes(true) {
+        let (shown, w) = field_glyph(g, true);
+        out.push((shown, chars, x, w));
+        chars += g.chars().count();
+        x += w;
+    }
+    out
+}
+
+/// The cells of `text` before character `at` (a glyph that starts before it counts whole), as a
+/// field lays it (`wide`, [`field_glyphs`]).
+fn cells_before(text: &str, at: usize, wide: bool) -> usize {
+    (field_glyphs(text, wide).into_iter())
         .filter(|&(_, first, _, _)| first < at)
         .map(|(_, _, x, w)| x + w)
         .next_back()
@@ -3064,7 +3131,8 @@ fn first_shown_id(id: egui::Id) -> egui::Id {
 /// The field at cells `at` of `buf`, as its engine `id` holds `text`: black cells, the text in
 /// white from the first cell its engine shows ([`field`]), the selection in the bar's
 /// colours, a wide glyph never cut in half; while `focused`, the selection shows and the caret's
-/// cell is returned.
+/// cell is returned. In an ambiguous-wide terminal each glyph at that terminal's cells, a letter
+/// laid in two ([`field_glyphs`], F-wide-rest).
 pub fn field_cells(
     ctx: &egui::Context,
     buf: &mut Buffer,
@@ -3076,6 +3144,7 @@ pub fn field_cells(
     let p = chrome::PALETTE;
     let plain = Pen::new(p.field_text, cga::BLACK);
     let marked = Pen::new(p.bar_text, p.bar);
+    let wide = cells::ambiguous_wide(ctx);
     cells::fill(buf, at, plain);
     let range = (egui::text_edit::TextEditState::load(ctx, id))
         .and_then(|s| s.cursor.char_range())
@@ -3088,7 +3157,7 @@ pub fn field_cells(
     let start = ctx
         .data(|d| d.get_temp::<usize>(first_shown_id(id)))
         .unwrap_or(0);
-    for (g, first, x, w) in glyphs(text) {
+    for (g, first, x, w) in field_glyphs(text, wide) {
         if w == 0 || x < start || x + w - start > room {
             continue;
         }
@@ -3098,9 +3167,9 @@ pub fn field_cells(
             plain
         };
         let cx = at.x + (x - start) as u16;
-        cells::put(buf, cx, at.y, g, w, pen);
+        cells::put_laid(buf, cx, at.y, g, w, pen);
     }
-    let caret = range.map_or(0, |(primary, _)| cells_before(text, primary));
+    let caret = range.map_or(0, |(primary, _)| cells_before(text, primary, wide));
     let caret = caret.saturating_sub(start).min(room.saturating_sub(1));
     focused.then(|| Position::new(at.x + caret as u16, at.y))
 }

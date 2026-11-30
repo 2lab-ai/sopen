@@ -20,7 +20,7 @@ use master::ensure_master;
 #[cfg(test)]
 pub(crate) use master::unasked_refusal;
 pub use master::{latch_terminal, take_refusals};
-pub(crate) use master::{own_session, refusal_row, terminal_latched};
+pub(crate) use master::{refusal_row, terminal_latched};
 #[cfg(test)]
 pub(crate) use ranged::{SftpRanged, Timing};
 pub(crate) use writes::{Counted, Writes};

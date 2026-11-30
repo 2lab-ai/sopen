@@ -1,0 +1,11 @@
+# Every file lock sopen takes goes through `cache::Locked` (`try_take`, `take`), which lets it go by
+# unlocking when it drops. A lock let go only by closing its descriptor stays held, until its exec,
+# by any child forked meanwhile (f9f3269's cache locks; the journal's, fnkeys's and gui::binary's
+# after it). `cache.rs` alone allows these, where `Locked` takes the lock and its tests probe it.
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "take a file lock with cache::Locked::take, which unlocks it on drop" },
+    { path = "std::fs::File::try_lock", reason = "take a file lock with cache::Locked::try_take, which unlocks it on drop" },
+    { path = "std::fs::File::lock_shared", reason = "file locks go through cache::Locked, which unlocks them on drop" },
+    { path = "std::fs::File::try_lock_shared", reason = "file locks go through cache::Locked, which unlocks them on drop" },
+    { path = "libc::flock", reason = "file locks go through cache::Locked, which unlocks them on drop" },
+]

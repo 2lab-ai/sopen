@@ -144,7 +144,10 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
     (which is cut with "…" first). Where the bar has no room for the path in half its width, the
     line is `unsaved — kept`, the path whole on hover either way.
 - **When it is removed.** When the window closes with nothing unsaved: the edits are in the remote
-  file, in a Save copy, or in a Save As. Discard also removes it.
+  file, in a Save copy, or in a Save As. Discard also removes it — unless it holds the record of a
+  Save cut off with its outcome unknown (§3.1): the record then stays, without the edits, for the
+  next open to reconcile. A journal a Restore took over while its bytes are still landing is not
+  the window's yet, and stays exactly as it was (below).
 - **When it is kept.** On any other ending (a crash, a kill, a power loss). The lock is then free.
   - A scripted run (`SOPEN_SCREENSHOT`, `SOPEN_AUTOSAVE`) keeps nothing when it ends: its edits
     are its `SOPEN_STATE`'s, not the owner's, and would otherwise come back as a recovery row. The
@@ -154,8 +157,10 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
 **Recovery.** On open, sopen looks for `<abs path>.journal-*` directories of the same host and path
 whose lock it can take. A lock found taken is tried again for up to 500 ms before the journal counts
 as another live session's: the lock belongs to the open file, and a child that another thread is
-starting (ssh, ffmpeg) holds a copy of every open descriptor from its fork until its exec, so the
-lock of a journal this process has just let go can look taken for that moment. The viewers' open
+starting (ssh, ffmpeg) holds a copy of every open descriptor from its fork until its exec, so a
+lock let go only by closing — that of a sopen that died while starting one — can look taken for
+that moment. A journal's lock this process lets go is unlocked first, so it is free at once,
+whatever child holds a copy (`cache::Locked`). The viewers' open
 path does the retrying (the hex, image and media windows'); `orphans` itself tries once. The hex window lists them at its
 first pass as a viewer, in the background — never as a browser preview, which must not hold
 another session's journals — and tries a taken lock again every 50 ms for up to 500 ms. It waits
@@ -197,9 +202,25 @@ byte.
   window keeps one journal. The row stays, its journal untouched; once the window's own edits
   are undone or saved, Restore goes ahead.
 - **Restored bytes land as their pages arrive** (over a stream, as a typed byte needs its page).
-  Until all are in, the journal Restore took over is left exactly as it is — no generation holds a
-  part of them, closing asks, and a window that goes anyway leaves it for the next open — and no
-  Save starts. The status row says `putting back N bytes…`, then `restored N bytes`.
+  Until all are in, the journal Restore took over is not the window's yet and is left exactly as
+  it is — no generation holds a part of them, its save record (§3.1) is not ended, closing asks
+  and its Discard leaves it as it was (the prompt says it stays on disk), and a window that goes
+  either way leaves it for the next open. Nothing else starts meanwhile: no Save, Save As, reload,
+  Load as edits or other Restore, and no typed byte, undo or redo — each says `your edits are
+  still being put back`. The status row says `putting back N bytes…`, then `restored N bytes`. A
+  page that cannot be read over a stream is not a byte that cannot be put in: it waits, and the
+  next key, click or scroll tries it again (06 §5).
+- **A Restore that cannot put every byte in** — past the file's end, where a local file cannot be
+  read, past §11's bound, or dropped because the window shows a file at a revision — gives back
+  the journal it took over exactly as it was, every byte and any save record in it: the window
+  lets go of it, and the next open offers it again under its own checks (which refuse it where
+  the bytes under it changed — after a Save of the bytes that did go in, too). The bytes that
+  went in are the window's own unsaved edits, kept like any edit in a journal of its own — one
+  window keeps one journal — so a Save, a Discard and a kill treat them as any others, and a
+  Discard removes only that journal. The status row says `<why>; N bytes not put in — the
+  restore's journal stays on disk for the next open`, and a line under the grid names it, one
+  for each journal given back: `N bytes not put in — the restore's journal stays on disk at
+  <journal> for the next open`.
 - **A journal that holds no edit** (its edits undone before the end) is removed when it is listed:
   there is nothing to offer — unless it still holds a question about an interrupted save's file
   (§3.1): then its row says `an interrupted save's record is kept at <journal>` and asks it.
@@ -288,7 +309,9 @@ offered:
   was cut off; check host:/abs and host:/…/.model.bin.sopen-…`). Restore stays available under §3's
   checks.
   - **Restore of a journal whose Save is unknown or in part** takes the edits over and ends the
-    record: the row has named what to check, and the edits are the window's from then on.
+    record once every byte is in: the row has named what to check, and the edits are the
+    window's from then on. A Restore that cannot put them all in gives the journal back with its
+    record (§3).
 - **Not landed, with a temp of uncertain ownership:** the record stays: it holds the question
   about the temp (below), which the journal's row asks under its own line with **Remove it** and
   **Keep it**. Either answer ends the record — Remove it once the file is gone, Keep it leaving
@@ -817,9 +840,11 @@ size rule. Image and media upload their output, as today.
   budget: the patches and undo steps are at most 100 000 entries.
   - The hex window holds that bound: past 100 000 changed offsets a byte at a new offset is
     refused, and the status row says `too many changes for one save — save first` (a byte already
-    edited can still change; Restore or Load as edits stops there and says how many bytes were not
-    put in). A Save that lands makes room: what it wrote is the file's, and the evidence of
-    offsets nothing names any more is let go.
+    edited can still change). Restore or Load as edits puts in no byte at a new offset past it and
+    says `too many changes for one save; N bytes not put in`: a Restore then gives its journal
+    back whole for the next open (§3), and Load's undo file stays where it is. A Save that lands
+    makes room: what it wrote is the file's, and the evidence of offsets nothing names any more is
+    let go.
   - Undo and redo hold it too. A step that would add an offset past the bound is refused with
     the same line and stays on its stack; nothing is lost. A byte put back to what the file holds
     there, with its page in memory, is no entry at all, so undoing an edit frees its slot. Where

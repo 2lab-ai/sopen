@@ -3862,10 +3862,9 @@ mod tests {
                     .open(dir.join(fnkeys::LOCK))
                     .unwrap()
             };
-            let held = open();
-            held.lock().unwrap();
+            let held = crate::cache::Locked::take(open()).unwrap();
             assert!(
-                matches!(open().try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                matches!(crate::cache::Locked::try_take(open()), Ok(None)),
                 "a second open in this process waits for the lock"
             );
             let feed = feed(&dir, &hid, QUICK);

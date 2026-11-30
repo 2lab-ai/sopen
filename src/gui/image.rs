@@ -1927,13 +1927,37 @@ fn row_line(row: &file::Found) -> String {
         journal::Found::Edits(gen) => Some(gen),
         journal::Found::Unusable { generation, .. } => generation.as_ref(),
     };
+    // What recovery worked around, then what the row's cut-off Save came to.
+    let said: Vec<&str> = row
+        .orphan
+        .notes
+        .iter()
+        .chain(&row.said)
+        .map(String::as_str)
+        .collect();
     if row.landed {
-        // Its edits are in the file: only the temp's question keeps the journal.
-        return format!(
-            "{} — its journal is kept at {at} until the file at that save's temporary path is \
-             answered for",
-            row.said.join("; ")
-        );
+        // Its edits are in the file: only the temp's question keeps the journal — and the
+        // edits made after that Save, if any, which are offered once it is answered.
+        let kept = if row.orphan.later_edits() {
+            format!(
+                "the edits made after it are kept at {at}, offered once the file at that save's \
+                 temporary path is answered for"
+            )
+        } else {
+            format!(
+                "its journal is kept at {at} until the file at that save's temporary path is \
+                 answered for"
+            )
+        };
+        return format!("{} — {kept}", said.join("; "));
+    }
+    // No edit, whichever window wrote it: the record of a cut-off Save, and any question about
+    // its file, is what is kept — nothing to restore.
+    if row.orphan.holds_no_edit() {
+        let line = format!("an interrupted save's record is kept at {at}");
+        return said
+            .iter()
+            .fold(line, |line, note| format!("{line}; {note}"));
     }
     let mut line = match gen {
         Some(gen) if gen.head.kind != journal::Kind::Image => format!(
@@ -1963,7 +1987,7 @@ fn row_line(row: &file::Found) -> String {
             kind.word()
         )),
     }
-    for note in row.orphan.notes.iter().chain(&row.said) {
+    for note in said {
         line.push_str(&format!("; {note}"));
     }
     line
@@ -2305,6 +2329,11 @@ impl ImageWindow {
             self.kept_rev = rev;
             return;
         };
+        // The window is going (Discard, or a Save that closes it landed): nothing more is
+        // written — a pass before it goes must not write the discarded edits back.
+        if self.close_ok {
+            return;
+        }
         let now = std::time::Instant::now();
         if rev != self.kept_rev {
             self.keeper.changed(rev, now);
@@ -2333,6 +2362,10 @@ impl ImageWindow {
             return;
         }
         self.keeper.poll();
+        // The window is going: a focus loss on its way out keeps nothing ([`ImageWindow::keep`]).
+        if self.close_ok {
+            return;
+        }
         if self.recovering.is_some() {
             self.flush_wanted = true;
             return;
@@ -2501,10 +2534,11 @@ impl ImageWindow {
                             answer = Some((i, Answer::Keep));
                         }
                     } else if !row.landed {
+                        // A journal that holds no edit has nothing to restore.
                         let can = matches!(
                             row.restore,
                             journal::Restore::Apply { .. } | journal::Restore::Ask
-                        );
+                        ) && !row.orphan.holds_no_edit();
                         let label = if matches!(row.restore, journal::Restore::Ask) {
                             "Restore anyway"
                         } else {
@@ -2594,18 +2628,35 @@ impl ImageWindow {
     }
 
     /// A temp's question answered (Keep it, or a removal done): its `save` record ends, and a
-    /// journal whose Save landed is retired — its edits are in the file.
+    /// journal whose Save landed is retired — its edits are in the file — unless it holds edits
+    /// made after that Save: then the row becomes theirs, offered as an open with nothing to ask
+    /// offers them. A journal left holding no edit goes.
     fn temp_answered(&mut self, i: usize) {
         if self.rows[i].landed {
             let row = self.rows.remove(i);
+            // The note `landed` adds repeats the row's words: they are said once.
+            let notes = row.orphan.notes.clone();
             match row.orphan.landed() {
-                Ok(_) => {}
+                Ok(None) => {}
+                Ok(Some(mut later)) => {
+                    later.notes = notes;
+                    match file::after_the_answer(later, row.said, &self.basis) {
+                        Ok(Some(found)) => self.rows.insert(i, found),
+                        Ok(None) => {}
+                        Err(e) => self.status = Status::error(format!("{e:#}")),
+                    }
+                }
                 Err(e) => self.status = Status::error(format!("{e:#}")),
             }
             return;
         }
         if let Err(e) = self.rows[i].orphan.clear_save() {
-            self.status = Status::error(format!("{e:#}"));
+            return self.status = Status::error(format!("{e:#}"));
+        }
+        if self.rows[i].orphan.holds_no_edit() {
+            if let Err(e) = self.rows.remove(i).orphan.remove() {
+                self.status = Status::error(format!("{e:#}"));
+            }
         }
     }
 
@@ -3734,7 +3785,9 @@ impl ImageWindow {
 
 impl ImageWindow {
     /// Discard (07 §10): the one way out that does not keep the journal (07 §3) — this
-    /// session's, the one its keeper holds, removed — and the window closes without asking.
+    /// session's, the one its keeper holds, removed — and the window closes without asking. A
+    /// Save whose outcome is unknown keeps its record in it, without the edits
+    /// ([`file::Keeper::remove`]).
     fn discard_edits(&mut self) {
         self.prompt = false;
         if let Err(e) = self.keeper.discard() {
@@ -3946,8 +3999,9 @@ impl super::Window for ImageWindow {
         }
         if !self.doc.unsaved() {
             // The edits are in the file, a copy or a Save As: the journal goes (07 §3) — unless
-            // a Save's outcome is unknown, whose record the next open reconciles.
-            if self.keeper.pending_save() == Some(false) {
+            // a Save's outcome is unknown, whose record the next open reconciles: it stays,
+            // without the edits ([`file::Keeper::remove`]).
+            if self.keeper.pending_save().is_some() {
                 if let Err(e) = self.keeper.discard() {
                     eprintln!("sopen: {e:#}");
                 }

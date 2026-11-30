@@ -405,7 +405,7 @@ fn away_screen<T: Tty, O: Write>(b: &Backend<T, O>, line: &str, err: Option<&str
         }
     }
     if let Some(err) = err {
-        say(buf, err);
+        say(buf, err, b.term.wide);
     }
     screen
 }

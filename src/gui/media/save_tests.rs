@@ -1934,6 +1934,195 @@ fn a_lost_reply_is_found_landed_on_reopen() {
     }
 }
 
+/// The same lost reply, the journal's `CURRENT` torn before the next open: the newest whole
+/// generation — the one the Save recorded — is read instead, the Save found landed, and the one
+/// row says both, what recovery worked around first. The journal goes.
+#[test]
+fn a_landed_saves_row_says_what_recovery_worked_around() {
+    for side in sides() {
+        let Some(mut ed) = Ed::open(side, Read::Copy, Knobs::default()) else {
+            return;
+        };
+        ed.knobs.lose_rename.store(true, SeqCst);
+        ed.cut_second();
+        ed.save();
+        assert_eq!(
+            ed.win.status.text,
+            "save outcome unknown",
+            "{side:?}: {}",
+            ed.texts()
+        );
+        let own = ed.journals()[0].clone();
+        let Ed {
+            win, tmp, remote, ..
+        } = ed;
+        win.crash();
+        std::fs::write(own.join("CURRENT"), b"torn").unwrap();
+        let again = Ed::on(side, Read::Copy, Knobs::default(), tmp, remote);
+        let notes: Vec<&str> = again
+            .win
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Note(line) => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(again.win.rows.len(), 1, "{side:?}: {notes:?}");
+        assert!(
+            notes.len() == 1
+                && notes[0].starts_with("CURRENT cannot be read")
+                && notes[0].contains("the newest whole generation; the save at ")
+                && notes[0].ends_with(" landed (found on reopen)"),
+            "{side:?}: {notes:?}"
+        );
+        assert!(
+            again.journals().is_empty(),
+            "{side:?}: {:?}",
+            again.journals()
+        );
+    }
+}
+
+/// The recovery rows' lines, a journal's question about a temp beside its row's.
+fn row_lines(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match r {
+            Row::Note(line) | Row::Temp { line, .. } => line.clone(),
+            Row::Edits { line, .. } | Row::Kept { line, .. } => line.clone(),
+        })
+        .collect()
+}
+
+/// `2026-11-20 11:42 UTC`: when the Save the journal at `dir` records started.
+fn save_started(dir: &Path) -> String {
+    let intent = journal::parse_save(&std::fs::read(dir.join("save")).unwrap()).unwrap();
+    let r = crate::cache::rfc3339(intent.started);
+    format!("{} {} UTC", &r[..10], &r[11..16])
+}
+
+/// 07 §3.1: a Save whose rename landed with its reply lost (its outcome unknown), then its
+/// edits Discarded and the window closed: the record outlives the window, as the hex and image
+/// windows keep it, and the edits do not — the journal's newest generation is the source as it
+/// is. The next open reconciles it: the original put back under its name (that Save, as the
+/// file now is, did not land) — no edits were left to keep, said in a note, and the journal
+/// goes; the file changed by another writer (how it went cannot be told) — the record is kept,
+/// and nothing is offered to restore.
+#[test]
+fn discard_keeps_a_cut_off_saves_record_without_its_edits() {
+    for side in sides() {
+        for put_back in [true, false] {
+            let case = format!("{side:?} put_back={put_back}");
+            let Some(mut ed) = Ed::open(side, Read::Copy, Knobs::default()) else {
+                return;
+            };
+            ed.knobs.lose_rename.store(true, SeqCst);
+            ed.cut_second();
+            ed.save();
+            assert_eq!(ed.win.status.text, "save outcome unknown", "{case}");
+            let own = ed.journals()[0].clone();
+            let original = ed.links()[0].clone();
+            crate::gui::Window::discard(&mut ed.win);
+            let Ed {
+                win, tmp, remote, ..
+            } = ed;
+            drop(win);
+            assert!(own.join("save").exists(), "{case}: the record went");
+            assert!(
+                journal::edits_hold_none(journal::Kind::Media, &kept_edits(&own)),
+                "{case}: the edits stayed: {}",
+                kept_edits(&own)
+            );
+            let at = save_started(&own);
+            if put_back {
+                std::fs::rename(&original, &remote).unwrap();
+            } else {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&remote)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, &[0]).unwrap();
+            }
+            let again = Ed::on(side, Read::Copy, Knobs::default(), tmp, remote);
+            let lines = row_lines(&again.win.rows);
+            assert!(
+                lines.iter().all(|l| !l.contains("your edits are kept")),
+                "{case}: {lines:?}"
+            );
+            assert!(
+                again
+                    .win
+                    .rows
+                    .iter()
+                    .all(|r| !matches!(r, Row::Edits { .. })),
+                "{case}: the discarded edits are offered: {lines:?}"
+            );
+            if put_back {
+                assert!(
+                    lines.contains(&format!(
+                        "the save at {at} did not land; no edits were left to keep"
+                    )),
+                    "{case}: {lines:?}"
+                );
+                assert!(
+                    again.journals().is_empty(),
+                    "{case}: {:?}",
+                    again.journals()
+                );
+            } else {
+                assert!(
+                    lines.iter().any(
+                        |l| l.starts_with("an interrupted save's record is kept at ")
+                            && l.contains("; a save was cut off")
+                    ),
+                    "{case}: {lines:?}"
+                );
+                assert!(own.join("save").exists(), "{case}: its record");
+                assert!(
+                    journal::edits_hold_none(journal::Kind::Media, &kept_edits(&own)),
+                    "{case}: without edits"
+                );
+            }
+        }
+    }
+}
+
+/// A landed Save's journal that cannot be retired (its disk refuses the rename to the
+/// tombstone), its `CURRENT` torn: the note says what recovery worked around, then the Save
+/// landed and the journal stays, and why.
+#[test]
+fn a_landed_saves_journal_that_cannot_be_retired_says_so_with_its_notes() {
+    for side in sides() {
+        let Some(mut ed) = Ed::open(side, Read::Copy, Knobs::default()) else {
+            return;
+        };
+        ed.knobs.lose_rename.store(true, SeqCst);
+        ed.cut_second();
+        ed.save();
+        assert_eq!(ed.win.status.text, "save outcome unknown", "{side:?}");
+        let own = ed.journals()[0].clone();
+        let Ed {
+            win, tmp, remote, ..
+        } = ed;
+        win.crash();
+        std::fs::write(own.join("CURRENT"), b"torn").unwrap();
+        let mut again = Ed::unsettled(side, Read::Copy, Knobs::default(), tmp, remote);
+        again.win.file.lock().unwrap().journal_fs = Arc::new(NoRetire {
+            fail: Arc::new(AtomicBool::new(true)),
+        });
+        again.settle();
+        let lines = row_lines(&again.win.rows);
+        assert!(
+            lines.len() == 1
+                && lines[0].starts_with("CURRENT cannot be read")
+                && lines[0].contains("the newest whole generation; the save at ")
+                && lines[0].contains(" landed (found on reopen) — its journal stays ("),
+            "{side:?}: {lines:?}"
+        );
+        assert!(own.exists(), "{side:?}: it stays");
+    }
+}
+
 /// 07 §7: a final render's container is said explicitly when its file's name does not say it:
 /// `-f <muxer>`, with the encoders and `+faststart` of that container; a named output keeps its
 /// own, without `-f`.
@@ -2512,26 +2701,38 @@ fn a_crop_on_its_own_is_kept_and_restored() {
 }
 
 /// 07 §2: an edit list with a crop on an otherwise whole timeline is an edit: a journal of it
-/// is not one with nothing in it (which the next open removes).
+/// is not one with nothing in it (which the next open removes). Neither is a cut or Mono →
+/// Stereo; In and Out alone are no edit.
 #[test]
 fn an_edit_list_with_only_a_crop_is_not_the_file_as_it_is() {
+    let none = |edits: &file::Edits| journal::edits_hold_none(journal::Kind::Media, &edits.text());
     let whole = file::Edits {
         rate: 100.0,
         source: 400,
         clips: vec![(0, 400)],
         stereo: false,
         crop: None,
-        marks: (None, None),
+        marks: (Some(10), Some(20)),
     };
-    assert!(whole.is_identity());
+    assert!(none(&whole), "{}", whole.text());
     let cropped = file::Edits {
         crop: Some([8, 6, 32, 24]),
-        ..whole
+        ..whole.clone()
     };
-    assert!(!cropped.is_identity());
+    assert!(!none(&cropped), "{}", cropped.text());
     assert_eq!(cropped.summary(), "1 piece, crop");
     let read = file::Edits::parse(&cropped.text()).unwrap();
-    assert!(!read.is_identity(), "{}", cropped.text());
+    assert_eq!(read, cropped);
+    let cut = file::Edits {
+        clips: vec![(0, 100), (200, 400)],
+        ..whole.clone()
+    };
+    assert!(!none(&cut), "{}", cut.text());
+    let stereo = file::Edits {
+        stereo: true,
+        ..whole
+    };
+    assert!(!none(&stereo), "{}", stereo.text());
 }
 
 /// 07 §10: the crop is an edit: while editing is off (here, an earlier Save's outcome unknown)

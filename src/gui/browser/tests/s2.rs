@@ -577,6 +577,315 @@ fn g_t2_shift_f3_on_an_image_shows_that_version_read_only() {
     g.settle();
 }
 
+/// F-menu-file (03 §6.3, 10 T17): F10 on a file row of a commit's details — the route of a
+/// terminal whose legacy encoding cannot send Shift+F3 — opens the row's menu, whose "Version
+/// before" shows `third`'s image as its first parent has it (10 in the blue channel) and whose
+/// "File at this revision" shows it as `third` has it (200), each read-only, its reason on the
+/// image window's row, under `.revisions`.
+#[test]
+fn f_menu_file_the_file_rows_menu_opens_both_versions_read_only() {
+    let git = git_or_skip!();
+    let mut g = Gx::new(small(&git));
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("third");
+    g.key(Key::Enter);
+    details_of(&mut g, "picture.png");
+    let revisions = crate::cache::revisions_root(&g.fx.cache);
+    let mut seen = Vec::new();
+    for (line, blue) in [("Version before", 10), ("File at this revision", 200)] {
+        pane_to(&mut g, "picture.png");
+        g.key(Key::F10);
+        g.settle();
+        assert!(g.painted(line), "{line} in the file row's menu");
+        g.fx.drv.click_text_on_top(&mut g.fx.b, line);
+        g.until("the image's viewer", |b| b.viewer.is_some());
+        g.settle();
+        assert!(g.b().viewer.as_ref().unwrap().views.read_only(), "{line}");
+        assert!(
+            g.painted("read-only: a file at a revision has no place to be saved"),
+            "{line}: the reason on the image window's row"
+        );
+        let found: Vec<_> = walk(&revisions)
+            .into_iter()
+            .filter(|p| p.ends_with("picture.png") && !seen.contains(p))
+            .collect();
+        let [found] = &found[..] else {
+            panic!("{line}: one new file under .revisions: {found:#?}");
+        };
+        // What the viewer reads is that extract, and its bytes are that version's.
+        let opened = g.b().viewer.as_ref().unwrap().views.path().to_string();
+        assert_eq!(
+            Path::new(&opened),
+            found.as_path(),
+            "{line}: the viewer's file"
+        );
+        let shown = image::open(&opened).unwrap().to_rgb8();
+        assert_eq!(shown.get_pixel(0, 0)[2], blue, "{line}");
+        seen.push(found.clone());
+        g.key(Key::Escape);
+        g.settle();
+        assert!(g.b().viewer.is_none());
+    }
+}
+
+/// F-menu-file: "Version before" on a file renamed in a commit reads its old path in the first
+/// parent (`<c>^1:<old path>`, 03 §6.2's table) — not the new path, which is not there — and
+/// titles the viewer with that path and the parent's hash.
+#[test]
+fn f_menu_file_version_before_reads_a_renamed_files_old_path() {
+    let git = git_or_skip!();
+    let repo = Repo::new(&git);
+    let body = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    repo.write("before.txt", body);
+    repo.commit("first");
+    repo.run(&["mv", "before.txt", "after.txt"]);
+    repo.write("after.txt", format!("{body}seven added\n"));
+    repo.commit("renamed");
+    let first = repo.rev("HEAD~1");
+    let mut g = Gx::new(repo);
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("renamed");
+    g.key(Key::Enter);
+    details_of(&mut g, "after.txt");
+    let d = g.panel().last_details.clone().unwrap();
+    let row = (d.groups.iter().flat_map(|gr| gr.files.iter()))
+        .find(|f| f.path == "after.txt")
+        .unwrap();
+    assert_eq!(
+        (row.letter, row.old_path.as_deref()),
+        ('R', Some("before.txt"))
+    );
+    pane_to(&mut g, "after.txt");
+    g.key(Key::F10);
+    g.settle();
+    g.fx.drv.click_text_on_top(&mut g.fx.b, "Version before");
+    g.until("the text viewer", |b| b.viewer.is_some());
+    g.settle();
+    assert!(g.b().viewer.as_ref().unwrap().views.read_only());
+    assert!(g.painted("five"), "the old bytes");
+    assert!(!g.painted("seven added"), "not the commit's");
+    // The title row cuts the temporary folder's long path at its start: its end is the path.
+    let title = format!("/before.txt @ {}", &first[..8]);
+    assert!(
+        g.fx.drv.texts().iter().any(|(_, _, t)| t.ends_with(&title)),
+        "titled …{title}"
+    );
+}
+
+/// F-menu-file, 03 §6.3 and G-T5 from the menu: "Diff against the working file" on a commit's
+/// file follows its renames since the revision and diffs both paths as one rename — `old.txt`
+/// renamed since, a pure rename, shows `rename from/to` and no hunk; `kept.txt` renamed and
+/// changed shows the rename and its hunk; neither shows the file as added — in the text viewer,
+/// read-only, titled with the path now; F4 there opens the path now.
+#[test]
+fn f_menu_file_diff_against_the_working_file_follows_its_renames() {
+    let git = git_or_skip!();
+    let repo = Repo::new(&git);
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let other: String = (0..20).map(|i| format!("other {i}\n")).collect();
+    repo.write("old.txt", &other);
+    repo.write("kept.txt", &body);
+    let first = repo.commit("first");
+    repo.run(&["mv", "old.txt", "new.txt"]);
+    repo.run(&["mv", "kept.txt", "moved.txt"]);
+    repo.write("moved.txt", body.replace("line 3\n", "line three\n"));
+    repo.run(&["add", "-A"]);
+    let mut g = Gx::new(repo);
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("first");
+    g.key(Key::Enter);
+    details_of(&mut g, "old.txt");
+    // In the pane's order: the bar steps down, and comes back to the file opened.
+    for (then, now, hunk) in [
+        ("kept.txt", "moved.txt", true),
+        ("old.txt", "new.txt", false),
+    ] {
+        pane_to(&mut g, then);
+        g.key(Key::F10);
+        g.settle();
+        assert!(
+            g.painted("Diff against the working file"),
+            "{then}: in its menu"
+        );
+        g.fx.drv
+            .click_text_on_top(&mut g.fx.b, "Diff against the working file");
+        g.until("the diff's viewer", |b| b.viewer.is_some());
+        g.settle();
+        let viewer = g.b().viewer.as_ref().unwrap();
+        assert!(viewer.views.read_only(), "{then}");
+        assert_eq!(
+            viewer.abs,
+            format!("{}/{now}", g.top()),
+            "F4 opens the path now"
+        );
+        assert!(g.painted(&format!("rename from {then}")), "{then}");
+        assert!(g.painted(&format!("rename to {now}")), "{then}");
+        assert!(!g.painted("new file mode"), "{then}: not added");
+        assert_eq!(g.painted("+line three"), hunk, "{then}");
+        let title = format!("/{now} @ {} against the working file", &first[..8]);
+        assert!(
+            g.fx.drv.texts().iter().any(|(_, _, t)| t.ends_with(&title)),
+            "titled …{title}"
+        );
+        g.key(Key::Escape);
+        g.settle();
+        assert!(g.b().viewer.is_none());
+    }
+}
+
+/// F-menu-file, 03 §6.3: "Diff against the working file" of a file deleted from the work tree
+/// since the revision says so on the status row, and opens nothing; of a file unchanged since, the
+/// status row says that there is no difference.
+#[test]
+fn f_menu_file_a_file_deleted_since_says_so() {
+    let git = git_or_skip!();
+    let repo = Repo::new(&git);
+    repo.write("kept.txt", "kept\n");
+    repo.write("gone.txt", "gone\n");
+    repo.commit("first");
+    std::fs::remove_file(format!("{}/gone.txt", repo.top())).unwrap();
+    let mut g = Gx::new(repo);
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("first");
+    g.key(Key::Enter);
+    details_of(&mut g, "gone.txt");
+    pane_to(&mut g, "gone.txt");
+    g.key(Key::F10);
+    g.settle();
+    g.fx.drv
+        .click_text_on_top(&mut g.fx.b, "Diff against the working file");
+    g.until("the answer", |b| {
+        b.status_line().text.contains("deleted since")
+    });
+    g.settle();
+    assert!(g.b().viewer.is_none(), "nothing opened");
+    let said = g.b().status_line().text;
+    assert!(said.contains("gone.txt: deleted since"), "{said}");
+    // A file the work tree holds as it was: no difference to show, said so, nothing opened.
+    pane_to(&mut g, "kept.txt");
+    g.key(Key::F10);
+    g.settle();
+    g.fx.drv
+        .click_text_on_top(&mut g.fx.b, "Diff against the working file");
+    g.until("the answer", |b| b.status_line().text.contains("as it was"));
+    g.settle();
+    assert!(g.b().viewer.is_none(), "nothing opened");
+    let said = g.b().status_line();
+    assert!(
+        said.text
+            .contains("kept.txt: the working file is as it was at"),
+        "{}",
+        said.text
+    );
+    assert!(!said.error, "news, not a failure: {}", said.text);
+}
+
+/// F-menu-file (03 §6.3): a stash's untracked file — `stash push -u`, then `stash apply`, the
+/// file back in the work tree, untracked — offers no "Diff against the working file": `<s>^3`
+/// holds untracked files alone and git's diff against the work tree never sees one, so it would
+/// say the file was deleted while it is right there. Its tracked file offers it. The read
+/// itself refuses an untracked row too, and says why.
+#[test]
+fn f_menu_file_a_stashs_untracked_file_has_no_diff_against_the_working_file() {
+    let git = git_or_skip!();
+    let repo = Repo::new(&git);
+    repo.write("a.txt", "one\n");
+    repo.commit("first");
+    repo.write("a.txt", "one\nstashed\n");
+    repo.write("u.txt", "untracked bytes\n");
+    repo.run(&["stash", "push", "-q", "-u", "-m", "saved"]);
+    repo.run(&["stash", "apply", "-q"]);
+    assert!(Path::new(&format!("{}/u.txt", repo.top())).exists());
+    let stash = Oid::parse(&repo.rev("stash@{0}")).unwrap();
+    let mut g = Gx::new(repo);
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("On main: saved");
+    g.key(Key::Enter);
+    details_of(&mut g, "u.txt");
+    for (path, offered) in [("a.txt", true), ("u.txt", false)] {
+        pane_to(&mut g, path);
+        g.key(Key::F10);
+        g.settle();
+        assert!(g.painted("File at this revision"), "{path}: its menu");
+        assert_eq!(
+            g.painted("Diff against the working file"),
+            offered,
+            "{path}"
+        );
+        g.key(Key::Escape);
+        g.settle();
+    }
+    let space = std::sync::Mutex::new(None);
+    let cache = tempfile::tempdir().unwrap();
+    let reads = RunnerGit::new(g.repo.runner(), Handle::new());
+    let top = g.top();
+    let untracked = git_panel::FileRow {
+        letter: '?',
+        path: "u.txt".into(),
+        old_path: None,
+        lines: None,
+        lossy: false,
+    };
+    let revealed = crate::gui::browser::git_host::reveal(
+        &reads,
+        &top,
+        &top,
+        &git_panel::Subject::Row(git_panel::RowKey::Stash(stash)),
+        git_panel::Group::Untracked,
+        &untracked,
+        crate::gui::browser::git_host::Reveal::AgainstWorking,
+        &space,
+        cache.path(),
+    );
+    match revealed {
+        crate::gui::browser::git_host::Revealed::Refused(why) => {
+            assert!(why.contains("u.txt: an untracked file of a stash"), "{why}")
+        }
+        _ => panic!("an untracked row's diff against the working file is refused"),
+    }
+}
+
+/// F-menu-file (03 §6.2's table, §6.3): "Version before" on a merge's file reads its first
+/// parent's version — the merge's details are against its first parent — never the second's.
+#[test]
+fn f_menu_file_version_before_of_a_merge_is_its_first_parents() {
+    let git = git_or_skip!();
+    let repo = Repo::new(&git);
+    repo.write("f.txt", "base version\n");
+    repo.commit("base");
+    repo.run(&["checkout", "-q", "-b", "feature"]);
+    repo.write("f.txt", "feature version\n");
+    repo.commit("feature work");
+    repo.run(&["checkout", "-q", "main"]);
+    repo.write("other.txt", "main work\n");
+    let first_parent = repo.commit("main work");
+    repo.run(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+    let mut g = Gx::new(repo);
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("Merge feature");
+    g.key(Key::Enter);
+    details_of(&mut g, "f.txt");
+    pane_to(&mut g, "f.txt");
+    g.key(Key::F10);
+    g.settle();
+    g.fx.drv.click_text_on_top(&mut g.fx.b, "Version before");
+    g.until("the text viewer", |b| b.viewer.is_some());
+    g.settle();
+    assert!(g.painted("base version"), "the first parent's");
+    assert!(!g.painted("feature version"), "not the second parent's");
+    let title = format!("/f.txt @ {}", &first_parent[..8]);
+    assert!(
+        g.fx.drv.texts().iter().any(|(_, _, t)| t.ends_with(&title)),
+        "titled …{title}"
+    );
+}
+
 /// Every file under `dir`.
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();

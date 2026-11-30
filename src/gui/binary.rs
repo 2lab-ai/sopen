@@ -378,8 +378,9 @@ struct Staging {
     dir: OwnedFd,
     private: OwnedFd,
     /// The locked `lock` (`None` where the filesystem has no locks: then there is no `lock`
-    /// file either, and the folder is never swept). Closing it lets the lock go.
-    lock: Option<OwnedFd>,
+    /// file either, and the folder is never swept). Dropping it lets the lock go, by unlocking
+    /// ([`crate::cache::Locked`]): a child forked meanwhile cannot keep it held.
+    lock: Option<crate::cache::Locked>,
     private_name: CString,
     /// `<destination folder>/.sopen-<16 hex>`, for messages.
     shown: PathBuf,
@@ -436,11 +437,11 @@ impl Staging {
                 }
             };
             let lock = match lock_new(&private, expected) {
-                Ok(Locked::Held(lock)) => Some(lock),
-                Ok(Locked::NoLocks) => None,
+                Ok(NewLock::Held(lock)) => Some(lock),
+                Ok(NewLock::NoLocks) => None,
                 // Another save's sweep took the lock in the instant between its creation and
                 // its locking, and is removing the folder as a dead one: start under a new name.
-                Ok(Locked::Swept) => {
+                Ok(NewLock::Swept) => {
                     // SAFETY: `LOCK` is NUL-terminated; the descriptor is this save's.
                     unsafe { libc::unlinkat(private.as_raw_fd(), LOCK.as_ptr(), 0) };
                     remove();
@@ -617,21 +618,15 @@ fn with_left(e: anyhow::Error, left: Option<String>) -> anyhow::Error {
 }
 
 /// What became of a new private folder's `lock` ([`lock_new`]).
-enum Locked {
-    Held(OwnedFd),
+enum NewLock {
+    Held(crate::cache::Locked),
     /// The filesystem has no `flock`: no `lock` file is left, so the folder is never swept.
     NoLocks,
     /// A sweep holds or has removed the lock: the folder is going, or gone.
     Swept,
 }
 
-/// `flock(fd, LOCK_EX | LOCK_NB)`.
-fn lock_now(fd: &OwnedFd) -> std::io::Result<()> {
-    // SAFETY: a descriptor the caller owns.
-    sys(unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }).map(|_| ())
-}
-
-fn stat_of(fd: &OwnedFd) -> std::io::Result<libc::stat> {
+fn stat_of(fd: &impl AsRawFd) -> std::io::Result<libc::stat> {
     // SAFETY: `st` is written by the call; the descriptor is the caller's.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     sys(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
@@ -647,30 +642,34 @@ fn stat_of(fd: &OwnedFd) -> std::io::Result<libc::stat> {
 /// by its stat, in decimal, then a newline) — what a sweep needs to tell a partial `part` from
 /// a complete one. Without it (a save of bytes made here, a source whose size is unknown, a
 /// write that failed) the file stays empty and the folder is never swept.
-fn lock_new(private: &OwnedFd, expected: Option<u64>) -> std::io::Result<Locked> {
+fn lock_new(private: &OwnedFd, expected: Option<u64>) -> std::io::Result<NewLock> {
     let lock = open_at(
         private.as_raw_fd(),
         LOCK,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
         0o600,
     )?;
-    match lock_now(&lock) {
-        Ok(()) if stat_of(&lock)?.st_nlink == 0 => Ok(Locked::Swept),
-        Ok(()) => {
-            let mut lock = File::from(lock);
+    // Let go by unlocking, on every way out from here: a child another thread is starting
+    // holds a copy of the descriptor until its exec.
+    match crate::cache::Locked::try_take(File::from(lock)) {
+        Ok(Some(lock)) => {
+            if stat_of(&*lock)?.st_nlink == 0 {
+                return Ok(NewLock::Swept);
+            }
             if let Some(expected) = expected {
-                if lock.write_all(format!("{expected}\n").as_bytes()).is_err() {
+                let mut file: &File = &lock;
+                if file.write_all(format!("{expected}\n").as_bytes()).is_err() {
                     // Half a number must not pass for a smaller one.
                     let _ = lock.set_len(0);
                 }
             }
-            Ok(Locked::Held(lock.into()))
+            Ok(NewLock::Held(lock))
         }
-        Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(Locked::Swept),
+        Ok(None) => Ok(NewLock::Swept),
         Err(_) => {
             // SAFETY: `LOCK` is NUL-terminated; it names the file just made in this folder.
             unsafe { libc::unlinkat(private.as_raw_fd(), LOCK.as_ptr(), 0) };
-            Ok(Locked::NoLocks)
+            Ok(NewLock::NoLocks)
         }
     }
 }
@@ -790,12 +789,20 @@ fn sweep_one(dir: &OwnedFd, name: &CStr) -> Option<()> {
     if stat_of(&lock).ok()?.st_mode & libc::S_IFMT != libc::S_IFREG {
         return None;
     }
-    // Held: its save is running.
-    lock_now(&lock).ok()?;
+    // Held: its save is running. Let go by unlocking, on every way out from here: a child another
+    // thread is starting holds a copy of the descriptor until its exec, and a lock only closed
+    // would stay taken by it — a save making this very lock (`lock_new`) would take its folder
+    // for swept.
+    let lock = crate::cache::Locked::try_take(File::from(lock)).ok()??;
+    // Taken on a file no longer at its name — its save unlinked it, then let it go, between the
+    // open and the lock — it says nothing about the folder: left alone.
+    if !still_at(&private, LOCK, &*lock) {
+        return None;
+    }
     // Only a partial goes: `part` shorter than the size the lock recorded. A complete `part`
     // is the owner's download — kept after a failed publish, or killed an instant before its
     // name — and a lock that records no readable size says nothing: both stay.
-    let expected = recorded_size(&lock)?;
+    let expected = recorded_size(&*lock)?;
     if part_len(&private)? >= expected {
         return None;
     }
@@ -833,9 +840,27 @@ fn sweep_one(dir: &OwnedFd, name: &CStr) -> Option<()> {
     Some(())
 }
 
+/// Whether `name` in the folder `dir` is the file `file` is open on (never through a link).
+fn still_at(dir: &OwnedFd, name: &CStr, file: &impl AsRawFd) -> bool {
+    let Ok(held) = stat_of(file) else {
+        return false;
+    };
+    // SAFETY: `name` is NUL-terminated; `st` is written by the call.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let at = sys(unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    });
+    at.is_ok() && st.st_dev == held.st_dev && st.st_ino == held.st_ino
+}
+
 /// The size a save recorded in its `lock` ([`lock_new`]): decimal digits and a newline,
 /// nothing else. Anything else — empty, cut short, not a number — is `None`.
-fn recorded_size(lock: &OwnedFd) -> Option<u64> {
+fn recorded_size(lock: &impl AsRawFd) -> Option<u64> {
     let mut text = [0u8; 32];
     // SAFETY: the buffer is ours, its length passed with it; the descriptor is the caller's.
     let n = unsafe { libc::pread(lock.as_raw_fd(), text.as_mut_ptr().cast(), text.len(), 0) };

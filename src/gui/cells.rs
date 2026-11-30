@@ -11,7 +11,10 @@
 //!   from it, what [`keep`] holds while a screen asks ([`kept`]).
 //! - The cell API ([`put`], [`put_right`], [`fill`], [`frame`], [`rule`], [`scroll_bar`]): colours
 //!   as a [`Pen`] of the skin's opaque RGB (T15); widths as the buffer lays text out
-//!   (unicode-width, by grapheme).
+//!   (unicode-width, by grapheme). For an ambiguous-wide terminal (10 §10) a text is measured,
+//!   cut and put as its printer lays it ([`width_in`], [`fit_start_in`], [`fit_left_in`],
+//!   [`put_in`], [`frame_in`]: a glyph of ambiguous width two cells, the blanks it takes in its
+//!   own pen, a box line the printer takes for a frame's already its stand-in, F-wide-rest).
 //! - The read-back ([`Layer::seen`], [`with_later`], [`row_text`], [`find`], [`colors`],
 //!   [`runs`]): character, colours and caret per cell.
 //! - [`index256`]: a skin colour in a 256-colour terminal (10 §5).
@@ -26,6 +29,7 @@
 //! cells the upper one covers.
 
 use super::chrome::{self, CELL};
+use super::term;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 pub use ratatui_core::buffer::Buffer;
 use ratatui_core::buffer::{Cell, CellWidth};
@@ -35,6 +39,7 @@ use ratatui_core::style::{Color, Style};
 use ratatui_core::text::Span;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 // ---------------------------------------------------------------------------------------------
 // The grid.
@@ -208,13 +213,15 @@ pub fn end_pass() {
 
 /// Whether the last pass begun on this thread is shown in an ambiguous-wide terminal
 /// ([`begin_pass`]): what a box laid out without its context reads (`ops::dialog::layout`,
-/// F-wide-cut). False before any pass, and in every window's pass, though a terminal's ran on the
-/// same thread before it (F12's switch runs the window there). Outside a pass it is the last
-/// pass's, whatever context that was: no production code lays a dialog out there — the one thing
-/// run outside a pass is the window's logic-only tick (`eframe::App::logic` through
-/// `ctx.run_logic` while the window is hidden; `Window::logic`: the switched window's and the
-/// address window's input), which lays out no dialog — and a debug build that is not a test
-/// says so on every [`ops::dialog::layout`](crate::gui::browser::ops::dialog::layout).
+/// F-wide-cut), and a frame's title ([`frame`], F-wide-rest). False before any pass, and in every
+/// window's pass, though a terminal's ran on the same thread before it (F12's switch runs the
+/// window there). Outside a pass it is the last pass's, whatever context that was: no production
+/// code lays a dialog out or draws a [`frame`] there — the one thing run outside a pass is the
+/// window's logic-only tick (`eframe::App::logic` through `ctx.run_logic` while the window is
+/// hidden; `Window::logic`: the switched window's and the address window's input), which lays
+/// out no dialog, and a screen composed after its pass gives its hand-off boxes its own terminal
+/// ([`frame_in`], `term::compose`) — and a debug build that is not a test says so on every
+/// [`ops::dialog::layout`](crate::gui::browser::ops::dialog::layout).
 pub fn pass_wide() -> bool {
     PASS_WIDE.with(|w| w.get().0)
 }
@@ -777,10 +784,144 @@ pub fn fit_left(text: &str, room: usize) -> String {
         .collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Widths as an ambiguous-wide terminal lays a text (10 §10; F-wide-cut, F-wide-rest).
+
+/// The cells `text` takes on the screen it is laid out for: as the grid has it ([`width`]), or —
+/// `wide`, an ambiguous-wide terminal — as that terminal lays it, a glyph of ambiguous width in
+/// two cells but the cut's `…` (`term::laid_cells`).
+pub fn width_in(text: &str, wide: bool) -> usize {
+    if !wide {
+        return width(text);
+    }
+    (text.graphemes(true))
+        .map(|g| term::laid_cells(g, width(g)))
+        .sum()
+}
+
+/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
+/// longest start before "…" ([`fit_start`], a name's cut).
+pub fn fit_start_in(text: &str, room: usize, wide: bool) -> String {
+    if !wide {
+        return fit_start(text, room);
+    }
+    if width_in(text, true) <= room {
+        return text.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut used = 1;
+    let mut out: String = (text.graphemes(true))
+        .take_while(|g| {
+            used += width_in(g, true);
+            used <= room
+        })
+        .collect();
+    out.push('…');
+    out
+}
+
+/// `text` as it fits in `room` cells as [`width_in`] measures them, `wide` or not: whole, or its
+/// longest end after "…" ([`fit_left`], a title's cut).
+pub fn fit_left_in(text: &str, room: usize, wide: bool) -> String {
+    if !wide || width_in(text, true) <= room {
+        return match wide {
+            false => fit_left(text, room),
+            true => text.to_string(),
+        };
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let all: Vec<&str> = text.graphemes(true).collect();
+    let mut used = 1;
+    let kept = (all.iter().rev())
+        .take_while(|g| {
+            used += width_in(g, true);
+            used <= room
+        })
+        .count();
+    std::iter::once("…")
+        .chain(all[all.len() - kept..].iter().copied())
+        .collect()
+}
+
+/// `text` as the screen it is laid out for shows it: as written, or — `wide`, an ambiguous-wide
+/// terminal — each box line or block in it that the printer takes for sopen's own frame already
+/// the stand-in it sends there (`term::stand_ins`), so none ends the run early and the letters
+/// before it reach the blanks after it.
+pub fn shown_in(text: &str, wide: bool) -> std::borrow::Cow<'_, str> {
+    match wide {
+        true => term::stand_ins(text),
+        false => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// `text` from cell (`x`, `y`) in at most `max` cells as [`put`] puts it, on the screen it is laid
+/// out for (`wide`: an ambiguous-wide terminal, F-wide-rest). Wide, as that terminal's printer
+/// lays it (`term::for_ambiguous_wide`): its box lines that printer takes for a frame's their
+/// stand-ins ([`shown_in`]); no more of it than fits in `max` cells as laid there ([`width_in`]),
+/// a glyph that does not fit ending it — the caller cuts it with "…" first where it wants one;
+/// and the cells its letters take there filled in `pen` after it, one run with it, which the
+/// printer moves them into — so nothing is cut there, whatever is around it. The cells it takes as
+/// laid there. Not `wide`, [`put`] exactly.
+pub fn put_in(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    text: &str,
+    max: usize,
+    pen: Pen,
+    wide: bool,
+) -> usize {
+    if !wide {
+        return put(buf, x, y, text, max, pen);
+    }
+    let text = shown_in(text, true);
+    let mut used = 0;
+    let mut end = 0;
+    for (at, g) in text.grapheme_indices(true) {
+        let w = width_in(g, true);
+        if used + w > max {
+            break;
+        }
+        (used, end) = (used + w, at + g.len());
+    }
+    let laid = u16::try_from(used).unwrap_or(u16::MAX);
+    fill(buf, Cells::new(x, y, laid, 1), pen);
+    put(buf, x, y, &text[..end], max, pen);
+    used
+}
+
+/// One glyph `glyph` from cell (`x`, `y`) in `pen`, taking `cells` cells: [`put`]'s; or — a letter
+/// of ambiguous width an ambiguous-wide terminal lays in two cells, `cells` two where the grid has
+/// it in one — with its second cell marked as a printed wide glyph's is, no symbol, in `pen`:
+/// that terminal's printer lays the letter over both and moves nothing (`term::glyphs`,
+/// F-wide-rest). The cells it takes.
+pub fn put_laid(buf: &mut Buffer, x: u16, y: u16, glyph: &str, cells: usize, pen: Pen) -> usize {
+    let w = put(buf, x, y, glyph, cells, pen);
+    if w == 1 && cells == 2 {
+        set(buf, x + 1, y, "", pen);
+        return cells;
+    }
+    w
+}
+
 /// A window's frame in `r`: filled with the body colour, its border a double line (`active`) or a
 /// single one, `title` centred in the top border with a blank cell either side — cut to the
 /// width less six cells, as `chrome::frame_title` cuts it. Returns the cells inside the border.
+/// In an ambiguous-wide terminal — the pass's (`pass_wide`): a frame is drawn inside one — as
+/// [`frame_in`] lays it there.
 pub fn frame(buf: &mut Buffer, r: Cells, title: &str, active: bool) -> Cells {
+    frame_in(buf, r, title, active, pass_wide())
+}
+
+/// [`frame`] on the screen it is laid out for: `wide`, an ambiguous-wide terminal, its title is
+/// cut and centred by the cells that terminal lays it in ([`fit_left_in`], [`width_in`]) and put
+/// so ([`put_in`]): the blanks its letters take are the title's own, before the line that ends
+/// its run (F-wide-rest). Not `wide`, as ever.
+pub fn frame_in(buf: &mut Buffer, r: Cells, title: &str, active: bool, wide: bool) -> Cells {
     let p = chrome::PALETTE;
     fill(buf, r, Pen::new(p.text, p.back));
     if r.width < 2 || r.height < 2 {
@@ -804,12 +945,13 @@ pub fn frame(buf: &mut Buffer, r: Cells, title: &str, active: bool) -> Cells {
     for (x, y, corner) in [(l, t, tl), (rt, t, tr), (l, b, bl), (rt, b, br)] {
         set(buf, x, y, corner, pen);
     }
-    let shown = fit_left(title, usize::from(r.width).saturating_sub(6));
+    let title = shown_in(title, wide);
+    let shown = fit_left_in(&title, usize::from(r.width).saturating_sub(6), wide);
     if !shown.is_empty() {
-        let w = width(&shown) as u16;
+        let w = width_in(&shown, wide) as u16;
         let x = l + (r.width - w) / 2;
         fill(buf, Cells::new(x - 1, t, w + 2, 1), pen);
-        put(buf, x, t, &shown, w.into(), pen);
+        put_in(buf, x, t, &shown, w.into(), pen, wide);
     }
     Cells::new(l + 1, t + 1, r.width - 2, r.height - 2)
 }

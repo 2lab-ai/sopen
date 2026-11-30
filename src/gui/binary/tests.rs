@@ -937,12 +937,9 @@ fn a_save_leaves_staging_that_is_not_provably_dead() {
     let tmp = tempfile::tempdir().unwrap();
     let partial = "100\n";
     let live = left_staging(tmp.path(), "0000000000000001", partial, &["lock", "part"]);
-    let held = File::open(live.join("lock")).unwrap();
-    // SAFETY: a descriptor this test owns.
-    assert_eq!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let held = crate::cache::Locked::try_take(File::open(live.join("lock")).unwrap())
+        .unwrap()
+        .expect("a lock nobody holds");
     left_staging(
         tmp.path(),
         "0000000000000002",
@@ -1104,6 +1101,60 @@ fn a_kept_download_whose_lock_could_not_be_removed_is_not_swept() {
     save_body(&tmp.path().join("b.bin"));
     assert_eq!(std::fs::read(kept.join("part")).unwrap(), BODY);
     assert_eq!(names(&kept), ["lock", "part"]);
+}
+
+/// The lock a save lets go is free at once, though a child forked while the save held it — a
+/// child any thread of sopen starts (ssh, git, ffmpeg), here at the publish — still has a copy of
+/// its descriptor: it is let go by unlocking, not only by closing. Seen where the lock outlives
+/// the save: a kept download whose lock could not be removed, as above, is held by no one after.
+/// It runs alone in a child process ([`crate::testutil::rerun_alone`]): its held child would hold
+/// every other test's descriptors.
+#[test]
+fn a_saves_lock_let_go_is_free_while_a_child_has_a_copy_of_it() {
+    if crate::testutil::rerun_alone(
+        "gui::binary::tests::a_saves_lock_let_go_is_free_while_a_child_has_a_copy_of_it",
+    ) {
+        return;
+    }
+    // SAFETY: no arguments, no failure.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root removes from a read-only folder");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fill = |f: &mut File| -> Result<u64> {
+        f.write_all(BODY)?;
+        Ok(BODY.len() as u64)
+    };
+    let child = std::cell::RefCell::new(None);
+    let mut fails = |step: LinkStep, staging: &Path| match step {
+        LinkStep::Probe => Ok(()),
+        LinkStep::Publish => {
+            *child.borrow_mut() = Some(crate::testutil::HeldChild::fork());
+            std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o500)).unwrap();
+            Err(os_error(libc::EIO))
+        }
+    };
+    save_new_deciding(
+        &tmp.path().join("a.bin"),
+        Some(BODY.len() as u64),
+        fill,
+        &mut fails,
+        &Decision::default(),
+    )
+    .unwrap_err();
+    let kept = private_folder(tmp.path()).unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(names(&kept), ["lock", "part"], "the lock outlives the save");
+    let taken = crate::cache::Locked::try_take(File::open(kept.join("lock")).unwrap());
+    let held = child
+        .into_inner()
+        .expect("forked while the save held its lock");
+    drop(held);
+    assert!(
+        matches!(taken, Ok(Some(_))),
+        "the kept lock is still held: {taken:?}"
+    );
 }
 
 /// A staging folder that cannot be removed is said, not dropped.

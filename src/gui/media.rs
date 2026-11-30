@@ -3126,15 +3126,7 @@ impl MediaWindow {
         u64,
         Box<dyn FnOnce() -> std::result::Result<Option<PathBuf>, String> + Send>,
     )> {
-        let snap = journal::Snapshot {
-            baseline: self.baseline,
-            seen: match self.pass.as_ref().and_then(|p| p.ended()) {
-                Some(Ok(evidence)) => evidence.seen(),
-                _ => journal::Seen::Pending,
-            },
-            edits: self.edits().text(),
-            pastes: Vec::new(),
-        };
+        let snap = self.snapshot(self.edits());
         let (host, abs, cache) = self.home.clone();
         let fs = self.journal_fs.clone();
         let rev = self.schedule.taking();
@@ -3159,6 +3151,33 @@ impl MediaWindow {
             Ok(Some(journal.dir().to_path_buf()))
         };
         Some((rev, Box::new(work)))
+    }
+
+    /// A generation of `edits` against the file as the window holds it: its baseline and the
+    /// pass's evidence.
+    fn snapshot(&self, edits: Edits) -> journal::Snapshot {
+        journal::Snapshot {
+            baseline: self.baseline,
+            seen: match self.pass.as_ref().and_then(|p| p.ended()) {
+                Some(Ok(evidence)) => evidence.seen(),
+                _ => journal::Seen::Pending,
+            },
+            edits: edits.text(),
+            pastes: Vec::new(),
+        }
+    }
+
+    /// A generation that holds no edit — the whole source as it is — published beside the
+    /// record of a Save whose outcome is unknown when the edits go (Discard, or nothing left
+    /// unsaved): the record stays for the next open to reconcile, the edits do not, as the hex
+    /// and image windows keep it.
+    fn no_edits(&self) -> journal::Snapshot {
+        let mut edits = self.edits();
+        edits.clips = vec![(0, edits.source)];
+        edits.stereo = false;
+        edits.crop = None;
+        edits.marks = (None, None);
+        self.snapshot(edits)
     }
 
     fn generation_written(
@@ -3190,6 +3209,9 @@ impl MediaWindow {
         // nothing more once it sees the epoch moved, and the journal goes once it is done — on
         // a thread of its own, never holding the window (07 §3: Discard removes the journal).
         let keeps = !self.discard && !self.scripted && self.journal_wants();
+        // What the edits leave beside the record of a Save whose outcome is unknown when they
+        // go: a generation that holds none.
+        let empty = self.no_edits();
         if !keeps && self.left.is_none() && self.answering.is_none() {
             if let Some(rx) = self.writing.take() {
                 self.journal_epoch.fetch_add(1, SeqCst);
@@ -3197,12 +3219,20 @@ impl MediaWindow {
                 std::thread::spawn(move || {
                     let _ = rx.recv();
                     let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
-                    if slot.as_ref().is_some_and(|j| j.pending_save().is_none()) {
-                        if let Some(journal) = slot.take() {
-                            if let Err(e) = journal.remove() {
-                                eprintln!("sopen: the kept edits could not be removed: {e:#}");
+                    match slot.as_mut() {
+                        Some(journal) if journal.pending_save().is_some() => {
+                            if let Err(e) = journal.publish(&empty) {
+                                eprintln!("sopen: the edits could not be ended: {e:#}");
                             }
                         }
+                        Some(_) => {
+                            if let Some(journal) = slot.take() {
+                                if let Err(e) = journal.remove() {
+                                    eprintln!("sopen: the kept edits could not be removed: {e:#}");
+                                }
+                            }
+                        }
+                        None => {}
                     }
                 });
                 return;
@@ -3218,8 +3248,16 @@ impl MediaWindow {
             }
         }
         let mut slot = self.journal.lock().unwrap_or_else(|p| p.into_inner());
-        // The record tells later whether that Save landed: it stays, with its question.
-        if slot.as_ref().is_some_and(|j| j.pending_save().is_some()) || self.left.is_some() {
+        // The record tells later whether that Save landed: it stays, with its question — and
+        // the edits with it, unless they go (Discard, nothing unsaved): then a generation that
+        // holds none takes their place.
+        let recorded = slot.as_ref().is_some_and(|j| j.pending_save().is_some());
+        if recorded || self.left.is_some() {
+            if recorded && !keeps {
+                if let Some(Err(e)) = slot.as_mut().map(|j| j.publish(&empty)) {
+                    eprintln!("sopen: the edits could not be ended: {e:#}");
+                }
+            }
             return;
         }
         if !self.discard && !self.scripted && self.journal_wants() {
@@ -3341,7 +3379,10 @@ impl MediaWindow {
                     self.rows.remove(i);
                 }
                 Some(row) => self.rows[i] = row,
-                None => {}
+                // Its journal went with the answer.
+                None => {
+                    self.rows.remove(i);
+                }
             },
             _ => {}
         }
@@ -3557,11 +3598,20 @@ impl MediaWindow {
                 Row::Note(_) => Ok(String::new()),
             };
             drop(file);
-            let _ = tx.send((
-                Asker::Row(i),
-                Some(row),
-                answer.map_err(|e| format!("{e:#}")),
-            ));
+            // Answered, a journal that held only the record and the question (no edit) has
+            // nothing left to offer: it goes, and so does its row.
+            let row = match row {
+                Row::Kept {
+                    orphan, temp: None, ..
+                } if answer.is_ok() && orphan.holds_no_edit() => {
+                    if let Err(e) = orphan.remove() {
+                        eprintln!("sopen: {e:#}");
+                    }
+                    None
+                }
+                row => Some(row),
+            };
+            let _ = tx.send((Asker::Row(i), row, answer.map_err(|e| format!("{e:#}"))));
         });
         self.answering = Some(rx);
     }

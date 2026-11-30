@@ -625,16 +625,44 @@ Every file row has two **endpoints**, old and new — a blob, the index, the wor
 - Shift+F3 on a file row opens its **new** endpoint; the menu's "Version before" opens its **old**
   one. A blob endpoint is read with `cat-file blob <rev>:<path>` into
   `<cache>/.revisions/<window>/<n>/<name>` (the file's own name, so the viewer is chosen by its kind,
-  01 §3) and opened read-only in the viewer for its kind: text, image, media or hex. An endpoint that is
-  none is not offered (the menu item is shown dim with `not in this version`); the index is read with
+  01 §3) and opened read-only in the viewer for its kind: text, image, media or hex. The old one of a
+  rename is read at its old path, and the viewer titled with that path and the old endpoint's
+  revision. An endpoint that is
+  none is not offered: its menu item is absent, as every item the menu does not offer is (§7's
+  intro, S3-B's rule), and
+  Shift+F3 there says `not in this version` on the status row; the index is read with
   `cat-file blob :<path>`; the working file opens as Enter in the list would.
+- **The file row's menu** (F10 or Shift+F10 with the keyboard on a file row of the details pane,
+  or a right click on the row, which puts the pane's bar on it with the keyboard first — §9.2,
+  the menu of the object clicked) holds after the row's items: "File at this revision" (Shift+F3
+  at its right: what that key opens on the row — the way to it of a terminal whose legacy
+  encoding cannot send Shift+F3, 10 §9, T17), "Version before" and "Diff against the working
+  file", each on the row the menu opened on, though a refresh moved the pane's bar meanwhile. The
+  uncommitted row's file keeps its actions first (§7.6); a commit's, a stash's or a comparison's
+  file row, on which no action of §7 acts, has a menu of its own with these alone and
+  `Repository…` — the F-keys there still act on the bar's row (§9.1). None is offered on a
+  folder's row (`dir/`), which is no file, nor on a name that is not UTF-8 — there F10 opens the
+  bar's row's menu, or the uncommitted file's actions alone; "Version before" not on a conflict,
+  whose old endpoint would be the index, which holds its stages and no stage 0; "Diff against the
+  working file" only where the new endpoint is a revision's tracked file — a commit's or a stash's
+  file, or a comparison of two of them, not deleted there — never on the uncommitted row's files
+  or a comparison with it, whose new endpoint is the index or the work tree already, nor on a
+  stash's untracked file (`<s>^3`, which holds untracked files alone): git's diff against the work
+  tree never sees an untracked file, so after `stash -u` and `stash apply` it would say the file
+  was deleted while it is right there, and with a tracked look-alike (`.env` beside
+  `.env.example`) follow that one as its rename and hand it to F4. The read refuses such a row as
+  well, saying so.
 - "Diff against the working file" keeps **both paths**: the path at the revision and the path **now**
   — found by following the file's renames since the revision (`diff -z --name-status --find-renames
   --diff-filter=R <rev>` against the work tree, *verified*) — and diffs them as one rename:
   `diff --no-color --find-renames <rev> -- <path then> <path now>`. A pure rename shows as
   `rename from … rename to …` with no hunk, a rename with changes as the rename and its hunks
-  (*verified, git 2.56.1*; `diff <rev> -- <path now>` alone would show the file as added). F4 opens the
-  path now; a file deleted since says so on the status row.
+  (*verified, git 2.56.1*; `diff <rev> -- <path now>` alone would show the file as added). It opens
+  as §6.2's diffs, titled `host:/top/<path now> @ abc12345 against the working file`. F4 opens the
+  path now; a file deleted since says so on the status row (`<path>: deleted since abc12345`, the
+  diff's header saying `deleted file mode`), an error, and one the work tree holds as it was says
+  that as news, not an error (`<path>: the working file is as it was at abc12345`, git's diff
+  empty); neither opens a viewer.
 - **Read-only** means the viewer's Save and Save copy are off, with the reason on hover — a row
   where there is no hover (a screen in cells, 10 §6: the binary dialog's): `a file at a revision
   has no place to be saved` (the viewers' `read_only` flag, slice S2-E, 02 §8).
@@ -652,7 +680,9 @@ Every file row has two **endpoints**, old and new — a blob, the index, the wor
 
 ## 7. Actions
 
-Every action is in the menu of the object under the bar (F10, §9) and some also have a key. An action
+Every action is in the menu of the object under the bar (F10, §9) and some also have a key. A menu
+offers an item where it applies and leaves it out elsewhere — never shows it greyed (slice S3-B's
+rule, `git_panel/menu.rs`). An action
 with an effect beyond the view opens its dialog first (§8.1); the dialog is its confirmation, Enter
 runs it, Esc cancels. The **id** is the action's name in `SOPEN_STATE dialog=` (02 §9) and in
 `actions.rs`. "Backup" names the kinds of §8.2 written before the first step.

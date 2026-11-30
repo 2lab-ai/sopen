@@ -1957,9 +1957,11 @@ fn recover_one(
             _ => {}
         }
         match r.outcome {
+            // `said` keeps the notes from before `landed`: the one it adds repeats `r.line`.
             journal::Outcome::Landed => match orphan.landed() {
                 Ok(None) => {
-                    rows.push(Row::Note(r.line));
+                    said.push(r.line);
+                    rows.push(Row::Note(said.join("; ")));
                     return rows;
                 }
                 Ok(Some(later)) => {
@@ -1967,7 +1969,8 @@ fn recover_one(
                     said.push(r.line);
                 }
                 Err(e) => {
-                    rows.push(Row::Note(format!("{} — its journal stays ({e:#})", r.line)));
+                    said.push(format!("{} — its journal stays ({e:#})", r.line));
+                    rows.push(Row::Note(said.join("; ")));
                     return rows;
                 }
             },
@@ -1990,6 +1993,30 @@ fn recover_one(
         said.iter()
             .fold(line, |line, note| format!("{line}; {note}"))
     };
+    // A generation that holds no edit, whichever window wrote it (its edits undone, or
+    // Discarded, after a cut-off Save): a Save that did not land left none to keep, and there
+    // is nothing to restore.
+    if orphan.holds_no_edit() {
+        said = said.iter().map(|line| journal::none_left(line)).collect();
+        // No record and no question: removed, and what was said of it stays said.
+        if matches!(orphan.save, journal::SaveFile::None) && left.is_none() {
+            if let Err(e) = orphan.remove() {
+                crate::debug!("journal: an empty one stays: {e:#}");
+            }
+            if !said.is_empty() {
+                rows.push(Row::Note(said.join("; ")));
+            }
+            return rows;
+        }
+        // The record, and any question about an interrupted save's file, is what is kept.
+        let line = format!("an interrupted save's record is kept at {dir}");
+        rows.push(Row::Kept {
+            line: tail(line, &said),
+            orphan,
+            temp: left,
+        });
+        return rows;
+    }
     match orphan.found.clone() {
         journal::Found::Edits(gen) if gen.head.kind == Kind::Hex => {
             let edits = match parse_edits(&gen.edits) {
@@ -2005,22 +2032,6 @@ fn recover_one(
                 }
             };
             let n: usize = edits.iter().map(|(_, b)| b.len()).sum();
-            if n == 0 && matches!(orphan.save, journal::SaveFile::None) {
-                if let Err(e) = orphan.remove() {
-                    crate::debug!("journal: an empty one stays: {e:#}");
-                }
-                return rows;
-            }
-            // No edits, only the question about an interrupted save's file: that is the row.
-            if n == 0 && left.is_some() {
-                let line = format!("an interrupted save's record is kept at {dir}");
-                rows.push(Row::Kept {
-                    line: tail(line, &said),
-                    orphan,
-                    temp: left,
-                });
-                return rows;
-            }
             let check = match fs {
                 Some(fs) => journal::restore_check(&gen, Kind::Hex, &mut patch::Fresh::new(fs)),
                 None => journal::Restore::Unchecked {

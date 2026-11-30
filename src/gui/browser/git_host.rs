@@ -122,6 +122,9 @@ pub(super) enum Revealed {
     Working(String),
     /// Nothing to open, and why (`not in this version`, a read that failed).
     Refused(String),
+    /// Nothing to open, and no failure: what there is to know instead (a file the work tree holds
+    /// as it was at the revision, 03 §6.3), said as news.
+    Said(String),
 }
 
 /// The git panel of one repository (03), kept while the window lives (at most [`KEPT_PANELS`]).
@@ -1117,9 +1120,32 @@ pub(super) fn file_name(path: &str) -> &str {
     crate::remote::split_parent(path.trim_end_matches('/')).1
 }
 
-/// Enter (`diff`) or Shift+F3 on a file row (03 §6.2, §6.3): the diff of its endpoints, or its
-/// new endpoint's bytes, written under `.revisions`; the working file itself where that is the
-/// endpoint.
+/// What of a file row [`reveal`] opens (03 §6.2, §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reveal {
+    /// Enter or F3: the diff of its endpoints.
+    Diff,
+    /// Shift+F3, or its menu's "File at this revision": its new endpoint.
+    New,
+    /// Its menu's "Version before": its old endpoint, at its old path.
+    Old,
+    /// Its menu's "Diff against the working file": its new endpoint, a revision, against the work
+    /// tree, the path then and the path now diffed as one rename.
+    AgainstWorking,
+}
+
+/// Whether a diff's header says its file was deleted (`deleted file mode`, before its first hunk):
+/// in a diff against the work tree, gone from it since the revision (03 §6.3).
+fn deleted_in(diff: &[u8]) -> bool {
+    (diff.split(|&b| b == b'\n'))
+        .take_while(|l| !l.starts_with(b"@@") && !l.starts_with(b"Binary files"))
+        .any(|l| l.starts_with(b"deleted file mode"))
+}
+
+/// Enter, Shift+F3 or a line of a file row's menu (03 §6.2, §6.3): the diff of its endpoints, or
+/// one endpoint's bytes — the new one at its path, the old one at its old path — or the new one
+/// against the working file, written under `.revisions` and titled with that path and that
+/// endpoint's revision; the working file itself where that is the new endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reveal(
     git: &RunnerGit,
@@ -1128,24 +1154,35 @@ pub(super) fn reveal(
     subject: &Subject,
     group: Group,
     file: &FileRow,
-    diff: bool,
+    what: Reveal,
     space: &Mutex<Option<crate::cache::RevisionSpace>>,
     cache: &std::path::Path,
 ) -> Revealed {
     let working = || Revealed::Working(format!("{}/{}", top.trim_end_matches('/'), file.path));
-    let edit = format!("{}/{}", top.trim_end_matches('/'), file.path);
+    // F4 in the viewer: the path now (03 §6.3), the row's own but where its renames since moved it.
+    let in_top = |path: &str| format!("{}/{path}", top.trim_end_matches('/'));
     let (old, new, rev) = match endpoints(git, top, subject, group) {
         Ok(e) => e,
         Err(e) => return Revealed::Refused(format!("{}: {e}", file.path)),
     };
-    let title = format!("{}/{} @ {rev}", shown_top.trim_end_matches('/'), file.path);
-    let written = |name: String, bytes: &[u8]| match revision_file(space, cache, &name, bytes) {
-        Ok(path) => Revealed::File {
-            file: path,
-            title: title.clone(),
-            edit: edit.clone(),
-        },
-        Err(e) => Revealed::Refused(format!("{}: {e:#}", file.path)),
+    // Titled with the path at that endpoint and its revision (`host:/top/path @ abc12345`).
+    let title = |path: &str, rev: &str| {
+        let top = shown_top.trim_end_matches('/');
+        format!("{top}/{path} @ {rev}")
+    };
+    let written_for = |name: String, title: String, edit: String, bytes: &[u8]| {
+        let file_at = revision_file(space, cache, &name, bytes);
+        match file_at {
+            Ok(path) => Revealed::File {
+                file: path,
+                title,
+                edit,
+            },
+            Err(e) => Revealed::Refused(format!("{}: {e:#}", file.path)),
+        }
+    };
+    let written = |name: String, title: String, bytes: &[u8]| {
+        written_for(name, title, in_top(&file.path), bytes)
     };
     let read = |args: Vec<String>| {
         let cmd = GitCommand::new(Class::Read, top, args).max_output(DIFF_CAP);
@@ -1156,7 +1193,7 @@ pub(super) fn reveal(
             _ => Err(done.entry.status_line()),
         }
     };
-    if diff {
+    if what == Reveal::Diff {
         let (Some(old), Some(new)) = (old, new) else {
             // The uncommitted row's untracked file (and a comparison's): the working file.
             return working();
@@ -1172,24 +1209,80 @@ pub(super) fn reveal(
                 if cut {
                     bytes.extend_from_slice(b"\n... the diff is cut here: it is over 256 MiB\n");
                 }
-                written(format!("{}.diff", file_name(&file.path)), &bytes)
+                let name = format!("{}.diff", file_name(&file.path));
+                written(name, title(&file.path, &rev), &bytes)
             }
             Err(why) => Revealed::Refused(format!("{}: {why}", file.path)),
         };
     }
-    // Shift+F3: the new endpoint; none for a deleted file.
-    if file.letter == 'D' {
-        return Revealed::Refused(format!("{}: not in this version", file.path));
+    let none = || Revealed::Refused(format!("{}: not in this version", file.path));
+    if what == Reveal::AgainstWorking {
+        // The new endpoint, a revision, against the work tree: the path then and the path now,
+        // followed through its renames since, diffed as one rename (03 §6.3). Never a stash's
+        // untracked file, which that diff never sees (`FileRow::tracked_at_revision`).
+        if file.has_new() && !file.tracked_at_revision(group) {
+            return Revealed::Refused(format!(
+                "{}: an untracked file of a stash — git's diff against the work tree never sees \
+                 one",
+                file.path
+            ));
+        }
+        let (Some(DiffSide::Tree(at)), true) = (&new, file.has_new()) else {
+            return none();
+        };
+        let then = file.path.as_str();
+        let now = match history::path_now(git, top, at, then) {
+            Ok(now) => now,
+            Err(e) => return Revealed::Refused(format!("{then}: {e}")),
+        };
+        let words = history::argv::diff_text(
+            &DiffSide::Tree(at.clone()),
+            &DiffSide::WorkTree,
+            &[then, &now],
+        );
+        return match read(words) {
+            Ok((bytes, _)) if now == then && deleted_in(&bytes) => {
+                Revealed::Refused(format!("{then}: deleted since {}", at.short()))
+            }
+            Ok((bytes, _)) if bytes.is_empty() => Revealed::Said(format!(
+                "{then}: the working file is as it was at {}",
+                at.short()
+            )),
+            Ok((mut bytes, cut)) => {
+                if cut {
+                    bytes.extend_from_slice(b"\n... the diff is cut here: it is over 256 MiB\n");
+                }
+                let name = format!("{}.diff", file_name(&now));
+                let rev = format!("{} against the working file", at.short());
+                written_for(name, title(&now, &rev), in_top(&now), &bytes)
+            }
+            Err(why) => Revealed::Refused(format!("{then}: {why}")),
+        };
     }
-    let rev = match new {
+    // A file at a revision: the new endpoint, none for a deleted file; the old one at its old
+    // path, none for an added or untracked file or a conflict (`FileRow::has_old`).
+    let (side, path, rev) = match what {
+        Reveal::New if file.has_new() => (new, file.path.as_str(), rev),
+        Reveal::Old if file.has_old(group) => {
+            let rev = match &old {
+                Some(DiffSide::Tree(oid)) => oid.short().to_string(),
+                _ => "index".to_string(),
+            };
+            (old, file.old_path.as_deref().unwrap_or(&file.path), rev)
+        }
+        _ => return none(),
+    };
+    let blob = match side {
         Some(DiffSide::Tree(oid)) => Some(oid),
         Some(DiffSide::Index) => None,
-        Some(DiffSide::WorkTree) | None => return working(),
+        // The working file is only ever a new endpoint.
+        Some(DiffSide::WorkTree) | None if what == Reveal::New => return working(),
+        Some(DiffSide::WorkTree) | None => return none(),
     };
-    match read(history::argv::blob(rev.as_ref(), &file.path)) {
-        Ok((bytes, false)) => written(file_name(&file.path).to_string(), &bytes),
-        Ok((_, true)) => Revealed::Refused(format!("{}: over 256 MiB", file.path)),
-        Err(why) => Revealed::Refused(format!("{}: {why}", file.path)),
+    match read(history::argv::blob(blob.as_ref(), path)) {
+        Ok((bytes, false)) => written(file_name(path).to_string(), title(path, &rev), &bytes),
+        Ok((_, true)) => Revealed::Refused(format!("{path}: over 256 MiB")),
+        Err(why) => Revealed::Refused(format!("{path}: {why}")),
     }
 }
 
@@ -2146,12 +2239,22 @@ impl Browser {
                     subject,
                     group,
                     file,
-                } => self.ask_reveal(ctx, i, subject, group, file, true),
+                } => self.ask_reveal(ctx, i, subject, group, file, Reveal::Diff),
                 GitAction::RevisionFile {
                     subject,
                     group,
                     file,
-                } => self.ask_reveal(ctx, i, subject, group, file, false),
+                } => self.ask_reveal(ctx, i, subject, group, file, Reveal::New),
+                GitAction::VersionBefore {
+                    subject,
+                    group,
+                    file,
+                } => self.ask_reveal(ctx, i, subject, group, file, Reveal::Old),
+                GitAction::DiffWorking {
+                    subject,
+                    group,
+                    file,
+                } => self.ask_reveal(ctx, i, subject, group, file, Reveal::AgainstWorking),
                 GitAction::ListFolder { subject, dir } => self.list_folder(ctx, i, subject, dir),
                 GitAction::Edit(path) => {
                     let top = self.git.panels[i].top.clone();
@@ -2357,7 +2460,7 @@ impl Browser {
         p.details = Some(Pending { rx, handle });
     }
 
-    /// Enter or Shift+F3 on a file row (03 §6.2, §6.3), on a worker.
+    /// Enter, Shift+F3 or a line of the menu on a file row (03 §6.2, §6.3), on a worker.
     pub(super) fn ask_reveal(
         &mut self,
         ctx: &egui::Context,
@@ -2365,7 +2468,7 @@ impl Browser {
         subject: Subject,
         group: Group,
         file: FileRow,
-        diff: bool,
+        what: Reveal,
     ) {
         let Some(runner) = self.git_runner() else {
             return;
@@ -2377,14 +2480,14 @@ impl Browser {
         let top = p.top.clone();
         let shown_top = show(self.label.as_deref(), &top);
         let (space, cache, waker) = (self.git.space.clone(), self.cache.clone(), ctx.clone());
-        let said = format!(
-            "{} {}…",
-            if diff { "diffing" } else { "reading" },
-            file.path
-        );
+        let doing = match what {
+            Reveal::Diff | Reveal::AgainstWorking => "diffing",
+            Reveal::New | Reveal::Old => "reading",
+        };
+        let said = format!("{doing} {}…", file.path);
         std::thread::spawn(move || {
             let revealed = reveal(
-                &git, &top, &shown_top, &subject, group, &file, diff, &space, &cache,
+                &git, &top, &shown_top, &subject, group, &file, what, &space, &cache,
             );
             let _ = tx.send(revealed);
             waker.request_repaint();
@@ -2423,6 +2526,7 @@ impl Browser {
                 self.start_open_with(ctx, abs, name, connect, label, None);
             }
             Revealed::Refused(why) => self.status = Status::error(why),
+            Revealed::Said(news) => self.status = Status::info(news),
         }
     }
 

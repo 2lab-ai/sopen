@@ -7,10 +7,33 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+mod held;
 mod signals;
 mod stub;
+pub use held::HeldChild;
 pub use signals::default_signals;
 pub use stub::write_stub;
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The forks this thread has made since [`forks_here`] was first called (F-git-kill).
+    static FORKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has called `fork` since the first call of this, on any thread:
+/// a `pthread_atfork` handler counts each fork on the thread that makes it, so other tests'
+/// forks meanwhile never count here. `posix_spawn` runs no fork handlers, and no count. macOS
+/// only: where `crate::spawn` forks no more (the `libc` crate has no `pthread_atfork` for Linux).
+#[cfg(target_os = "macos")]
+pub fn forks_here() -> u64 {
+    extern "C" fn count() {
+        FORKS.with(|n| n.set(n.get() + 1));
+    }
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    // SAFETY: registers a handler that only bumps a thread-local counter without a destructor.
+    HANDLER.call_once(|| assert_eq!(unsafe { libc::pthread_atfork(Some(count), None, None) }, 0));
+    FORKS.with(|n| n.get())
+}
 
 /// Set in the child [`rerun_under_umask_022`] starts, to the name of the test it runs.
 const CHILD: &str = "SOPEN_TEST_UMASK_CHILD";

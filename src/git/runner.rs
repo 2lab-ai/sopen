@@ -88,9 +88,9 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -696,27 +696,18 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The command's stdin, stdout and stderr; a session of its own when `own_session` (03 §3.1:
-/// no controlling terminal, and its process group is what a stop signals), with the stop's
-/// signals at their defaults (an ignored signal would be handed on across exec).
-fn prepare(c: &mut Command, feed: bool, own_session: bool) {
-    c.stdin(if feed { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if own_session {
-        // SAFETY: setsid and signal are async-signal-safe, as `pre_exec` requires.
-        unsafe {
-            c.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-                Ok(())
-            });
-        }
-    }
+/// Starts the command with its stdin (piped when `feed`), stdout and stderr; in a session of its
+/// own when `own_session` (03 §3.1: no controlling terminal, and its process group is what a stop
+/// signals), with the stop's signals at their defaults — never through a fork of sopen, which a
+/// thread of sopen can kill before its exec on macOS ([`crate::spawn`], F-git-kill).
+fn spawn(c: Command, feed: bool, own_session: bool) -> io::Result<crate::spawn::Child> {
+    use crate::spawn::{Stream, Streams};
+    let streams = Streams {
+        stdin: if feed { Stream::Piped } else { Stream::Null },
+        stdout: Stream::Piped,
+        stderr: Stream::Piped,
+    };
+    crate::spawn::start(c, streams, own_session)
 }
 
 /// A remote's git over sopen's ssh master (03 §3.2): `ssh <exec args> -T -o RemoteCommand=none
@@ -1080,7 +1071,6 @@ impl Via {
             Via::Ssh(g) => {
                 let mut c = Command::new("ssh");
                 c.args(g.argv(words));
-                off_the_terminal(&mut c, self.own_session(crate::remote::terminal_latched()));
                 c
             }
             #[cfg(test)]
@@ -1095,33 +1085,32 @@ impl Via {
                 if let Some(hook) = g.faults.before_stop.take() {
                     hook();
                 }
-                let out = bounded_output(g.login(&line_of(&words)));
+                let out = bounded_output(g.login(&line_of(&words)), false);
                 g.faults.open.fetch_sub(1, Ordering::SeqCst);
                 return out
                     .filter(|(code, _)| *code == 0)
                     .map(|(_, stdout)| group_answers(&stdout));
             }
         };
-        bounded_output(c)
+        // In a session of its own from the latch on ([`Via::own_session`]), as the run's: a
+        // connection it opens afresh cannot ask on the terminal.
+        let own = self.own_session(crate::remote::terminal_latched());
+        bounded_output(c, own)
             .filter(|(code, _)| *code == 0)
             .map(|(_, stdout)| group_answers(&stdout))
     }
 }
 
-/// The stop session's ssh in a session of its own when `own` ([`Via::own_session`]: from the
-/// latch on), as the run's: a connection it opens afresh cannot ask on the terminal.
-fn off_the_terminal(c: &mut Command, own: bool) {
-    if own {
-        crate::remote::own_session(c);
-    }
-}
-
-/// [`bounded`], with what the command printed on stdout (at most 64 KiB kept).
-fn bounded_output(mut c: Command) -> Option<(i32, Vec<u8>)> {
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = c.spawn().ok()?;
+/// [`bounded`], with what the command printed on stdout (at most 64 KiB kept); in a session of
+/// its own when `own_session` ([`crate::spawn`]).
+fn bounded_output(c: Command, own_session: bool) -> Option<(i32, Vec<u8>)> {
+    use crate::spawn::{Stream, Streams};
+    let streams = Streams {
+        stdin: Stream::Null,
+        stdout: Stream::Piped,
+        stderr: Stream::Null,
+    };
+    let mut child = crate::spawn::start(c, streams, own_session).ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -1324,12 +1313,11 @@ impl GitRunner {
         if handle.is_stopped() {
             return not_sent("stopped before it was sent".into());
         }
-        let mut c = inner.via.command(cmd);
+        let c = inner.via.command(cmd);
         let own = inner.via.own_session(crate::remote::terminal_latched());
-        prepare(&mut c, cmd.feed.is_some(), own);
         crate::debug!("git {}: {line} (in {})", self.host(), lossy(&cmd.dir));
         let started = Instant::now();
-        let mut child = match c.spawn() {
+        let mut child = match spawn(c, cmd.feed.is_some(), own) {
             Ok(child) => child,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !inner.via.remote() => {
                 return Err(Box::new(self.not_sent(cmd, Ending::NoGit)));
@@ -1902,7 +1890,7 @@ struct Shared {
 }
 
 struct ChildState {
-    child: Child,
+    child: crate::spawn::Child,
     status: Option<ExitStatus>,
 }
 
@@ -3200,6 +3188,7 @@ mod stop_lane_tests {
 
     /// A process of a group of its own, started here ("the host" is this machine): its pid.
     fn own_group(script: &str) -> (std::process::Child, u32) {
+        use std::os::unix::process::CommandExt as _;
         let mut c = Command::new("/bin/sh");
         c.arg("-c")
             .arg(script)
@@ -3389,9 +3378,9 @@ mod stop_lane_tests {
         let dir = tempfile::tempdir().unwrap();
         let (ssh, session) = session_stand_in(dir.path());
         for latched in [true, false] {
-            let mut c = Command::new(&ssh);
-            prepare(&mut c, false, via.own_session(latched));
-            assert!(c.output().unwrap().status.success());
+            let c = Command::new(&ssh);
+            let mut child = spawn(c, false, via.own_session(latched)).unwrap();
+            assert!(child.wait().unwrap().success());
             let own = crate::testutil::own_session(&session);
             assert_eq!(own, latched, "latched {latched}");
         }
@@ -3410,9 +3399,9 @@ mod stop_lane_tests {
         let dir = tempfile::tempdir().unwrap();
         let (ssh, session) = session_stand_in(dir.path());
         for latched in [true, false] {
-            let mut c = Command::new(&ssh);
-            off_the_terminal(&mut c, via.own_session(latched));
-            assert_eq!(bounded_output(c).map(|(code, _)| code), Some(0));
+            let c = Command::new(&ssh);
+            let own = via.own_session(latched);
+            assert_eq!(bounded_output(c, own).map(|(code, _)| code), Some(0));
             let own = crate::testutil::own_session(&session);
             assert_eq!(own, latched, "latched {latched}");
         }

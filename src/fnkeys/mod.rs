@@ -29,15 +29,15 @@
 //! [`clean_up`]. [`STATE`] holds the value to restore and the holders, each a pid with its start
 //! time, so a reused pid is not taken for a live holder.
 
+use crate::cache::Locked;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -368,13 +368,6 @@ fn let_go(dir: &Path, switch: &mut dyn Switch, s: State) -> Result<()> {
     remove_state(dir)
 }
 
-/// The exclusive lock on [`LOCK`], held until dropped. The file is opened as it is, created when
-/// missing, never truncated, replaced or removed; a lock taken on a file no longer at its name
-/// (someone else replaced it) is let go and taken again.
-struct Locked {
-    _file: File,
-}
-
 /// How the lock is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Take {
@@ -389,6 +382,12 @@ fn lock(dir: &Path) -> Result<Locked> {
     take_lock(dir, Take::Wait)
 }
 
+/// The exclusive lock on [`LOCK`], held until dropped. The file is opened as it is, created when
+/// missing, never truncated, replaced or removed; a lock taken on a file no longer at its name
+/// (someone else replaced it) is let go and taken again. Let go by unlocking, not only by
+/// closing ([`Locked`]): a child another thread is starting holds a copy of the descriptor until
+/// its exec, and a lock only closed would stay taken by it — the next taker waits, or a
+/// watchdog's release (which never waits) is refused, for that moment.
 fn take_lock(dir: &Path, take: Take) -> Result<Locked> {
     DirBuilder::new()
         .recursive(true)
@@ -405,25 +404,19 @@ fn take_lock(dir: &Path, take: Take) -> Result<Locked> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        match take {
-            Take::Wait => file
-                .lock()
-                .with_context(|| format!("cannot lock {}", path.display()))?,
-            Take::Try => match file.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    bail!("{} is held by another sopen", path.display())
-                }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(e).with_context(|| format!("cannot lock {}", path.display()))
-                }
+        let file = match take {
+            Take::Wait => {
+                Locked::take(file).with_context(|| format!("cannot lock {}", path.display()))?
+            }
+            Take::Try => match Locked::try_take(file) {
+                Ok(Some(file)) => file,
+                Ok(None) => bail!("{} is held by another sopen", path.display()),
+                Err(e) => return Err(e).with_context(|| format!("cannot lock {}", path.display())),
             },
-        }
+        };
         let held = file.metadata()?;
         match std::fs::symlink_metadata(&path) {
-            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
-                return Ok(Locked { _file: file })
-            }
+            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => return Ok(file),
             _ => continue,
         }
     }
@@ -596,7 +589,7 @@ struct Running {
     _input: ChildStdin,
     /// Polled (`try_wait`) before each acquisition; never waited for otherwise: the watchdog
     /// ends after this process.
-    child: Child,
+    child: crate::spawn::Child,
 }
 
 impl Watchdog {
@@ -639,29 +632,22 @@ impl Watchdog {
             crate::debug!("F-key switch: its watchdog has ended; starting another");
             self.running = None;
         }
-        let mut cmd = command(dir, me)?;
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        if crate::debug_enabled() {
-            cmd.stderr(Stdio::inherit());
-        } else {
-            cmd.stderr(Stdio::null());
-        }
-        // SAFETY: setsid and signal are async-signal-safe, as `pre_exec` requires. A session of
-        // its own: a terminal's Ctrl-C or hangup does not reach it. SIGTERM, SIGINT and SIGHUP
-        // ignored: a `killall sopen` that ends this process leaves the watchdog to restore. It
-        // ends by itself once this process has.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                    libc::signal(signal, libc::SIG_IGN);
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn()?;
+        let cmd = command(dir, me)?;
+        use crate::spawn::{Stream, Streams};
+        let streams = Streams {
+            stdin: Stream::Piped,
+            stdout: Stream::Piped,
+            stderr: if crate::debug_enabled() {
+                Stream::Inherit
+            } else {
+                Stream::Null
+            },
+        };
+        // A session of its own: a terminal's Ctrl-C or hangup does not reach it; it ignores
+        // SIGTERM, SIGINT and SIGHUP itself ([`watchdog_main`]). It ends by itself once this
+        // process has. Never a fork of this process, which a thread of it can kill before its
+        // exec on macOS (`crate::spawn`, F-git-kill).
+        let mut child = crate::spawn::start(cmd, streams, true)?;
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -921,14 +907,27 @@ impl<S: Switch> Drop for Fkeys<S> {
 // ---------------------------------------------------------------------------------------------
 // The watchdog.
 
+/// The watchdog ignores SIGTERM, SIGINT and SIGHUP: a `killall sopen` that ends its holder
+/// leaves it to restore. Done by the watchdog itself, first thing (its start, `posix_spawn` on
+/// macOS, cannot ignore a signal for it); a signal before then ends it before it says it is
+/// ready, and its holder makes no acquisition.
+pub(crate) fn deafen() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a plain disposition change of this process.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+}
+
 /// `sopen --fkeys-watchdog <pid>:<start> --fkeys-dir <dir>` (hidden): says [`READY`] once it can
 /// read the switch and waits on its input, then waits for the end of that input — the pipe whose
 /// write end only the holder has — or for the holder to stop running, and releases for it
 /// (§6.3), retrying until the restore reads back or a live holder has the switch (at most
 /// [`Pace::DEFAULT`]'s total; then the state stays for the next start). Opens no window and prints
 /// nothing else (`SOPEN_LOG=debug` lines aside). Returns the exit code: 0, 1 when it gave up or
-/// could not start, 2 for an argument it cannot read.
+/// could not start, 2 for an argument it cannot read. First of all it ignores SIGTERM, SIGINT and
+/// SIGHUP ([`deafen`]).
 pub fn watchdog_main(holder: &str, dir: &Path) -> u8 {
+    deafen();
     let Some(holder) = Holder::parse(holder) else {
         crate::debug!("F-key watchdog: not a holder: {holder:?}");
         return 2;
