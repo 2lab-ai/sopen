@@ -9,6 +9,10 @@
 //! - The painter ([`paint`]) and the layer record ([`set_recording`], [`layers`]): what each paint
 //!   drew, kept for the pass when recording is on, for the test kit and the terminal; and, apart
 //!   from it, what [`keep`] holds while a screen asks ([`kept`]).
+//! - The regions ([`region`], [`regions`]): the cells a screen shows pixels in — a picture, a
+//!   video's frame, a page (10 §3–§4) — kept with the layers, at their place among them, so the
+//!   terminal lays a stand-in there (`term::compose`); a region's rect in points is where the
+//!   window shows it (TP-4).
 //! - The cell API ([`put`], [`put_right`], [`fill`], [`frame`], [`rule`], [`scroll_bar`]): colours
 //!   as a [`Pen`] of the skin's opaque RGB (T15); widths as the buffer lays text out
 //!   (unicode-width, by grapheme). For an ambiguous-wide terminal (10 §10) a text is measured,
@@ -581,10 +585,35 @@ pub struct Layer {
     pub caret: Option<Position>,
 }
 
+/// What a region shows (10 §3–§4): pixels, not cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A picture (in the window a texture painted once: X6-image).
+    Picture,
+    /// A video's frame (in the window a texture painted each pass: X6-media).
+    Video,
+    /// A page: in the window the web view kept at the region's rect (09 §2.2).
+    Web,
+}
+
+/// What one [`region`] declared: where its grid's cell (0, 0) is, the egui layer and the clip it
+/// was declared under, its cells and its kind, and its place in the order of the calls — after
+/// the first `after` layers of the record.
+#[derive(Debug, Clone)]
+pub struct Region {
+    pub origin: Pos2,
+    pub layer: egui::LayerId,
+    pub clip: Rect,
+    pub cells: Cells,
+    pub kind: Kind,
+    pub after: usize,
+}
+
 #[derive(Clone, Default)]
 struct Record {
     on: bool,
     layers: Vec<Arc<Layer>>,
+    regions: Vec<Arc<Region>>,
 }
 
 fn record_id() -> egui::Id {
@@ -593,15 +622,19 @@ fn record_id() -> egui::Id {
 
 /// Recording on (the test kit, the terminal) or off (the default: nothing is kept).
 pub fn set_recording(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(record_id(), Record { on, layers: vec![] }));
+    let record = Record {
+        on,
+        ..Record::default()
+    };
+    ctx.data_mut(|d| d.insert_temp(record_id(), record));
 }
 
-/// Forgets the layers recorded so far (before a pass).
+/// Forgets the layers and the regions recorded so far (before a pass).
 pub fn clear(ctx: &egui::Context) {
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Record>(record_id())
-            .layers
-            .clear()
+        let r = d.get_temp_mut_or_default::<Record>(record_id());
+        r.layers.clear();
+        r.regions.clear();
     });
 }
 
@@ -609,6 +642,37 @@ pub fn clear(ctx: &egui::Context) {
 pub fn layers(ctx: &egui::Context) -> Vec<Arc<Layer>> {
     ctx.data(|d| d.get_temp::<Record>(record_id()))
         .map(|r| r.layers)
+        .unwrap_or_default()
+}
+
+/// Declares cells `cells`, on the grid whose cell (0, 0) is at `origin`, a region of `kind`
+/// (10 §4): what the screen shows there is pixels, at the rect this returns — its cells × (8,
+/// 16) pt. Recorded when recording is on, as the layers are, at its place among them: the
+/// terminal lays its stand-in there ([`regions`], `term::compose`), so what is painted in cells
+/// above it in egui's order covers it, as it covers cells. A screen that paints cells under its
+/// region (a frame's fill) declares the region after that paint.
+pub fn region(painter: &egui::Painter, origin: Pos2, cells: Cells, kind: Kind) -> Rect {
+    painter.ctx().data_mut(|d| {
+        let r = d.get_temp_mut_or_default::<Record>(record_id());
+        if r.on {
+            let region = Region {
+                origin,
+                layer: painter.layer_id(),
+                clip: painter.clip_rect(),
+                cells,
+                kind,
+                after: r.layers.len(),
+            };
+            r.regions.push(Arc::new(region));
+        }
+    });
+    rect_at(origin, cells)
+}
+
+/// The regions declared since [`clear`], in the order [`region`] was called.
+pub fn regions(ctx: &egui::Context) -> Vec<Arc<Region>> {
+    ctx.data(|d| d.get_temp::<Record>(record_id()))
+        .map(|r| r.regions)
         .unwrap_or_default()
 }
 

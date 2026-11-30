@@ -18,8 +18,8 @@
 //! - **The screen**, cells on the grid (10 §4): the title row (`xtools`, the address), the
 //!   page's frame — single-lined while sopen has the keyboard, double while the page has it
 //!   (§2.4) — with the bar (the document on screen; `scripts ON|off`, loading) and one line
-//!   under it, the page at the rest of its cells, and the F-key row `1Help 2JS off 3Exit`. Every
-//!   address it shows goes through [`url::redacted`].
+//!   under it, the page at the rest of its cells (its `Web` region, `cells::region`), and the
+//!   F-key row `1Help 2JS off 3Exit`. Every address it shows goes through [`url::redacted`].
 //! - **Navigation**: a link the owner clicked out of the origin goes to the system browser
 //!   ([`Opener`], on a thread of its own: `url::open` waits for the opener), one at a time — only
 //!   an `http` or `https` one, as [`url::parse`] reads it; anything else is said and not opened,
@@ -610,7 +610,8 @@ impl AddressWindow {
         (shown, right.join(" · "))
     }
 
-    /// The page's frame, its bar and line, on `area`'s grid: the page's rect.
+    /// The page's frame, its bar and line, on `area`'s grid: the page's rect, its region's
+    /// (10 X6-regions).
     fn draw(&self, ui: &egui::Ui, area: egui::Rect) -> egui::Rect {
         let p = chrome::PALETTE;
         let grid = Grid::over(area);
@@ -651,18 +652,11 @@ impl AddressWindow {
                 cells::put(&mut buf, page.x, y, &words, room, pen);
             }
         }
-        // The page's own cells are not the frame's: the view is there.
-        for y in page.top()..page.bottom() {
-            for x in page.left()..page.right() {
-                buf[(x, y)].reset();
-            }
-        }
-        let rect = grid.rect(page);
         let painter = ui.painter_at(area);
-        // What shows where the page is while it is hidden.
-        painter.rect_filled(rect, 0.0, p.back);
         cells::paint(&painter, grid.origin, &buf, None);
-        rect
+        // The page's cells are its region, after the frame's paint, which filled them — what
+        // shows there while the view is hidden. The view is placed at its rect (TP-4).
+        cells::region(&painter, grid.origin, page, cells::Kind::Web)
     }
 }
 

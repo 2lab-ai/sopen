@@ -762,12 +762,22 @@ fn follow(mtm: MainThreadMarker) {
         assert!(view.isHidden(), "not drawn");
         frame(&ctx, Some(&mut web), rect, false);
         assert!(!view.isHidden(), "drawn again");
+        // TP-4 (10 X6-regions): AppKit's hit test at its centre finds the page while it shows…
+        let hit = rig.hit(rect.center());
+        assert!(hit.isDescendantOf(&view), "the page is hit at its centre");
         // Something painted above it — the page holding the keyboard first.
         rig.window.makeFirstResponder(Some(&view));
         assert_eq!(web.keyboard(), Keyboard::Page);
         frame(&ctx, Some(&mut web), rect, true);
         frame(&ctx, Some(&mut web), rect, true);
         assert!(view.isHidden(), "under a layer above it");
+        // …and, under the dialog, not the page.
+        let hit = rig.hit(rect.center());
+        assert!(
+            !hit.isDescendantOf(&view),
+            "under a dialog the page is not hit: {}",
+            hit.class().name().to_string_lossy()
+        );
         assert!(rig.host_has_keyboard(), "the keyboard came back first");
         frame(&ctx, Some(&mut web), rect, false);
         assert!(!view.isHidden());

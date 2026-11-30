@@ -934,3 +934,157 @@ fn wv_e2_one_link_opens_at_a_time_off_the_windows_thread() {
     release.send(()).unwrap();
     no_secrets(&r.texts());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The page's region (10 X6-regions, §8).
+
+/// §8's one-row hand-off, as 10 §8 and 09 §8 word it.
+const PAGE_LINE: &str = "the page is drawn in the window — F12";
+
+/// The window's cells on a `cols` × `rows` grid, as a terminal lays them (`term::compose`, as
+/// the window's `SOPEN_CELLS` receipt lays them): its rows as text, and the screen.
+fn laid(r: &Rig, cols: u16, rows: u16) -> (Vec<String>, crate::gui::term::Screen) {
+    let layers = cells::layers(&r.drv.ctx);
+    let screen = crate::gui::term::compose(&r.drv.ctx, &layers, cols, rows);
+    let text = (0..rows)
+        .map(|y| cells::row_text(&screen.buf, y).0)
+        .collect();
+    (text, screen)
+}
+
+/// The page's one region of the last pass, as cells of the screen (its grid's origin in cells
+/// added).
+fn page_cells(r: &Rig) -> Cells {
+    let regions = cells::regions(&r.drv.ctx);
+    assert_eq!(regions.len(), 1, "one region a pass: {regions:?}");
+    let (origin, c) = (regions[0].origin, regions[0].cells);
+    let (ox, oy) = ((origin.x / 8.0) as u16, (origin.y / 16.0) as u16);
+    Cells::new(ox + c.x, oy + c.y, c.width, c.height)
+}
+
+/// Cells `from..to` of row `y` of `screen` as text.
+fn part(screen: &crate::gui::term::Screen, y: u16, from: u16, to: u16) -> String {
+    (from..to).map(|x| screen.buf[(x, y)].symbol()).collect()
+}
+
+/// The address window has no terminal of its own (09 §8: with only a terminal an address goes
+/// to the system browser), so its page in a terminal is its cells as a terminal lays them: the
+/// page's region has `the page is drawn in the window — F12` on its first row — right under the
+/// bar — from its first cell, and every other cell of it is blank; no hand-off box there.
+#[test]
+fn x6_the_address_windows_page_as_a_terminal_lays_it_is_the_one_row_hand_off() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let mut r = rig("http://127.0.0.1:8000/");
+    r.idle(2);
+    let (rows, screen) = laid(&r, 200, 30);
+    let text = rows.join("\n");
+    assert_eq!(screen.hand_offs, vec![], "no hand-off box:\n{text}");
+    assert!(!text.contains(crate::gui::term::HAND_OFF), "{text}");
+    let page = page_cells(&r);
+    assert!(page.height > 2 && page.width > 40, "{page:?}");
+    let (x, end) = (page.x, page.right());
+    let width = cells::width(PAGE_LINE) as u16;
+    assert_eq!(
+        part(&screen, page.y, x, x + width),
+        PAGE_LINE,
+        "on the region's first row, from its first cell:\n{text}"
+    );
+    assert!(
+        part(&screen, page.y, x + width, end).trim().is_empty(),
+        "{text}"
+    );
+    for y in page.y + 1..page.bottom() {
+        let row = part(&screen, y, x, end);
+        assert!(
+            row.trim().is_empty(),
+            "row {y} of the page blank: {row:?}\n{text}"
+        );
+    }
+    let said = rows.iter().filter(|row| row.contains(PAGE_LINE)).count();
+    assert_eq!(said, 1, "one row says it:\n{text}");
+    let bar = &rows[usize::from(page.y) - 1];
+    assert!(bar.contains("scripts ON"), "the bar above it: {bar:?}");
+    assert!(
+        rows[usize::from(page.bottom())].starts_with('└'),
+        "its foot:\n{text}"
+    );
+}
+
+/// A page narrower than the line: the line is cut by cells as the screen's terminal lays it
+/// (`cells::fit_start_in`) — on a 38-cell grid the page is 36 cells, so a terminal that draws a
+/// glyph of ambiguous width in one cell shows `…— F…`, and an ambiguous-wide one, which draws the
+/// dash in two, `…— …` — on the region's first row from its first cell, and an ambiguous-wide
+/// terminal's printer cuts nothing of it.
+#[test]
+fn x6_a_narrow_page_cuts_the_line_by_its_terminals_cells() {
+    let fake = FakeEngine::native();
+    fake.install();
+    for wide in [false, true] {
+        let mut r = rig("http://127.0.0.1:8000/");
+        r.drv = Driver::new(38.0 * 8.0, 20.0 * 16.0);
+        cells::set_ambiguous_wide(&r.drv.ctx, wide);
+        r.idle(2);
+        let (rows, screen) = laid(&r, 38, 20);
+        let text = rows.join("\n");
+        let page = page_cells(&r);
+        assert_eq!(page.width, 36, "wide: {wide}");
+        let cut = cells::fit_start_in(PAGE_LINE, 36, wide);
+        assert_eq!(
+            cut,
+            match wide {
+                false => "the page is drawn in the window — F…",
+                true => "the page is drawn in the window — …",
+            },
+            "wide: {wide}"
+        );
+        let first = cells::row_text(&screen.buf, page.y).0;
+        assert!(
+            first.starts_with(&format!("│{cut}")),
+            "wide: {wide}, the cut line on the region's first row: {first:?}\n{text}"
+        );
+        assert!(
+            !wide || crate::gui::term::prints_whole(&screen.buf, page.y),
+            "printed whole: {first:?}"
+        );
+        assert_eq!(screen.hand_offs, vec![], "wide: {wide}:\n{text}");
+    }
+}
+
+/// TP-4's first half (10 X6-regions): the page is the window's one `Web` region, at the cells
+/// inside its frame under the bar, on the central panel's grid — under the title row, so its
+/// origin is not the window's corner — and the rect the view is placed at is the region's cells
+/// × (8, 16) pt from that origin.
+#[test]
+fn x6_tp4_the_address_windows_page_is_placed_at_its_regions_cells() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let mut r = rig("http://127.0.0.1:8000/");
+    r.idle(3);
+    let regions = cells::regions(&r.drv.ctx);
+    assert_eq!(regions.len(), 1, "one region a pass: {regions:?}");
+    let region = &regions[0];
+    assert_eq!(region.kind, cells::Kind::Web);
+    assert_eq!(region.origin, Pos2::new(0.0, 16.0), "under the title row");
+    assert_eq!(region.cells.x, 1, "inside the frame's line");
+    let (x, y) = (f32::from(region.cells.x), f32::from(region.cells.y));
+    let (w, h) = (
+        f32::from(region.cells.width),
+        f32::from(region.cells.height),
+    );
+    let rect = egui::Rect::from_min_size(
+        region.origin + egui::vec2(x * 8.0, y * 16.0),
+        egui::vec2(w * 8.0, h * 16.0),
+    );
+    let placed: Vec<egui::Rect> = (fake.calls(0).into_iter())
+        .filter_map(|d| match d {
+            Did::Place(rect, _) => Some(rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        placed.last(),
+        Some(&rect),
+        "placed at the region: {placed:?}"
+    );
+}

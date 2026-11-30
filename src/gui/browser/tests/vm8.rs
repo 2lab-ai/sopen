@@ -184,7 +184,7 @@ fn tp5_a_page_previewed_in_the_terminal_is_handed_over_on_its_source() {
 
 /// A remote page in the terminal makes nothing of the page: the opening reads its source
 /// through one stream, on one connection, and no page server is made — until `1` asks for the
-/// page (the hand-off box), whose server connects on its own: the viewer's 2.
+/// page (its one-row hand-off), whose server connects on its own: the viewer's 2.
 #[test]
 fn tp5_a_remote_page_in_the_terminal_makes_no_page_server() {
     let (connect, connects) = counted();

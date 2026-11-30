@@ -427,15 +427,17 @@ The terminal backend (10) keeps §3's slots, so a key means the same view in bot
 state's `view` means the same after F12 (10 §8); only the view a file opens on differs, where a
 terminal cannot draw it:
 - **An image and a video open on 1**, as in the window: a terminal picture, half blocks at worst
-  (10 §8) — the window's hand-off box until 10's X6 draws it. D10 is as in the window.
-- **HTML, HTM and styled XML open on their source, 3**, view 1 the page's hand-off (`the page is
-  drawn in the window — F12`; the hand-off box until X6); **plain XML and RSS on 1**, already their
-  source (09 §5). No snapshot: the engine runs inside a window (09 §2). In a terminal the opening
-  and the preview make the source and nothing of the page (`Pages::here`), and the set opens with
-  `Screen::TERMINAL` — on 3 for a page (`Screen::first_slot`); the page view is made when 1 is
-  chosen, a hand-off box. A page file's preview is handed over only in the backend it was made
-  for: after a switch it is made again, and a preparation Enter took over is opened again
-  (`preview::Host::fits`), so a hand-over opens as a fresh open there would.
+  (10 §8) — the window's hand-off box until 10's X7 draws it (X7-draw, X7-video). D10 is as in
+  the window.
+- **HTML, HTM and styled XML open on their source, 3**, view 1 the page's one-row hand-off (`the
+  page is drawn in the window — F12`, 10 §8; the page's `Web` region, 10 X6-regions); **plain XML
+  and RSS on 1**, already their source (09 §5). No snapshot: the engine runs inside a window
+  (09 §2). In a terminal the opening and the preview make the source and nothing of the page
+  (`Pages::here`), and the set opens with `Screen::TERMINAL` — on 3 for a page
+  (`Screen::first_slot`); the page view is made when 1 is chosen, its one-row hand-off. A page
+  file's preview is handed over only in the backend it was made for: after a switch it is made
+  again, and a preparation Enter took over is opened again (`preview::Host::fits`), so a
+  hand-over opens as a fresh open there would.
 - **The keys come from 10's translator** (`gui::term_input`): a terminal sends the character `1`,
   which it gives as `1`'s key and its text, no physical key — matched by the logical key, as §8
   matches it — and every press followed at once by its release (`term_input::RELEASES`, which the
