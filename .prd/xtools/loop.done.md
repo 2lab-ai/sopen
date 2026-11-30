@@ -738,3 +738,20 @@ One PR, the second of the editor units in the order a review of the editor the o
 | ID | Status | What | Who |
 |---|---|---|---|
 | ED-route | ✅ done 2026-12-01 | 12 §11, E29, E33, ER-1: a text typed in a terminal opens xtools's editor and ends with it (the window with a display, the TUI without), `--tui <text>` the same, above 256 MiB the viewer; any other run keeps VS Code / Zed; a terminal editor that is sopen is refused (its name, and `SOPEN_IN_TERMINAL_EDITOR`: the same editor on the same file, or four deep); `edit=` keeps its repository and opens on the path when the folder cannot be listed; `keeping…` until the latest edit is kept (the PR this ledger rides in) | coder |
+
+## R1 (part 18) — the WebKit tests wait on what they test, 2026-12-01
+
+One PR, a test-only F row made a unit by the owner's rule of 2026-11-30 (a flake becomes a unit when it blocks a second ship). It carries part 17 of this ledger: ED-route's PR is #216 · bbef0d73839c · preview-2026-11-30-2146-bbef0d73839c, installed on both hosts. On the installed build, `sopen --tui --here notes.txt` opened the editor at once and Esc ended it, exit 0; `GIT_EDITOR='sopen --tui --here' git commit -e -m …` made its commit after Esc.
+
+- **F-timing-web** (this ledger's PR): the WebKit scenarios (`web/mac/tests.rs`) wait at `PATIENCE` (60 s, under the 90 s watchdog, asserted at compile time) for everything WebKit does by itself — a page's load and title, a request reaching the server, a context menu, a snapshot, a view's release and its web process's end — where they waited 2, 5 or 10 s. A hang still fails, at its wait, by name. 09 WV-L1's 2 s is the time a machine at rest takes, printed, not a bound.
+  - **Sightings:** `wv_a_the_view_follows_web` failed `its web process ended: not within 2 s` on #209's macOS CI (2026-11-29) and on #216's (2026-11-30, `tests.rs:1512`, 4218 passed, 1 failed); #209's passed on its rerun and #216's on its next push, which touched no web code.
+  - **The stall, pinned:** `wv_a_a_web_process_held_up_at_the_close_still_ends` stops a view's web process (SIGSTOP) for 3 s at its close, as a loaded machine can hold it, and continues it (SIGCONT; at once if the scenario fails first). The process must still be there when it is continued, and the teardown's waits pass. With the process wait put back to 2 s it fails `its web process ended: not within 2 s` — CI's line; at `PATIENCE` it passes.
+  - The rules scenario waits for the row's count of three blocked before its one second for anything more to show; the scripts scenario waits for the title it expects before its half second for a script that would retitle the page.
+  - **Not changed**, none of it seen failing: a test server's 5 s read timeout per connection, and `a_stuck_child_ends`' 5 s over its 500 ms kill deadline (F-timing's row keeps them).
+- **Seen on the way:** ED-route's full Linux run failed `tree::tests::ts4::a_cells_run_whose_tree_never_settles_ends_at_its_watchdog` once ("it stalled on the scan"); alone it passed 5/5 on that tree and 5/5 on main. F-timing's row records it.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| F-timing-web | ✅ done 2026-12-01 | The WebKit scenarios wait at `PATIENCE` for what WebKit does by itself (they waited 2, 5, 10 s); WV-L1's 2 s is printed, not a bound. Two sightings (#209's and #216's macOS CI, `its web process ended: not within 2 s`). A SIGSTOP'd web process at the close pins it: RED at 2 s with CI's line, GREEN at `PATIENCE`; the module 5/5 (21 tests) with `SOPEN_REQUIRE_WEBKIT=1`. PR #___ · ____________ · preview-____ | coder |
