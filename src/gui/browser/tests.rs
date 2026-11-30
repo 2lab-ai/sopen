@@ -91,6 +91,14 @@ impl Browser {
         (self.editing.as_ref()).map(|e| e.backend == crate::edit::arm::Backend::Terminal)
     }
 
+    /// `SOPEN_STATE` `state` taken as a scripted run takes it, its folder listed again: the start
+    /// the command line makes (`edit=NAME;exit=editor`, 12 §11).
+    pub(crate) fn scripted_again(&mut self, state: &str) {
+        self.scripted(&crate::gui::State::parse(state).unwrap());
+        let dir = self.panels[self.active].dir.clone();
+        self.list(None, dir, None, None);
+    }
+
     /// The editor goes for good, its edits dropped (a test's reset between inputs).
     pub(crate) fn editing_drop(&mut self, ctx: &egui::Context) {
         if let Some(session) = self.editing.as_mut().and_then(|e| e.session.take()) {

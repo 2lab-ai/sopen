@@ -15,7 +15,12 @@ use stub::write_stub;
 /// environment that would forward the run (a default target) or change it (a receipt hook, a
 /// signal the caller ignores: [`default_signals`]).
 fn sopen_command(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sopen"));
+    isolated(Command::new(env!("CARGO_BIN_EXE_sopen")), home)
+}
+
+/// [`sopen_command`]'s environment on any `cmd`: a script whose own children are sopen (a
+/// stand-in `$EDITOR` caller) gives them the same.
+fn isolated(mut cmd: Command, home: &Path) -> Command {
     cmd.env("SOPEN_CACHE_DIR", home.join("cache"))
         .env("SOPEN_STATE_DIR", home.join("state"))
         .env("SOPEN_CONFIG", home.join("config.toml"))
@@ -23,7 +28,9 @@ fn sopen_command(home: &Path) -> Command {
         .env("VSCODE_EXTENSIONS", home.join("vscode-extensions"))
         // Never ask a real KWin (a test run inside a KDE session) to move a window.
         .env("SOPEN_RAISE", "0")
-        .env_remove("SOPEN_TARGET");
+        .env_remove("SOPEN_TARGET")
+        // A test run under a terminal editor sopen started (12 §11's re-entry guard).
+        .env_remove(sopen::zed::IN_TERMINAL_EDITOR);
     for key in sopen::forward::FORWARDED_ENV {
         cmd.env_remove(key);
     }
@@ -5362,4 +5369,578 @@ fn a_build_brew_did_not_install_refuses_update_and_switch_and_runs_no_brew() {
         "brew ran: {}",
         std::fs::read_to_string(&record).unwrap_or_default()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// ED-route (`.prd/12-editor.md` §11, E29, E33, ER-1): a text file opens xtools's editor, ending
+// with it. No test runs a plain `sopen <text>` on a terminal on macOS, where it opens a window
+// (`gui::display_available` is always true there): the window's route is `text_run`'s rows
+// (`src/main.rs`) and the browser kit's (`src/gui/browser/tests/s7.rs`); a plain run on a
+// terminal here is Linux's, with no display. Every run is `--here`, under `SOPEN_CONFIG` of its
+// own home ([`isolated`]).
+
+/// `cmd` run to its end on a terminal of its own: a pty of 100×30 (`TERM` set) that is the
+/// child's controlling terminal, its output and its standard error — and its input, unless
+/// `input` is `false` (then nothing: `< /dev/null`). The master is read on a thread, so nothing
+/// the child writes waits, until the child — the slave's last holder — is gone. The exit status
+/// and what reached the terminal; one deadline, [`RUN_LIMIT`], as [`finished`].
+fn on_a_terminal(mut cmd: Command, input: bool, what: &str) -> (std::process::ExitStatus, String) {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: out-pointers to two live ints and a live size; no name or termios asked for.
+    let made = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+    for fd in [master, slave] {
+        // SAFETY: fcntl on a descriptor openpty just returned: another test's child does not
+        // inherit it.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: the two descriptors openpty returned, owned here from now on.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let end = || std::process::Stdio::from(slave.try_clone().unwrap());
+    match input {
+        true => cmd.stdin(end()),
+        false => cmd.stdin(std::process::Stdio::null()),
+    };
+    cmd.stdout(end())
+        .stderr(end())
+        .env("TERM", "xterm-256color");
+    // SAFETY: setsid and ioctl are async-signal-safe; by then the slave is the child's output.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(1, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // The child holds the slave now: once it is gone, the master's reads end.
+    drop(cmd);
+    drop(slave);
+    let mut guard = Reaped(Some(child));
+    let shown = collected(Some(std::fs::File::from(master)));
+    let deadline = std::time::Instant::now() + RUN_LIMIT;
+    let status = loop {
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not end within {RUN_LIMIT:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    guard.0 = None;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let shown = shown
+        .recv_timeout(left)
+        .unwrap_or_else(|_| panic!("{what} exited, but its terminal did not hang up"));
+    (status, String::from_utf8_lossy(&shown).into_owned())
+}
+
+/// A folder `project` in `home` holding `notes.txt` (`plain notes`): the file.
+fn er_notes(home: &Path) -> PathBuf {
+    let dir = home.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "plain notes\n").unwrap();
+    file
+}
+
+/// ER-1 (E33, 10 T39 for text): `sopen --tui --here <text>` opens xtools with the editor on the
+/// file at once (the first settled screen, `SOPEN_CELLS`); Esc ends xtools with status 0, before
+/// any receipt is taken; typed text, Esc and Save in the prompt (focus on Cancel, three to the
+/// left) write the file and end with 0; F4 to the viewer, then Esc to the list, leaves xtools
+/// running — its receipt is what ends it there.
+#[test]
+fn er1_sopen_tui_text_opens_the_editor_and_esc_ends_with_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let cells = tmp.path().join("cells.txt");
+    let run = |keys: Option<&str>| {
+        let _ = std::fs::remove_file(&cells);
+        let mut cmd = sopen_command(tmp.path());
+        cmd.args(["--tui", "--here"])
+            .arg(&file)
+            .env("SOPEN_CELLS", &cells);
+        if let Some(keys) = keys {
+            cmd.env("SOPEN_KEYS", keys);
+        }
+        on_a_terminal(cmd, true, &format!("sopen --tui ({keys:?})"))
+    };
+    let (status, shown) = run(None);
+    assert!(status.success(), "{shown}");
+    let grid = std::fs::read_to_string(&cells).expect("its receipt");
+    assert!(
+        grid.contains("[■]") && grid.contains("notes.txt") && grid.contains("[Dir]"),
+        "the editor at once:\n{grid}"
+    );
+    let (status, shown) = run(Some("Esc"));
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
+    let (status, shown) = run(Some("text:X,Esc,Left,Left,Left,Enter"));
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert!(!cells.exists(), "xtools ran on after the Save");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Xplain notes\n");
+    let (status, shown) = run(Some("F4,Esc"));
+    assert!(status.success(), "{shown}");
+    let grid = std::fs::read_to_string(&cells).expect("still running: its receipt");
+    assert!(!grid.contains("[■]"), "the editor is gone:\n{grid}");
+}
+
+/// ER-1: a stand-in `$EDITOR` caller — `sh` running `$EDITOR "$1"` as git does, then writing a
+/// marker — with `EDITOR` the built sopen with `--tui --here`: the marker is written once sopen
+/// has ended, and by then the file holds what was typed and saved, and no receipt was taken
+/// (xtools ended with the editor, not after).
+#[test]
+fn er1_an_editor_caller_waits_until_the_editor_closes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let cells = tmp.path().join("cells.txt");
+    let marker = tmp.path().join("marker");
+    let mut cmd = isolated(Command::new("/bin/sh"), tmp.path());
+    cmd.arg("-c")
+        .arg(r#"eval "$EDITOR \"\$1\""; echo "exit $?" > "$2"; cat "$1" >> "$2""#)
+        .arg("caller")
+        .arg(&file)
+        .arg(&marker)
+        .env(
+            "EDITOR",
+            format!("{} --tui --here", env!("CARGO_BIN_EXE_sopen")),
+        )
+        .env("SOPEN_KEYS", "text:X,F2,Esc")
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "an $EDITOR caller");
+    assert!(status.success(), "{shown}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "exit 0\nXplain notes\n",
+        "{shown}"
+    );
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
+}
+
+/// ER-1 (E29, 12 E13): a text file above 256 MiB opens its viewer under `--tui`, not the editor,
+/// and says §6.2's line first: the size, the limit and Shift+F4. The file is sparse past its
+/// first lines.
+#[test]
+fn er1_a_text_above_256_mib_opens_its_viewer_with_the_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let big = tmp.path().join("big.txt");
+    std::fs::write(&big, "line one\nline two\n".repeat(4096)).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+    f.set_len(300 << 20).unwrap();
+    drop(f);
+    let cells = tmp.path().join("cells.txt");
+    let mut cmd = sopen_command(tmp.path());
+    cmd.args(["--tui", "--here"])
+        .arg(&big)
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "sopen --tui on 300 MiB");
+    assert!(status.success(), "{shown}");
+    assert!(
+        shown.contains("big.txt is 314.6 MB: the editor reads files of at most 256 MiB")
+            && shown.contains("Shift+F4"),
+        "{shown}"
+    );
+    let grid = std::fs::read_to_string(&cells).expect("its receipt");
+    assert!(
+        !grid.contains("[■]") && grid.contains("line one"),
+        "the viewer:\n{grid}"
+    );
+}
+
+/// ER-1, row 6 (10 §11): a `while read` loop runs sopen with its input a pipe — today's route,
+/// the stand-in VS Code launcher, as before ED-route.
+#[test]
+fn er1_a_text_file_from_a_while_read_loop_goes_to_vs_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let code = tmp.path().join("code");
+    let record = tmp.path().join("code-record");
+    write_stub(&code, recording_stub(&record));
+    let mut cmd = isolated(Command::new("/bin/sh"), tmp.path());
+    cmd.arg("-c")
+        .arg(r#"printf '%s\n' "$1" | while read -r f; do "$0" --here "$f" || exit 1; done"#)
+        .arg(env!("CARGO_BIN_EXE_sopen"))
+        .arg(&file)
+        .env("SOPEN_CODE", &code);
+    let out = finished(cmd, "sopen in a while read loop");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let real = std::fs::canonicalize(&file).unwrap();
+    assert_eq!(recorded(&record).trim(), real.to_str().unwrap());
+}
+
+/// ER-1 on Linux with no display (12 §11, Tensions): a plain `sopen <text>` on a terminal opens
+/// the editor in this terminal — typed, saved and left, status 0, the file holding it — never
+/// the editor CLI (none here) nor `$EDITOR` (a stand-in that changes nothing).
+#[cfg(target_os = "linux")]
+#[test]
+fn er1_without_a_display_sopen_text_is_the_tui_editor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let cells = tmp.path().join("cells.txt");
+    let mut cmd = sopen_command(tmp.path());
+    cmd.arg("--here")
+        .arg(&file)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("SOPEN_ZED", "")
+        .env_remove("VISUAL")
+        .env("EDITOR", "true")
+        .env("SOPEN_KEYS", "text:X,F2,Esc")
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "sopen <text> with no display");
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "Xplain notes\n",
+        "{shown}"
+    );
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
+}
+
+/// ER-1, row 6 on a terminal (Linux, no display: a wrong route opens no window): input not a
+/// terminal (`< /dev/null`), or `SOPEN_LIST` set with a terminal for both, keeps the stand-in VS
+/// Code launcher.
+#[cfg(target_os = "linux")]
+#[test]
+fn er1_row_6_on_a_terminal_keeps_vs_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let code = tmp.path().join("code");
+    let record = tmp.path().join("code-record");
+    write_stub(&code, recording_stub(&record));
+    let real = std::fs::canonicalize(&file).unwrap();
+    for (input, list) in [(false, None), (true, Some("1"))] {
+        let _ = std::fs::remove_file(&record);
+        let mut cmd = sopen_command(tmp.path());
+        cmd.arg("--here")
+            .arg(&file)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("SOPEN_CODE", &code);
+        if let Some(list) = list {
+            cmd.env("SOPEN_LIST", list);
+        }
+        let (status, shown) = on_a_terminal(cmd, input, "row 6 on a terminal");
+        assert!(status.success(), "{input} {list:?}: {shown}");
+        assert_eq!(recorded(&record).trim(), real.to_str().unwrap());
+    }
+}
+
+/// ER-1, the self-invocation guard wired in (12 §11): from a pipe, with no VS Code or Zed and
+/// `EDITOR` naming a program called `sopen` (a stand-in that only leaves a marker), sopen refuses
+/// with its one line and exit 1, and runs nothing — `$EDITOR` there would take the same route
+/// again. The stand-in is never sopen itself: no recursion can start here.
+#[test]
+fn er1_an_editor_that_is_sopen_is_refused_from_a_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("marker");
+    write_stub(
+        bin.join("sopen"),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    let mut cmd = sopen_command(tmp.path());
+    cmd.arg("--here")
+        .arg(&file)
+        .env("SOPEN_ZED", "")
+        .env_remove("VISUAL")
+        .env("EDITOR", format!("{} --tui", bin.join("sopen").display()));
+    let out = finished(cmd, "sopen with EDITOR naming sopen");
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let real = std::fs::canonicalize(&file).unwrap();
+    assert_eq!(
+        err,
+        format!(
+            "sopen: EDITOR is sopen, which would only run this again: this run opens no xtools \
+             editor (no terminal, or SOPEN_LIST / SOPEN_AUTOSAVE / SOPEN_AUTOEXPORT) and neither \
+             VS Code nor Zed can open {} here — set EDITOR to another editor\n",
+            real.display()
+        )
+    );
+    assert!(!marker.exists(), "the stand-in ran");
+}
+
+/// The longest a chain of `$EDITOR` sopens may take to end in [`er_bounded`]: a hard limit, its
+/// whole process group killed past it (a loop of nested sopens never ends by itself).
+const ER_CHAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The marker refusal's words, which each refusing sopen writes once.
+const ER_REENTRY: &str = "runs inside the terminal editor another sopen started";
+
+/// `cmd` (no input, a pipe for its output) run in a process group of its own, at most
+/// [`ER_CHAIN_LIMIT`]: past it, or as the test leaves, the whole group — every nested sopen and
+/// `sh` it started — is killed and reaped, and the test fails. Its exit and its standard error.
+fn er_bounded(mut cmd: Command, what: &str) -> (std::process::ExitStatus, String) {
+    use std::os::unix::process::CommandExt as _;
+    /// Kills the group on any way out, a panic included.
+    struct Group(Option<std::process::Child>);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                // SAFETY: the group this test made (`process_group(0)`): its leader's pid.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.wait();
+            }
+        }
+    }
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut group = Group(Some(cmd.spawn().unwrap()));
+    let err = collected(group.0.as_mut().unwrap().stderr.take());
+    let deadline = std::time::Instant::now() + ER_CHAIN_LIMIT;
+    let status = loop {
+        if let Some(status) = group.0.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: the chain did not end within {ER_CHAIN_LIMIT:?} (a loop of sopens)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // The leader is reaped; what of its group is left goes with it.
+    // SAFETY: the same group, its leader just reaped.
+    unsafe { libc::killpg(group.0.as_ref().unwrap().id() as libc::pid_t, libc::SIGKILL) };
+    group.0 = None;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let err = err
+        .recv_timeout(left)
+        .unwrap_or_else(|_| panic!("{what}: its standard error did not end"));
+    (status, String::from_utf8_lossy(&err).into_owned())
+}
+
+/// sopen on `notes.txt` from a pipe (row 6), no VS Code or Zed, `EDITOR` = `editor`: the
+/// terminal-editor fallback, bounded ([`er_bounded`]).
+fn er_editor_run(home: &Path, file: &Path, editor: &str) -> (std::process::ExitStatus, String) {
+    let mut cmd = sopen_command(home);
+    cmd.arg("--here")
+        .arg(file)
+        .env("SOPEN_ZED", "")
+        .env_remove("VISUAL")
+        .env("EDITOR", editor);
+    er_bounded(cmd, &format!("EDITOR={editor}"))
+}
+
+/// [`er_editor_run`] with [`sopen::zed::IN_TERMINAL_EDITOR`] set to `marker`: a sopen started
+/// under another sopen's terminal editor, or a stale marker.
+fn er_marked_run(
+    home: &Path,
+    file: &Path,
+    editor: &str,
+    marker: &str,
+) -> (std::process::ExitStatus, String) {
+    let mut cmd = sopen_command(home);
+    cmd.arg("--here")
+        .arg(file)
+        .env("SOPEN_ZED", "")
+        .env_remove("VISUAL")
+        .env("EDITOR", editor)
+        .env(sopen::zed::IN_TERMINAL_EDITOR, marker);
+    er_bounded(cmd, &format!("EDITOR={editor} under {marker}"))
+}
+
+/// The re-entry guard refuses a loop only — the same editor on the same file (12 §11). Under a
+/// marker for another file with the same editor (a shell in that editor, editing another file),
+/// for the same file with another editor, or one that does not read (a stale or foreign value),
+/// the terminal editor (a stand-in that writes the file) runs and sopen ends 0. The marker of
+/// this very run is refused, its line said, the stand-in not run: the control.
+#[test]
+fn er1_a_marker_for_another_run_is_no_loop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let other = file.with_file_name("other.txt");
+    std::fs::write(&other, "other\n").unwrap();
+    let editor = tmp.path().join("ed-stand-in");
+    write_stub(&editor, "#!/bin/sh\nprintf 'edited\\n' > \"$1\"\n");
+    let editor = editor.to_str().unwrap();
+    let marker = |depth: u32, editor: &str, path: &Path| {
+        sopen::zed::terminal_editor_marker(depth, std::ffi::OsStr::new(editor), path)
+    };
+    for (why, value) in [
+        ("another file, the same editor", marker(1, editor, &other)),
+        ("the same file, another editor", marker(1, "vi", &file)),
+        ("another file, three deep", marker(3, editor, &other)),
+        ("a stale pid", "4242".to_string()),
+        ("not hex", "1:zz:zz".to_string()),
+    ] {
+        std::fs::write(&file, "plain notes\n").unwrap();
+        let (status, err) = er_marked_run(tmp.path(), &file, editor, &value);
+        assert_eq!(status.code(), Some(0), "{why}: {err}");
+        assert!(!err.contains(ER_REENTRY), "{why}: {err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n", "{why}");
+    }
+    std::fs::write(&file, "plain notes\n").unwrap();
+    let (status, err) = er_marked_run(tmp.path(), &file, editor, &marker(1, editor, &file));
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(ER_REENTRY) && err.contains("same editor"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "plain notes\n");
+    // Four deep, another file: the depth's own line, the stand-in not run.
+    let (status, err) = er_marked_run(tmp.path(), &file, editor, &marker(4, editor, &other));
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains(ER_DEEP), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "plain notes\n");
+}
+
+/// The depth refusal's words at the cap (`sopen::zed::MAX_DEPTH`, 4).
+const ER_DEEP: &str = "sopen is 4 terminal editors deep";
+
+/// ER-1, the re-entry guard's depth cap (12 §11): a wrapper `$EDITOR` that runs sopen on the
+/// other of two files each time — notes, other, notes, … — never repeats the last editor and file
+/// a marker names; it is counted, a line each run, and holds back from its twentieth so a guard
+/// that fails still ends. It runs four times: the sopen under its fourth refuses, four terminal
+/// editors deep, with the depth's line, and the chain ends exit 1 within its hard limit.
+#[test]
+fn er1_a_cycle_over_two_files_stops_four_deep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let dir = file.parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("other.txt"), "other\n").unwrap();
+    let count = tmp.path().join("count");
+    let wrapper = tmp.path().join("alternate");
+    write_stub(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho run >> '{c}'\n[ \"$(wc -l < '{c}')\" -ge 20 ] && exit 9\n\
+             case \"$1\" in *notes.txt) o=other.txt ;; *) o=notes.txt ;; esac\n\
+             exec '{s}' --here '{d}'/\"$o\"\n",
+            c = count.display(),
+            d = dir.display(),
+            s = env!("CARGO_BIN_EXE_sopen")
+        ),
+    );
+    let (status, err) = er_editor_run(tmp.path(), &file, wrapper.to_str().unwrap());
+    let runs = std::fs::read_to_string(&count).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 4, "the wrapper ran {runs:?}: {err}");
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert_eq!(err.matches(ER_DEEP).count(), 1, "{err}");
+    assert!(!err.contains(ER_REENTRY), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "plain notes\n");
+}
+
+/// ER-1, the re-entry guard (12 §11): `EDITOR='env <sopen>'` — the name check sees `env`, `sh`
+/// starts sopen — and a quoted path with a space to a link of sopen — the name check sees half a
+/// path — each start one nested sopen, which finds the marker its parent set and refuses with
+/// its line, exit 1: the chain stops there, within its hard limit.
+#[test]
+fn er1_reentry_stops_env_sopen_and_a_quoted_link_at_one_nested_sopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let tools = tmp.path().join("my tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sopen"), tools.join("ed")).unwrap();
+    let quoted = format!("\"{}\"", tools.join("ed").display());
+    let env_sopen = format!("env {}", env!("CARGO_BIN_EXE_sopen"));
+    for editor in [env_sopen.as_str(), quoted.as_str()] {
+        let (status, err) = er_editor_run(tmp.path(), &file, editor);
+        assert_eq!(status.code(), Some(1), "{editor}: {err}");
+        assert_eq!(err.matches(ER_REENTRY).count(), 1, "{editor}: {err}");
+        assert!(err.contains("exited with"), "{editor}: {err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "plain notes\n");
+    }
+}
+
+/// ER-1, the re-entry guard (12 §11): a wrapper script that execs sopen — counted, a line each
+/// time it runs, and holding back from the sixth on, so a guard that fails still ends — runs
+/// once: its sopen refuses with the marker's line, exit 1.
+#[test]
+fn er1_reentry_stops_a_wrapper_that_execs_sopen_at_one_nested_sopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let count = tmp.path().join("count");
+    let wrapper = tmp.path().join("edit-wrapper");
+    write_stub(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho run >> '{c}'\n[ \"$(wc -l < '{c}')\" -gt 5 ] && exit 9\nexec '{s}' \"$@\"\n",
+            c = count.display(),
+            s = env!("CARGO_BIN_EXE_sopen")
+        ),
+    );
+    let (status, err) = er_editor_run(tmp.path(), &file, wrapper.to_str().unwrap());
+    let runs = std::fs::read_to_string(&count).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "the wrapper ran {runs:?}: {err}");
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert_eq!(err.matches(ER_REENTRY).count(), 1, "{err}");
+}
+
+/// The re-entry guard refuses sopen only: an unrelated editor whose name holds `sopen`
+/// (`mysopen-ed`, a stand-in that writes the file) runs, and sopen ends with 0, the file edited.
+#[test]
+fn er1_an_editor_named_like_sopen_but_not_sopen_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = er_notes(tmp.path());
+    let editor = tmp.path().join("mysopen-ed");
+    write_stub(&editor, "#!/bin/sh\nprintf 'edited\\n' > \"$1\"\n");
+    let (status, err) = er_editor_run(tmp.path(), &file, editor.to_str().unwrap());
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(!err.contains(ER_REENTRY), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+}
+
+/// ER-1 (12 §11) in a folder that cannot be listed (`chmod 311`): `sopen --tui --here` on a
+/// readable text there opens the editor on its path, and the typed, saved text is in the file
+/// once Esc has ended xtools with 0 — before, the start waited for a listing, the screen showed
+/// an empty list, and an `EDITOR=sopen` caller went on with the file unedited.
+#[test]
+fn er1_a_text_in_a_folder_that_cannot_be_listed_opens_the_editor() {
+    use std::os::unix::fs::PermissionsExt as _;
+    /// The folder readable again however the test leaves, so the temp dir goes.
+    struct Readable(PathBuf);
+    impl Drop for Readable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("f.txt");
+    std::fs::write(&file, "plain notes\n").unwrap();
+    let _readable = Readable(dir.clone());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() {
+        // Root reads any folder: nothing to show here.
+        return;
+    }
+    let cells = tmp.path().join("cells.txt");
+    let mut cmd = sopen_command(tmp.path());
+    cmd.args(["--tui", "--here"])
+        .arg(&file)
+        .env("SOPEN_KEYS", "text:X,F2,Esc")
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "sopen --tui in an unlistable folder");
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "Xplain notes\n",
+        "{shown}"
+    );
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
 }

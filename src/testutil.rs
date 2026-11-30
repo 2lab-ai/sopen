@@ -339,6 +339,16 @@ const MODE_ALLOWED: &[(&str, &str, &str)] = &[
         "a folder, given back",
     ),
     (
+        "src/gui/browser/tests/s7.rs",
+        "set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)",
+        "a folder that could not be listed, given back",
+    ),
+    (
+        "tests/cli.rs",
+        "set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)",
+        "a folder that could not be listed, given back",
+    ),
+    (
         "src/gui/hex/tests.rs",
         "(&dir, std::fs::Permissions::from_mode(0o500)",
         "the edits folder, blocked",

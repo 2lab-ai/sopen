@@ -16,7 +16,8 @@ viewers, the image, video, audio and hex editors, the git panel and the director
 ```sh
 sopen myserver:~/project           # folder → the xtools file browser: two panels, Enter views any file
 sopen --tui myserver:~/project     # the same file browser in this terminal; F12 moves it into a window and back
-sopen myserver:/var/log/app.log    # text → VS Code remote (Remote - SSH), else Zed
+sopen myserver:/etc/app.conf       # text → xtools's own editor on it; sopen ends when you leave it
+EDITOR=sopen git commit            # so sopen works as $EDITOR (no terminal: VS Code / Zed)
 sopen myserver:/tmp/shot.png       # image → view, rectangle crop / pixelize, cut / copy / paste, save back
 sopen myserver:/tmp/talk.mp4       # video → play, cut / copy / paste, crop → save back or a new file
 sopen myserver:/tmp/a.mp3          # audio → play, cut / copy / paste, mono → stereo → save back or a new file
@@ -61,6 +62,10 @@ sopen myserver:/srv/app        # two panels on the folder, as in Total Commander
 Rest the bar on a file and the other side previews it; `Enter` opens it in the viewer for its kind.
 `F4` edits a text file right there, in xtools's own editor (Turbo C keys, the list narrowed to a
 column with Dir and Git tabs, `F2` saves); `Shift+F4` opens it in VS Code / Zed instead.
+`sopen file.txt` typed in a terminal opens the same editor on the file — in the window, or in the
+terminal where there is no display — and returns when you leave it (`Esc`, asking first when there
+are unsaved edits), so `EDITOR=sopen` works; with its input or output not a terminal (a pipe, a
+launcher), text goes to VS Code / Zed.
 `F5` / `F6` copy and move (to a `host:/path` too) and `F7` makes a folder, never over anything;
 `F8` deletes, asking first. Inside a git work tree the other side is the repository's git panel:
 the graph, a commit's details and diffs, and every Git Graph action, each shown in a dialog first
@@ -125,6 +130,7 @@ are in it. Details: [docs/binary.md](docs/binary.md) and
 
 ```sh
 sopen --tui myserver:/srv/app      # the file browser in this terminal
+sopen --tui notes.txt              # its folder, the editor open on it; leaving the editor ends it
 ```
 
 ![sopen --tui in a terminal: the file browser on /srv/app drawn in text cells, the folder listed on the left, "[GUI]" on the title row, and on the right, where the preview would be, a box saying "F12 shows it in the window"](screenshots/tui.png)
@@ -193,8 +199,9 @@ fetches a copy for any local app and uploads your changes when you press Enter. 
   one. After a crash the next open offers them back.
 - **Nothing is installed on the remote.** It needs only sshd with its SFTP subsystem (the default);
   sopen installs and runs nothing there. The git panel runs the remote's own `git` over the same
-  connection and uploads nothing. Text goes to VS Code Remote - SSH or Zed, which
-  install their own remote server — that is the editor's, not sopen's.
+  connection and uploads nothing. Text that goes to VS Code Remote - SSH or Zed (`Shift+F4`, or
+  `sopen file.txt` with no terminal) is theirs: they install their own remote server — that
+  is the editor's, not sopen's.
   [What the remote needs](docs/requirements.md#what-the-remote-needs).
 - **Nothing is overwritten silently.** Every write first re-checks the remote file and writes
   nothing if it changed; a write goes to a temporary file that is renamed over the original.
@@ -230,8 +237,9 @@ source is not brew's and does not update itself this way. A file named `channel`
 - Media: `ffmpeg` and `ffprobe` (the formula installs them).
 - The git panel: git 2.20 or newer where the repository is.
 - `sopen stems`: its model (the formula installs it) and about 6.5 GB of memory at its peak.
-- Text: xtools's own editor for F4 in the file browser; otherwise (and for `Shift+F4`) VS Code — for
-  a remote file with its Remote - SSH extension — else Zed.
+- Text: xtools's own editor for `sopen file.txt` in a terminal and for F4 in the file browser;
+  otherwise (input or output not a terminal, and `Shift+F4`) VS Code — for a remote file with
+  its Remote - SSH extension — else Zed.
 - Linux: the ALSA and C++ runtimes, and a desktop session (X11 or Wayland) for the windows — or
   `--tui`.
 - The remote: only sshd with its SFTP subsystem.

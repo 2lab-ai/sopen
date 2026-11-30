@@ -2,13 +2,21 @@
 
 ```sh
 sopen --tui myserver:/srv/app      # the file browser in this terminal
-sopen --tui ./notes.txt            # its folder with its viewer open: F12 shows it, Esc the list
+sopen --tui ./notes.txt            # its folder with the editor open on it: Esc leaves it and ends sopen
+sopen --tui ./photo.png            # any other file: its folder with its viewer open, Esc the list
 ```
 
 `--tui` runs xtools in the terminal you typed it in, drawn in the same cells as its window — the
 same frames, colours and keys — Korean and other wide names two cells a character. Its input and
-output must be that terminal (in a pipe it is a usage error, exit 2). Without `--tui` nothing
-changes: a folder still opens in a window.
+output must be that terminal (in a pipe it is a usage error, exit 2). A text file opens in
+xtools's editor (above 256 MiB, in its viewer, with a line saying why), and sopen ends when you
+leave that editor — `Esc` or `F3`, asking first when there are unsaved edits; `F4` to its viewer,
+or another file opened from the column, keeps xtools running.
+
+Without `--tui`, a folder still opens in a window. A text file typed in a terminal (sopen's input
+and output both that terminal) opens the same editor and ends with it the same way: in a window
+where there is a display, in this terminal where there is none (Linux over ssh). With its input
+or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
 
 - **F12**, **Alt+G** (for a terminal that keeps F12) or a click on the title row's **`[GUI]`**
   moves it into a window on this machine, at the terminal's size, and back: F12 there, its

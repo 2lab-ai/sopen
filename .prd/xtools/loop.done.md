@@ -714,3 +714,27 @@ One PR, the first of the editor units in the order a review of the editor the ow
 | ID | Status | What | Who |
 |---|---|---|---|
 | ED-sel | ✅ done 2026-12-01 | 12 E41 + E42: a selection and a marked block, one slot of a kind; Tab indents a multi-line or whole-line range; Esc ends a selection first; F12 carries the range and its kind (switch state v5) (the PR this ledger rides in) | coder |
+
+## R1 (part 17) — the editor from the command line, 2026-12-01
+
+One PR, the second of the editor units in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"). It carries part 16 of this ledger: ED-sel's PR is #215 · 9120699561cd · preview-2026-11-30-1649-9120699561cd, installed on both hosts. On the installed build, Shift+↓ twice and `X` gave `1 Xthree`, and Esc with a selection stayed in the editor.
+
+- **ED-route** (this ledger's PR): 12 §11, E29, E33, ER-1.
+  - `sopen <text>` with input and output both a terminal opens xtools on the file's folder with the editor open on it, and xtools ends with that editor, exit 0, after its prompt. It is a window where there is a display, and this terminal where there is none. Above 256 MiB the viewer opens instead, with a line.
+  - `sopen --tui <text>` opens the editor too.
+  - Any other run keeps the route to VS Code / Zed.
+  - So `EDITOR=sopen` works. A real `git commit` made its commit after the editor closed, both through the window (`GIT_EDITOR='sopen --here'` on the Mac, the keys played by `SOPEN_KEYS`) and through the TUI (`GIT_EDITOR='sopen --tui --here'`, typed in tmux).
+  - Found on the way and fixed:
+    - Esc in a window that F12 opened from `--tui` closed only that window;
+    - the journal's change key missed a run's second Backspace;
+    - an `edit=` start lost its repository;
+    - `kept` showed before the latest edit was kept;
+    - a folder that cannot be listed left the editor unopened.
+  - **No self-invocation:** a terminal editor that is sopen itself is refused. It is caught by its name, and by a marker that sopen sets in the editor it runs: the same editor on the same file, or four such editors deep. Before, `EDITOR=sopen` with no terminal and no VS Code or Zed ran sopen with no end.
+- **ED-new** stays open: E47 cut to a local path that does not exist. An empty buffer opens; its first Save creates the file exclusively; a file that appeared meanwhile goes to E22's conflict. It is a planned row in 12 §16, next in ED-units.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| ED-route | ✅ done 2026-12-01 | 12 §11, E29, E33, ER-1: a text typed in a terminal opens xtools's editor and ends with it (the window with a display, the TUI without), `--tui <text>` the same, above 256 MiB the viewer; any other run keeps VS Code / Zed; a terminal editor that is sopen is refused (its name, and `SOPEN_IN_TERMINAL_EDITOR`: the same editor on the same file, or four deep); `edit=` keeps its repository and opens on the path when the folder cannot be listed; `keeping…` until the latest edit is kept (the PR this ledger rides in) | coder |

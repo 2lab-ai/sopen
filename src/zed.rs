@@ -1,6 +1,8 @@
-//! Text editors (spec §3 A2), also the file browser's F4 for a folder or a file (spec §3a): VS
-//! Code first, then Zed. Locate the CLI, build its arguments, spawn it detached. When neither is
-//! present, text falls back to `$VISUAL` / `$EDITOR` in the terminal.
+//! Text editors (spec §3 A2) for text that does not open xtools's own editor (`.prd/12-editor.md`
+//! §11: input or output not a terminal), also the file browser's F4 on a folder and Shift+F4 on
+//! anything (spec §3a): VS Code first, then Zed. Locate the CLI, build its arguments, spawn it
+//! detached. When neither is present, text falls back to `$VISUAL` / `$EDITOR` in the terminal —
+//! refused where that would run sopen again ([`refuse_sopen`]).
 
 use anyhow::{bail, Context, Result};
 use std::ffi::{OsStr, OsString};
@@ -327,17 +329,193 @@ fn editor_wait(value: Option<&OsStr>) -> Duration {
 
 /// `$VISUAL`, then `$EDITOR`, then `vi`.
 pub fn terminal_editor() -> OsString {
-    ["VISUAL", "EDITOR"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .find(|v| !v.is_empty())
-        .unwrap_or_else(|| OsString::from("vi"))
+    terminal_editor_named().1
 }
 
-/// Runs the terminal editor on `file` and waits. The editor value may carry arguments
-/// (`code -w`), so it goes through `sh -c '<editor> "$@"'` the way git runs `$EDITOR`.
+/// [`terminal_editor`] and the variable it came from (`None`: the `vi` it falls back to).
+fn terminal_editor_named() -> (Option<&'static str>, OsString) {
+    ["VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(|v| (Some(name), v))
+        })
+        .unwrap_or_else(|| (None, OsString::from("vi")))
+}
+
+/// Whether the terminal editor `editor` — a `$VISUAL` / `$EDITOR` value, its arguments and all —
+/// is sopen itself: its first word's file name is `sopen`, or that word resolves to `me` (this
+/// sopen, `std::env::current_exe`): a path as it is, a bare name looked up on `path` as `sh`
+/// looks it up, both followed through their links.
+pub fn names_sopen(editor: &OsStr, me: Option<&Path>, path: Option<&OsStr>) -> bool {
+    let text = editor.to_string_lossy();
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    // A quoted first word, as `sh` reads it.
+    let first = first.trim_matches(['"', '\'']);
+    if Path::new(first)
+        .file_name()
+        .is_some_and(|name| name == "sopen")
+    {
+        return true;
+    }
+    let Some(me) = me.and_then(|me| std::fs::canonicalize(me).ok()) else {
+        return false;
+    };
+    let found = match first.contains('/') {
+        true => Some(PathBuf::from(first)),
+        false => path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join(first))
+            .find(|candidate| is_executable(candidate)),
+    };
+    found
+        .and_then(|found| std::fs::canonicalize(found).ok())
+        .is_some_and(|found| found == me)
+}
+
+/// Set in the environment of the terminal editor sopen runs ([`run_terminal_editor`]): how many
+/// terminal editors of sopens deep it is, that editor's value and the file it is given
+/// ([`terminal_editor_marker`]). A sopen that would run the same editor on the same file under it
+/// is the same run again — `EDITOR=sopen` reached through `env`, a wrapper script, a quoted path
+/// or a link — and its fallback is refused ([`refuse_sopen`]); so is a sopen [`MAX_DEPTH`] deep,
+/// whatever it edits (a cycle over two files, or two editors). A shell or a sopen under that
+/// editor that edits another file, or picks another editor, at a lesser depth runs. Never
+/// forwarded to a HOST.
+pub const IN_TERMINAL_EDITOR: &str = "SOPEN_IN_TERMINAL_EDITOR";
+
+/// The depth of terminal editors ([`IN_TERMINAL_EDITOR`]) at which a sopen's own fallback to one
+/// is refused: one inside four, each started by a sopen.
+pub const MAX_DEPTH: u32 = 4;
+
+/// [`IN_TERMINAL_EDITOR`]'s value for the terminal editor `depth` deep, `editor` (the `$VISUAL` /
+/// `$EDITOR` value, arguments and all) run on `path` (followed through its links where it
+/// exists): `<depth>:<editor>:<path>`, the depth in decimal and the other two as hex, so any bytes
+/// go through.
+pub fn terminal_editor_marker(depth: u32, editor: &OsStr, path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = canonical(path);
+    format!(
+        "{depth}:{}:{}",
+        hex(editor.as_bytes()),
+        hex(path.as_os_str().as_bytes())
+    )
+}
+
+/// `path` followed through its links, where it exists; else as given.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// What a [`terminal_editor_marker`] value says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Marker {
+    depth: u32,
+    editor: OsString,
+    path: PathBuf,
+}
+
+/// The [`Marker`] a [`terminal_editor_marker`] value names; `None` for any value it does not make
+/// (a stale or foreign one, a depth that is not a number, empty halves, a byte that is not hex).
+fn read_marker(value: &OsStr) -> Option<Marker> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let unhex = |s: &str| -> Option<Vec<u8>> {
+        if s.is_empty() || !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    };
+    let mut parts = value.to_str()?.split(':');
+    let (depth, editor, path) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || depth.is_empty() || !depth.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(Marker {
+        depth: depth.parse().ok()?,
+        editor: OsString::from_vec(unhex(editor)?),
+        path: PathBuf::from(OsString::from_vec(unhex(path)?)),
+    })
+}
+
+/// How many terminal editors of sopens deep the marker `value` says this sopen is: 0 for none,
+/// and for one that does not read.
+fn depth_of(value: Option<&OsStr>) -> u32 {
+    value.and_then(read_marker).map_or(0, |m| m.depth)
+}
+
+/// Why running `editor` on `would_pass` under the marker `value` is refused, if it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// The same editor on the same file as the run the marker names.
+    Loop,
+    /// This many terminal editors deep: [`MAX_DEPTH`] or more.
+    Deep(u32),
+}
+
+/// [`Again`] for running `editor` on `would_pass` (`None`: not known yet, a remote file's copy)
+/// under the marker `value`; `None` when that is no loop. A marker that does not read is none.
+fn again(value: Option<&OsStr>, editor: &OsStr, would_pass: Option<&Path>) -> Option<Again> {
+    let marker = value.and_then(read_marker)?;
+    let same = |path: &Path| marker.editor == editor && marker.path == canonical(path);
+    if would_pass.is_some_and(same) {
+        return Some(Again::Loop);
+    }
+    (marker.depth >= MAX_DEPTH).then_some(Again::Deep(marker.depth))
+}
+
+/// Refuses the terminal editor on `shown` where it would take this same route again — a run
+/// that opens no xtools editor (no terminal, or a hook that keeps it windowless) and no VS Code
+/// or Zed that can open it — and again, each sopen waiting for the next: when `$VISUAL` /
+/// `$EDITOR` is sopen itself ([`names_sopen`], the clearer line), when this sopen runs under the
+/// terminal editor another sopen started with the same editor on the same file, `would_pass`
+/// (`None` where that file is not known yet: a remote one's copy, which [`run_terminal_editor`]
+/// checks), and when it is [`MAX_DEPTH`] such editors deep ([`IN_TERMINAL_EDITOR`]).
+pub fn refuse_sopen(shown: &str, would_pass: Option<&Path>) -> Result<()> {
+    let (var, editor) = terminal_editor_named();
+    if let Some(var) = var {
+        let me = std::env::current_exe().ok();
+        let path = std::env::var_os("PATH");
+        if names_sopen(&editor, me.as_deref(), path.as_deref()) {
+            bail!(
+                "{var} is sopen, which would only run this again: this run opens no xtools \
+                 editor (no terminal, or SOPEN_LIST / SOPEN_AUTOSAVE / SOPEN_AUTOEXPORT) and \
+                 neither VS Code nor Zed can open {shown} here — set {var} to another editor"
+            );
+        }
+    }
+    let marker = std::env::var_os(IN_TERMINAL_EDITOR);
+    match again(marker.as_deref(), &editor, would_pass) {
+        None => Ok(()),
+        Some(Again::Loop) => bail!(
+            "{shown} was not opened: this sopen runs inside the terminal editor another sopen \
+             started on this same file, and it would run that same editor ({}) on it again — \
+             this run opens no xtools editor and neither VS Code nor Zed can open it here; \
+             refused, so that EDITOR=sopen cannot loop: set VISUAL or EDITOR to another editor",
+            editor.to_string_lossy()
+        ),
+        Some(Again::Deep(depth)) => bail!(
+            "sopen is {depth} terminal editors deep (each one's sopen ran its terminal editor \
+             again), so {shown} was not opened: this run opens no xtools editor and neither VS \
+             Code nor Zed can open it here; set VISUAL or EDITOR to another editor"
+        ),
+    }
+}
+
+/// Runs the terminal editor on `file` and waits, [`IN_TERMINAL_EDITOR`] (one deeper than this
+/// sopen, this editor, this file) in its environment. The editor value may carry arguments
+/// (`code -w`), so it goes through `sh -c '<editor> "$@"'` the way git runs `$EDITOR`. One that
+/// would take this route again is refused first ([`refuse_sopen`]).
 pub fn run_terminal_editor(file: &Path) -> Result<()> {
+    refuse_sopen(&file.display().to_string(), Some(file))?;
     let editor = terminal_editor();
+    let depth = depth_of(std::env::var_os(IN_TERMINAL_EDITOR).as_deref()).saturating_add(1);
     let mut script = editor.clone();
     script.push(" \"$@\"");
     let status = Command::new("sh")
@@ -345,6 +523,10 @@ pub fn run_terminal_editor(file: &Path) -> Result<()> {
         .arg(&script)
         .arg(&editor)
         .arg(file)
+        .env(
+            IN_TERMINAL_EDITOR,
+            terminal_editor_marker(depth, &editor, file),
+        )
         .status()
         .with_context(|| format!("cannot run {}", editor.to_string_lossy()))?;
     if !status.success() {
@@ -356,6 +538,128 @@ pub fn run_terminal_editor(file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 12 §11, ED-route: a `$VISUAL` / `$EDITOR` that is sopen itself — by its first word's file
+    /// name, or by what that word resolves to (a path, a link, a name on PATH) — is refused, so
+    /// `EDITOR=sopen` with no terminal and no VS Code or Zed never runs sopen again; any other
+    /// editor, arguments and all, runs. The real recursion is never run: this is the choice alone.
+    #[test]
+    fn the_terminal_editor_that_is_sopen_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let me = dir.join("build").join("sopen-test-binary");
+        std::fs::create_dir(dir.join("build")).unwrap();
+        // Never run: stand-ins for this sopen and another editor, executable as PATH needs.
+        crate::testutil::write_stub(&me, "#!/bin/sh\nexit 1\n");
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // `ed2` on PATH is a link to this sopen; `vim` there is another program.
+        std::os::unix::fs::symlink(&me, bin.join("ed2")).unwrap();
+        crate::testutil::write_stub(bin.join("vim"), "#!/bin/sh\nexit 1\n");
+        let link = dir.join("my-editor");
+        std::os::unix::fs::symlink(&me, &link).unwrap();
+        let path = std::env::join_paths([dir.join("empty"), bin.clone()]).unwrap();
+        let is = |editor: &str| names_sopen(OsStr::new(editor), Some(&me), Some(&path));
+        // By name, wherever it is and whatever follows it.
+        for editor in [
+            "sopen",
+            "sopen --tui --here",
+            "/opt/homebrew/bin/sopen",
+            "  ./sopen --here",
+            "\"/usr/local/bin/sopen\" --tui",
+        ] {
+            assert!(is(editor), "{editor:?}");
+        }
+        // By what it resolves to: this binary itself, a link to it, a name on PATH linked to it.
+        let shown = me.display().to_string();
+        for editor in [shown.as_str(), link.to_str().unwrap(), "ed2", "ed2 -w"] {
+            assert!(is(editor), "{editor:?}");
+        }
+        // Any other editor runs.
+        for editor in [
+            "vim",
+            "vim -u NONE",
+            "code -w",
+            "nano",
+            "sopen-wrapper",
+            "",
+            "  ",
+        ] {
+            assert!(!is(editor), "{editor:?}");
+        }
+        // With no sopen to compare with, only the name decides.
+        assert!(!names_sopen(OsStr::new("ed2"), None, Some(&path)));
+        assert!(names_sopen(OsStr::new("sopen -w"), None, None));
+        // The re-entry marker names its depth, the editor and the file, any bytes in either; a
+        // loop is the same editor on the same file (through a link too), nothing else.
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = OsStr::from_bytes(b"ed \xff:\n x");
+        let marker = terminal_editor_marker(1, odd, &me);
+        assert_eq!(
+            read_marker(OsStr::new(&marker)),
+            Some(Marker {
+                depth: 1,
+                editor: odd.to_os_string(),
+                path: me.clone()
+            })
+        );
+        let m = Some(OsStr::new(&marker));
+        assert_eq!(again(m, odd, Some(&me)), Some(Again::Loop));
+        assert_eq!(
+            again(m, odd, Some(&link)),
+            Some(Again::Loop),
+            "through a link"
+        );
+        assert_eq!(again(m, odd, Some(&bin.join("vim"))), None, "another file");
+        assert_eq!(
+            again(m, OsStr::new("vi"), Some(&me)),
+            None,
+            "another editor"
+        );
+        assert_eq!(again(m, odd, None), None, "the file not known yet");
+        for junk in [
+            "",
+            "4242",
+            "zz:zz",
+            "6869:2f",
+            "1:6869:",
+            "1::2f",
+            "1:6:2f",
+            "1:+f:2f",
+            "+1:69:2f",
+            "x:69:2f",
+            ":69:2f",
+            "1:69:2f:2f",
+            "99999999999:69:2f",
+        ] {
+            let junk = Some(OsStr::new(junk));
+            assert_eq!(
+                (again(junk, odd, Some(&me)), depth_of(junk)),
+                (None, 0),
+                "{junk:?}"
+            );
+        }
+        assert_eq!((again(None, odd, Some(&me)), depth_of(None)), (None, 0));
+        // The depth cap: 3 deep runs whatever it edits, 4 deep (and more) is refused; the depth
+        // reads back as written.
+        let deep = |depth: u32| terminal_editor_marker(depth, OsStr::new("vi"), &me);
+        for (depth, want) in [
+            (3, None),
+            (4, Some(Again::Deep(4))),
+            (9, Some(Again::Deep(9))),
+        ] {
+            let marker = deep(depth);
+            let m = Some(OsStr::new(&marker));
+            assert_eq!(depth_of(m), depth);
+            assert_eq!(again(m, odd, Some(&bin.join("vim"))), want, "{depth}");
+        }
+        // The same editor on the same file at depth 4: the loop's own line first.
+        let marker = terminal_editor_marker(4, odd, &me);
+        assert_eq!(
+            again(Some(OsStr::new(&marker)), odd, Some(&me)),
+            Some(Again::Loop)
+        );
+    }
 
     /// `SOPEN_EDITOR_WAIT` is seconds, capped at 120; anything else is the usual 3 s — never
     /// "until it exits".

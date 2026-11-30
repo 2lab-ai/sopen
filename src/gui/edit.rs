@@ -810,6 +810,9 @@ pub struct EditView {
     /// The git letter (§10): ED-git's to give.
     git: Option<char>,
     keep: Keep,
+    /// The document's [`EditView::version`] the journal's `keep` was told of: a `kept` said of an
+    /// older one is `keeping…` (07 §3: the generation holding the latest edit).
+    kept_at: u64,
     said: Option<Said>,
     /// The editor has the keyboard: a double frame, the caret, the input method.
     focused: bool,
@@ -869,6 +872,7 @@ impl EditView {
             encoding,
             git: None,
             keep: Keep::Clean,
+            kept_at: 0,
             said: None,
             focused: true,
             covered: false,
@@ -968,9 +972,18 @@ impl EditView {
         self.git = letter;
     }
 
-    /// The journal's state (§9.5): the status row's `unsaved — kept`.
+    /// The journal's state (§9.5) for the document as it is now: the status row's `unsaved —
+    /// kept`, which an edit after it turns into `unsaved — keeping…` until the journal, told of
+    /// that edit, says kept again (07 §3).
     pub fn set_keep(&mut self, keep: Keep) {
         self.keep = keep;
+        self.kept_at = self.version;
+    }
+
+    /// The document's version: one more at each change, its keys' and what changes it from
+    /// outside them ([`EditView::editor_mut`]) — what the journal is told after (§9.5).
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The views on the title row (08 §8), or none.
@@ -1741,6 +1754,8 @@ impl EditView {
         let kept = match (&self.keep, self.ed.buffer().is_saved()) {
             (_, true) => None,
             (Keep::Clean, false) => Some("unsaved".to_string()),
+            // An edit since the journal said kept is not kept until it says so again (07 §3).
+            (Keep::Kept, false) if self.kept_at != self.version => Some(Keep::Keeping.line("")),
             (Keep::Kept, false) => Some("unsaved — kept".to_string()),
             (keep, false) => Some(keep.line("")),
         };

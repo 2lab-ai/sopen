@@ -4716,3 +4716,38 @@ fn ew1_the_editors_unsaved_edit_crosses_the_switch_and_back() {
     assert!(screen.contains("abx"), "{screen}");
     assert!(!screen.contains("╚═* "), "clean:\n{screen}");
 }
+
+/// 12 E33 through the switch in one process (ED-route): `sopen --tui <text file>`'s start
+/// (`edit=`, `exit=editor`), its editor moved into a window by F12 and left there by Esc — the
+/// window closes, and back in the terminal xtools ends too, as it would have had Esc been pressed
+/// here.
+#[test]
+fn er1_the_starts_editor_ends_xtools_from_a_switched_window() {
+    let fx = fixture_with(0, &["notes.txt"]);
+    fx.b.borrow_mut()
+        .scripted_again("edit=notes.txt;exit=editor");
+    let (mut b, tape, _bytes) = backend(&fx, 100, 30, false);
+    tape.0.borrow_mut().events.push_back(plain(KeyCode::F(12)));
+    let browser = fx.b.clone();
+    let mut switch = move |b: &mut Backend<Tape, Bytes>| {
+        to_window(b, &browser, Ok(Place::Here), no_host, |mut switched| {
+            let mut drv = Driver::new(800.0, 480.0);
+            drv.as_shell();
+            drv.until(&mut switched, 20, |w| w.ready());
+            // The pass the backend changes in drops its keys (they were read for the other one).
+            drv.idle(&mut switched, 2);
+            assert_eq!(
+                browser.borrow().editing_in_terminal(),
+                Some(false),
+                "the editor moved into the window"
+            );
+            drv.key(&mut switched, Key::Escape, Modifiers::NONE);
+            drv.idle(&mut switched, 2);
+            assert!(drv.window_closed, "Esc there closed the window");
+            Ok(())
+        })
+    };
+    let mut win = Shared(fx.b.clone());
+    assert_eq!(b.run(&mut win, &mut switch).unwrap(), End::Closed);
+    assert!(fx.b.borrow().editing_file().is_none());
+}
