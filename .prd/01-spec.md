@@ -544,7 +544,8 @@ too, where F3 closes it as ⌘W does.
   viewer goes is waited for before sopen exits, its result printed, as its own window's opener
   does. An opening still running when the window closes is stopped.
 - F4 in a viewer edits its file in xtools's editor at the viewer's place (12 §6.2), and Esc
-  comes back to the viewer; Shift+F4 opens it in the external editor, the viewer staying.
+  comes back to the viewer (with a selection shown, the first Esc only ends it, 12 E41); Shift+F4
+  opens it in the external editor, the viewer staying.
 - **Without a display** (Linux over ssh) a folder opens in the editor as before message 12, with
   one line on stderr saying why. `SOPEN_LIST` prints the browser's listing (the path, a row per
   entry, the foot) instead of a window; a scripted save or export (`SOPEN_AUTOSAVE`,

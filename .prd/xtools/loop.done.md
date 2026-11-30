@@ -697,3 +697,20 @@ One PR, the owner's report after #212: "한글 입력은 잘되는데 디폴트 
 | ID | Status | What | Who |
 |---|---|---|---|
 | F-font | ✅ done 2026-11-30 | JetBrains Mono NL is the default font in the 8×16 cell; the VGA font draws frames and the CP437 glyphs it lacks; Hangul's foot stays in its row on Noto CJK, WenQuanYi Zen Hei and Apple SD Gothic Neo at 1× and 2×, centred in its two cells; fonts' notices ship in THIRD-PARTY-NOTICES (the PR this ledger rides in) | coder |
+
+## R1 (part 16) — the editor's selection, 2026-12-01
+
+One PR, the first of the editor units in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"). It carries part 15 of this ledger: F-font's PR is #214 · 068414dd75d1 · preview-2026-11-30-1313-068414dd75d1. After that deploy, the laptop came back online, took the same preview, and ran `gui::fonts` headless under `SOPEN_REQUIRE_CJK=1`: 11 passed on its own Noto Sans Mono CJK KR.
+
+- **ED-sel** (this ledger's PR): 12 E41 and E42. The editor's one block becomes a range of a kind:
+  - A selection (Shift with a motion, a drag, Ctrl/⌘+A, a Find match) is replaced by typing, paste, Enter or Hangul, and deleted by Del or Backspace. A plain motion, a click or Esc ends it.
+  - A marked block (Ctrl+K B, K, L, T) stays through all of those.
+  - Tab on a range that holds a line break, or on a selection of a whole line, indents the lines and keeps the range.
+  - Undo, Redo and F12 (switch state v5) keep the range with its kind, a marked block's markers in the order they were set.
+  - Before, Backspace after a plain move deleted an old block off screen, typing went in beside a selection, and Esc with a selection left the editor.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| ED-sel | ✅ done 2026-12-01 | 12 E41 + E42: a selection and a marked block, one slot of a kind; Tab indents a multi-line or whole-line range; Esc ends a selection first; F12 carries the range and its kind (switch state v5) (the PR this ledger rides in) | coder |

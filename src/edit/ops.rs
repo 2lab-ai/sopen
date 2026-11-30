@@ -13,10 +13,17 @@
 //!   checkpoints before it ([`Cols`]); ↑ ↓ find the target line first, and walk the column only as
 //!   far as that line could reach. CP949 with no sync byte within its look-back W falls back to
 //!   the line's start, as the viewer's rules have no proof there either (08 D28).
-//! - **The block** is Turbo's ([`Block`]): two markers that stay where text is inserted at them,
-//!   kept while the caret moves (persistent: typing does not replace it), shown while begin <
-//!   end and not hidden. Del and Backspace delete it while it is shown; Shift with a move
-//!   extends it from its other end.
+//! - **The range** ([`Block`], E41) is one slot of two markers that stay where text is inserted
+//!   at them, shown while begin < end and not hidden, of a [`Kind`]. A **selection** (Shift with
+//!   a move, a drag, Ctrl/⌘+A, Find's match) is replaced by typing, Enter, a commit and a paste
+//!   in one step, deleted by Del and Backspace, and ended by a move without Shift, a click and
+//!   Esc; Shift extends a selection from its other end, and otherwise starts one at the caret,
+//!   in place of a marked block (a Shift that does not move the caret leaves the range). A
+//!   **marked block** (Ctrl+K B, K, L, T) is Turbo's persistent one: typing, a paste, Del,
+//!   Backspace, moves and clicks act at the caret and leave it. Copy, Cut and the Ctrl+K commands
+//!   act on either (V moves to the caret, so a selection's never). Tab and Shift+Tab with a range
+//!   over a line break, or a selection of a whole line, indent and unindent its lines (E42); Tab
+//!   replaces a selection of part of a line with an indent.
 //! - **The clipboard** (E36): Copy and Cut give a [`Clip`] — the decoded text and the block's
 //!   pieces and bytes. A paste of its text — compared with line breaks as LF, as both pastes
 //!   give them — puts its bytes back, the undecodable ones too: its pieces where its line ends
@@ -41,7 +48,8 @@
 //!   is held until [`Editor::answer`]; meanwhile no other edit, undo or redo is made, so the held
 //!   edit's offsets stay true.
 //! - **Undo** (§7.3): typing (Overwrite's too) and Enter in one run, a Backspace run, a Del run;
-//!   every other command one step; each with the caret and the block before and after it.
+//!   every other command one step; each with the caret and the range, its kind too, before and
+//!   after it. Making, moving or ending a range is no step (every move seals the run).
 //! - **Find** (E28) matches decoded characters, a line's ending as one `\n`, with Turbo C 2.0's
 //!   options ([`Options`]; G as the research note reads it, `research/editor.md` §1.4 [추정]).
 //!   Replace with N is one pass, forward or back, and one change.
@@ -90,12 +98,25 @@ thread_local! {
     static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Turbo's block: two markers, shown while the begin is before the end and it is not hidden.
+/// What made the range (E41): a selection or Turbo's marked block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Shift with a motion, a drag or Shift+click, Ctrl/⌘+A, Find's match: typing and a paste
+    /// replace it, Del and Backspace delete it, a motion without Shift, a click and Esc end it.
+    Selection,
+    /// Ctrl+K B, K, L, T or the Block menu: it stays through typing, a paste, Del, Backspace,
+    /// moves and clicks, which act at the caret.
+    Marked,
+}
+
+/// The range: two markers, shown while the begin is before the end and it is not hidden, and
+/// what made it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Block {
     pub begin: u64,
     pub end: u64,
     pub hidden: bool,
+    pub kind: Kind,
 }
 
 impl Block {
@@ -105,7 +126,7 @@ impl Block {
     }
 }
 
-/// The caret and the block: what an undo or a redo gives back (§7.3).
+/// The caret and the range, its kind too: what an undo or a redo gives back (§7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sel {
     pub caret: u64,
@@ -1382,9 +1403,17 @@ impl Editor {
         self.sel.caret
     }
 
-    /// The block's bytes while it is shown.
+    /// The range's bytes while it is shown, whatever its kind.
     pub fn shown(&self) -> Option<Range<u64>> {
         self.sel.block.and_then(|b| b.shown())
+    }
+
+    /// The range's bytes while it is shown and a selection (E41).
+    pub fn selection(&self) -> Option<Range<u64>> {
+        self.sel
+            .block
+            .filter(|b| b.kind == Kind::Selection)
+            .and_then(|b| b.shown())
     }
 
     pub fn bom(&self) -> u64 {
@@ -1416,12 +1445,20 @@ impl Editor {
     }
 
     // ---------------------------------------------------------------------------------------
-    // The caret and the block.
+    // The caret and the range.
 
+    /// The caret to `to`. `extend` (Shift, a drag): the selection from its other end — or, with
+    /// none shown, a new one from the caret, in place of a marked block; a Shift that does not
+    /// move the caret (at the file's ends, a Shift+click on it) leaves the range as it is. Else a
+    /// selection ends and a marked block stays (E41). Never an undo step: the run is sealed.
     fn go(&mut self, to: u64, extend: bool) {
         let from = self.sel.caret;
+        if extend && to == from {
+            self.buffer.seal();
+            return;
+        }
         if extend {
-            let anchor = match self.shown() {
+            let anchor = match self.selection() {
                 Some(r) if r.end == from => r.start,
                 Some(r) if r.start == from => r.end,
                 _ => from,
@@ -1430,13 +1467,43 @@ impl Editor {
                 begin: anchor.min(to),
                 end: anchor.max(to),
                 hidden: false,
+                kind: Kind::Selection,
             });
+        } else {
+            self.end_selection();
         }
         self.sel.caret = to;
         self.buffer.seal();
     }
 
-    /// A move of the caret (§5.1); `extend`: Shift, the block from its other end.
+    /// Esc (E41), and a move without Shift: a selection ends — shown or not — and a marked block
+    /// stays. Whether a shown selection ended (Esc then does nothing else).
+    pub fn end_selection(&mut self) -> bool {
+        let shown = self.selection().is_some();
+        if self.sel.block.is_some_and(|b| b.kind == Kind::Selection) {
+            self.sel.block = None;
+        }
+        shown
+    }
+
+    /// The caret and the range put back as `sel` has them, its kind too (Replace's pass: where it
+    /// found nothing more, ED-dialogs): no edit, no undo step; each place on a character start.
+    pub fn set_sel(&mut self, sel: Sel) {
+        let d = self.doc();
+        let sel = Sel {
+            caret: d.place(sel.caret),
+            block: sel.block.map(|b| Block {
+                begin: d.place(b.begin),
+                end: d.place(b.end),
+                ..b
+            }),
+        };
+        self.sel = sel;
+        self.goal = None;
+        self.buffer.seal();
+    }
+
+    /// A move of the caret (§5.1); `extend`: Shift, the selection from its other end (E41).
     pub fn move_caret(&mut self, motion: Motion, extend: bool) {
         let d = Doc {
             b: &self.buffer,
@@ -1496,7 +1563,8 @@ impl Editor {
         self.go(to, extend);
     }
 
-    /// A click (`extend` false) or a drag or Shift+click (true) at byte `at`.
+    /// A click (`extend` false: a selection ends) or a drag or Shift+click (true: the selection
+    /// extended) at byte `at`.
     pub fn place(&mut self, at: u64, extend: bool) {
         let to = self.doc().place(at);
         self.goal = None;
@@ -1508,13 +1576,14 @@ impl Editor {
         self.overwrite = !self.overwrite;
     }
 
-    /// Select all: the block from after the BOM to the end, the caret at the end.
+    /// Select all: a selection from after the BOM to the end, the caret at the end.
     pub fn select_all(&mut self) {
         let len = self.buffer.len();
         self.sel.block = Some(Block {
             begin: self.bom,
             end: len,
             hidden: false,
+            kind: Kind::Selection,
         });
         self.sel.caret = len;
         self.goal = None;
@@ -1684,15 +1753,16 @@ impl Editor {
         self.goal = None;
     }
 
-    /// The caret and the block where the edit moved them, each on a character start (where
-    /// the file's own bytes now join into one character, its start) or past a CR LF (E35).
+    /// The caret and the range where the edit moved them, each on a character start (where
+    /// the file's own bytes now join into one character, its start) or past a CR LF (E35); the
+    /// range keeps its kind.
     fn kept(d: Doc<'_>, moved: &Moved, before: Sel) -> Sel {
         Sel {
             caret: d.place(moved.to(before.caret)),
             block: before.block.map(|b| Block {
                 begin: d.place(moved.to(b.begin)),
                 end: d.place(moved.to(b.end)),
-                hidden: b.hidden,
+                ..b
             }),
         }
     }
@@ -1722,20 +1792,23 @@ impl Editor {
     // Typing.
 
     /// Text typed at the caret (Insert), or over the characters there (Overwrite, never over a
-    /// line's ending, E35).
+    /// line's ending, E35); over a selection, in its place, Overwrite or not, the caret after it
+    /// (E41). A marked block stays where it is.
     pub fn type_text(&mut self, text: &str) -> Outcome {
         if text.is_empty() {
             return None;
         }
         let d = self.doc();
-        let x = self.sel.caret;
+        let over = self.selection();
+        let replaced = over.is_some();
+        let x = over.as_ref().map_or(self.sel.caret, |r| r.start);
         let line = d.line_of(x);
         let bytes = match self.encode(text, &d.new_line(line)) {
             Ok(b) => b,
             Err(r) => return refuse(format!("{r} — nothing was typed")),
         };
-        let mut remove = 0;
-        if self.overwrite && !text.contains(['\r', '\n']) {
+        let mut remove = over.map_or(0, |r| r.end - r.start);
+        if !replaced && self.overwrite && !text.contains(['\r', '\n']) {
             let le = d.line_end(line);
             let mut end = x;
             for _ in text.chars() {
@@ -1753,11 +1826,18 @@ impl Editor {
             vec![change(x, remove, Put::Bytes(bytes))],
             Verb::Typed,
             ask,
-            move |d, moved, before| Sel {
-                caret: d.fix(x + n),
-                ..Self::kept(d, moved, before)
-            },
+            move |d, moved, before| Self::put_at(d, moved, before, d.fix(x + n), replaced),
         )
+    }
+
+    /// The caret at `caret` after an edit, and the range where it moved it — none where the
+    /// edit `replaced` a selection.
+    fn put_at(d: Doc<'_>, moved: &Moved, before: Sel, caret: u64, replaced: bool) -> Sel {
+        let kept = Self::kept(d, moved, before);
+        Sel {
+            caret,
+            block: kept.block.filter(|_| !replaced),
+        }
     }
 
     /// Enter: the line's ending, then the line's indent while `Indent` is on.
@@ -1765,14 +1845,18 @@ impl Editor {
         self.new_line(true)
     }
 
-    /// Ctrl+N: a line break at the caret, the caret staying.
+    /// Ctrl+N: a line break at the caret, the caret staying; a range stays where it is.
     pub fn insert_line(&mut self) -> Outcome {
         self.new_line(false)
     }
 
+    /// Enter is typing (E41): over a selection it takes the selection's place.
     fn new_line(&mut self, enter: bool) -> Outcome {
         let d = self.doc();
-        let x = self.sel.caret;
+        let over = self.selection().filter(|_| enter);
+        let replaced = over.is_some();
+        let x = over.as_ref().map_or(self.sel.caret, |r| r.start);
+        let remove = over.map_or(0, |r| r.end - r.start);
         let line = d.line_of(x);
         let mut bytes = d.new_line(line);
         if enter && self.indent {
@@ -1783,13 +1867,13 @@ impl Editor {
         let group = if enter { Group::Typing } else { Group::Single };
         self.commit(
             group,
-            vec![change(x, 0, Put::Bytes(bytes))],
+            vec![change(x, remove, Put::Bytes(bytes))],
             Verb::Typed,
             None,
-            move |d, moved, before| Sel {
-                // Ctrl+N's caret stays, but never between a CR and the LF put after it.
-                caret: d.fix(if enter { x + n } else { x }),
-                ..Self::kept(d, moved, before)
+            // Ctrl+N's caret stays, but never between a CR and the LF put after it.
+            move |d, moved, before| {
+                let caret = d.fix(if enter { x + n } else { x });
+                Self::put_at(d, moved, before, caret, replaced)
             },
         )
     }
@@ -1804,11 +1888,25 @@ impl Editor {
     }
 
     /// Tab: a tab where the file indents with tabs, else spaces to the next multiple of [`TAB`].
+    /// With a range over a line break, of either kind, one indent unit at each line it covers
+    /// (half-open, as Ctrl+K I), one step, the range kept (E42); so does a selection of a whole
+    /// line, its start to its end; over a selection of part of a line, what Tab types where it
+    /// starts, in its place; a marked block within a line stays, Tab typed at the caret.
     pub fn tab(&mut self) -> Outcome {
+        if let Some(r) = self.shown() {
+            let d = self.doc();
+            let line = d.line_of(r.start);
+            let whole = d.line_start(line) == r.start && d.line_end(line) == r.end;
+            let selection = self.selection().is_some();
+            if d.line_of(r.end) != line || (whole && selection) {
+                return self.indent_lines(true);
+            }
+        }
         if self.tabs {
             return self.insert_text("\t");
         }
-        let col = column_at(self.doc(), self.sel.caret, u64::MAX).unwrap_or(0);
+        let at = self.selection().map_or(self.sel.caret, |r| r.start);
+        let col = column_at(self.doc(), at, u64::MAX).unwrap_or(0);
         let spaces = " ".repeat((TAB - col % TAB) as usize);
         self.insert_text(&spaces)
     }
@@ -1840,10 +1938,10 @@ impl Editor {
         )
     }
 
-    /// Del: the block while shown, else the character right of the caret — a line's ending
-    /// whole (E35).
+    /// Del: a selection while shown, else the character right of the caret — a line's ending
+    /// whole (E35); a marked block stays (E41).
     pub fn delete_right(&mut self) -> Outcome {
-        if self.shown().is_some() {
+        if self.selection().is_some() {
             return self.delete_block();
         }
         let x = self.sel.caret;
@@ -1853,10 +1951,10 @@ impl Editor {
         }
     }
 
-    /// Backspace: the block while shown, else the character left of the caret — a line's ending
-    /// whole (E35); nothing at the file's start, after its BOM.
+    /// Backspace: a selection while shown, else the character left of the caret — a line's
+    /// ending whole (E35); nothing at the file's start, after its BOM. A marked block stays (E41).
     pub fn delete_left(&mut self) -> Outcome {
-        if self.shown().is_some() {
+        if self.selection().is_some() {
             return self.delete_block();
         }
         let x = self.sel.caret;
@@ -1888,7 +1986,7 @@ impl Editor {
         self.delete_range(Group::Single, x..end)
     }
 
-    /// Ctrl+Del, Ctrl+K Y: the block while shown.
+    /// Ctrl+Del, Ctrl+K Y: the range while shown, either kind.
     pub fn delete_block(&mut self) -> Outcome {
         let r = self.shown()?;
         let start = r.start;
@@ -1907,7 +2005,9 @@ impl Editor {
     // ---------------------------------------------------------------------------------------
     // Blocks.
 
-    /// Ctrl+K and its second key, but S (a Save, the binding's).
+    /// Ctrl+K and its second key, but S (a Save, the binding's). B, K, L and T make a marked
+    /// block — B and K from the range there is, a selection's too, with that end at the caret;
+    /// C, V, Y, H, I and U act on the range shown, of either kind (E41).
     pub fn block(&mut self, op: BlockOp) -> Outcome {
         let x = self.sel.caret;
         let marker = |b: Option<Block>| {
@@ -1915,6 +2015,7 @@ impl Editor {
                 begin: x,
                 end: x,
                 hidden: false,
+                kind: Kind::Marked,
             })
         };
         match op {
@@ -1922,6 +2023,7 @@ impl Editor {
                 self.sel.block = Some(Block {
                     begin: x,
                     hidden: false,
+                    kind: Kind::Marked,
                     ..marker(self.sel.block)
                 });
             }
@@ -1929,6 +2031,7 @@ impl Editor {
                 self.sel.block = Some(Block {
                     end: x,
                     hidden: false,
+                    kind: Kind::Marked,
                     ..marker(self.sel.block)
                 });
             }
@@ -1941,7 +2044,7 @@ impl Editor {
                 let d = self.doc();
                 let line = d.line_of(x);
                 let r = d.line_start(line)..d.next_start(line).unwrap_or(d.len());
-                self.mark(r);
+                self.mark(r, Kind::Marked);
             }
             BlockOp::MarkWord => {
                 let d = self.doc();
@@ -1956,7 +2059,7 @@ impl Editor {
                     .last()
                     .map_or(x, |(_, _, e)| e);
                 if start < end {
-                    self.mark(start..end);
+                    self.mark(start..end, Kind::Marked);
                 }
             }
             BlockOp::Delete => return self.delete_block(),
@@ -1969,19 +2072,27 @@ impl Editor {
         None
     }
 
-    fn mark(&mut self, r: Range<u64>) {
+    fn mark(&mut self, r: Range<u64>, kind: Kind) {
         self.sel.block = Some(Block {
             begin: r.start,
             end: r.end,
             hidden: false,
+            kind,
         });
     }
 
-    /// Ctrl+K C: the block's pieces at the caret; the copy is the block, the caret stays.
+    /// The kind of the range there is (a marked block when there is none).
+    fn kind(&self) -> Kind {
+        self.sel.block.map_or(Kind::Marked, |b| b.kind)
+    }
+
+    /// Ctrl+K C: the range's pieces at the caret; the copy is the range, of the same kind, the
+    /// caret stays.
     fn copy_block(&mut self) -> Outcome {
         let r = self.shown()?;
         let x = self.sel.caret;
         let n = r.end - r.start;
+        let kind = self.kind();
         self.commit(
             Group::Single,
             vec![change(x, 0, Put::Old(r))],
@@ -1997,16 +2108,19 @@ impl Editor {
                         begin: at,
                         end: d.place(moved.to(x) + n),
                         hidden: false,
+                        kind,
                     }),
                 }
             },
         )
     }
 
-    /// Ctrl+K V: the block's pieces moved to the caret; nothing when the caret is in it.
+    /// Ctrl+K V: the range's pieces moved to the caret, still the range, of the same kind;
+    /// nothing when the caret is in it.
     fn move_block(&mut self) -> Outcome {
         let r = self.shown()?;
         let x = self.sel.caret;
+        let kind = self.kind();
         if (r.start..=r.end).contains(&x) {
             return None;
         }
@@ -2029,14 +2143,16 @@ impl Editor {
                     begin: at,
                     end: d.place(begin + n),
                     hidden: false,
+                    kind,
                 }),
             }
         })
     }
 
-    /// Ctrl+K I, Ctrl+K U, Shift+Tab: one indent unit put at, or taken from, the start of each
-    /// line the block covers (or the caret's line, for Shift+Tab with no block). Indent leaves
-    /// empty lines; unindent takes a tab or up to [`TAB`] spaces.
+    /// Ctrl+K I, Ctrl+K U, Tab and Shift+Tab (E42): one indent unit put at, or taken from, the
+    /// start of each line the range covers, of either kind (or the caret's line, for Shift+Tab
+    /// with none), the range kept. Indent leaves empty lines; unindent takes a tab or up to
+    /// [`TAB`] spaces.
     fn indent_lines(&mut self, indent: bool) -> Outcome {
         let d = self.doc();
         let lines = match self.shown() {
@@ -2078,7 +2194,7 @@ impl Editor {
         self.commit(Group::Single, changes, Verb::Indented, None, Self::kept)
     }
 
-    /// Shift+Tab: unindent the block's lines, or the caret's line.
+    /// Shift+Tab: unindent the lines of the range shown, either kind, or the caret's line.
     pub fn unindent(&mut self) -> Outcome {
         self.indent_lines(false)
     }
@@ -2086,7 +2202,8 @@ impl Editor {
     // ---------------------------------------------------------------------------------------
     // The clipboard (E36).
 
-    /// Ctrl+Ins, Ctrl/⌘+C: the block's text for the clipboard, its pieces and bytes beside it.
+    /// Ctrl+Ins, Ctrl/⌘+C: the range's text for the clipboard, either kind, its pieces and bytes
+    /// beside it.
     pub fn copy(&self) -> Option<Clip> {
         let r = self.shown()?;
         let d = self.doc();
@@ -2102,7 +2219,7 @@ impl Editor {
         })
     }
 
-    /// Shift+Del, Ctrl/⌘+X: the clip, and the block deleted; no clip when the delete is refused.
+    /// Shift+Del, Ctrl/⌘+X: the clip, and the range deleted; no clip when the delete is refused.
     pub fn cut(&mut self) -> (Option<Clip>, Outcome) {
         let Some(clip) = self.copy() else {
             return (None, None);
@@ -2119,12 +2236,16 @@ impl Editor {
     /// too: its pieces where its line ends are this file's (copied here, or none), else its bytes
     /// with each line end as the line it lands in ends. Any other text is refused whole when it
     /// holds U+FFFD (before it is encoded) or a character the encoding cannot hold; its line
-    /// breaks are written as the ending of the line it lands in.
+    /// breaks are written as the ending of the line it lands in. Over a selection, in its place
+    /// in the same step; a marked block stays (E41).
     pub fn paste(&mut self, text: &str, clip: Option<&Clip>) -> Outcome {
         if text.is_empty() {
             return None;
         }
-        let x = self.sel.caret;
+        let over = self.selection();
+        let replaced = over.is_some();
+        let x = over.as_ref().map_or(self.sel.caret, |r| r.start);
+        let remove = over.map_or(0, |r| r.end - r.start);
         let e = self.buffer.encoding();
         let ending = self.doc().new_line(self.doc().line_of(x));
         let ours = clip.filter(|c| c.encoding == e && lf_only(&c.text) == lf_only(text));
@@ -2155,20 +2276,17 @@ impl Editor {
         let n = Self::put_len(&put);
         self.commit(
             Group::Single,
-            vec![change(x, 0, put)],
+            vec![change(x, remove, put)],
             Verb::Pasted,
             ask,
-            move |d, moved, before| Sel {
-                caret: d.fix(x + n),
-                ..Self::kept(d, moved, before)
-            },
+            move |d, moved, before| Self::put_at(d, moved, before, d.fix(x + n), replaced),
         )
     }
 
     // ---------------------------------------------------------------------------------------
     // Undo, the question.
 
-    /// Undo (§7.3): the caret and the block as they were before the step.
+    /// Undo (§7.3): the caret and the range, its kind too, as they were before the step.
     pub fn undo(&mut self) -> bool {
         if self.question.is_some() {
             return false;
@@ -2184,7 +2302,7 @@ impl Editor {
         }
     }
 
-    /// Redo: the caret and the block as they were after the step.
+    /// Redo: the caret and the range, its kind too, as they were after the step.
     pub fn redo(&mut self) -> bool {
         if self.question.is_some() {
             return false;
@@ -2233,8 +2351,8 @@ impl Editor {
     }
 
     /// Find, or Find again (Ctrl+L, `again`): the next match from the caret — backward with B,
-    /// from the file's start (end) with G on the first Find. The match becomes the block, the
-    /// caret at its end (its start, backward). `None`: not found, nothing moved.
+    /// from the file's start (end) with G on the first Find. The match becomes a selection (E41),
+    /// the caret at its end (its start, backward). `None`: not found, nothing moved.
     pub fn find(&mut self, search: &Search, again: bool) -> Option<Range<u64>> {
         let o = search.options;
         let d = self.doc();
@@ -2244,7 +2362,7 @@ impl Editor {
             _ => self.sel.caret,
         };
         let r = d.find(&Self::needle(search), o, from)?;
-        self.mark(r.clone());
+        self.mark(r.clone(), Kind::Selection);
         self.sel.caret = if o.backward { r.start } else { r.end };
         self.goal = None;
         self.buffer.seal();

@@ -323,7 +323,9 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   default); a newer `"v"` is refused with `HOST sent switch state v<n>; this sopen reads up to v<m> —
   update one of them`, and the TUI stays. **Each step that moves a screen adds that screen's fields and bumps
   `v`**: the tree's bar and open rows (X4); the git panel's bar, marks, details and filters, and the
-  planner's unsaved plan, which asks first as unsaved edits do (X4). Unknown fields are ignored.
+  planner's unsaved plan, which asks first as unsaved edits do (X4); the editor's file, caret and
+  where it stood (ED-layout, v4, 12 §9.6); the editor's range with its kind, a selection or a marked
+  block (ED-sel, v5, 12 E41). Unknown fields are ignored.
 - **Every running job that writes** — a Save, a file operation, a git fetch, push or rebase, an
   export, `stems` — makes the switch wait (`waiting for <it>…`), as a running Save makes 08's view
   switch wait. Reads are dropped and started again on the other side.

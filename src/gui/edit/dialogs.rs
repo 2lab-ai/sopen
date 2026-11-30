@@ -53,7 +53,7 @@ use super::{EditView, MENUS};
 use crate::edit::arm::{self, Armed, Backend, BlockOp, Command};
 use crate::edit::buffer::Piece;
 use crate::edit::file::Saved;
-use crate::edit::ops::{Answer, Block, Options, Said, Search, Sel};
+use crate::edit::ops::{Answer, Options, Said, Search, Sel};
 use crate::gui::browser::ops::dialog::{self, Button, Ink, Inputs, Part};
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use crate::gui::chrome::{self, cga, CELL};
@@ -1263,9 +1263,9 @@ impl EditView {
         self.search(search, f.replace, false);
     }
 
-    /// A Find — the match the block, the caret at its end — or a Replace: all at once with N,
-    /// else asking at each match; `again`: from the caret (Ctrl+L, the next match). No Replace
-    /// while a Save runs (E24).
+    /// A Find — the match a selection (E41), the caret at its end — or a Replace: all at once
+    /// with N, else asking at each match; `again`: from the caret (Ctrl+L, the next match). No
+    /// Replace while a Save runs (E24).
     fn search(&mut self, search: Search, replace: Option<String>, again: bool) {
         match replace {
             None => {
@@ -1286,8 +1286,8 @@ impl EditView {
 
     /// The next match asked about, or the end said. Backward, a match that ends past `bound` —
     /// where the earliest replacement made starts — would take some of what was written, and
-    /// is passed over; where nothing follows, the caret and the block are as before it (no
-    /// block left over the replacement).
+    /// is passed over; where nothing follows, the caret and the range are as before it (no
+    /// range left over the replacement).
     fn next_match(
         &mut self,
         search: Search,
@@ -1379,25 +1379,10 @@ impl EditView {
         put_keys(ctx, after_its_text(events, after_key));
     }
 
-    /// The caret and the block put back as `sel` had them, through the editor's own block
-    /// markers (Ctrl+K B, K, H): no edit, no undo step. No block becomes an empty one at the
-    /// caret, which shows nothing.
+    /// The caret and the range put back as `sel` had them, its kind too (E41): no edit, no undo
+    /// step.
     fn restore(&mut self, sel: Sel) {
-        self.edit(|ed, _| {
-            let b = sel.block.unwrap_or(Block {
-                begin: sel.caret,
-                end: sel.caret,
-                hidden: false,
-            });
-            ed.place(b.begin, false);
-            ed.block(BlockOp::Begin);
-            ed.place(b.end, false);
-            ed.block(BlockOp::End);
-            if b.hidden {
-                ed.block(BlockOp::Hide);
-            }
-            ed.place(sel.caret, false);
-        });
+        self.edit(|ed, _| ed.set_sel(sel));
     }
 
     /// While a Save runs no edit is made (E24): `true`, and the status row says why.

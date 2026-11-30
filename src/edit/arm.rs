@@ -85,7 +85,7 @@ pub enum Armed {
     Save,
 }
 
-/// A caret move (§5.1). With Shift it extends the block.
+/// A caret move (§5.1). With Shift it extends the selection, or starts one (E41).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
     Left,
@@ -131,18 +131,19 @@ pub enum Command {
     Nothing,
     /// Text typed at the caret.
     Type(String),
-    /// The caret, by characters, lines, words, pages; `true`: Shift extends the block.
+    /// The caret, by characters, lines, words, pages; `true`: Shift extends the selection.
     Move(Motion, bool),
     /// Ins: Insert ↔ Overwrite.
     ToggleInsert,
     /// Enter: a new line, indented as the line above while `Indent` is on.
     NewLine,
+    /// Tab: a tab or spaces; over a range's lines, indent them (E42).
     Tab,
-    /// Shift+Tab: unindent the line or the block.
+    /// Shift+Tab: unindent the line, or the lines of the range shown.
     Unindent,
-    /// Del: delete right, or the block shown.
+    /// Del: delete right, or the selection shown (E41).
     DeleteRight,
-    /// Backspace: delete left, or the block shown.
+    /// Backspace: delete left, or the selection shown (E41).
     DeleteLeft,
     /// Ctrl+Y.
     DeleteLine,
@@ -185,7 +186,8 @@ pub enum Command {
     /// Ctrl/⌘+R: read the file again (asks first, §9.6).
     Reread,
     Help,
-    /// F3, Esc: leave the editor (§6.4).
+    /// F3, Esc: leave the editor (§6.4); Esc with a selection shown only ends it (E41,
+    /// `EditView::press`).
     Leave,
     /// F4: the Enter viewer on this file, at the caret.
     View,
@@ -613,7 +615,7 @@ fn is_character_key(key: Key) -> bool {
 }
 
 /// The caret's rows: arrows, Home, End, PgUp, PgDn — with Ctrl by words and to the file's ends,
-/// with Shift extending the block.
+/// with Shift extending the selection.
 fn motion(key: Key, chord: Chord) -> Option<Command> {
     use Motion::*;
     if chord.alt {

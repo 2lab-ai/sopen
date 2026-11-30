@@ -1000,9 +1000,10 @@ impl EditView {
 
     /// One input (`edit::arm`'s [`Press`]): the arming and Shift known kept, an edit made, the
     /// status row's line set, F10's menu bar, Find's or Go to's field opened. The command is
-    /// handed back: Save, leaving and the rest are the binding's. While a menu, a field or a
-    /// prompt is up ([`EditView::asking`]) it takes every key, so this takes none — but a focus
-    /// report or a resize still tells the keys, which forget Shift known then (E31).
+    /// handed back: Save, leaving and the rest are the binding's — but Esc with a selection
+    /// shown ends it here and hands back nothing (E41; F3 still leaves). While a menu, a field
+    /// or a prompt is up ([`EditView::asking`]) it takes every key, so this takes none — but a
+    /// focus report or a resize still tells the keys, which forget Shift known then (E31).
     ///
     /// The contract (the module's "Keys"): the binding stops giving a pass's inputs here once
     /// [`EditView::asking`] is true, and removes from the pass each event it gave before it
@@ -1015,6 +1016,10 @@ impl EditView {
             return Command::Nothing;
         }
         let command = self.keys.press(press);
+        let esc = matches!(press, Press::Key { key, .. } if *key == egui::Key::Escape);
+        if command == Command::Leave && esc && self.edit(|ed, _| ed.end_selection()) {
+            return Command::Nothing;
+        }
         if !matches!(command, Command::Nothing | Command::Typing) {
             self.said = command.line(&self.name).map(Said::Warned);
         }

@@ -17,13 +17,14 @@ manuals and screenshots, prototypes and receipts are there. Code citations are a
 branch's base and the note's commit. **[M]** measured in the note · **[S]** read in source · **[추정]**
 inferred, not measured · **[owner]** only the owner's terminals or hands can answer it.
 
-Decisions are E1–E40 (§12), all reversible.
+Decisions are E1–E42 (§12), all reversible.
 - The orchestrator's of 2026-11-25 accept the note's recommendations and fix its keys, limit,
   routing, encoding and conflict rules (E1–E4, E11–E13, E18, E21, E22, E26, E27, E29). Review round
   1 added three more (E31–E33).
 - At the orchestrator's request this document settles the key hazards the note measured (E5–E9) and
   the note's four open points (E14, E15, E19, E20).
-- The rest are this document's; E34–E40 come from review round 1.
+- The rest are this document's; E34–E40 come from review round 1. E41 and E42 come from a review
+  of the editor the owner asked for, 2026-11-30 (ED-sel).
 
 Owner message 21 (2026-11-24), verbatim:
 
@@ -38,7 +39,8 @@ What it amends in 01, 02, 03, 04, 07, 08, 10, the README and AGENTS.md, by which
   on the same file, place and colours.
   - The column has two tabs: **Dir** (the panel) and **Git** (03's git panel of the file's
     repository). Tab switches them.
-  - F6 moves the keyboard between column and editor; Esc or F3 goes back to where F4 was pressed.
+  - F6 moves the keyboard between column and editor; Esc or F3 goes back to where F4 was pressed
+    (Esc with a selection shown first only ends it, E41).
 - **Shift+F4 is today's F4** (VS Code / Zed, 01 A2) wherever F4 is (E3).
 - **The look** is xtools's skin with Turbo C++ 3.0's edit window (E1, §4). Every part is cells, the
   same in both backends (10 §5).
@@ -102,7 +104,7 @@ the Git tab, the File menu, and 160×40.
 | Edit window | double frame while it has the keyboard, single while the column has it. Top border `═[■]═`, the name centred, `═1═[↕]═`; bottom border `* 13:27` (modified mark, line:column). `[■]` and `[↕]` light green |
 | Text | the skin's `syntax_theme` on blue: the preview's and the viewer's colours |
 | Gutter | 5 cells, dim line numbers, as the preview has |
-| Block | fg BLUE on bg CYAN (Turbo C++ 3.0's marked text), never the list's light-red bar |
+| Block | fg BLUE on bg CYAN (Turbo C++ 3.0's marked text), never the list's light-red bar; a selection and a marked block alike (E41) |
 | Caret | the terminal's cursor in the TUI; in the window two scan lines (insert) or a whole cell (overwrite) [추정 choice] |
 | Status row | `Insert Indent` (a word absent = that mode off), the syntax, the encoding with 08's `(BOM)` / `(guessed)`, the line ending, the git letter (§10), 07's `unsaved — kept`. Find, Go to, `^K` and `^S` use this row as fields and prompts, as Turbo C 2.0's Find did |
 | F-key row | `1Help 2Save 3Exit 4View 5Save 6Panel 7SaveAs 8 9View 10Menu` |
@@ -137,23 +139,23 @@ encodings, and cites Turbo's and PC Tools' meaning of each. This table is the re
 |---|---|
 | ← → ↑ ↓ · Home End · PgUp PgDn · Ctrl+← / → | a character (a CR LF pair is one, E35), line start / end, a page; a word |
 | Ctrl+Home / End · Ctrl+PgUp / PgDn | the file's start (after a BOM, §7.2) / end |
-| Shift + any of those | extend the block |
+| Shift + any of those | select: the selection extended from its other end, else a new one from the caret, in place of a marked block; one that does not move the caret leaves the range as it is (E41) |
 | Ins | Insert ↔ Overwrite (Overwrite never replaces a line ending, E35) |
 | Enter | a new line, indented as the line above while `Indent` is on |
-| Tab · Shift+Tab | a tab or spaces (§7.2) · unindent the line or the block |
-| Del · Backspace | delete right · left; with a block shown, delete the block |
+| Tab · Shift+Tab | a tab or spaces (§7.2); with a range over a line break, of either kind, or a selection of a whole line, indent the lines it covers (a last line it only starts left out), one step, the range kept; over a selection of part of a line, that indent in its place · unindent the line, or the range's lines (E42) |
+| Del · Backspace | delete right · left; with a selection shown, delete it; a marked block stays (E41) |
 | Ctrl+Y · Ctrl+T · Ctrl+N | delete the line · the word right · insert a line |
-| Ctrl+K, then B K C V Y H I U L T S | block begin · end · copy · move · delete · hide · indent · unindent · mark line · mark word · Save (§5.4) |
-| Ctrl+Ins · Shift+Del · Shift+Ins · Ctrl+Del | copy · cut · paste · delete the block |
+| Ctrl+K, then B K C V Y H I U L T S | block begin · end (a marked block, E41) · copy to the caret · move to the caret (a marked block: a selection's caret is at one of its ends, where V does nothing) · delete · hide · indent · unindent (the selection or block) · mark line · mark word (a marked block) · Save (§5.4) |
+| Ctrl+Ins · Shift+Del · Shift+Ins · Ctrl+Del | copy · cut · paste · delete the selection or block |
 | Ctrl/⌘+C · X · V | copy · cut · paste (in a terminal: §5.3) |
 | Ctrl/⌘+S · Shift+Ctrl/⌘+S · Alt+Ctrl/⌘+S | Save (in a terminal until Shift is known it arms, §5.4) · Save copy (07 §6) · Save As… (07 §7) |
 | Ctrl/⌘+Z, Alt+Backspace · Ctrl/⌘+Shift+Z, Shift+Alt+Backspace | Undo · Redo |
 | Ctrl/⌘+F · Ctrl+L | Find (Tab in it moves to `Replace:`), options U W B N G as Turbo C 2.0's letters (TC2-RG p. 418–419) · find again |
 | Ctrl/⌘+G | Go to line (the viewer's field) |
-| Ctrl/⌘+A · Ctrl/⌘+R | select all · read the file again (asks first, §9.6) |
+| Ctrl/⌘+A · Ctrl/⌘+R | select all (a selection, E41) · read the file again (asks first, §9.6) |
 | F1 | Help: the editor's keys, §5.3's terminal lines among them |
 | F2 · F5 | Save |
-| F3 · Esc | leave the editor (§6.4); Esc first closes the innermost menu, field, prompt or arming |
+| F3 · Esc | leave the editor (§6.4); Esc first closes the innermost menu, field, prompt or arming, then ends a selection shown and does nothing else (E41) |
 | F4 · Shift+F4 | the Enter viewer on this file, at the caret (§6.4) · VS Code / Zed (E3) |
 | F6 | the keyboard to the column (showing it first when hidden), and back |
 | F7 | Save As… |
@@ -162,7 +164,7 @@ encodings, and cites Turbo's and PC Tools' meaning of each. This table is the re
 | F10 | Menu |
 | F12 · Alt+G in a terminal | the switch (10 §7) |
 | Ctrl/⌘+Q · Ctrl/⌘+W | sopen's close (§5.3) |
-| a click · a drag · the wheel | the caret · a block · scrolling. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there; a tab's name switches to it; the F-key row's slots act |
+| a click · a drag · the wheel | the caret (a selection ends) · a selection · scrolling. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there; a tab's name switches to it; the F-key row's slots act |
 
 - **Replace all** (Find's N, with G or not) is one pass and one undo step (ED-ops). The caret goes
   after the last replacement, and a block marker inside the replaced text goes to its start. A
@@ -390,10 +392,10 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 
 ### 6.4 Leaving
 
-- **Esc or F3** leaves the editor for where F4 was pressed (§6.2's last column). While a job of the
-  editor's runs (a Save, a read again, Restore or Discard; §9.1, §9.4, §9.5) Esc stops that job
-  instead, where it can still be stopped, and the editor stays; F3 and every other exit wait for
-  the job.
+- **Esc or F3** leaves the editor for where F4 was pressed (§6.2's last column); Esc with a selection
+  shown only ends it (E41). While a job of the editor's runs (a Save, a read again, Restore or
+  Discard; §9.1, §9.4, §9.5) Esc stops that job instead, where it can still be stopped, and the
+  editor stays; F3 and every other exit wait for the job.
 - **F4** leaves it for the Enter viewer on this file, Text view, at the caret (08 §5's place rule). So
   F4 moves between viewing and editing a file.
 - **Shift+F4** leaves it and then opens the file in VS Code / Zed (E3). One editor at a time, so the
@@ -504,7 +506,8 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 - **One stack of edits.** Each records the offset and the removed and inserted bytes, held as pieces
   of the two buffers, so even a large delete copies nothing.
 - **Grouped** as Turbo C++'s Group Undo (*editor* §3.4): a run of typing, a Backspace run, one
-  paste, one block operation. Undo and Redo restore the caret and the block.
+  paste, one block operation. Undo and Redo restore the caret and the range, its kind too (E41);
+  making, moving or ending a range is no step.
 - **At most 100,000 steps**, 07 §11's bound for hex. Past it the oldest go.
 - **The buffers never change identity within a session.** A Save does not rebase the piece list onto
   the saved bytes (§9.3), so an undo or redo across a Save refers to the same original and add buffer
@@ -968,7 +971,11 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
 - **The switch** carries unsaved edits within one process, and asks first across machines (10 §7.4,
   T4, T30). Its state gains `editor: { file, encoding, guessed, caret, anchor, top, ovr, tab, focus,
   column, wide }` and bumps `v` (10 T32); `guessed` keeps E37's question for a guessed encoding on
-  the other side. Find's field does not cross: the editor opens on the other side with none.
+  the other side. Find's field does not cross: the editor opens on the other side with none. From
+  v5 (ED-sel) `range: { begin, end, hidden, kind }` carries the range and its kind, a selection or
+  a marked block (E41), wherever the caret is, and is put back as it was — a marked block's
+  markers in the order Ctrl+K B and K set them, a selection's ends in order; a v4 line's `anchor`
+  still reads, a selection from it to the caret.
 
 ## 10. Git from the editor (E27)
 
@@ -1029,7 +1036,7 @@ Every decision is reversible; the owner may change any of them.
 |---|---|---|
 | E1 | The look: xtools's PC Shell skin (title row = PC Tools Desktop's menu bar, F-key row = Notepads' bar) plus Turbo C++ 3.0's edit window: double frame, `[■]` and `[↕]`, `* line:col`, blue on cyan for a block. The text keeps the viewer's colours (orchestrator) | the two programs the owner named share xtools's skin already (*editor* §1.3, `chrome.rs:1-9`); "그대로" keeps the preview's colours |
 | E2 | The F4 layout: the list narrows to a left column (30 %, 20–40 cells); Dir and Git tabs, switched by Tab; the editor in the preview's place; F6 between them; rule 1a of 02 §3.1 (orchestrator) | message 21's own words; `git_wide` shows a whole-area state can keep the sides' states (02 §3.1) |
-| E3 | Shift+F4 = today's F4 (orchestrator). F4 on a folder or the git top level stays VS Code / Zed. In the editor F4 = the Enter viewer at the caret, and Esc / F3 = back to where F4 was pressed. Shift+F4 from the editor leaves it first. F4 from a Hex view with unsaved edits asks first | "디폴트로 로컬 에디터" with VS Code / Zed one key away. The built-in editor edits files, so a folder keeps today's route (01 A11). Two editors on one file only meet at the conflict check. One view holds edits at a time (08 D2) |
+| E3 | Shift+F4 = today's F4 (orchestrator). F4 on a folder or the git top level stays VS Code / Zed. In the editor F4 = the Enter viewer at the caret, and Esc / F3 = back to where F4 was pressed (Esc with a selection shown first only ends it, E41). Shift+F4 from the editor leaves it first. F4 from a Hex view with unsaved edits asks first | "디폴트로 로컬 에디터" with VS Code / Zed one key away. The built-in editor edits files, so a folder keeps today's route (01 A11). Two editors on one file only meet at the conflict check. One view holds edits at a time (08 D2) |
 | E4 | F2 and F5 both Save (Turbo's and PC Tools'). The WordStar Ctrl+Q prefix, Ctrl+W and the cursor diamond are dropped; Ctrl+K blocks, Ctrl+Y / T / N / L and Alt+Backspace undo are kept (orchestrator) | Ctrl is sopen's command in a terminal and on Linux (10 T26), so the diamond and Ctrl+Q / W collide with Save, Undo, Cut, Copy and close; the kept keys decode alike in both encodings [M *editor* §1.4] |
 | E5 | While the editor has the keyboard the hook makes no F2 or F5 from a digit, decided at each press; a digit held from before has its repeats dropped. The editor answers the digit with a line | under legacy Ctrl+] is F5 [M *editor* §1.4], and Esc-then-digit can read as Alt+digit (10 §9). Deciding per press is per event; a mark could not tell two F5s of one read apart, and the event has no free field |
 | E6 | Every prompt that holds a Save or a Discard opens with the focus on Cancel; Enter presses the focused button; letters answer nothing | Ctrl+Q, Ctrl+W and Ctrl+R open prompts and are also WordStar prefixes, so the next key is often a letter or Enter |
@@ -1067,6 +1074,8 @@ Every decision is reversible; the owner may change any of them.
 | E38 | After a Save lands the opening's stream is closed and every view is made again over the saved file; `FilesChanged` follows the new baseline | a stream over a replaced file shows `Replaced` (07 §9 avoids that for media, `07-streaming-edit.md:779-782`); the views must show what was saved |
 | E39 | Every List and Git key in the column is defined (§6.3): F3 as Enter, every edit of another file through §9.6, F9 and F10 empty, Ctrl/⌘+G refused, F2 refused on the edited file, F6 showing a hidden column | the column is the list or the git panel without the other side; a key with an undefined meaning there is a hazard |
 | E40 | Rule 1a comes before `git_wide`: F4 saves and clears it, leaving restores it; inside the editor the Git tab's whole-area view is `editor.wide` | one rule must decide the area; the sides' states come back as they were |
+| E41 | One range, of a kind: none, a **selection** or a **marked block**. A selection is made by Shift with a motion, a drag or Shift+click, Ctrl/⌘+A or Find's match; a marked block by Ctrl+K B, K, L, T or the Block menu, and Ctrl+K B or K with a selection shown makes it a marked block with that end at the caret. A new selection replaces a marked block; making, moving or ending a range is no undo step, and an edit's Undo and Redo give back the caret and the range it recorded, its kind too. Typing, Enter, the input method's commit and a paste replace a selection in one step, Overwrite or not; Del and Backspace delete it; a motion without Shift, a click and Esc end it (Esc does nothing else; F3 still leaves). A marked block stays through typing, a paste, Del, Backspace (one character each, at the caret), motions, clicks and Esc. Shift extends a selection only: with a marked block or nothing shown, Shift and a motion start a selection at the caret. A Shift and a motion that does not move the caret (at the file's ends, a Shift+click on it) leaves the range as it is. Copy, Cut, Ctrl+K C Y H I U, Ctrl+Del and the Block menu's Copy, Delete, Hide, Indent and Unindent act on the range shown, of either kind; Ctrl+K V (the Block menu's Move) moves the range to the caret, which a selection's caret, always at one of its ends, never allows, so V is a marked block's. Ctrl+K C and V leave the copy or the moved text the range, of the same kind. The switch carries the range with its kind (§9.6), a marked block's markers as they are — one whose begin is past its end still shows nothing. Ctrl+N, Ctrl+Y and Ctrl+T act at the caret as before. Both kinds are drawn alike (§4) (ED-sel) | a review of the editor the owner asked for, 2026-11-30, found a Shift block that stayed through typing, which went in beside it; a Backspace at line 100 that deleted a block at line 2, off screen, and moved the caret there; a Find match that became that lasting block; and Esc with one shown that left the editor or brought up the close prompt. An ordinary editor's selection goes with the next edit or move, while Turbo's block persists by design: one slot with a kind keeps both without a second range |
+| E42 | Tab and Shift+Tab are neither typing nor motion. With a range, of either kind, that holds a line break, Tab indents and Shift+Tab unindents the lines it covers — a last line it only starts left out, as Ctrl+K I and U take them — one step each, the range kept: so a whole line (Shift+↓ from its start, or Ctrl+K L) indents that line. A selection of a whole line, its start to its end without the break (Home, Shift+End; Ctrl/⌘+A in a one-line file), is indented the same way, not replaced. Over a selection of part of a line Tab puts what it would type where the selection starts (a tab, or spaces to the next stop) in its place, one step; Shift+Tab unindents the line. With a marked block within a line Tab types at the caret and the block stays; Shift+Tab unindents the block's line. With no range both are as before (ED-sel) | a review of the editor the owner asked for, 2026-11-30, found that Tab typed four spaces at the caret with a block shown, and only Ctrl+K I indented its lines. Replacing a selection that ends at the next line's start with an indent would join its line to the next, so a line break decides indenting and half-open decides which lines; a whole line selected without its break is indented too, as an ordinary code editor's Tab does (VS Code replaces only a selection of part of a line) (Tensions) |
 
 ## 13. Text this amends
 
@@ -1090,6 +1099,11 @@ text view lands there and none before it.
 | 10 §16 X5, §17 | "the editor (XR-E)" | this document's units | the X-SPEC round, with this document |
 | AGENTS.md:105; AGENTS.md's receipt rows | edit features from owner messages | plus the text editor (message 21); `SOPEN_STATE` `edit=NAME`, `tab=git`, `exit=editor`, `close=ask` for the editor (§15) | ED-layout, after KL-W6 and XW-term, which own their own rows |
 | README | F4 = VS Code / Zed; `sopen file.txt` | the editor and Shift+F4 (ED-layout); `sopen file.txt` and `EDITOR=sopen` (ED-route) | ED-layout, then ED-route, after KL-W6 |
+| 12 §1's Esc line, E3's Esc; §4's Block row; §5.1's rows Shift + any, Tab · Shift+Tab, Del · Backspace, Ctrl+K, Ctrl+Ins … Ctrl+Del, Ctrl/⌘+A, F3 · Esc, a click · a drag; §6.4's Esc; §7.3's "restore the caret and the block"; §9.6's switch fields; EB-6's first item; EW-1's block, EW-2's caret | one persistent block: typing beside it, Del and Backspace delete it, Tab types at the caret, Esc leaves; the switch carries a block's other end as a selection | a selection and a marked block (E41), Tab over a range's lines and a whole line (E42); the switch's v5 `range` with its kind; EB-9 and EB-3's Tab items | ED-sel |
+| 08 §4's editor Esc (`08-viewer.md:109-110`); 01 §3a's F4-in-a-viewer Esc (`01-spec.md:546`); `docs/file-browser.md`'s F4 row | Esc closes an arming, else leaves | Esc closes an arming, then ends a shown selection (E41), else leaves | ED-sel |
+| 10 §7.4's list of the steps that bump `v` (`10-tui.md:325-328`) | the tree's and the git panel's (X4) | plus the editor's file, caret and where it stood (ED-layout, v4, §9.6) and its range with its kind (ED-sel, v5, E41) | ED-sel |
+| The editor's F1 rows (`gui/browser/keys.rs`: Shift with a motion, Tab, Shift+Tab, Del, Backspace, Ctrl+K, Ctrl+Del, F3 · Esc) | "extend the block", "the block, when one is shown", "the block's commands" | what E41 and E42 do; Ctrl+K's row by what each letter acts on | ED-sel |
+| The viewer's status hint (`gui/browser.rs` `VIEWER_HINT`, `VIEWER_HINT_TREE`) and its pinned test | `F4 VS Code / Zed` | `F4 edit · Shift+F4 VS Code / Zed` (E3, 04 §2 row 4) | ED-sel |
 
 ## 14. Acceptance
 
@@ -1125,6 +1139,12 @@ sends (10 §15).
     `0D 00 0A 00`.
   - Tab in a file whose indented lines start with a tab → `09`; otherwise spaces to the next
     multiple of 4.
+  - [ED-sel] E42: a selection or a marked block over three lines, Tab → each line indented, one
+    step, the range kept; Shift+Tab → back, one step. A range ending at a line's start leaves
+    that line out; a whole line (Shift+↓ from its start, Ctrl+K L; Home, Shift+End; Ctrl/⌘+A in
+    a one-line file) → that line indented, the range kept. A selection of part of a line, Tab →
+    the spaces Tab types where it starts, in its place, one step; a marked block within a line,
+    Tab → typed at the caret, the block kept.
   - In a Latin-1 file, typing `한` → nothing typed, and the status line. Pasting `aé한b` → refused
     whole, naming `한`.
   - A BOM-less UTF-16LE file (`(guessed)`), and a UTF-8 file holding `FF` → F4's status line; ASCII
@@ -1142,7 +1162,8 @@ sends (10 §15).
   - Deleting a 200 MB block adds only its pieces to memory.
 - EB-6 [ED-ops] **Blocks and the clipboard.** Ctrl+K, then each of B K C V Y H I U L T S, with and
   without Ctrl → its command. Ctrl+K then Esc, or then `x` → disarmed, nothing typed. No timeout.
-  - A block over a UTF-8 `FF`, moved by Ctrl+K V → the byte unchanged at its new place.
+  - A marked block (Ctrl+K B, K) over a UTF-8 `FF`, moved by Ctrl+K V → the byte unchanged at its
+    new place.
   - The same block cut, then pasted elsewhere → the `FF` byte there, not `EF BF BD`. A paste of other
     text holding U+FFFD → refused whole, with the line.
 - EB-7 [ED-ops] Find with U, W, B, N and G → Turbo's meanings. A needle across a piece boundary, and
@@ -1154,6 +1175,25 @@ sends (10 §15).
   - In `61 0D 0A 62` (`a` CR LF `b`): a block of `a` alone, cut → `0D 0A 62`; a block whose end is
     placed between the CR and the LF (by a click or Shift+→ stepping there) → its end after the LF,
     so a cut leaves `62`.
+- EB-9 [ED-sel] **A selection and a marked block** (E41).
+  - Shift+→ three times on line 2, ↓ to line 100, End, Backspace → one character gone at line 100,
+    line 2 whole.
+  - Over a Shift selection, typing (Overwrite too), Enter, a paste, and Hangul committed by the
+    input method in the window → the selection replaced, one step; Undo → the text, the selection
+    and the caret back. Del and Backspace → the selection deleted.
+  - A marked block (Ctrl+K B K, L, T), then typing, a paste, Del, Backspace, ← ↓ and a click → each
+    at the caret, the block still shown where its text is.
+  - Find, then → → the match no longer shown; Find, then typing → the match replaced.
+  - With a marked block shown, Shift+→ → a new selection from the caret; a selection, then Ctrl+K
+    K → a marked block that a plain move and Backspace leave. At the file's end or start, a
+    Shift+motion that does not move the caret, or a Shift+click on it → the range as it was.
+  - In the editor with a selection, Esc → the selection gone, still editing, no prompt; Esc again →
+    the editor left, through the close prompt when there are unsaved edits. F3 leaves at once.
+  - A marked block (Ctrl+K B, K), the caret moved off it, F12 there and back (the switch's line,
+    v5) → still a marked block where it was, which a plain move and Backspace leave and Ctrl+K Y
+    deletes; a selection → a selection again, which typing replaces. A marked block whose begin is
+    past its end (Ctrl+K B, then Ctrl+K K before it) → the same markers there and back, nothing
+    shown, Ctrl+K Y deleting nothing. A v4 line's anchor → a selection; none → no range.
 
 **Keys (§5)**
 - EK-1 [ED-ops] `edit::arm::decide` as a table over (armed state, press, Shift known, backend) →
@@ -1241,11 +1281,11 @@ sends (10 §15).
 
 **The switch**
 - EW-1 [ED-layout] One process, unsaved edits: F12 from the TUI → the window with the same buffer,
-  caret, block, tab and `unsaved — kept`; Save there lands; F12 back → the TUI shows the saved text,
-  clean. The same from the window to the TUI.
+  caret, block (its kind too, E41), tab and `unsaved — kept`; Save there lands; F12 back → the TUI
+  shows the saved text, clean. The same from the window to the TUI.
 - EW-2 [ED-layout] Across machines (10 TW-2's stand-in ssh): unsaved edits, F12 → the save question
   (10 §7.4) on Cancel; Enter → stays; Save → switched once it lands, the editor open on HOST at the
-  caret.
+  caret, with its range of its kind (v5, ED-sel).
 
 **Saving** (local, and against `sftp-server`, as the hex and image Saves' tests run)
 - ES-1 [ED-save, ED-layout] **A Save and the views after it.** Edit, Save → the file holds the
@@ -1420,6 +1460,7 @@ they wait on.
 | ED-recover | §9.5's recovery row at F4: the file's text journals listed on the read's worker after the read (the session's key; a gone file by its folder's real path), a text journal's lock tried again for 500 ms and another kind's never, a cancelled read offered nothing; the row in cells under §9.6's focus rule with Later as its Cancel; Restore · Later · Discard, several journals in turn, a refused journal shown and kept, a journal at its saved state offered; a failed read's row over an editor on nothing; `restore`'s refusals before any change. ES-3's rows that need the screen. Texts: §9.5, §9.6's E6 list, ES-3's refused note, this table, Tensions; AGENTS.md's editor row; `docs/tui.md`'s editor line | `src/gui/browser/editing/recover.rs`, `src/gui/browser/editing/recover/tests.rs` (new); `src/gui/browser/editing.rs` (the opening path: `start_editor`'s worker, `poll_reading`, `open_editor`, and `Chosen::Recover` in `editing_after`); `src/gui/edit/dialogs.rs` (`Up::Recover`, `Kept`, `Recover`, a box's first focus) and `src/gui/edit.rs` (their re-export); `src/edit/file.rs` (`restore`'s checks first and its Recovery handed back, its record's end, `discard`) and `src/edit/file/tests.rs` (their rows, `cut_off_save` for the screen's tests); `src/journal.rs` (`kind_of`, `Orphan::check_text`, `Fs::sha256`); `src/gui/browser/git_host.rs` (`git_stop_on_esc` yielding to the editor's dialogs); `src/cache.rs` (`host_key`) and its callers `src/gui/mod.rs` (`Origin::host`), `src/gui/binary.rs` (`host`), `src/main.rs` (`host_label`); `src/gui/browser/tests/s8.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈700 (measured) | ED-layout, ED-dialogs, ED-save; beside ED-stream | a crash's or a kill's edits come back at the file's next F4 |
 | ED-progress | §9.1's progress and Cancel: Save, Overwrite, Save copy, Reload and the reads again (§9.4's re-read, Ctrl/⌘+R now in place) on the editor's worker with progress and Esc, so no request holds the window's pass; Restore and Discard — their hash and the reconcile they run on a cut-off Save — with them, the recovery row up and inert meanwhile, Esc stopping them before their first change (`file::Stop`, the Recovery handed back). A job that writes is a running Save for the window: the switch and every exit wait for it, and a played key too. A Save that did not land is a typed `file::NotSaved`, the temp it left named. Texts: §6.4, §9.1's "While it runs", §9.4's re-read lines, §9.5's note; AGENTS.md's editor row | `src/gui/browser/editing/job.rs` and `job/tests.rs` (new); `src/gui/browser/editing.rs` (the Save and the reads moved to `job`, `editor_go`, `editor_hold`, `editor_writing`, `Editing::quiet`); `src/gui/browser/editing/recover.rs` (Restore's and Discard's jobs); `src/gui/edit/dialogs.rs` (`set_running`, `take_waiting`, `while_saving`, the inert row, `Recover::Stop`); `src/gui/browser.rs` (`settled`, `viewer_hold`, `writing_here`: a line each); `src/edit/file.rs` (`Stop`, `Restoring::Stopped`, `Discarding`, `NotSaved` and `Tracked`, `Look`'s stop, the stop of `save_with`, `overwrite_with` and `save_copy`, Overwrite's baseline after the landing, `save_interrupted`) and `src/edit/file/tests.rs` (the new signatures, `cut_off_remote_save`); `src/journal.rs` (`Fs::sha256`'s and `Orphan::check_text`'s stop); their tests in `s7.rs` and `s8.rs`, and the waits for a Save in `term_input/tests.rs` and `term/tests.rs` | ≈1,850 product lines net, `job.rs` 1,179 of them; ≈1,680 of tests (measured) | ED-stream and ED-recover (it moves calls both of them touch) | a remote Save shows its progress and Esc stops it; the window never waits on the network |
 | ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
+| ED-sel | E41 and E42 (§5.1, §7.3, §12): one range of a kind — a selection, which typing, Enter, a commit and a paste replace and Del, Backspace, a plain move, a click and Esc end, or a marked block, which they leave; Shift extending a selection only; Find's match and Ctrl/⌘+A a selection; Ctrl+K B K L T a marked block; Copy, Cut and Ctrl+K C V Y H I U on either; Undo and Redo giving back the kind; a Shift that does not move leaving the range; Tab and Shift+Tab over a range's lines and a whole line, Tab over part of a line; Esc ending a selection before the binding sees a Leave; the switch's v5 `range` with its kind; the editor's F1 rows; the viewer's F4 hint (E3). EB-9, EB-3's Tab items. Texts: §1, E3, §4's Block row, §5.1's rows, §6.4's Esc, §7.3, §9.6, §12 E41–E42, §13's rows, EB-3, EB-6, EB-9, EW-1, EW-2, this row, Tensions; 08 §4's editor Esc, 01 §3a's, `docs/file-browser.md`'s F4 row; 10 §7.4's bump list | `src/edit/ops.rs` (`Kind`, `Block::kind`, `selection`, `go`, `end_selection`, `set_sel`, typing, Enter, Tab, Del, Backspace, paste, the block commands, `find`) and `src/edit/ops/tests.rs`; `src/edit/arm.rs` (its doc lines only); `src/gui/edit.rs` (`EditView::press`'s Esc); `src/gui/edit/dialogs.rs` (`restore`) and `src/gui/edit/dialogs/tests.rs` (`fc_a_typed_y_before_ctrl_l_does_not_answer_the_replace`'s expectation); `src/gui/browser/editing.rs` (`editor_part`'s range, the given range put back); `src/gui/browser/switch_state.rs` (`VERSION` 5, `EditorState::range`, `RangeState`, `RangeKind`, `EditorState::block`) and `src/gui/browser/switch_state/tests.rs`, with the version lines in `src/gui/switch_host/tests.rs`, `src/gui/term/remote/tests.rs`, `src/gui/browser/tests/x4state.rs`, `tests/cli.rs` and the `EditorState` literals in `s7.rs` and `f_tree_viewer_esc.rs`; `src/gui/browser/keys.rs` (the editor's help rows); `src/gui/browser.rs` (`VIEWER_HINT`, `VIEWER_HINT_TREE`) and `src/gui/browser/tests/f_tree_viewer_esc.rs` (the text it pins); `src/gui/browser/tests/ed_sel.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈180 product lines net (309 added), ≈650 of tests net (measured) | ED-layout, ED-progress and F-ime-rest (merged); before ED-route, which takes `editing.rs` after it | select-then-type replaces, a marked block stays, Tab indents a range's lines |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`). ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5 and T39 for text; the README's `sopen file.txt` and `EDITOR=sopen` lines | `src/main.rs` (the text route, `main.rs:678-684`), `tests/cli.rs` (its rows), the texts above | ≈100 | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there); before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor |
 
 - **Order**:
@@ -1435,6 +1476,8 @@ they wait on.
   7. ED-stream and ED-recover after ED-layout, side by side: `editing.rs`'s read functions are
      ED-stream's and its opening path ED-recover's; whichever merges second rebases.
   8. ED-progress after both.
+  9. ED-sel after them and F-ime-rest, before ED-route (the order of a review of the editor the
+     owner asked for, 2026-11-30).
 - **Not a unit**: editing above 256 MiB through `copy-data` (*editor* §3.5). It needs its own content
   check, and is designed only if the owner asks.
 
@@ -1512,3 +1555,15 @@ they wait on.
   too (§14), and a silent removal would hide it.
 - **The Mac window's ⌃ rows** (§5.1) are a choice, not a measurement [추정]: ⌃+K there is not ⌘+K,
   which the git panel binds (03 §9.2) only while the git panel has the keyboard.
+- **E42's "two or more lines" vs a whole line** (ED-sel). A review of the editor the owner asked
+  for, 2026-11-30, had Tab indent a range over two or more lines (half-open) and replace a
+  selection within one line. A range from a line's start to the next line's start (Shift+↓ from
+  column 0, or Ctrl+K L) covers one line half-open, so that reading would replace that selection
+  with an indent — joining the line to the next — or type beside that marked block; and a
+  selection of a whole line without its break (Home, Shift+End; Ctrl/⌘+A in a one-line file) is
+  within one line, so it would be replaced by spaces. E42 indents the line in both cases: whether
+  the range holds a line break decides indenting, and so does a selection running from its line's
+  start to its end (as VS Code replaces only a selection of part of a line); half-open decides
+  which lines. The other reading is one condition away (`lines_of`'s count of two or more), and
+  `eb3_tab_with_a_range_within_one_line` and `eb3_tab_with_a_selection_of_its_whole_line_indents_it`
+  pin this one.

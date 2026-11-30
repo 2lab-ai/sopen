@@ -2687,6 +2687,7 @@ fn el2_a_fifo_is_not_a_regular_file() {
             guessed: false,
             caret: 0,
             anchor: None,
+            range: None,
             top: 0,
             ovr: false,
             tab: view::Tab::Dir,
