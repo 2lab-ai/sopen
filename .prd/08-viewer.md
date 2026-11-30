@@ -642,8 +642,9 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
   (`chrome.rs:140-202`; *trace* §5). With VM-7: 9 View in every view, 8 Encode in Text and Raw.
 - **04 K-R1, now**: the hex row reads `1Help 3Exit 4Edit 5Save 6Goto 7SaveAs 8Asc/hx` (`9View` with VM-7).
 - **01 §3** (VM-3): a UTF-16/32 file with no known extension is text, so the CLI route moves with it:
-  `sopen` on such a file opens the editor (`main.rs`'s `route`, `Kind::Text => Route::Editor`) where
-  before VM-3 it opened the binary dialog (`Kind::Other => Route::Binary`).
+  `sopen` on such a file opens the editor (`main.rs`'s `route`, `Kind::Text => Route::Text`; from
+  ED-route xtools's own with terminals, 12 §11) where before VM-3 it opened the binary dialog
+  (`Kind::Other => Route::Binary`).
 - **07 §10** (VM-7): the windows table gains "in the browser's viewer the hex view opens viewing; Enter or
   Insert starts editing, Esc or F9 ends it (08 D35)"; 07 §2's hex model is unchanged.
 - With their units: 06 §7.2 per encoding, AGENTS.md `enc=` (VM-2); 01 §3a's views and D10, 04 §3 rule 4

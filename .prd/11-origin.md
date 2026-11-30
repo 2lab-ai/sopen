@@ -18,7 +18,10 @@ them are reversible.
 
 **Sources.**
 - sopen is cited at 77b0beb. The research's own sopen lines are at 6ea3638; `main.rs` has moved one
-  line since.
+  line since. Since then ED-route (12 §11) has moved the text route: `run_open` sends text to
+  `open_text`, which opens xtools's editor when the run's input and output are terminals and
+  reaches `open_in_editor` (VS Code / Zed, else `$VISUAL` / `$EDITOR`) only when they are not or a
+  hook keeps the run windowless; the `main.rs` lines below are 77b0beb's.
 - OpenSSH is cited as `tag:file:line`: `V_10_3_P1` is A's client and `V_10_5_P1` is B's server,
   both upstream openssh-portable. `authfd.h` was fetched from the `V_10_3_P1` tag. A file named
   without its tag is `V_10_3_P1` for the client's files (`ssh.c`, `readconf.c`, `authfd.c`,
@@ -201,7 +204,7 @@ B must never run `ssh origin`. Each place sopen starts ssh gets an origin rule:
 | `src/gui/browser.rs:319-333` (`ssh_user`, `ssh -G`) | the tree's `~user` | `None`: the home is `realpath(".")`, which §5.3 resolves to A's home |
 | `src/remote/sftp.rs:332` (the plain-rename slot over the master) | a second sftp channel | `rename::Slot::none()` (`src/remote/sftp/rename.rs:269-271`): no rename is ever served |
 | `src/forward.rs:203-241` (`source_for`), with `--target C origin:x` | passed unchanged (`:216-220`) | refused: `origin:x names the machine this session came from; C cannot reach it` |
-| `src/main.rs:1085-1135` (`open_in_editor`: text and, without a display, folders) | VS Code or Zed on the remote path, `vscode-remote://ssh-remote+<host>/…` (`src/zed.rs:216-236`): **VS Code's own ssh to the host** | text: the fetched copy opened as a local file (O21); a folder without a display: refused, `origin has no ssh for an editor; the viewer reads it` |
+| `src/main.rs:1085-1135` (`open_in_editor`: text — since ED-route only with no terminal or a windowless hook, 12 §11 — and, without a display, folders) | VS Code or Zed on the remote path, `vscode-remote://ssh-remote+<host>/…` (`src/zed.rs:216-236`): **VS Code's own ssh to the host** | text: the fetched copy opened as a local file (O21); a folder without a display: refused, `origin has no ssh for an editor; the viewer reads it` |
 | `src/main.rs:1142-1158` (the terminal editor on a remote copy) | edit the copy, then upload it back | edit the copy; no upload. The line says `origin is read-only: the copy keeps your changes at <path>` |
 | `src/main.rs:787-812` (the browser's F4 `launch`) | `zed::launch` with the host | a file: the copy, as above; a folder: refused with the same line (O21) |
 
@@ -573,8 +576,10 @@ with B's key swapped, and with an inherited `VerifyHostKeyDNS yes` and a forged 
   Without it, A's sopen would forward the open straight back to B.
 - **`--from-origin <you>`** (hidden) changes these things in that run:
   - **Routing (D11).** Text opens in the xtools file browser on its folder, the bar on the file and
-    its viewer open. It never opens in VS Code or Zed (`src/main.rs:678-685` routes text to the
-    editor). This is what `SOPEN_STATE=open=NAME` does today: the hook sets `state.open`
+    its viewer open. It never opens in VS Code or Zed (`src/main.rs:678-685` routed text to the
+    editor at 77b0beb; since ED-route, text with no terminal still reaches it, `open_text`, and
+    text with terminals opens xtools's editor, 12 §11 — `--from-origin` takes neither). This is
+    what `SOPEN_STATE=open=NAME` does today: the hook sets `state.open`
     (`src/gui/mod.rs:310`, `:413`), and the browser enters that entry
     (`src/gui/browser.rs:1466-1470`). `--from-origin` sets it from `run_open`.
   - **No hand-off (D11).** No editor, F4 included; no `--app`; no browser for an address; no `open`
@@ -1222,7 +1227,7 @@ since they became D12 and D10. All of them are reversible.
 | D8 | The agent owns its socket and fails closed (no socket activation) | an activated socket queues connections while the agent cannot start: the freeze (*origin* §3) |
 | D9 | On macOS `~/Library` is outside the default roots too: `Library` directly under home is hidden whenever home is at or below a root, unless the matched root is inside `~/Library`, compared case-insensitively; `--read <dir>` still sets the roots explicitly | app tokens, keychains and sopen's own cache of third machines' files (`~/Library/Caches/ai.2lab.sopen`, directories 6.0.0 `mac.rs:67`; present on the Mac this was written on) would otherwise be readable from B |
 | D10 | `sopen allow` also installs the user service (LaunchAgent / systemd user unit) that starts the agent; `allow` prints both files it writes, `--print` shows both, and `--off` (or `--remove` of the last host) takes both out | D8 needs a starter, and socket activation is excluded |
-| D11 | An open from B never reaches an external editor (only sopen's own windows), on top of `--app` never being reachable | text from B would otherwise start VS Code or Zed on A (`src/main.rs:678-685`); *origin* §4: only sopen's own windows open |
+| D11 | An open from B never reaches an external editor (only sopen's own windows), on top of `--app` never being reachable | text from B would otherwise start VS Code or Zed on A wherever A's run has no terminal (`src/main.rs:678-685` at 77b0beb; since ED-route `open_text` → `open_in_editor`, 12 §11 — the agent's child has none [추정]), or `$VISUAL` / `$EDITOR` with neither; *origin* §4: only sopen's own windows open |
 | D12 | B's host key is pinned only from `sopen allow`'s own probe; the agent never pins on first real use, so a first contact the owner did not run is refused | the owner ran the probe; the acceptor never writes to disk; a swapped B is caught from the first session on |
 | D13 | Non-local objects are refused always: network and FUSE mounts (macOS `MNT_LOCAL` false; Linux deny-list of network and FUSE filesystem types) and dataless or evicted files (`SF_DATALESS`) | they make A fetch a third host's data for B and can block a worker without bound |
 | D14 | Windows A's sopen opens for B start no git: no git panel, no git run. The processes A's sopen may start for B are exactly the viewers' `ffmpeg`/`ffprobe` and, for kind-1 opens only, A's own `ssh` to the pinned B under D16's options (§12 row 1). That ssh may itself run the owner's own `ProxyCommand` or `Match exec` from A's config: the owner's commands, not B's | local git runs config B could influence (`core.fsmonitor`, hooks); a kind-1 open needs its own A→B connection, held to the pin |

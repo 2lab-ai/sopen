@@ -10,8 +10,9 @@ What the machine that shows the file needs, then what the remote needs. Install:
   folder simply shows its list.
 - `sopen stems` needs its model, which the formula installs too (67 MB), and memory: about
   6.5 GB at its peak, whatever the length of the track.
-- Text (and Shift+F4 in the file browser; F4 edits a text file in xtools's own editor): local
-  files open in VS Code (`code`) when it is installed;
+- Text typed in a terminal (`sopen file.txt`), and F4 in the file browser, open in xtools's own
+  editor, which needs nothing more. Text with input or output not a terminal (and Shift+F4 in
+  the file browser): local files open in VS Code (`code`) when it is installed;
   remote ones open in VS Code when its Remote - SSH extension is installed (sopen does not install
   it), else in Zed. Without VS Code, sopen uses Zed. On Linux under KDE Plasma, KWin would only
   flag the editor's window (often on another desktop), so sopen brings it to your current desktop
@@ -22,12 +23,14 @@ What the machine that shows the file needs, then what the remote needs. Install:
   remote. The file browser, the image and media windows, the binary-file dialog and the hex window
   need a desktop session (X11 or Wayland); without one a folder opens in the editor and a binary,
   image or media file is fetched and its path printed — or, with `--tui`, the file browser runs in
-  the terminal; with `--gui`, which asks for the window, sopen says so and exits 1.
+  the terminal; a text file typed in a terminal opens xtools's editor in that terminal; with
+  `--gui`, which asks for the window, sopen says so and exits 1.
 
 ## What the remote needs
 
-Only sshd with its SFTP subsystem (the default). sopen installs and runs nothing there. When you open
-a text file (or press Shift+F4 in the file browser), VS Code Remote - SSH or Zed installs its own remote server on first use — that is the editor's behaviour,
+Only sshd with its SFTP subsystem (the default). sopen installs and runs nothing there. When a text
+file goes to VS Code Remote - SSH or Zed (Shift+F4 in the file browser, or `sopen file.txt` with no
+terminal), that editor installs its own remote server on first use — that is the editor's behaviour,
 not sopen's. Folders are listed over SFTP. What xtools shows itself — text in the file browser, images,
 video, audio, the hex editor — is read over SFTP a piece at a time and handled on this machine; video
 and audio are decoded here by ffmpeg from that stream. The git panel runs the remote's own `git`, when

@@ -1476,6 +1476,8 @@ impl Browser {
                 }
             }
             self.git.detections.insert(folder, detection);
+            // The editor an `edit=` start opened before this answer (12 §11).
+            self.editor_repo_again();
         }
         let folder = self.panels[self.active].dir.clone();
         let listing = self.listing.iter().any(|l| l.dir == folder);

@@ -33,8 +33,13 @@ const EXIT_CONFLICT: u8 = 3;
     long_about = "Open a file or folder on another machine as if it were local.\n\n\
         SOURCE uses scp syntax: [user@]host:path (relative paths are under the remote home) or a \
         local path. A folder opens in xtools, sopen's own tool, in its file browser (two panels; \
-        Enter shows a file in its viewer, F4 opens VS Code or Zed); text opens in VS Code when \
-        present, otherwise Zed; images, video and audio in an xtools window. Any other file (a \
+        Enter shows a file in its viewer, F4 edits a text file in xtools's editor, Shift+F4 \
+        opens VS Code or Zed). Text, when sopen's input and output are both a terminal, opens in \
+        xtools's editor — in a window, or with no display in the terminal — and sopen ends when \
+        the editor closes, so EDITOR=sopen works; a text above 256 MiB opens in its viewer \
+        instead. With input or output not a terminal (a pipe, a launcher) text opens in VS Code \
+        when present, otherwise Zed. Images, video and audio open in an xtools window. Any other \
+        file (a \
         zip, a binary) asks first: open it in the xtools hex editor (the default) or save it to a \
         path you choose. --hex opens any file in \
         the hex editor. An http:// or https:// address opens in an xtools window (--browser: the \
@@ -73,7 +78,8 @@ struct Cli {
     #[arg(long, conflicts_with = "app")]
     hex: bool,
     /// Run xtools in this terminal: a folder in its file browser, a file in its folder with
-    /// its viewer open. F12 (Alt+G) moves it into a window and back.
+    /// its viewer open — a text of at most 256 MiB in xtools's editor, ending when it closes.
+    /// F12 (Alt+G) moves it into a window and back.
     #[arg(
         long,
         conflicts_with_all = ["app", "hex", "browser", "hold_until_eof", "selftest_audio", "raise_window", "fkeys_watchdog"]
@@ -634,7 +640,7 @@ fn run_source(
             if gui {
                 window_here(gui::display_available())?;
             }
-            return run_open(source, app_name, hex, dirs, rec).map(|()| 0);
+            return run_open(source, app_name, hex, (flag, here), dirs, rec).map(|()| 0);
         }
     };
     let there = forward::source_for(&host, source, hostname.as_deref(), |path| {
@@ -774,10 +780,13 @@ fn open_url(url: &sopen::url::Url, hold: bool, browser: bool, dirs: &Dirs) -> Re
     Ok(())
 }
 
+/// SOURCE opened on this machine (spec §3): `--app`, `--hex`, then by its kind ([`route`]).
+/// `to`: the `--target` given and `--here`, where a TUI's F12 opens its window (10 §7.1).
 fn run_open(
     arg: &str,
     app_name: Option<&str>,
     hex: bool,
+    to: (Option<&str>, bool),
     dirs: &Dirs,
     rec: &mut Record,
 ) -> Result<()> {
@@ -819,10 +828,45 @@ fn run_open(
     }
     match route(kind) {
         Route::Browser => open_in_browser(place, &abs, dirs, rec),
-        Route::Editor => open_in_editor(&mut place, &abs, kind, dirs, rec),
+        Route::Text => open_text(place, &target, &abs, stat.size, to, dirs, rec),
         Route::Window => open_in_window(place, &abs, kind, sniff, dirs, rec),
         Route::Binary => open_binary(place, &abs, stat.size, sniff, None, false, dirs, rec),
     }
+}
+
+/// A text file of `size` bytes (12 §11, E29, E33), as [`text_run`] says: with input and output
+/// terminals, xtools on its folder, the bar on it and its editor open, ending when that editor
+/// closes — in the window as its folder opens, or with no display in this terminal ([`tui_on`]);
+/// above 256 MiB its viewer, after §6.2's line. Else 01 A2's route ([`open_in_editor`]), which
+/// reads no hook: a pipe's run reads nothing more than before.
+fn open_text(
+    mut place: Place,
+    target: &Target,
+    abs: &str,
+    size: u64,
+    to: (Option<&str>, bool),
+    dirs: &Dirs,
+    rec: &mut Record,
+) -> Result<()> {
+    let terminals = on_terminals();
+    let mut hooks = match terminals {
+        true => gui::Hooks::from_env()?,
+        false => gui::Hooks::default(),
+    };
+    let edit = match text_run(terminals, gui::display_available(), size, &hooks) {
+        TextRun::Editor => return open_in_editor(&mut place, abs, Kind::Text, dirs, rec),
+        TextRun::Xtools { tui: true, .. } => {
+            let file = Some((Kind::Text, size));
+            return tui_on(place, target, abs, file, hooks, to, dirs, rec);
+        }
+        TextRun::Xtools { tui: false, edit } => edit,
+    };
+    let (folder, name) = remote::split_parent(abs);
+    if !edit {
+        eprintln!("sopen: {}", too_big_to_edit(name, size));
+    }
+    file_start(&mut hooks.state, name, edit);
+    browse(place, folder, &hooks, dirs, rec)
 }
 
 /// Where a kind opens without `--app` / `--hex` (spec §3).
@@ -830,8 +874,8 @@ fn run_open(
 enum Route {
     /// The xtools file browser (§3a).
     Browser,
-    /// VS Code, else Zed.
-    Editor,
+    /// Text (12 §11): xtools's editor with terminals, else VS Code / Zed, as [`text_run`] says.
+    Text,
     /// The image or media window.
     Window,
     /// The binary dialog.
@@ -841,10 +885,44 @@ enum Route {
 fn route(kind: Kind) -> Route {
     match kind {
         Kind::Directory => Route::Browser,
-        Kind::Text => Route::Editor,
+        Kind::Text => Route::Text,
         Kind::Image | Kind::Video | Kind::Audio => Route::Window,
         Kind::Other => Route::Binary,
     }
+}
+
+/// What `sopen <text file>` opens (12 §11, E29, E33; 10 §11 rows 5 and 6), `--app` and `--hex`
+/// aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextRun {
+    /// 01 A2's route: VS Code, else Zed, else the terminal editor ([`open_in_editor`]) — input or
+    /// output not a terminal, or a hook that keeps the run without xtools (row 6).
+    Editor,
+    /// xtools on the file's folder, the bar on the file: with `edit` its editor open, xtools
+    /// ending with it (E33), else — above 256 MiB — its viewer; in the window, or with no display
+    /// (`tui`) in this terminal.
+    Xtools { tui: bool, edit: bool },
+}
+
+/// [`TextRun`] for a text file of `size` bytes: `terminals` = input and output are terminals,
+/// `display` = there is one here ([`gui::display_available`]), `hooks` the receipt hooks (read
+/// only with terminals: a pipe's run reads nothing more than before).
+fn text_run(terminals: bool, display: bool, size: u64, hooks: &gui::Hooks) -> TextRun {
+    // Row 6: input or output not a terminal (a pipe, a launcher) — or a run the hooks keep
+    // without a window.
+    if !terminals || hooks.list || hooks.list_git || hooks.autosave || hooks.autoexport {
+        return TextRun::Editor;
+    }
+    TextRun::Xtools {
+        tui: !display,
+        edit: edits(Kind::Text, size),
+    }
+}
+
+/// Whether xtools opens a file of `kind` and `size` in its editor (12 §11, E13): text of at most
+/// 256 MiB; any other file, and text above it, in its viewer.
+fn edits(kind: Kind, size: u64) -> bool {
+    kind == Kind::Text && size <= sopen::remote::HASH_CHECK_MAX
 }
 
 /// `--gui` with the window opening here (10 §11 row 2): with no `display`, §7.1's line
@@ -872,11 +950,12 @@ fn forward_gui(gui: bool, app: bool, auto: impl FnOnce() -> bool) -> bool {
 
 /// XF's automatic `--gui`, behind [`AUTO_GUI`]: for a window run, `--hex` or the kind this
 /// machine sees (`seen`, asked only then) opens in a window — a folder, an image, video or
-/// audio, a binary. Text keeps HOST's editor (§11 row 5: [`route`]'s `Editor`); a kind not seen
-/// goes without it and HOST picks by kind. A run the hooks (`hooks`, this side's: they travel
-/// to HOST) keep without a window — `SOPEN_LIST`, `SOPEN_AUTOSAVE`, `SOPEN_AUTOEXPORT`, a binary
-/// dialog answered `save` or `cancel` — is no window run (2026-11-26), nor is one whose hooks
-/// cannot be read here (HOST says why).
+/// audio, a binary. Text goes without it (§11 row 5: [`route`]'s `Text`): HOST's sopen picks —
+/// xtools's editor there when `ssh -t` gives it a terminal (this side's input and output are
+/// terminals), else 01 A2's editor; a kind not seen goes without it and HOST picks by kind. A run
+/// the hooks (`hooks`, this side's: they travel to HOST) keep without a window — `SOPEN_LIST`,
+/// `SOPEN_AUTOSAVE`, `SOPEN_AUTOEXPORT`, a binary dialog answered `save` or `cancel` — is no
+/// window run (2026-11-26), nor is one whose hooks cannot be read here (HOST says why).
 fn auto_gui(hex: bool, hooks: Option<&gui::Hooks>, seen: impl FnOnce() -> Option<Kind>) -> bool {
     let Some(hooks) = hooks else { return false };
     if hooks.list || hooks.list_git || hooks.autosave || hooks.autoexport {
@@ -891,7 +970,7 @@ fn auto_gui(hex: bool, hooks: Option<&gui::Hooks>, seen: impl FnOnce() -> Option
         Some(Route::Binary) => {
             !matches!(hooks.choice, Some(gui::Choice::Save | gui::Choice::Cancel))
         }
-        Some(Route::Editor) | None => false,
+        Some(Route::Text) | None => false,
     }
 }
 
@@ -941,9 +1020,10 @@ fn folder_run(hooks: &gui::Hooks, display: bool) -> FolderRun {
 }
 
 /// A folder opens in the xtools file browser (spec §3a, owner message 12): two panels, Enter
-/// shows a file in the viewer for its kind in the same window, F4 opens VS Code or Zed. With
+/// shows a file in the viewer for its kind in the same window, F4 edits a text file in xtools's
+/// editor and opens a folder in VS Code or Zed (Shift+F4: anything in VS Code or Zed). With
 /// `SOPEN_LIST` the listing is printed instead of a window; with no display (Linux over ssh)
-/// the folder opens in the editor as before, and one line says why.
+/// the folder opens in the editor CLI as before, and one line says why.
 fn open_in_browser(mut place: Place, abs: &str, dirs: &Dirs, rec: &mut Record) -> Result<()> {
     let hooks = gui::Hooks::from_env()?;
     match folder_run(&hooks, gui::display_available()) {
@@ -1001,8 +1081,20 @@ fn open_in_browser(mut place: Place, abs: &str, dirs: &Dirs, rec: &mut Record) -
         }
         FolderRun::Browser => {}
     }
-    let start = browser_for(place, abs, dirs);
-    let outcome = gui::browser::open(start, &hooks)?;
+    browse(place, abs, &hooks, dirs, rec)
+}
+
+/// The file browser's window on `folder` over `place` (spec §3a), with `hooks` — a text file's
+/// start among them (12 §11) — until it closes.
+fn browse(
+    place: Place,
+    folder: &str,
+    hooks: &gui::Hooks,
+    dirs: &Dirs,
+    rec: &mut Record,
+) -> Result<()> {
+    let start = browser_for(place, folder, dirs);
+    let outcome = gui::browser::open(start, hooks)?;
     rec.action = Some(outcome.action());
     rec.conflict = outcome.conflict;
     match outcome.refused {
@@ -1011,10 +1103,13 @@ fn open_in_browser(mut place: Place, abs: &str, dirs: &Dirs, rec: &mut Record) -
     }
 }
 
-/// `sopen --tui SOURCE` (10 §11 row 3, T39): xtools in this terminal — a folder in its file
-/// browser; a file in its folder's, the bar on it and its viewer open (`SOPEN_STATE`'s
-/// `open=`, unless the state names another). Its input and output must be the terminal: else a
-/// usage error (exit 2) before anything is read.
+/// Whether input and output are both terminals (10 §11 rows 3, 5 and 6).
+fn on_terminals() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// `sopen --tui SOURCE` (10 §11 row 3, T39): xtools in this terminal ([`tui_on`]). Its input and
+/// output must be the terminal: else a usage error (exit 2) before anything is read.
 fn run_tui(
     source: &str,
     flag: Option<&str>,
@@ -1022,7 +1117,7 @@ fn run_tui(
     dirs: &Dirs,
     rec: &mut Record,
 ) -> Result<()> {
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+    if !on_terminals() {
         bail!(Usage(
             "--tui runs in a terminal: its input and output must be one".to_string()
         ));
@@ -1033,21 +1128,48 @@ fn run_tui(
     let (mut place, path) = Place::connect(&target, dirs, rec)?;
     let abs = place.fs().realpath(&path)?;
     let stat = place.fs().stat(&abs)?;
-    rec.kind = Some(if stat.is_dir {
+    let kind = if stat.is_dir {
         Kind::Directory
     } else {
         kind::detect_sniffed(place.fs(), &abs, &stat)?.0
-    });
+    };
+    rec.kind = Some(kind);
     rec.ext = kind::extension(remote::split_parent(&abs).1);
     rec.bytes = stat.size;
     rec.action = Some("open");
-    let mut hooks = gui::Hooks::from_env()?;
-    let folder = if stat.is_dir {
-        abs.clone()
-    } else {
-        let (parent, name) = remote::split_parent(&abs);
-        hooks.state.open.get_or_insert_with(|| name.to_string());
-        parent.to_string()
+    let hooks = gui::Hooks::from_env()?;
+    let file = (!stat.is_dir).then_some((kind, stat.size));
+    tui_on(place, &target, &abs, file, hooks, (flag, here), dirs, rec)
+}
+
+/// xtools in this terminal on `abs` over `place` (10 §11 row 3, T39; 12 §11): a folder in its
+/// file browser; a file (`file`: its kind and size) in its folder's, the bar on it — text of at
+/// most 256 MiB in xtools's editor, xtools ending with it (E33); any other file, and text above
+/// it, in its viewer — unless `SOPEN_STATE` names its own entry ([`file_start`]). `to`: the
+/// `--target` given and `--here`, where F12's window opens (10 §7.1). `target` makes the browser
+/// again for a switch's state.
+#[allow(clippy::too_many_arguments)]
+fn tui_on(
+    place: Place,
+    target: &Target,
+    abs: &str,
+    file: Option<(Kind, u64)>,
+    mut hooks: gui::Hooks,
+    (flag, here): (Option<&str>, bool),
+    dirs: &Dirs,
+    rec: &mut Record,
+) -> Result<()> {
+    let folder = match file {
+        None => abs.to_string(),
+        Some((kind, size)) => {
+            let (parent, name) = remote::split_parent(abs);
+            let edit = edits(kind, size);
+            if kind == Kind::Text && !edit {
+                eprintln!("sopen: {}", too_big_to_edit(name, size));
+            }
+            file_start(&mut hooks.state, name, edit);
+            parent.to_string()
+        }
     };
     let start = browser_for(place, &folder, dirs);
     // The switch to HOST hands back a state, given to a browser made again on this place (10
@@ -1072,6 +1194,32 @@ fn run_tui(
         Some(message) => Err(Refused(message).into()),
         None => Ok(()),
     }
+}
+
+/// The entry xtools starts on for a file SOURCE named `name`, put in `state` (12 §11, E33; 10
+/// T39) unless the state names its own: with `edit` ([`edits`]) the file in xtools's editor,
+/// xtools ending with that editor (`edit=NAME`, `exit=editor`); else its viewer (`open=NAME`).
+fn file_start(state: &mut gui::State, name: &str, edit: bool) {
+    if state.open.is_some() || state.edit.is_some() {
+        return;
+    }
+    match edit {
+        true => {
+            state.edit = Some(name.to_string());
+            state.exit_editor = true;
+        }
+        false => state.open = Some(name.to_string()),
+    }
+}
+
+/// §6.2's line for a text file xtools does not edit, over the limit (12 §11, E13): the size, the
+/// limit and Shift+F4, said before its viewer opens.
+fn too_big_to_edit(name: &str, size: u64) -> String {
+    format!(
+        "{name} is {}: the editor reads files of at most 256 MiB — opening its viewer; Shift+F4 \
+         there opens VS Code / Zed",
+        sopen::human(size)
+    )
 }
 
 /// `sopen --here --gui --state-stdin -- FOLDER` (10 §7.3, X2-host): HOST's half of the switch.
@@ -1117,8 +1265,8 @@ fn run_state_stdin(source: &str, dirs: &Dirs, rec: &mut Record) -> Result<()> {
     }
 }
 
-/// The file browser's start on `abs` over `place`: its connections, F4's launch of the editor
-/// (VS Code, else Zed), the host.
+/// The file browser's start on `abs` over `place`: its connections, the launch of VS Code, else
+/// Zed (Shift+F4, and F4 on a folder), the host.
 fn browser_for(place: Place, abs: &str, dirs: &Dirs) -> gui::browser::Start {
     let remote = match &place {
         Place::Remote(spec, _) => Some(spec.clone()),
@@ -1134,7 +1282,7 @@ fn browser_for(place: Place, abs: &str, dirs: &Dirs) -> gui::browser::Start {
         }
         None => std::sync::Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>)),
     };
-    // F4's launch takes `remote` with it; the browser's start names the host from this copy.
+    // The launch takes `remote` with it; the browser's start names the host from this copy.
     let host = remote.clone();
     let launch: gui::browser::Launch = std::sync::Arc::new(move |path: &str, is_dir: bool| {
         let editor = zed::choose(
@@ -1475,6 +1623,10 @@ fn open_in_editor(
             looked.join(", ")
         );
     }
+    // A `$VISUAL` / `$EDITOR` that is sopen would take this same route again: refused before
+    // anything is fetched (12 §11).
+    let would_pass = matches!(place, Place::Local(_)).then(|| Path::new(abs));
+    zed::refuse_sopen(&place.display(abs), would_pass)?;
     let editor = zed::terminal_editor();
     match place {
         Place::Local(_) => {
@@ -2161,7 +2313,7 @@ mod tests {
     #[test]
     fn a_folder_routes_to_the_browser_window() {
         assert_eq!(route(Kind::Directory), Route::Browser);
-        assert_eq!(route(Kind::Text), Route::Editor);
+        assert_eq!(route(Kind::Text), Route::Text);
         for kind in [Kind::Image, Kind::Video, Kind::Audio] {
             assert_eq!(route(kind), Route::Window);
         }
@@ -2197,6 +2349,107 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(folder_run(&shot, true), FolderRun::Browser);
+    }
+
+    /// ER-1's routing (12 §11, E29; 10 §11 rows 5 and 6), row by row: a text file with input and
+    /// output terminals and no hook that keeps the run windowless opens xtools with its editor —
+    /// the window with a display, this terminal without — and above 256 MiB its viewer; input or
+    /// output not a terminal, or `SOPEN_LIST`, `SOPEN_LIST=git`, `SOPEN_AUTOSAVE` or
+    /// `SOPEN_AUTOEXPORT`, keeps 01 A2's editor route. A folder stays the browser, an image,
+    /// video or audio its window, any other file the binary dialog.
+    #[test]
+    fn er1_text_route_by_terminals_display_size_and_hooks() {
+        assert_eq!(route(Kind::Text), Route::Text);
+        assert_eq!(route(Kind::Directory), Route::Browser);
+        assert_eq!(route(Kind::Image), Route::Window);
+        assert_eq!(route(Kind::Other), Route::Binary);
+        let none = gui::Hooks::default();
+        let limit = sopen::remote::HASH_CHECK_MAX;
+        let edit = |tui| TextRun::Xtools { tui, edit: true };
+        let view = |tui| TextRun::Xtools { tui, edit: false };
+        // Input and output terminals: xtools with the editor, in the window or this terminal.
+        assert_eq!(text_run(true, true, 5, &none), edit(false));
+        assert_eq!(text_run(true, false, 5, &none), edit(true));
+        // At the limit still the editor; past it the viewer, in both.
+        assert_eq!(text_run(true, true, limit, &none), edit(false));
+        assert_eq!(text_run(true, true, limit + 1, &none), view(false));
+        assert_eq!(text_run(true, false, 300 << 20, &none), view(true));
+        // Row 6: input or output not a terminal (a pipe, a `while read` loop, a launcher).
+        for display in [true, false] {
+            assert_eq!(text_run(false, display, 5, &none), TextRun::Editor);
+            assert_eq!(text_run(false, display, 300 << 20, &none), TextRun::Editor);
+        }
+        // Row 6 too: a hook that keeps the run without a window, with terminals or not.
+        let hooks = [
+            gui::Hooks {
+                list: true,
+                ..Default::default()
+            },
+            gui::Hooks {
+                list_git: true,
+                ..Default::default()
+            },
+            gui::Hooks {
+                autosave: true,
+                ..Default::default()
+            },
+            gui::Hooks {
+                autoexport: true,
+                ..Default::default()
+            },
+        ];
+        for hooks in &hooks {
+            for (terminals, display) in [(true, true), (true, false), (false, true)] {
+                assert_eq!(text_run(terminals, display, 5, hooks), TextRun::Editor);
+            }
+        }
+        // A receipt's own hooks are no such hook: the window, its screenshot taken.
+        let shot = gui::Hooks {
+            screenshot: Some(PathBuf::from("shot.png")),
+            ..Default::default()
+        };
+        assert_eq!(text_run(true, true, 5, &shot), edit(false));
+        // The size rule of `--tui <file>`: text up to the limit edits; anything else views.
+        assert!(edits(Kind::Text, limit) && !edits(Kind::Text, limit + 1));
+        for kind in [Kind::Image, Kind::Video, Kind::Audio, Kind::Other] {
+            assert!(!edits(kind, 5), "{kind:?}");
+        }
+    }
+
+    /// 12 §11, E33: the entry a file SOURCE starts xtools on — text it edits gets `edit=NAME` and
+    /// `exit=editor`, anything else `open=NAME` (10 T39) — unless `SOPEN_STATE` names its own.
+    #[test]
+    fn er1_a_file_starts_xtools_on_its_entry_unless_the_state_names_one() {
+        let start = |state: &str, edit: bool| {
+            let mut state = gui::State::parse(state).unwrap();
+            file_start(&mut state, "notes.txt", edit);
+            (state.open, state.edit, state.exit_editor)
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(start("", true), (None, some("notes.txt"), true));
+        assert_eq!(start("", false), (some("notes.txt"), None, false));
+        // The state's own entry stays; nothing ends xtools that the state did not ask to.
+        assert_eq!(
+            start("edit=other.txt", true),
+            (None, some("other.txt"), false)
+        );
+        assert_eq!(
+            start("open=other.txt", true),
+            (some("other.txt"), None, false)
+        );
+        assert_eq!(
+            start("edit=other.txt;exit=editor", true),
+            (None, some("other.txt"), true)
+        );
+        // A viewer's start: `open=` unless the state names its own entry, either kind.
+        assert_eq!(
+            start("open=other.txt", false),
+            (some("other.txt"), None, false)
+        );
+        assert_eq!(
+            start("edit=other.txt", false),
+            (None, some("other.txt"), false)
+        );
     }
 
     /// X2-gui, until XF: a forward passes `--gui` only when the owner gave it ([`AUTO_GUI`] off);

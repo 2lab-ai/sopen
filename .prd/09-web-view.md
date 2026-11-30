@@ -31,8 +31,9 @@ paragraph, AGENTS.md's `SOPEN_BROWSER` and `--hold-until-eof` rows plus new rows
 - **Not in**: Windows (01 §9); a full browser — tabs, history and back/forward, bookmarks, downloads,
   accounts, logins (HTTP auth, client certificates), devtools, printing (ssot "Not in scope");
   Chromium, CEF, any bundled engine, WPE (ssot item 5; *web* §1.2); the standalone `sopen
-  host:/x.html` — ssot item 5 names xtools, so it stays 01 A2's editor route until the editor spec
-  (message 21) decides; `.xhtml`, `.svg`, `.mhtml` as page files (they stay what 01 §3 makes them);
+  host:/x.html` as a page — it is text (01 §3), and the editor spec has decided its route (12 §11,
+  ED-route): with input and output terminals xtools's editor on it, else 01 A2's editor route;
+  `.xhtml`, `.svg`, `.mhtml` as page files (they stay what 01 §3 makes them);
   the TUI's binding (§8).
 
 ## 2. The component

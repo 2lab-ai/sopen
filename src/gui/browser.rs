@@ -1739,8 +1739,15 @@ impl Browser {
             // A given state's folder that does not list here: its nearest parent that does.
             Err(e) if self.given_unlisted(ctx, panel, &dir, &e) => return,
             Err(e) => {
+                let active = panels.contains(&self.active);
                 for i in panels {
                     self.list_errors[i] = Some(format!("{e:#}"));
+                }
+                // `edit=` (12 §11): a folder that cannot be listed may still hold a file that
+                // can be read — the command line's start opens it by its path.
+                let unopened = active && self.open_first.is_none();
+                if let Some(name) = self.ed.first.take_if(|_| unopened) {
+                    self.edit_start(ctx, crate::remote::join(&dir, &name));
                 }
                 return;
             }
@@ -1792,14 +1799,17 @@ impl Browser {
                     panel.highlight = i;
                     match open {
                         1 => self.enter(ctx, false),
-                        // `edit=`: as F4 opens it (12 §15).
+                        // `edit=`: as F4 opens it (12 §15), `exit=editor` with its read.
                         2 => {
                             let path = panel.path_of(&panel.entries[i]);
-                            self.edit_here(ctx, path);
+                            self.edit_start(ctx, path);
                         }
                         _ => {}
                     }
                 }
+                // `edit=` (12 §11): an entry the listing does not show opens by its path; a
+                // read that finds nothing says why.
+                None if open == 2 => self.edit_start(ctx, crate::remote::join(&dir, &name)),
                 None => {
                     let key = ["bar", "open", "edit"][open];
                     self.status = Status::error(format!("SOPEN_STATE {key}: no {name} in {dir}"));

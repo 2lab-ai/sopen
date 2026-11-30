@@ -4952,3 +4952,346 @@ fn ep26_save_copys_panic_is_said_as_a_copy() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
     assert_eq!(fx.ed_bytes(), b"xplain notes\n");
 }
+
+// ---------------------------------------------------------------------------------------------
+// ED-route (12 §11, E33, ER-1): the start `sopen <text file>` and `sopen --tui <text file>` make
+// (`SOPEN_STATE` `edit=NAME;exit=editor`), through the browser kit — never a window.
+
+impl Fx {
+    /// The browser started as the command line starts it on `name` (12 §11): `edit=NAME` and
+    /// `exit=editor`, then its folder listed.
+    fn er_start(&mut self, state: &str) {
+        self.b.scripted(&crate::gui::State::parse(state).unwrap());
+        let root = self.root.clone();
+        self.b.list(None, root, None, None);
+    }
+
+    fn er_asking(&self) -> bool {
+        self.b.editing.as_ref().is_some_and(|e| e.view.asking())
+    }
+}
+
+/// ER-1 (E33): a close prompt cancelled — Enter on its Cancel, or Esc — keeps the editor and
+/// xtools; Discard then ends xtools, the file as it was.
+#[test]
+fn er1_a_cancelled_close_keeps_xtools_running() {
+    let mut fx = fixture();
+    fx.er_start("edit=notes.txt;exit=editor");
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    fx.typed("x");
+    for cancel in [Key::Enter, Key::Escape] {
+        fx.key(Key::Escape);
+        fx.drv.idle(&mut fx.b, 2);
+        assert!(fx.er_asking(), "the close prompt");
+        fx.key(cancel);
+        fx.drv.idle(&mut fx.b, 3);
+        assert!(!fx.er_asking(), "{cancel:?} cancelled it");
+        assert!(fx.b.editing.is_some(), "{cancel:?}: the editor stays");
+        assert!(!fx.drv.closed(), "{cancel:?}: xtools keeps running");
+        assert_eq!(fx.ed_bytes(), b"xplain notes\n");
+    }
+    // Discard, one left of Cancel: the edit goes and xtools ends with the editor.
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    fx.drv.idle(&mut fx.b, 3);
+    assert!(fx.drv.closed(), "Discard ends xtools");
+    let path = format!("{}/notes.txt", fx.root);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "plain notes\n");
+}
+
+/// ER-1 (E33): Save from the close prompt that fails (the rename refused) keeps the editor, its
+/// edit and xtools — nothing ends with 0 while the edit is not saved; once the Save can land, the
+/// same Esc, Save ends xtools with the file holding the edit.
+#[test]
+fn er1_a_failed_save_from_the_prompt_keeps_xtools_running() {
+    let (connect, odd) = odd_fs("notes.txt", Odd::Held);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    fx.er_start("edit=notes.txt;exit=editor");
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    let path = format!("{}/notes.txt", fx.root);
+    fx.typed("x");
+    odd.fail_rename.store(true, Ordering::SeqCst);
+    let esc_then_save = |fx: &mut Fx| {
+        fx.key(Key::Escape);
+        fx.drv.idle(&mut fx.b, 2);
+        assert!(fx.er_asking(), "the close prompt");
+        // Save is the first of Save · Save As… · Discard · Cancel; the focus opens on Cancel.
+        for _ in 0..3 {
+            fx.key(Key::ArrowLeft);
+        }
+        fx.key(Key::Enter);
+        fx.ed_quiet();
+    };
+    esc_then_save(&mut fx);
+    assert!(fx.b.editing.is_some(), "the editor stays: {}", fx.ed_said());
+    assert!(!fx.drv.closed(), "xtools keeps running");
+    assert_eq!(fx.ed_bytes(), b"xplain notes\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain notes\n");
+    odd.fail_rename.store(false, Ordering::SeqCst);
+    esc_then_save(&mut fx);
+    fx.drv.idle(&mut fx.b, 3);
+    assert!(fx.drv.closed(), "a Save that lands ends xtools");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xplain notes\n");
+}
+
+/// ER-1 (E33): only the editor the start opens ends xtools. A start refused at once (`edit=` on a
+/// file that is not text) or whose read fails opens none; an editor opened later by F4 is the
+/// owner's, and Esc out of it leaves xtools running.
+#[test]
+fn er1_only_the_editor_the_start_opens_ends_xtools() {
+    let mut fx = fixture();
+    fx.er_start("edit=data.bin;exit=editor");
+    fx.settle();
+    assert!(fx.b.editing.is_none());
+    assert!(
+        fx.b.status_line().text.starts_with("data.bin is not text"),
+        "{}",
+        fx.b.status_line().text
+    );
+    fx.ed_open("notes.txt");
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 3);
+    assert!(fx.b.editing.is_none(), "Esc left the editor");
+    assert!(!fx.drv.closed(), "an editor the start did not open");
+    // The start's read fails (the connection drops): the next editor is not the start's either.
+    let (connect, odd) = odd_fs("notes.txt", Odd::Fails);
+    let mut fx = fixture_with(Some("box"), connect, None);
+    odd.armed.store(true, Ordering::Relaxed);
+    fx.er_start("edit=notes.txt;exit=editor");
+    fx.ed_wait(|b| b.ed.reading.is_none() && b.ready());
+    assert!(fx.b.editing.is_none(), "the read failed");
+    fx.ed_open("zeta.md");
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 3);
+    assert!(fx.b.editing.is_none(), "Esc left the editor");
+    assert!(!fx.drv.closed(), "an editor the start did not open");
+}
+
+/// EG-1 at an `edit=` start (12 §11; the audit's captures c136–c139): the editor opens before the
+/// folder's git detection has answered — held here until it has — and the Git tab shows the
+/// repository once it does, as F4 would have shown it; never `not in a git work tree` for good.
+#[test]
+fn eg1_edit_start_without_waiting_keeps_the_repository() {
+    let Some(git) = crate::git::history::fixture::git() else {
+        return;
+    };
+    let repo = super::s2::small(&git);
+    let top = repo.top().to_string();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let local = repo.local();
+    let held = gate.clone();
+    let git_connect: GitConnect = Arc::new(move || {
+        let (open, cv) = &*held;
+        let open = open.lock().unwrap();
+        // A ceiling for a test that fails before it opens the gate, never what decides the race.
+        let _open = cv
+            .wait_timeout_while(open, super::s2::HANG, |open| !*open)
+            .unwrap();
+        Ok(GitRunner::local(local.clone()))
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect: local_connect(),
+        label: None,
+        destination: None,
+        abs: top.clone(),
+        cache: tmp.path().join("cache"),
+        state_dir: tmp.path().join("state"),
+        launch: Arc::new(|abs: &str, _| Ok(abs.to_string())),
+        git: Some(git_connect),
+    });
+    b.scripted(&crate::gui::State::parse("edit=b.txt;exit=editor").unwrap());
+    let mut drv = Driver::new(1000.0, 700.0);
+    drv.until(&mut b, 20, |b| {
+        b.editing.as_ref().is_some_and(|e| e.view.ready()) && b.git.asking.contains_key(&top)
+    });
+    let e = b.editing.as_ref().expect("the editor opened");
+    assert_eq!(e.name, "b.txt");
+    assert_eq!(e.layout.repo, None, "the detection has not answered yet");
+    // The owner is on the Git tab already, its body `not in a git work tree` for now.
+    drv.key(&mut b, Key::F6, Modifiers::NONE);
+    drv.key(&mut b, Key::Tab, Modifiers::NONE);
+    drv.idle(&mut b, 2);
+    assert_eq!(b.editing.as_ref().unwrap().layout.tab, view::Tab::Git);
+    assert!(!b.git.focus, "no panel to have the keys");
+    // The detection answers: the Git tab's repository is the file's, with the keys.
+    let (open, cv) = &*gate;
+    *open.lock().unwrap() = true;
+    cv.notify_all();
+    drv.until(&mut b, 20, |b| b.git.detections.contains_key(&top));
+    drv.idle(&mut b, 2);
+    let e = b.editing.as_ref().expect("the editor stays");
+    assert_eq!(
+        e.layout.repo.as_deref(),
+        Some(top.as_str()),
+        "the file's repository"
+    );
+    assert_eq!(
+        b.shown.clone().expect("a display"),
+        [view::Content::Git(top.clone()), view::Content::Editor],
+        "the Git tab shows the repository"
+    );
+    assert!(
+        b.git.focus && b.git_focused().is_some(),
+        "the keys in its panel"
+    );
+}
+
+/// 07 §3 (E25, the audit's E25): after an edit to a document whose journal said `kept`, the row
+/// says `unsaved — keeping…` until the journal is told and says that edit is kept — never `kept`
+/// for an edit it does not hold yet. On the kit's clock, a pass is 1/60 s and the journal is told
+/// at most every 250 ms.
+#[test]
+fn the_kept_label_says_keeping_after_an_edit_to_a_kept_document() {
+    let mut fx = fixture_at(LARGE);
+    fx.ed_open("notes.txt");
+    fx.typed("a");
+    let kept = |fx: &Fx| fx.ed_said().contains("unsaved — kept");
+    assert!(ep_until(&mut fx, kept), "kept: {}", fx.ed_said());
+    // The next edit, inside the 250 ms after the journal was told.
+    fx.ed_pass(vec![Event::Text("b".into())]);
+    fx.drv.idle(&mut fx.b, 2);
+    let said = fx.ed_said();
+    assert!(
+        said.contains("unsaved — keeping…") && !said.contains("unsaved — kept"),
+        "{said}"
+    );
+    // Told, and kept: `kept` again.
+    assert!(ep_until(&mut fx, kept), "kept again: {}", fx.ed_said());
+    assert_eq!(fx.ed_bytes(), b"abplain notes\n");
+}
+
+/// §9.5 (E25): the journal is told of every change within 250 ms — a second Backspace of a run
+/// too, which joins the first's undo step and leaves the pieces' count and the add buffer as they
+/// were (in the middle of the original: `plain` to `pla`) — so the row comes back to `kept` for
+/// it, not `keeping…` for good.
+#[test]
+fn the_journal_is_told_of_a_second_backspace_of_a_run() {
+    let mut fx = fixture_at(LARGE);
+    fx.ed_open("notes.txt");
+    for _ in 0..5 {
+        fx.key(Key::ArrowRight);
+    }
+    let kept = |fx: &Fx| fx.ed_said().contains("unsaved — kept");
+    fx.key(Key::Backspace);
+    assert!(ep_until(&mut fx, kept), "kept: {}", fx.ed_said());
+    let steps = fx.ed().view.editor().buffer().steps();
+    let pieces = fx.ed().view.editor().buffer().pieces().len();
+    fx.key(Key::Backspace);
+    assert_eq!(fx.ed_bytes(), b"pla notes\n");
+    let b = fx.ed().view.editor().buffer();
+    assert_eq!((b.steps(), b.pieces().len()), (steps, pieces), "one run");
+    assert!(ep_until(&mut fx, kept), "kept again: {}", fx.ed_said());
+}
+
+/// ER-1 (12 §11) in a folder that cannot be listed (`chmod 311`: entered, not read) holding a
+/// readable text: the `edit=` start opens the editor on the path all the same — before, it waited
+/// for an entry no listing would bring, and Ctrl+Q ended 0 with the file unedited — and Esc ends
+/// xtools, `exit=editor` armed as usual; the typed and saved text is in the file. A listing that
+/// lacks the entry (a name it does not show) opens it the same way.
+#[test]
+fn er1_an_edit_start_in_a_folder_that_cannot_be_listed_opens_the_editor() {
+    use std::os::unix::fs::PermissionsExt as _;
+    /// The folder readable again however the test leaves, so the temp dir goes.
+    struct Readable(PathBuf);
+    impl Drop for Readable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(tmp.path()).unwrap().join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "plain notes\n").unwrap();
+    let _readable = Readable(dir.clone());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o311)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() {
+        // Root reads any folder: nothing to show here.
+        return;
+    }
+    let abs = dir.to_str().unwrap().to_string();
+    let mut b = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect: local_connect(),
+        label: None,
+        destination: None,
+        abs,
+        cache: tmp.path().join("cache"),
+        state_dir: tmp.path().join("state"),
+        launch: Arc::new(|abs: &str, _| Ok(abs.to_string())),
+        git: None,
+    });
+    b.scripted(&crate::gui::State::parse("edit=f.txt;exit=editor").unwrap());
+    let mut drv = Driver::new(1000.0, 700.0);
+    drv.until(&mut b, 20, |b| {
+        b.editing.as_ref().is_some_and(|e| e.view.ready()) || b.list_errors[b.active].is_some()
+    });
+    drv.until(&mut b, 20, |b| b.editing.is_some() && b.ready());
+    assert_eq!(
+        b.editing.as_ref().map(|e| e.name.as_str()),
+        Some("f.txt"),
+        "the editor on the path: {}",
+        b.status_line().text
+    );
+    drv.frame(&mut b, vec![Event::Text("x".into())], Modifiers::NONE);
+    drv.key(&mut b, Key::F2, Modifiers::NONE);
+    drv.until(&mut b, 20, |b| b.ready());
+    drv.idle(&mut b, 2);
+    drv.key(&mut b, Key::Escape, Modifiers::NONE);
+    drv.idle(&mut b, 3);
+    assert!(drv.closed(), "Esc ends xtools: exit=editor");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+        "xplain notes\n"
+    );
+}
+
+/// The `edit=` start's entry missing from a listing that did come (a name it does not show):
+/// the editor opens on the path all the same, `exit=editor` armed; a name that names nothing
+/// says the read's reason and opens nothing.
+#[test]
+fn er1_an_edit_start_the_listing_lacks_opens_on_the_path() {
+    /// The start `state` taken, then a listing of the folder as it was listed before (`late.txt`,
+    /// written since, not in it) handed to the browser.
+    fn start_on_the_old_listing(fx: &mut Fx, state: &str) {
+        fx.b.scripted(&crate::gui::State::parse(state).unwrap());
+        let ctx = fx.drv.ctx.clone();
+        let panel = &fx.b.panels[fx.b.active];
+        let entries = (panel.entries.iter())
+            .filter(|e| e.name != "..")
+            .cloned()
+            .collect();
+        let listing = Listing {
+            panel: Some(fx.b.active),
+            dir: fx.root.clone(),
+            select: None,
+            keep: None,
+            rx: mpsc::channel().1,
+        };
+        let free = panel.free;
+        fx.b.listed(&ctx, listing, Ok((entries, free)));
+    }
+    let mut fx = fixture();
+    // Listed, then the file appears: the listing the start acts on lacks it.
+    std::fs::write(format!("{}/late.txt", fx.root), "late\n").unwrap();
+    start_on_the_old_listing(&mut fx, "edit=late.txt;exit=editor");
+    fx.ed_wait(|b| b.editing.is_some() && b.ready());
+    assert_eq!(fx.ed().name, "late.txt");
+    fx.key(Key::Escape);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.drv.closed(), "exit=editor");
+    // A name that names nothing: the read's reason on the status row, no editor, xtools runs on.
+    let mut fx = fixture();
+    start_on_the_old_listing(&mut fx, "edit=nothing.txt;exit=editor");
+    fx.ed_wait(|b| b.ed.reading.is_none() && b.ready());
+    assert!(fx.b.editing.is_none(), "no editor");
+    let said = fx.b.status_line().text;
+    assert!(
+        said.contains("nothing.txt") && said.contains("No such file"),
+        "{said}"
+    );
+    assert!(!fx.drv.closed(), "xtools runs on");
+}

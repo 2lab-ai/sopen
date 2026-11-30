@@ -113,8 +113,9 @@ pub(crate) struct Editing {
     pub(super) backend: Backend,
     /// The grid's size the last pass: a change is a resize (E31).
     size: Option<(u16, u16)>,
-    /// When the journal was last told, and the document then; whether it said `keeping…`.
-    kept: Option<(f64, (u64, usize, usize, bool))>,
+    /// When the journal was last told, and the document's version then; whether it said
+    /// `keeping…`.
+    kept: Option<(f64, u64)>,
     pub(super) keeping: bool,
     /// A Save landed in this session (§9.3: the views made again).
     saved: bool,
@@ -123,6 +124,9 @@ pub(crate) struct Editing {
     save_as: Option<save_as::SaveAs>,
     /// `SOPEN_STATE` `exit=editor` (E33): xtools ends when this editor closes for where F4 was.
     exit_with: bool,
+    /// The file as read (a link followed): its repository is looked up by it
+    /// ([`Browser::editor_repo`]).
+    path: String,
     /// The opening's encoding was guessed (08 §7.2): the switch's state carries it (v4).
     guessed: bool,
     /// §9.4's remote stat on its way (on the browser's listing connection, a worker) with the
@@ -161,6 +165,10 @@ pub(crate) struct Around {
     pub(super) first: Option<String>,
     pub(super) tab_git: bool,
     pub(super) exit: bool,
+    /// The start's editor closed (E33): xtools ends — a close asked for at each pass until it
+    /// does, so a window the switch opened (10 §7.2), which a close only returns from, ends the
+    /// terminal's run too.
+    pub(super) ending: bool,
     pub(super) close_ask: bool,
     /// The next F4 an editor key asks for goes to VS Code / Zed (Shift+F4, 12 E3).
     pub(super) external: bool,
@@ -192,6 +200,9 @@ pub(crate) struct Reading {
     given: Option<switch_state::EditorState>,
     /// The Enter viewer F4 was pressed in, kept until the editor opens: back if nothing does.
     pub(super) parked: Option<Viewer>,
+    /// `exit=editor` (12 E33): the editor this read opens ends xtools as it closes — the one an
+    /// `edit=` start opens; nothing else does, nor a later one when this read fails or goes.
+    pub(super) exit: bool,
     /// The worker has sent its result (the tests wait on it with no pass between).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) done: Arc<AtomicBool>,
@@ -832,9 +843,21 @@ impl Browser {
             place,
             given: None,
             parked: None,
+            exit: false,
             done,
         });
         true
+    }
+
+    /// An `edit=` start ([`Browser::edit_here`] on `SOPEN_STATE`'s entry, 12 §15): `exit=editor`
+    /// goes with the read it started (12 E33), and with nothing when it started none — refused
+    /// at once — so no editor opened later ends xtools.
+    pub(super) fn edit_start(&mut self, ctx: &egui::Context, abs: String) {
+        self.edit_here(ctx, abs);
+        let exit = std::mem::take(&mut self.ed.exit);
+        if let Some(reading) = self.ed.reading.as_mut() {
+            reading.exit = exit;
+        }
     }
 
     /// The opening's stream for a read of `abs` (12 E14, E15): `lent`, the Enter viewer's of
@@ -1009,19 +1032,7 @@ impl Browser {
             journal: None,
             running: false,
         });
-        let folder = crate::remote::split_parent(&path).0.to_string();
-        let inside = |top: &str| path.starts_with(&format!("{}/", top.trim_end_matches('/')));
-        // E40: a pinned panel's repository, when the file is in it; else the file's own.
-        let repo = (self.git.pin.as_ref())
-            .map(|p| p.repo.clone())
-            .filter(|top| inside(top))
-            .or_else(|| self.git.repo_of(&folder).map(str::to_string))
-            .or_else(|| {
-                self.git
-                    .repo_of(&self.panels[self.active].dir)
-                    .map(str::to_string)
-            })
-            .filter(|top| inside(top));
+        let repo = self.editor_repo(&path);
         let tab = match (given.as_ref(), reading.from) {
             (Some(g), _) => g.tab,
             (None, From::Git) => view::Tab::Git,
@@ -1071,7 +1082,8 @@ impl Browser {
             saved: false,
             views_armed: false,
             save_as: None,
-            exit_with: std::mem::take(&mut self.ed.exit),
+            exit_with: reading.exit,
+            path,
             guessed,
             looking: None,
             look_again: false,
@@ -1080,6 +1092,46 @@ impl Browser {
         }));
         self.moved_at = None;
         self.recovery_offer(listed, unread, kept_behind);
+    }
+
+    /// The Git tab's repository for the file at `path` (12 §6.2, E40): a pinned panel's, when the
+    /// file is in it; else the one detection found for the file's folder, or for the active
+    /// list's, when the file is in it.
+    fn editor_repo(&self, path: &str) -> Option<String> {
+        let folder = crate::remote::split_parent(path).0;
+        let inside = |top: &str| path.starts_with(&format!("{}/", top.trim_end_matches('/')));
+        (self.git.pin.as_ref())
+            .map(|p| p.repo.clone())
+            .filter(|top| inside(top))
+            .or_else(|| self.git.repo_of(folder).map(str::to_string))
+            .or_else(|| {
+                self.git
+                    .repo_of(&self.panels[self.active].dir)
+                    .map(str::to_string)
+            })
+            .filter(|top| inside(top))
+    }
+
+    /// A folder's git detection answered (03 §2) while the editor is open with no repository —
+    /// an `edit=` start opens the editor before its folder's detection has answered (12 §11):
+    /// the Git tab's repository is looked up again, as F4 would have found it then. The column
+    /// already on its Git tab with the keyboard gets the panel's keys, as Tab gives them (§6.3).
+    pub(super) fn editor_repo_again(&mut self) {
+        let Some(path) = (self.editing.as_ref())
+            .filter(|e| e.layout.repo.is_none())
+            .map(|e| e.path.clone())
+        else {
+            return;
+        };
+        let repo = self.editor_repo(&path);
+        if let Some(e) = self.editing.as_mut() {
+            e.layout.repo = repo;
+            let column_git = e.focus == Focus::Column && e.layout.tab == view::Tab::Git;
+            if e.layout.repo.is_some() && column_git {
+                self.git.focus = true;
+                self.moved_at = None;
+            }
+        }
     }
 
     /// The editor goes: the journal with nothing unsaved (§9.5), and the display, the tree, the
@@ -1144,7 +1196,10 @@ impl Browser {
         }
         match exit {
             Leaving::Leave if from == From::Viewer => view_it(self, line_start, None),
-            Leaving::Leave if exit_with => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Leaving::Leave if exit_with => {
+                self.ed.ending = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Leaving::Leave | Leaving::Switch => {}
             Leaving::View => view_it(self, line_start, None),
             Leaving::Views(n) => view_it(self, line_start, Some(n)),
@@ -1198,6 +1253,11 @@ impl Browser {
     /// click or the git panel's dialog put it.
     pub(super) fn editing_before(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        // E33: the start's editor closed in a window the switch opened, which the close only
+        // returned from — this backend's run ends too.
+        if self.ed.ending {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Esc while the read is on its way, wherever F4 was pressed (a git panel's keys never
         // reach the list's Stop).
         let esc = |i: &mut egui::InputState| keys::take(i, Key::Escape, keys::Mods::None);
@@ -1248,16 +1308,17 @@ impl Browser {
             e.focus = Focus::Column;
         }
         e.view.set_focused(e.focus == Focus::Text);
-        // §9.5: the journal at most 250 ms after a change.
+        // §9.5: the journal at most 250 ms after a change — any change: the view's version, one
+        // more at each (a second Backspace of a run changes neither the steps nor the pieces'
+        // count, nor what the add buffer holds).
         if let Some(session) = e.session.as_mut() {
-            let b = e.view.editor().buffer();
-            let doc = (b.add_len(), b.pieces().len(), b.steps(), b.is_saved());
+            let doc = e.view.version();
             let due = match e.kept {
                 // `keeping…` until `original` is durable: asked again until it says `kept`.
                 Some((at, _)) if e.keeping => now - at >= 0.25,
                 Some((_, was)) if was == doc => false,
                 Some((at, _)) => now - at >= 0.25,
-                None => !doc.3,
+                None => !e.view.editor().buffer().is_saved(),
             };
             if due {
                 let keep = session.keep(e.view.editor());

@@ -6,9 +6,11 @@ tags: [sopen, spec, xtools, tui]
 
 # 10 — xtools: the terminal UI first, the window the same screen
 
-Status: building (2026-11-27; planned 2026-11-24, review round 1 applied). X1a (the window's list
-in cells, #119), X1b (`sopen --tui`, #129), X3 (#139, #143, #145, #149, #151) and X2 (#154) have
-shipped; X4 is cut into units, and X6, X7 and XF have a first cut (§17).
+Status: building (2026-12-01; planned 2026-11-24, review round 1 applied). X1a (the window's list
+in cells, #119), X1b (`sopen --tui`, #129), X3 (#139, #143, #145, #149, #151), X2 (#144, #146,
+#150, #154) and X4 (#158–#190) have shipped, and X5 — 12's editor, ED-layout (#196) and the units
+after it (12 §16), ED-route among them: `sopen <text file>` opens it. X6 has started (X6-regions,
+#211); X6's other units, X7 and XF have a first cut (§17).
 
 Answers item 2 of [`xtools/ssot.md`](xtools/ssot.md) (owner message 23). Items 1, 3, 4 and 5 (the
 name, the editor, the viewer's views, web pages) land on this architecture: their screens are written
@@ -517,7 +519,7 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 | 2 | `--gui` | the window on the destination (HOST: forwarded with `--gui`); here with no display: `no display here`, exit 1 |
 | 3 | `--tui` | the TUI here; input or output not a terminal: usage error, exit 2 |
 | 4 | an address (`http(s)://`) | 09 §7 and §4, unchanged |
-| 5 | text (a file) | 01 A2's editor route, until XR-E decides |
+| 5 | text (a file), input and output terminals, none of `SOPEN_LIST`, `SOPEN_AUTOSAVE`, `SOPEN_AUTOEXPORT` | xtools on its folder, the bar on it, the editor open, xtools ending with the editor (12 §11, E29, E33): the window on this machine with a display (as row 9), the TUI here without one; above 256 MiB its viewer. Any other text: row 6 |
 | 6 | input or output not a terminal | today's routes exactly: `while read` loops (01 §4a), `SOPEN_LIST`, `SOPEN_AUTOSAVE`, `SOPEN_AUTOEXPORT`, a forward without a terminal |
 | 7 | a folder | the TUI here, a target set or not (before XF: today's window, on the destination) |
 | 8 | destination HOST | HOST's window, forwarded with `--gui` |
@@ -526,8 +528,12 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 
 - An image on a terminal with no display and no target is row 10: the TUI shows it. **`sopen --tui
   <file>`** (row 3) opens the TUI on the file's folder, the bar on the file and its viewer open;
-  Esc returns to the list (T39). After the flip `target` is where the window opens on a switch and
-  `--here` keeps it on this machine (T3).
+  Esc returns to the list (T39). A text file of at most 256 MiB opens in the editor instead, and
+  xtools ends when it closes (12 §11, E33). After the flip `target` is where the window opens on a
+  switch and `--here` keeps it on this machine (T3).
+- Row 5 is decided on this machine, after the destination: a forward to HOST passes no `--gui` for
+  text (T35), and HOST's sopen, on the terminal `ssh -t` gives it, takes row 5 there [추정: no
+  test of a text forward's wait yet].
 
 ## 12. Contracts that flip
 
@@ -598,7 +604,7 @@ WV-D still ships without waiting (09 §12).
 | T36 | One routing table (§11), first match in the rows' order: explicit mode, kinds routed elsewhere, terminals, a folder, destination, display | overlapping rules gave no answer for, e.g., an image on a terminal with no display and no target |
 | T37 | 1:1 is defined under truecolor; a 256-colour terminal goes through one fixed table; the cell API has no modifiers | the oracle needs one answer per colour; modifiers would be a second, unchecked channel |
 | T38 | In an ambiguous-wide terminal every ambiguous glyph from sopen's tables is substituted (§10); file content is laid in 2 cells | frames and cut names must hold; content must not change |
-| T39 | `sopen --tui <file>` opens the TUI on its folder, the bar on it, its viewer open | `--tui` must have one meaning for every SOURCE |
+| T39 | `sopen --tui <file>` opens the TUI on its folder, the bar on it, its viewer open — a text file of at most 256 MiB its editor, xtools ending with it (12 E33, ED-route) | `--tui` must have one meaning for every SOURCE |
 | T40 | XR-T's X1 splits into X1a (the grid in the window, no TUI) and X1b (the terminal, the list's dialogs, OSC 52, the cursor at a field, kitty flag 1 by default); the translator is built in parallel from the start; tests move by one kit change; ratatui-core (the buffer only), not ratatui | the spike: panes host unchanged at cell rects, so X1a ships with no TUI; the dialogs are invisible only in a terminal; the kit re-point fixed the list's text queries at once; the buffer is all the core needs |
 
 ## 14. Acceptance
