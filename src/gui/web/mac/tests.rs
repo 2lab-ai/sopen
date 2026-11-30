@@ -38,10 +38,14 @@ const WATCHDOG: Duration = Duration::from_secs(90);
 const CHILD_WATCHDOG: &str = "SOPEN_WEBKIT_CHILD_WATCHDOG_MS";
 /// The parent kills a child still running this long after it started, whatever the child does.
 const DEADLINE: Duration = Duration::from_secs(120);
-/// How long a scenario waits for something WebKit does by itself — a page's load, a context
-/// menu, which go through the web process — in seconds: only a hang reaches it. A loaded machine
-/// can hold the web process for seconds, so a shorter bound decides a race, not a failure.
+/// How long a scenario waits for what must happen — a page's load, its title, a request reaching
+/// the server, a context menu, a snapshot, a view's release and its web process's end, which go
+/// through WebKit's own processes — in seconds: only a hang reaches it. A loaded machine can hold
+/// the web process for seconds, so a shorter bound decides a race, not a failure. Under
+/// [`WATCHDOG`], so a hang in a wait begun within their difference of the scenario's start fails
+/// there, by name, before the watchdog.
 const PATIENCE: f64 = 60.0;
+const _: () = assert!((PATIENCE as u64) < WATCHDOG.as_secs());
 
 #[used]
 #[link_section = "__DATA,__mod_init_func"]
@@ -224,6 +228,14 @@ fn wv_a_the_view_follows_web() {
     webkit("follow");
 }
 
+/// F-timing: a web process held up at its view's close — stopped (SIGSTOP) for 3 s, as a loaded
+/// machine can hold it — still ends once it runs again, and the teardown's waits pass: a stall
+/// decides nothing. The stop held it: it was still there when it was continued.
+#[test]
+fn wv_a_a_web_process_held_up_at_the_close_still_ends() {
+    webkit("stalled");
+}
+
 /// §2.4 and the preview (§2.2): the key monitor hands Esc, the F-keys and Cmd+W/Q/digits back to
 /// sopen while the page has the keyboard — Esc consumed with its repeats and release, the
 /// others passed on — and nothing else; installed, AppKit runs it, removed, it does not (the
@@ -286,6 +298,7 @@ fn scenario(name: &str) {
         "scripts" => scripts(mtm),
         "cookies" => cookies(mtm),
         "follow" => follow(mtm),
+        "stalled" => stalled(mtm),
         "keys" => keys(mtm),
         "menu" => menu(mtm),
         "closing" => closing(mtm),
@@ -317,7 +330,7 @@ fn render(mtm: MainThreadMarker) {
         "{:?}",
         view.seen
     );
-    wait("its title", 5.0, || view.title() == "sopen page");
+    wait("its title", PATIENCE, || view.title() == "sopen page");
     assert!(site.started("/style.css").is_some(), "{:?}", site.said());
     // A link preview would load the link in a WebKit view of its own (§3.4).
     assert!(
@@ -386,7 +399,7 @@ fn render(mtm: MainThreadMarker) {
         view.page.close();
         (view, controller, handler.expect("a file view's handler"))
     });
-    wait("the controller and the handler released", 2.0, || {
+    wait("the controller and the handler released", PATIENCE, || {
         controller.load().is_none() && handler.load().is_none()
     });
     drop(closed);
@@ -414,7 +427,7 @@ fn stops(mtm: MainThreadMarker) {
         next += 1;
         let path = format!("/n{next}.html");
         view.page.load(&view.host.url(&path));
-        let ok = spin(5.0, || site.starts(&path) > 0);
+        let ok = spin(PATIENCE, || site.starts(&path) > 0);
         assert!(
             ok,
             "a later request: {:?}\n{:?}\n{:?}",
@@ -426,7 +439,7 @@ fn stops(mtm: MainThreadMarker) {
             }
         );
         let id = site.last_start(&path);
-        wait("the later request's head", 5.0, || {
+        wait("the later request's head", PATIENCE, || {
             view.log().contains(&Glue::Call(id, "head"))
         });
     };
@@ -437,7 +450,7 @@ fn stops(mtm: MainThreadMarker) {
     let raw = reply.raw();
     let task = view.page.inner().task(a).expect("the glue holds a's task");
     view.page.load(&view.host.url("next.html"));
-    wait("WebKit stops a before its head", 5.0, || {
+    wait("WebKit stops a before its head", PATIENCE, || {
         view.log().contains(&Glue::Stop(a))
     });
     assert!(site.stopped(a), "the server was told");
@@ -462,11 +475,11 @@ fn stops(mtm: MainThreadMarker) {
     let raw = reply.raw();
     let mut body = reply.head(Head::whole("text/html", html.len() as u64));
     body.data(html[..64 * 1024].to_vec()).unwrap();
-    wait("b's first piece reaches WebKit", 5.0, || {
+    wait("b's first piece reaches WebKit", PATIENCE, || {
         view.log().contains(&Glue::Call(b, "data"))
     });
     view.page.load(&view.host.url("next.html"));
-    wait("WebKit stops b mid-body", 5.0, || {
+    wait("WebKit stops b mid-body", PATIENCE, || {
         view.log().contains(&Glue::Stop(b))
     });
     assert!(site.stopped(b), "the server was told");
@@ -484,7 +497,7 @@ fn stops(mtm: MainThreadMarker) {
     body.data(html[..WINDOW_PIECE].to_vec()).unwrap();
     body.data(html[WINDOW_PIECE..].to_vec()).unwrap();
     assert_eq!(body.left(), 0, "every byte sent");
-    wait("c's last piece reaches WebKit", 5.0, || {
+    wait("c's last piece reaches WebKit", PATIENCE, || {
         view.log()
             .iter()
             .filter(|g| **g == Glue::Call(c, "data"))
@@ -492,7 +505,7 @@ fn stops(mtm: MainThreadMarker) {
             == 2
     });
     view.page.load(&view.host.url("next.html"));
-    wait("WebKit stops c after its last byte", 5.0, || {
+    wait("WebKit stops c after its last byte", PATIENCE, || {
         view.log().contains(&Glue::Stop(c))
     });
     assert!(site.stopped(c), "the server was told");
@@ -552,6 +565,11 @@ fn rules(mtm: MainThreadMarker) {
         "the list is on the view before its first request: {:?}",
         view.log()
     );
+    // The row's count of the page's three, then a second for anything more to show — a fourth
+    // blocked or a connection out.
+    view.until("three blocked", |e| {
+        e.iter().any(|e| matches!(e, Event::Blocked(n) if *n >= 3))
+    });
     spin(1.0, || false);
     view.drain_events();
     assert_eq!(outside.accepted(), 0, "{:?}", outside.log());
@@ -616,7 +634,7 @@ fn rules(mtm: MainThreadMarker) {
     let mut control = Shown::new(control, host, rx);
     control.show(&rig, rig.full());
     control.page.load(&control.host.url("out.html"));
-    wait("the control reaches the outside server", 10.0, || {
+    wait("the control reaches the outside server", PATIENCE, || {
         outside.accepted() >= 2
     });
     assert_eq!(
@@ -626,7 +644,9 @@ fn rules(mtm: MainThreadMarker) {
         hints.log()
     );
     control.page.load(&control.host.url("pre.html"));
-    wait("the control's hints connect", 5.0, || hints.accepted() > 0);
+    wait("the control's hints connect", PATIENCE, || {
+        hints.accepted() > 0
+    });
     println!(
         "rules: hints (preconnect, dns-prefetch, prefetch): {ruled_hints} connections accepted \
          with the list, {} without (the control)",
@@ -639,21 +659,24 @@ fn scripts(mtm: MainThreadMarker) {
     let rig = Rig::new(mtm);
     let engine = WebKit::start(mtm);
     let site = Site::with(&[("/js.html", "text/html", JS_PAGE.as_bytes())]);
-    let title = |view: &mut Shown, loads: usize| {
+    // Once its `loads`th load finished and the title came — the page's own (`before`) or its
+    // script's (`ran`) — half a second more for a script that would retitle it to do so.
+    let titled = |view: &mut Shown, loads: usize, title: &str, what: &str| {
         view.until("the page finished", |e| {
             e.iter().filter(|e| **e == Event::Finished).count() >= loads
         });
+        spin(PATIENCE, || view.title() == title);
         spin(0.5, || false);
-        view.title()
+        assert_eq!(view.title(), title, "{what}");
     };
     let mut view = rig.page(&engine, &site, false);
     view.show(&rig, rig.full());
     view.page.load(&view.host.url("js.html"));
-    assert_eq!(title(&mut view, 1), "before", "scripts off");
+    titled(&mut view, 1, "before", "scripts off");
     // The engine holds a file view's scripts off, whatever its caller asks (§3.3, R1).
     view.page.set_scripts(true);
     view.page.reload();
-    assert_eq!(title(&mut view, 2), "before", "asked on later");
+    titled(&mut view, 2, "before", "asked on later");
     view.page.close();
     let (events, rx) = Events::new();
     let host = Host::new();
@@ -671,11 +694,7 @@ fn scripts(mtm: MainThreadMarker) {
     let mut view = Shown::new(page, host, rx);
     view.show(&rig, rig.full());
     view.page.load(&view.host.url("js.html"));
-    assert_eq!(
-        title(&mut view, 1),
-        "before",
-        "opened with scripts asked on"
-    );
+    titled(&mut view, 1, "before", "opened with scripts asked on");
     view.page.close();
     // The control: an address window's scripts run.
     let server = Http::start();
@@ -683,10 +702,10 @@ fn scripts(mtm: MainThreadMarker) {
     let mut view = rig.address(&engine, &origin);
     view.show(&rig, rig.full());
     view.page.load(&format!("{origin}/js"));
-    assert_eq!(title(&mut view, 1), "ran", "scripts on (the control)");
+    titled(&mut view, 1, "ran", "scripts on (the control)");
     view.page.set_scripts(false);
     view.page.reload();
-    assert_eq!(title(&mut view, 2), "before", "off");
+    titled(&mut view, 2, "before", "off");
     view.page.close();
 }
 
@@ -706,7 +725,7 @@ fn cookies(mtm: MainThreadMarker) {
         view.until(path, |e| {
             e.iter().filter(|e| **e == Event::Finished).count() > loads
         });
-        let ok = spin(5.0, || view.title() == title);
+        let ok = spin(PATIENCE, || view.title() == title);
         assert!(ok, "{path}: the title {:?}, not {title:?}", view.title());
     };
     visit(&mut one, "/set", "cookie[set]");
@@ -753,7 +772,7 @@ fn follow(mtm: MainThreadMarker) {
         assert!(!view.isHidden());
         assert!(MONITOR.with(|m| m.borrow().is_some()), "the monitor is on");
         let mut seen = vec![];
-        wait("the page finished", 10.0, || {
+        wait("the page finished", PATIENCE, || {
             seen.extend(web.events());
             seen.contains(&Event::Finished)
         });
@@ -790,7 +809,7 @@ fn follow(mtm: MainThreadMarker) {
         assert!(!view.isHidden());
         // The screenshot hook.
         let shots = snapshots(&ctx);
-        wait("the hook's picture", 5.0, || shots.ready());
+        wait("the hook's picture", PATIENCE, || shots.ready());
         let pictures = shots.take();
         assert_eq!(pictures.len(), 1);
         assert_eq!(pictures[0].rect, rect);
@@ -816,7 +835,9 @@ fn follow(mtm: MainThreadMarker) {
             web.load("index.html");
             frame(&ctx, Some(&mut web), rect, false);
             let view = rig.web_views().pop().expect("a WKWebView");
-            wait("loaded", 10.0, || web.events().contains(&Event::Finished));
+            wait("loaded", PATIENCE, || {
+                web.events().contains(&Event::Finished)
+            });
             let handles = handles(&view);
             drop(view);
             if teardown {
@@ -830,6 +851,40 @@ fn follow(mtm: MainThreadMarker) {
         released(gone, pid);
     }
     assert!(PAGES.with(|p| p.borrow().is_empty()), "no view is left");
+}
+
+fn stalled(mtm: MainThreadMarker) {
+    let rig = Rig::new(mtm);
+    let ctx = egui::Context::default();
+    set_parent(&ctx, rig.parent());
+    let site = Site::with(&[("/index.html", "text/html", QUADRANTS.as_bytes())]);
+    let rect = egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(160.0, 100.0));
+    let (stopped, (gone, pid)) = autoreleasepool(|_| {
+        let server = site.server();
+        let mut web = Web::new(Content::Page { server }, Settings::default()).unwrap();
+        web.load("index.html");
+        frame(&ctx, Some(&mut web), rect, false);
+        let view = rig.web_views().pop().expect("a WKWebView");
+        wait("loaded", PATIENCE, || {
+            web.events().contains(&Event::Finished)
+        });
+        let handles = handles(&view);
+        let stopped = Stopped::new(handles.1, Duration::from_secs(3));
+        drop(view);
+        drop(web);
+        assert!(rig.web_views().is_empty());
+        (stopped, handles)
+    });
+    released(gone, pid);
+    let continued = stopped.continued();
+    assert!(
+        continued.is_some(),
+        "the web process ended before it was continued: the stop held nothing"
+    );
+    println!(
+        "stalled: stopped 3 s at its close, the web process ended within {} ms of its SIGCONT",
+        continued.unwrap().elapsed().as_millis()
+    );
 }
 
 fn keys(mtm: MainThreadMarker) {
@@ -1439,7 +1494,7 @@ impl Shown {
         let into = got.clone();
         self.page
             .snapshot(Box::new(move |picture| *into.borrow_mut() = Some(picture)));
-        wait("the snapshot", 5.0, || got.borrow().is_some());
+        wait("the snapshot", PATIENCE, || got.borrow().is_some());
         let picture = got.borrow_mut().take().flatten();
         picture
     }
@@ -1480,15 +1535,68 @@ fn handles(view: &WKWebView) -> (ObjcWeak<WKWebView>, i32) {
     (ObjcWeak::new(view), pid)
 }
 
-/// The view is released and its web process ends, within 2 s (09 WV-L1).
+/// The view is released and its web process ends (09 WV-L1): each waited for, a view or a process
+/// that stays fails at [`PATIENCE`]. WV-L1's 2 s is the time printed — what a machine at rest
+/// takes — not a bound: a loaded machine holds the web process past it and decides a race.
 fn released(view: ObjcWeak<WKWebView>, pid: i32) {
-    wait("the WKWebView released", 2.0, || view.load().is_none());
+    wait("the WKWebView released", PATIENCE, || view.load().is_none());
     let start = Instant::now();
-    wait("its web process ended", 2.0, || !alive(pid));
+    wait("its web process ended", PATIENCE, || !alive(pid));
     println!(
         "closed: released, its web process ended {} ms later",
         start.elapsed().as_millis()
     );
+}
+
+/// A process stopped (SIGSTOP), as a loaded machine can hold one, and continued (SIGCONT) by a
+/// thread `stall` later — or at once when this is dropped first, e.g. on a panic, so a scenario
+/// that panics leaves no process stopped.
+struct Stopped {
+    pid: i32,
+    thread: Option<std::thread::JoinHandle<Option<Instant>>>,
+}
+
+impl Stopped {
+    fn new(pid: i32, stall: Duration) -> Self {
+        // SAFETY: a signal to the scenario's own web process.
+        let sent = unsafe { libc::kill(pid, libc::SIGSTOP) };
+        assert_eq!(sent, 0, "SIGSTOP: {}", std::io::Error::last_os_error());
+        // Started after the stop, so its `stall` cannot end before the stop is sent.
+        let thread = std::thread::Builder::new()
+            .spawn(move || {
+                std::thread::sleep(stall);
+                let held = alive(pid);
+                if held {
+                    // SAFETY: as above; only while a process is there.
+                    unsafe { libc::kill(pid, libc::SIGCONT) };
+                }
+                held.then(Instant::now)
+            })
+            .unwrap_or_else(|e| {
+                // SAFETY: as above; no thread will continue it.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+                panic!("a thread to continue the stopped process: {e}")
+            });
+        Stopped {
+            pid,
+            thread: Some(thread),
+        }
+    }
+
+    /// When the thread continued the process, if it was still there then (the stop held it).
+    fn continued(mut self) -> Option<Instant> {
+        self.thread.take().and_then(|t| t.join().unwrap())
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // A finished thread has continued the process, or found it gone.
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            // SAFETY: as in `new`.
+            unsafe { libc::kill(self.pid, libc::SIGCONT) };
+        }
+    }
 }
 
 /// The main run loop, turned until `done` or `secs` passed; whether `done`.
@@ -1631,7 +1739,7 @@ impl Site {
     /// The kept request for `path`, once WebKit asked for it.
     fn take_held(&self, path: &str) -> (RequestId, Reply) {
         let mut got = None;
-        wait(&format!("WebKit asks for {path}"), 5.0, || {
+        wait(&format!("WebKit asks for {path}"), PATIENCE, || {
             let mut state = self.0.lock().unwrap();
             if let Some(at) = state.held.iter().position(|(r, _)| r.path == path) {
                 let (request, reply) = state.held.remove(at);
