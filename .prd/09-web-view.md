@@ -908,9 +908,9 @@ page (*web* §1.1), so automated runs drive `makeFirstResponder` and `hitTest`; 
   offset, a click counter); the same after Enter act (the control).
 - **WV-L1** (WV-A, WV-B) Note the processes a view starts (the process list before and after it
   opens), and let its page poll (scripts on, a `setInterval` fetch to its own origin). Within 2 s of
-  each event on a machine at rest — the time the tests print, not their bound: a loaded machine
-  holds the web process past it, so they fail only a view or a process that stays, at their own
-  patience (F-timing-web, 2026-12-01):
+  each event on a machine at rest. WV-A (macOS) prints that time and does not bound it: a loaded
+  machine holds the web process past it, so WV-A fails only a view or a process that stays, at its
+  own patience (F-timing-web, 2026-12-01); WV-B still bounds it at 2 s:
   - a file view closed → its web content process is gone, and the page server's own request log
     shows nothing after the close (the macOS Networking process may stay for other views);
   - the address window closed, and the address half's input ended (EOF) → its web content process is

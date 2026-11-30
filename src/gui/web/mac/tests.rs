@@ -42,7 +42,8 @@ const DEADLINE: Duration = Duration::from_secs(120);
 /// the server, a context menu, a snapshot, a view's release and its web process's end, which go
 /// through WebKit's own processes — in seconds: only a hang reaches it. A loaded machine can hold
 /// the web process for seconds, so a shorter bound decides a race, not a failure. Under
-/// [`WATCHDOG`], so a scenario that hangs fails at its wait, by name.
+/// [`WATCHDOG`], so a hang in a wait begun within their difference of the scenario's start fails
+/// there, by name, before the watchdog.
 const PATIENCE: f64 = 60.0;
 const _: () = assert!((PATIENCE as u64) < WATCHDOG.as_secs());
 
@@ -1548,8 +1549,8 @@ fn released(view: ObjcWeak<WKWebView>, pid: i32) {
 }
 
 /// A process stopped (SIGSTOP), as a loaded machine can hold one, and continued (SIGCONT) by a
-/// thread `stall` later — or at once when this is dropped first, so a failing scenario leaves no
-/// process stopped.
+/// thread `stall` later — or at once when this is dropped first, e.g. on a panic, so a scenario
+/// that panics leaves no process stopped.
 struct Stopped {
     pid: i32,
     thread: Option<std::thread::JoinHandle<Option<Instant>>>,
@@ -1560,13 +1561,22 @@ impl Stopped {
         // SAFETY: a signal to the scenario's own web process.
         let sent = unsafe { libc::kill(pid, libc::SIGSTOP) };
         assert_eq!(sent, 0, "SIGSTOP: {}", std::io::Error::last_os_error());
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(stall);
-            let held = alive(pid);
-            // SAFETY: as above.
-            unsafe { libc::kill(pid, libc::SIGCONT) };
-            held.then(Instant::now)
-        });
+        // Started after the stop, so its `stall` cannot end before the stop is sent.
+        let thread = std::thread::Builder::new()
+            .spawn(move || {
+                std::thread::sleep(stall);
+                let held = alive(pid);
+                if held {
+                    // SAFETY: as above; only while a process is there.
+                    unsafe { libc::kill(pid, libc::SIGCONT) };
+                }
+                held.then(Instant::now)
+            })
+            .unwrap_or_else(|e| {
+                // SAFETY: as above; no thread will continue it.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+                panic!("a thread to continue the stopped process: {e}")
+            });
         Stopped {
             pid,
             thread: Some(thread),
@@ -1581,7 +1591,8 @@ impl Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        if self.thread.is_some() {
+        // A finished thread has continued the process, or found it gone.
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
             // SAFETY: as in `new`.
             unsafe { libc::kill(self.pid, libc::SIGCONT) };
         }
