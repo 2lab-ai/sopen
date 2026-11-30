@@ -7,7 +7,8 @@
 //!   made at the page's first pass in a window, and made again, on a server of its own, in the
 //!   next window after the one it was in went (the terminal's switch takes every view of its
 //!   window down, 10 §7). In a terminal no view is made and no engine asked: the page's cells
-//!   are left to the terminal's hand-off box (10 §11); its frame and rows are cells either way.
+//!   are its `Web` region (`cells::region`), which a terminal shows as 10 §8's one-row hand-off;
+//!   its frame and rows are cells either way.
 //! - **Rows** (§6): the document on screen (`host:/abs`), `scripts off|ON`, loading, the
 //!   requests refused for reaching outside the root and the outside requests blocked; under
 //!   them a link not followed (F5 copies it, §3.4), a navigation out cancelled, F2's refusal,
@@ -338,7 +339,7 @@ pub struct PageWindow {
     /// The browser was told it since the page was last shown ([`take_failure`]).
     told: bool,
     preview: bool,
-    /// The last pass was a terminal's: no view, the page a hand-off box.
+    /// The last pass was a terminal's: no view, the page its region's one-row hand-off.
     terminal: bool,
     painted: bool,
     /// The main frame finished or failed since the last load.
@@ -611,7 +612,8 @@ impl PageWindow {
         (shown, right.join(" · "))
     }
 
-    /// The frame, the rows and the page's cells, laid out on `area`'s grid: the page's rect.
+    /// The frame, the rows and the page's cells, laid out on `area`'s grid: the page's rect, its
+    /// region's (10 X6-regions).
     fn draw(&self, ui: &egui::Ui, area: egui::Rect) -> egui::Rect {
         let p = chrome::PALETTE;
         let grid = Grid::over(area);
@@ -662,18 +664,12 @@ impl PageWindow {
                 );
             }
         }
-        // The page's own cells are not the frame's: a terminal shows its hand-off box there.
-        for y in page.top()..page.bottom() {
-            for x in page.left()..page.right() {
-                buf[(x, y)].reset();
-            }
-        }
-        let rect = grid.rect(page);
         let painter = ui.painter_at(area);
-        // What shows where the page is while it is hidden, or not made.
-        painter.rect_filled(rect, 0.0, p.back);
         cells::paint(&painter, grid.origin, &buf, None);
-        rect
+        // The page's cells are its region, after the frame's paint, which filled them — what
+        // shows there while the view is hidden, or not made; a terminal's stand-in is §8's
+        // one-row hand-off. The view is placed at its rect (TP-4).
+        cells::region(&painter, grid.origin, page, cells::Kind::Web)
     }
 }
 

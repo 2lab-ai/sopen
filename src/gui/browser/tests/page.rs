@@ -689,12 +689,13 @@ fn wv_d_a_remote_page_preview_gives_the_preview_session_back() {
     assert_eq!(opened(), 1, "on the same session, given back");
 }
 
-/// 09 §8, 10 §11: in a terminal no view is made and no engine asked — the page's cells are the
-/// terminal's hand-off box, its frame and rows cells — and the window the switch opens makes
-/// it; a window that went took its view down, and the next one makes another. The page opens on
-/// its source there (10 T21, VM-8): `1` shows the page.
+/// 09 §8, 10 §8: in a terminal no view is made and no engine asked — the page's cells are its
+/// region, which the terminal shows as §8's one-row hand-off (X6-regions), its frame and rows
+/// cells — and the window the switch opens makes it; a window that went took its view down, and
+/// the next one makes another. The page opens on its source there (10 T21, VM-8): `1` shows the
+/// page.
 #[test]
-fn wv_d_in_a_terminal_the_page_is_a_hand_off_box() {
+fn wv_d_in_a_terminal_the_page_is_its_regions_hand_off() {
     let (mut fx, fake) = dual(None);
     crate::gui::mark_terminal(&fx.drv.ctx);
     fx.select("index.html");
@@ -708,14 +709,29 @@ fn wv_d_in_a_terminal_the_page_is_a_hand_off_box() {
     fx.settle();
     let layers = crate::gui::cells::layers(&fx.drv.ctx);
     let screen = crate::gui::term::compose(&fx.drv.ctx, &layers, 125, 43);
+    let page = *(screen.regions.iter())
+        .find(|r| r.width > 100 && r.height > 30)
+        .unwrap_or_else(|| panic!("the page's region: {:?}", screen.regions));
+    let boxed = |h: &crate::gui::cells::Cells| h.intersects(page);
     assert!(
-        screen
-            .hand_offs
-            .iter()
-            .any(|r| r.width > 100 && r.height > 30),
-        "the page's cells: {:?}",
+        !screen.hand_offs.iter().any(boxed),
+        "no hand-off box over the page: {:?}",
         screen.hand_offs
     );
+    let row = |y: u16| -> String {
+        (page.left()..page.right())
+            .map(|x| screen.buf[(x, y)].symbol())
+            .collect()
+    };
+    let line = crate::gui::term::PAGE_HAND_OFF;
+    assert!(
+        row(page.y).starts_with(line) && row(page.y)[line.len()..].trim().is_empty(),
+        "§8's one row, the region's first: {:?}",
+        row(page.y)
+    );
+    for y in page.y + 1..page.bottom() {
+        assert!(row(y).trim().is_empty(), "row {y} blank: {:?}", row(y));
+    }
     assert!(
         fx.drv.find_text("Page Viewer").is_some(),
         "its frame in cells"
@@ -776,7 +792,7 @@ fn wv_d_a_remote_preview_is_made_again_in_the_next_window() {
 /// Review MF1 (b), the reviewer's RED, under 10 T21 (VM-8): preview, its window goes, Enter in
 /// the terminal, the next window. The terminal makes the preview again as it makes one — the
 /// source, on the preview session its page's server gave back (06 §13) — so Enter there opens on
-/// 3 with nothing of the page made; `1` there makes the page (its hand-off box), its server
+/// 3 with nothing of the page made; `1` there makes the page (its one-row hand-off), its server
 /// connecting on its own, and the next window makes its view, which comes ready; never stuck with
 /// no view and no line.
 #[test]
@@ -1059,4 +1075,37 @@ fn wv_d_one_session_an_htm_and_a_stylesheet_through_the_scheme() {
     assert_eq!(head.code(), 200);
     assert!(head.mime().starts_with("text/xsl"), "{}", head.mime());
     assert_eq!(body, XSL.as_bytes());
+}
+
+/// TP-4's first half (10 X6-regions): the preview's page is its side's one `Web` region, on the
+/// side's grid — beside the list and under the title row, so its origin is neither 0 across nor
+/// 0 down — and the rect its view is placed at is the region's cells × (8, 16) pt from that
+/// origin.
+#[test]
+fn x6_tp4_the_previews_page_is_placed_at_its_regions_cells() {
+    let (mut fx, fake) = page_fixture(None, false);
+    fx.select("index.html");
+    loaded(&mut fx, &fake, 0, "index.html");
+    let regions = crate::gui::cells::regions(&fx.drv.ctx);
+    assert_eq!(regions.len(), 1, "one region a pass: {regions:?}");
+    let r = &regions[0];
+    assert_eq!(r.kind, crate::gui::cells::Kind::Web);
+    assert!(r.origin.x > 0.0 && r.origin.y > 0.0, "{:?}", r.origin);
+    let (x, y) = (f32::from(r.cells.x), f32::from(r.cells.y));
+    let (w, h) = (f32::from(r.cells.width), f32::from(r.cells.height));
+    let rect = egui::Rect::from_min_size(
+        r.origin + egui::vec2(x * 8.0, y * 16.0),
+        egui::vec2(w * 8.0, h * 16.0),
+    );
+    let placed: Vec<egui::Rect> = (fake.calls(0).into_iter())
+        .filter_map(|d| match d {
+            Did::Place(rect, _) => Some(rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        placed.last(),
+        Some(&rect),
+        "placed at the region: {placed:?}"
+    );
 }

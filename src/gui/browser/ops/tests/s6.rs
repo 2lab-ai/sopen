@@ -502,6 +502,7 @@ fn rows_and_printed(l: &cells::Layer) -> (Vec<String>, Vec<String>) {
         buf: l.buf.clone(),
         caret: None,
         hand_offs: vec![],
+        regions: vec![],
     };
     t.draw(&screen).expect("printed");
     let buf = t.shown().expect("printed");
