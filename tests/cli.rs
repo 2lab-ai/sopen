@@ -5394,14 +5394,15 @@ fn on_a_terminal(mut cmd: Command, input: bool, what: &str) -> (std::process::Ex
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: out-pointers to two live ints and a live size; no name or termios asked for.
+    // SAFETY: out-pointers to two live ints and a live size; no name or termios asked for. The
+    // size goes as a raw pointer: glibc takes `*const winsize`, macOS `*mut`.
     let made = unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &raw mut size,
         )
     };
     assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
