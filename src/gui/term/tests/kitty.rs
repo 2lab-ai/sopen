@@ -9,7 +9,7 @@ use crate::config::Pictures;
 use crate::gui::image::CROP_IN_THE_WINDOW;
 
 /// A test-only screen: a frame of cells over its grid and, inside it at `at` (cells of the
-/// grid), a picture region carrying a 4 × 2 picture (`gone`: none); `over`: a dialog of cells
+/// grid), a picture region carrying a 640 × 320 picture (`gone`: none); `over`: a dialog of cells
 /// at those cells, on a layer of its own above the screen's; `modal`: an egui dialog, not cells,
 /// over the middle; `panic_at`: the pass that panics.
 pub(in crate::gui::term) struct Pictured {
@@ -24,9 +24,10 @@ pub(in crate::gui::term) struct Pictured {
 
 impl Pictured {
     pub fn new(at: Cells) -> Pictured {
-        let pixels = image::RgbaImage::from_fn(4, 2, |x, y| {
-            image::Rgba([x as u8 * 60, y as u8 * 100, 30, 255])
-        });
+        // Larger than every region of these tests at their cells' sizes, so it is sent at the
+        // region's pixels: `s=` and `v=` say the cell's size.
+        let pixels =
+            image::RgbaImage::from_fn(640, 320, |x, y| image::Rgba([x as u8, y as u8, 30, 255]));
         Pictured {
             at,
             gone: false,
@@ -466,7 +467,16 @@ fn browser_on(tmp: tempfile::TempDir, root: std::path::PathBuf) -> Fx {
 /// [`backend`] on `fx` in a 100 × 30 terminal that answers kitty's graphics query `OK`, its cell
 /// 8 × 16: the run ends by SIGTERM once `events` are played, each once the browser has settled.
 fn picture_run(fx: &Fx, events: Vec<CEvent>) -> (Backend<Tape, Bytes>, Tape, Bytes) {
-    let (mut b, tape, bytes) = backend(fx, 100, 30, false);
+    picture_run_at(fx, (100, 30), events)
+}
+
+/// [`picture_run`] in a terminal of `cols` × `rows`.
+fn picture_run_at(
+    fx: &Fx,
+    (cols, rows): (u16, u16),
+    events: Vec<CEvent>,
+) -> (Backend<Tape, Bytes>, Tape, Bytes) {
+    let (mut b, tape, bytes) = backend(fx, cols, rows, false);
     {
         let mut s = tape.0.borrow_mut();
         s.graphics = true;
@@ -677,4 +687,160 @@ fn tp1_the_terminals_help_names_the_pictures_in_force() {
             "{said}"
         );
     }
+}
+
+/// A terminal too small for the picture (review round 1): the image window's grid two cells or
+/// less either way leaves its frame no inside — the bar on a PNG (its preview side four cells or
+/// less) and Enter (its view) draw no region there and nothing panics, at 8 × 7 cells and at
+/// a few sizes around it, kitty in force or not.
+#[test]
+fn tp_kitty_a_tiny_terminal_has_no_picture_and_no_panic() {
+    for (cols, rows) in [(8, 7), (8, 30), (100, 7), (10, 9), (9, 8)] {
+        for keys in [
+            vec![plain(KeyCode::Down)],
+            vec![plain(KeyCode::Down), plain(KeyCode::Enter)],
+        ] {
+            let fx = picture_fixture();
+            let enter = keys.len() == 2;
+            let (b, _tape, _bytes) = picture_run_at(&fx, (cols, rows), keys);
+            assert_eq!(
+                fx.b.borrow().viewer_open(),
+                enter,
+                "{cols}×{rows}: the view open"
+            );
+            for p in &b.screen().pictures {
+                assert!(
+                    p.at.width > 0 && p.at.height > 0,
+                    "{cols}×{rows}, Enter {enter}: no empty region declared: {p:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `b`'s passes, `events` with the first, the screen printed after each, until `done` — at most
+/// [`HANG`], a ceiling for a hang only.
+fn passes_until(
+    b: &mut Backend<Tape, Bytes>,
+    fx: &Fx,
+    mut events: Vec<egui::Event>,
+    done: impl Fn() -> bool,
+) {
+    let mut win = Shared(fx.b.clone());
+    let at = Instant::now();
+    loop {
+        b.pass(&mut win, std::mem::take(&mut events)).unwrap();
+        b.draw().unwrap();
+        if done() {
+            return;
+        }
+        assert!(at.elapsed() < HANG, "not done within {HANG:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The ids of the pictures sent in `bytes`, in order.
+fn sent_ids(bytes: &Bytes) -> Vec<String> {
+    let g = graphics_from(bytes, 100, 30, 0);
+    (g.iter())
+        .filter(|g| g.action() == "t")
+        .map(|g| g.get("i").unwrap_or("").to_string())
+        .collect()
+}
+
+/// Review round 1: the file under the bar written again with other pixels — the same name, the
+/// same size in pixels; the list's Ctrl+R reads the folder again, finds its size and time
+/// changed and prepares its preview again — is sent again as a new image, never the old picture
+/// placed under its name (each image window's revisions start at 0: the key has its own
+/// generation too).
+#[test]
+fn tp_kitty_a_file_written_again_with_other_pixels_is_sent_again() {
+    let fx = picture_fixture();
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
+    {
+        let mut s = tape.0.borrow_mut();
+        s.graphics = true;
+        s.cell = Some((8, 16));
+    }
+    b.enter().unwrap();
+    let down = b.take(&plain(KeyCode::Down)).0;
+    passes_until(&mut b, &fx, down, || sent_ids(&bytes).len() == 1);
+    let file = std::path::Path::new(&fx.root).join("pic.png");
+    let other = image::RgbImage::from_fn(48, 32, |x, y| image::Rgb([250, x as u8, y as u8]));
+    other.save(&file).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(later).unwrap();
+    // Read again, its passes not printed until its new preview is on screen — as when input
+    // keeps waiting (the loop prints only once none does): no frame without the region between.
+    let reread = b.take(&key(KeyCode::Char('r'), KeyModifiers::CONTROL)).0;
+    let mut win = Shared(fx.b.clone());
+    b.pass(&mut win, reread).unwrap();
+    let at = Instant::now();
+    let mut busy = false;
+    loop {
+        b.pass(&mut win, vec![]).unwrap();
+        busy |= !fx.b.borrow().ready();
+        if busy && fx.b.borrow().ready() {
+            break;
+        }
+        assert!(
+            at.elapsed() < HANG,
+            "the preview not ready again within {HANG:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    b.draw().unwrap();
+    let ids = sent_ids(&bytes);
+    assert_eq!(ids.len(), 2, "sent again: {ids:?}");
+    assert_ne!(ids[0], ids[1], "a new image");
+    let g = graphics_from(&bytes, 100, 30, 0);
+    let placed: Vec<&str> = (g.iter())
+        .filter(|g| g.action() == "p")
+        .filter_map(|g| g.get("i"))
+        .collect();
+    assert_eq!(
+        placed.last(),
+        Some(&ids[1].as_str()),
+        "the new one placed: {placed:?}"
+    );
+}
+
+/// Review round 1: a resize reads the cell's size again, the window size's pixels over its cells
+/// first — a font made larger in kitty is a resize, and the start's `CSI 16 t` answer is stale
+/// then — else the start's answer, else 8 × 16: 10 × 20 answered at start, 16 × 32 by the
+/// window size after a resize, the start's again when the window size has no pixels.
+#[test]
+fn tp_kitty_a_resize_takes_the_cells_size_from_the_window_size_first() {
+    let (mut b, tape, bytes) = kitty_backend();
+    let at = Cells::new(5, 3, 20, 8);
+    let mut win = Pictured::new(at);
+    tape.0.borrow_mut().pixels = Some([60, 20, 600, 400]);
+    b.enter().unwrap();
+    let sent = frame(&mut b, &bytes, &mut win);
+    assert!(
+        sent.contains("s=200,v=160"),
+        "10 × 20 answered at start: {sent:?}"
+    );
+    tape.0.borrow_mut().pixels = Some([70, 24, 1120, 768]);
+    b.take(&CEvent::Resize(70, 24));
+    let sent = frame(&mut b, &bytes, &mut win);
+    assert!(
+        sent.contains("s=320,v=256"),
+        "16 × 32 from the window size: {sent:?}"
+    );
+    tape.0.borrow_mut().pixels = Some([60, 20, 0, 0]);
+    b.take(&CEvent::Resize(60, 20));
+    let sent = frame(&mut b, &bytes, &mut win);
+    assert!(
+        sent.contains("s=200,v=160"),
+        "the start's answer again: {sent:?}"
+    );
+    // Nothing answered at start, no pixels: 8 × 16.
+    let (mut b, tape, bytes) = kitty_backend();
+    tape.0.borrow_mut().cell = None;
+    b.enter().unwrap();
+    b.take(&CEvent::Resize(61, 20));
+    let sent = frame(&mut b, &bytes, &mut win);
+    assert!(sent.contains("s=160,v=128"), "8 × 16: {sent:?}");
 }

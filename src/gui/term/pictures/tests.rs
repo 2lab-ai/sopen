@@ -104,6 +104,17 @@ fn tp1_the_cells_size_from_the_answer_the_winsize_or_8_by_16() {
     assert_eq!(cell_size(None, Some([100, 30, 0, 0])), (8, 16));
     assert_eq!(cell_size(None, Some([0, 0, 900, 600])), (8, 16));
     assert_eq!(cell_size(None, None), (8, 16));
+    // After a resize the window size's pixels come first (review round 1).
+    assert_eq!(
+        resized_cell_size(Some((14, 25)), Some([100, 30, 1600, 960])),
+        (16, 32)
+    );
+    assert_eq!(
+        resized_cell_size(Some((14, 25)), Some([100, 30, 0, 0])),
+        (14, 25)
+    );
+    assert_eq!(resized_cell_size(None, Some([100, 30, 0, 0])), (8, 16));
+    assert_eq!(resized_cell_size(None, None), (8, 16));
 }
 
 /// A 3×2 picture of the four corners' colours (and two more).
@@ -156,7 +167,7 @@ fn tp_kitty_a_3_by_2_picture_is_these_bytes() {
     let sent = transmit(7, &picture);
     assert_eq!(
         sent,
-        "\x1b_Ga=t,f=32,s=3,v=2,o=z,i=7,q=2,m=0;eJxjYGD4n8Kg8f8EQ8B/hhMa/1NOBPw/caLiPwB4XgwT\x1b\\"
+        "\x1b_Ga=t,f=32,s=3,v=2,o=z,i=7,q=2,m=0;eAFjYGD4n8Kg8f8EQ8B/hhMa/1NOBPw/caLiPwB4XgwT\x1b\\"
     );
     assert_eq!(
         unpacked(&sent),
@@ -166,7 +177,8 @@ fn tp_kitty_a_3_by_2_picture_is_these_bytes() {
 }
 
 /// A picture whose payload is past 4096 base64 bytes goes in chunks of exactly 4096 but the
-/// last: the first with the keys and `m=1`, the others `m=1` alone, the last `m=0` — and the
+/// last: the first with the keys and `m=1`, the others `m=1` and `q=2` alone, the last `m=0` and
+/// `q=2` — every chunk answers nothing (review round 1: a terminal may answer each) — and the
 /// payload, joined and decoded, is the picture.
 #[test]
 fn tp_kitty_a_large_picture_goes_in_chunks_of_4096() {
@@ -186,8 +198,8 @@ fn tp_kitty_a_large_picture_goes_in_chunks_of_4096() {
         let (keys, payload) = chunk.trim_end_matches("\x1b\\").split_once(';').unwrap();
         match k {
             0 => assert_eq!(keys, "a=t,f=32,s=64,v=64,o=z,i=9,q=2,m=1"),
-            k if k == last => assert_eq!(keys, "m=0"),
-            _ => assert_eq!(keys, "m=1"),
+            k if k == last => assert_eq!(keys, "m=0,q=2"),
+            _ => assert_eq!(keys, "m=1,q=2"),
         }
         if k < last {
             assert_eq!(payload.len(), CHUNK, "chunk {k}");
@@ -196,6 +208,22 @@ fn tp_kitty_a_large_picture_goes_in_chunks_of_4096() {
         }
     }
     assert_eq!(unpacked(&sent), picture.as_raw().as_slice());
+}
+
+/// What a picture is sent at (review round 1): the region's pixels when the picture is as large
+/// or larger; a smaller one at its own size along the side it fills, the region's shape kept.
+#[test]
+fn tp_kitty_a_picture_is_sent_at_no_more_than_its_own_size() {
+    assert_eq!(sent_size((3, 2), (200, 200)), (3, 3));
+    assert_eq!(sent_size((100, 50), (200, 200)), (100, 100));
+    assert_eq!(
+        sent_size((200, 100), (200, 200)),
+        (200, 200),
+        "it fills one side: the region"
+    );
+    assert_eq!(sent_size((800, 400), (200, 200)), (200, 200));
+    // The 2170 × 1100 view of a 320 × 200 picture (kitty, 2026-12-01): 395 × 200.
+    assert_eq!(sent_size((320, 200), (2170, 1100)), (395, 200));
 }
 
 /// A picture is scaled into its region's pixels with its aspect kept, centred on black, every
@@ -269,7 +297,13 @@ fn tp_kitty_a_picture_is_sent_once_placed_when_it_moves_and_deleted_when_covered
         (actions(&before), actions(&after)),
         (vec![], vec!["t1".into(), "p1".into()])
     );
-    assert!(after.contains("s=200,v=200"), "its cells × the cell's size");
+    // A 3 × 2 picture for 200 × 200 pixels of cells: sent at no more than its own size, its
+    // margins kept — 3 × 3 — and placed over all the cells, which the terminal scales it to
+    // (review round 1).
+    assert!(
+        after.contains("s=3,v=3,"),
+        "at most its own size: {after:?}"
+    );
     assert!(
         after.contains("\x1b[4;5H\x1b_Ga=p,i=1,p=1,c=20,r=10,C=1,q=2\x1b\\"),
         "{after:?}"

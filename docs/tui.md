@@ -72,7 +72,7 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   file's viewer; it opens on its source, 3) is one row in its frame, `the page is drawn in the
   window — F12`, the rest of it blank (a click on it is F12 too):
   - the preview of a video or a sound, and the info card;
-  - the other viewers (a video's is a box), and a picture's toolbar: crop, pixelize and the clipboard are the window's;
+  - the other viewers (a video's is a box), and a picture's toolbar — crop, pixelize and the clipboard are the window's — and its loading screen while it streams in or asks about memory;
   - the viewers' dialogs.
 - **Keys**: where the terminal offers the kitty keyboard protocol sopen turns it on and every key
   arrives as in the window. Elsewhere Ctrl+digits and some Ctrl+Shift chords cannot arrive, so

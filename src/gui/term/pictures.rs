@@ -10,12 +10,16 @@
 //!   environment picks kitty here, only that `OK`, and the help says when the variable was seen.
 //!   With none every picture region is its hand-off box, as before. iTerm2's protocol, sixel, half
 //!   blocks and the temp-file fast path are later units (10 §17's X7-pick and X7-draw rows).
-//! - **The cell's size** in pixels ([`cell_size`]): the terminal's answer to `CSI 16 t`, else the
-//!   window size's pixel fields over its cells (`TIOCGWINSZ`) when they are not zero, else 8×16.
+//! - **The cell's size** in pixels ([`cell_size`]): at start the terminal's answer to `CSI 16 t`,
+//!   else the window size's pixel fields over its cells (`TIOCGWINSZ`) when they are not zero,
+//!   else 8×16; after a resize the window size's first ([`resized_cell_size`]: a font size
+//!   changed is a resize), else the start's answer, else 8×16.
 //! - **Drawing** ([`Kitty::frame`]): a picture is sent once per picture and size — scaled into its
 //!   region's pixels (its cells × the cell's size), its aspect kept, centred on the picture's black
-//!   as the window paints it ([`fitted`]), RGBA zlib-compressed, base64 in chunks of at most 4096
-//!   ([`transmit`]), with `q=2` so the terminal answers nothing — and placed at its region's
+//!   as the window paints it ([`fitted`]); a picture smaller than that goes at its own size in the
+//!   region's shape, which the terminal scales up ([`sent_size`]) — RGBA zlib-compressed at its
+//!   fast level, base64 in chunks of at most 4096 ([`transmit`]), with `q=2` on each so the
+//!   terminal answers nothing — and placed at its region's
 //!   top-left cell over all its cells ([`place`]; `C=1`, the cursor stays) only when it is new or
 //!   has moved: a frame where nothing changed sends nothing for it. A region a cell layer covers
 //!   any cell of (a dialog, the key help) has its placement deleted ([`unplace`]: the data kept,
@@ -133,18 +137,32 @@ pub(crate) fn pick(ok: bool, herdr: bool, setting: Option<Pick>) -> Pick {
     }
 }
 
-/// The cell's size in pixels (width, height): the terminal's answer to `CSI 16 t` (`answer`),
-/// else the window size's pixel fields over its cells (`winsize`: columns, rows, x pixels, y
-/// pixels) when none of them is zero, else [`CELL_PX`].
+/// The cell's size in pixels (width, height) at start: the terminal's answer to `CSI 16 t`
+/// (`answer`), else the window size's pixel fields over its cells (`winsize`: columns, rows, x
+/// pixels, y pixels) when none of them is zero, else [`CELL_PX`].
 pub(crate) fn cell_size(answer: Option<(u16, u16)>, winsize: Option<[u16; 4]>) -> (u16, u16) {
-    if let Some((w, h)) = answer.filter(|&(w, h)| w > 0 && h > 0) {
-        return (w, h);
-    }
+    (answer.filter(|&(w, h)| w > 0 && h > 0))
+        .or_else(|| of_winsize(winsize))
+        .unwrap_or(CELL_PX)
+}
+
+/// The cell's size after a resize: the window size's pixels over its cells first — a font made
+/// larger in kitty is a resize, and the start's answer is stale then — else the start's answer
+/// (`answer`), else [`CELL_PX`].
+pub(crate) fn resized_cell_size(
+    answer: Option<(u16, u16)>,
+    winsize: Option<[u16; 4]>,
+) -> (u16, u16) {
+    of_winsize(winsize).unwrap_or_else(|| cell_size(answer, None))
+}
+
+/// The cell's size the window size's fields give, when none of them is zero.
+fn of_winsize(winsize: Option<[u16; 4]>) -> Option<(u16, u16)> {
     match winsize {
         Some([cols, rows, x, y]) if cols > 0 && rows > 0 && x >= cols && y >= rows => {
-            (x / cols, y / rows)
+            Some((x / cols, y / rows))
         }
-        _ => CELL_PX,
+        _ => None,
     }
 }
 
@@ -159,12 +177,13 @@ fn command(keys: &str, payload: &str) -> String {
     }
 }
 
-/// `picture` sent as image `id`, nothing shown yet: RGBA (`f=32`) zlib-compressed (`o=z`), base64
-/// in chunks of at most [`CHUNK`] — the first with the keys, each after it with only `m` (`m=1`
-/// while more follow, `m=0` the last) — `q=2`: the terminal answers nothing, not even an error.
+/// `picture` sent as image `id`, nothing shown yet: RGBA (`f=32`) zlib-compressed (`o=z`, its
+/// fast level), base64 in chunks of at most [`CHUNK`] — the first with the keys, each after it
+/// with only `m` (`m=1` while more follow, `m=0` the last) and `q` — `q=2` on every chunk: the
+/// terminal answers none of them, not even an error (an answer would reach the input as keys).
 pub(crate) fn transmit(id: u32, picture: &RgbaImage) -> String {
     let (w, h) = picture.dimensions();
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     // A write into memory does not fail.
     let _ = z.write_all(picture.as_raw());
     let packed = z.finish().unwrap_or_default();
@@ -179,7 +198,7 @@ pub(crate) fn transmit(id: u32, picture: &RgbaImage) -> String {
         let m = u8::from(k < last);
         let keys = match k {
             0 => format!("a=t,f=32,s={w},v={h},o=z,i={id},q=2,m={m}"),
-            _ => format!("m={m}"),
+            _ => format!("m={m},q=2"),
         };
         out.push_str(&command(&keys, chunk));
     }
@@ -237,6 +256,24 @@ pub(crate) fn fitted(picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let (x, y) = (i64::from((w - sw) / 2), i64::from((h - sh) / 2));
     image::imageops::overlay(&mut canvas, shown, x, y);
     canvas
+}
+
+/// The pixels a picture of `own` pixels is sent at for a region of `region` pixels: the region's
+/// own when the picture fills it at its size or less (it is scaled down into it); else — a
+/// picture smaller than the region — the region's shape at the picture's scale, so the picture
+/// goes at its own size, its margins with it, and the terminal scales it up to the cells (never
+/// more pixels than the picture has along the side it fills).
+pub(crate) fn sent_size(own: (u32, u32), region: (u32, u32)) -> (u32, u32) {
+    let ((pw, ph), (w, h)) = (own, region);
+    if pw == 0 || ph == 0 || w == 0 || h == 0 {
+        return region;
+    }
+    let fit = (f64::from(w) / f64::from(pw)).min(f64::from(h) / f64::from(ph));
+    if fit <= 1.0 {
+        return region;
+    }
+    let side = |n: u32| ((f64::from(n) / fit).round() as u32).max(1);
+    (side(w), side(h))
 }
 
 /// A picture region of a screen, as the terminal lays it (`term::compose`): its pixels, its
@@ -347,7 +384,7 @@ impl Kitty {
                 None => {
                     let id = self.next;
                     self.next = self.next.checked_add(1).unwrap_or(1);
-                    let (w, h) = want.1;
+                    let (w, h) = sent_size(s.picture.pixels.dimensions(), want.1);
                     after.push_str(&transmit(id, &fitted(&s.picture.pixels, w, h)));
                     self.sent.push(Sent {
                         key: want.0,

@@ -61,6 +61,8 @@ pub const DEFAULT_BLOCK: u32 = 16;
 pub const AT_A_REVISION: &str = "a file at a revision has no place to be saved";
 /// The window's title in its frame, in the manner of PC Shell's `File Edit`.
 const TITLE: &str = "Image Edit";
+/// Every image window made in this process so far ([`ImageWindow::generation`]).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// What a terminal shows in place of the toolbar (TP-kitty): the edits are the window's until its
 /// chrome is cells (10 §17's X6-image).
 pub(crate) const CROP_IN_THE_WINDOW: &str = "crop and pixelize: F12 in the window";
@@ -2065,6 +2067,9 @@ struct ImageWindow {
     /// The picture a terminal draws ([`ImageWindow::terminal_picture`]), and what it was made
     /// of: the picture's revision, and whether it is the preview's `shown`.
     in_terminal: Option<(u64, bool, super::cells::Picture)>,
+    /// This window's place among every image window of the process ([`GENERATION`]): in its
+    /// picture's key, as its revisions start at 0 in each window.
+    generation: u64,
     /// A file at a revision ([`super::Window::set_read_only`]): the picture's own read-only
     /// reason (an animated image's), set aside while [`AT_A_REVISION`] stands for it. Nothing
     /// is edited or saved then, no journal is written and none of an earlier session's is
@@ -2222,6 +2227,7 @@ impl ImageWindow {
             preview: false,
             shown: None,
             in_terminal: None,
+            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             at_revision: None,
             keeper,
             kept_rev: 0,
@@ -3706,7 +3712,9 @@ impl ImageWindow {
     /// The picture a terminal draws (10 §8, TP-kitty): the preview's [`fitted`] one, else the
     /// image — at most [`PREVIEW_SIDE`] on its longer side, as the preview's (the terminal scales
     /// it to its region's pixels) — made again only when the picture changes (an edit's revision,
-    /// the hand-over); its key is the file's and that revision's.
+    /// the hand-over); its key is the file's, this window's generation's and that revision's — a
+    /// file read again is another window, whose revisions start at 0 again, and may hold other
+    /// pixels.
     fn terminal_picture(&mut self) -> super::cells::Picture {
         let fitted = self.preview && self.shown.is_some();
         let rev = self.doc.rev();
@@ -3729,7 +3737,8 @@ impl ImageWindow {
             }
         };
         let mut hasher = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&(&self.title, rev, fitted), &mut hasher);
+        let made = (&self.title, self.generation, rev, fitted);
+        std::hash::Hash::hash(&made, &mut hasher);
         let picture = super::cells::Picture {
             key: std::hash::Hasher::finish(&hasher),
             pixels: Arc::new(pixels),
@@ -3758,17 +3767,19 @@ impl ImageWindow {
         let src = self.bounds();
         let room = grid.rect(inner).size();
         let fit = (room.x / src.x).min(room.y / src.y);
-        let at = match self.preview {
-            false => inner,
-            true => {
-                let whole = |v: f32, cell: f32, n: u16| ((v / cell).round() as u16).clamp(1, n);
-                let w = whole(src.x * fit, super::chrome::CELL.x, inner.width);
-                let h = whole(src.y * fit, super::chrome::CELL.y, inner.height);
-                let (x, y) = (inner.width - w, inner.height - h);
-                Cells::new(inner.x + x / 2, inner.y + y / 2, w, h)
-            }
-        };
+        // A frame with no inside (its grid two cells or less either way: a tiny terminal) shows
+        // no picture, and nothing is fitted into it.
         if !inner.is_empty() {
+            let at = match self.preview {
+                false => inner,
+                true => {
+                    let whole = |v: f32, cell: f32, n: u16| ((v / cell).round() as u16).clamp(1, n);
+                    let w = whole(src.x * fit, super::chrome::CELL.x, inner.width);
+                    let h = whole(src.y * fit, super::chrome::CELL.y, inner.height);
+                    let (x, y) = (inner.width - w, inner.height - h);
+                    Cells::new(inner.x + x / 2, inner.y + y / 2, w, h)
+                }
+            };
             let picture = self.terminal_picture();
             cells::picture(&painter, grid.origin, at, picture);
         }

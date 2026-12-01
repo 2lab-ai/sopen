@@ -2278,11 +2278,11 @@ impl<T: Tty, O: Write> Backend<T, O> {
             CEvent::Resize(cols, rows) if *cols > 0 && *rows > 0 => {
                 self.size = (*cols, *rows);
                 self.term.forget();
-                // The cell's size again where the terminal did not answer it (a font changed
-                // size is a resize too).
+                // The cell's size again, the window size's first: a font changed size is a resize
+                // too, and the start's answer is stale then.
                 let answered = self.probed.and_then(|p| p.cell);
                 if let Some(kitty) = self.term.pictures.as_mut() {
-                    kitty.cell = pictures::cell_size(answered, self.tty.pixels());
+                    kitty.cell = pictures::resized_cell_size(answered, self.tty.pixels());
                 }
             }
             CEvent::Key(k) if k.kind != KeyEventKind::Release => self.said = None,
