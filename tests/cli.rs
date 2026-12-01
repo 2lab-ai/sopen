@@ -6380,7 +6380,7 @@ struct Written {
 
 /// The pictures written into cells in `stream`, in order, and the cells each still holds at the
 /// stream's end: a glyph printed over a cell, `CSI 2 J` or leaving the alternate screen takes it
-/// off (the model of a terminal that writes pictures into cells [추정: no screen seen]).
+/// off (the model of a terminal that writes pictures into cells: a sixel's, as XTerm 390 does [M]).
 fn written(stream: &str) -> (Vec<Written>, std::collections::HashMap<(u16, u16), usize>) {
     use unicode_width::UnicodeWidthChar as _;
     let mut out: Vec<Written> = vec![];

@@ -410,15 +410,13 @@ fn x7_a_sixel_is_its_cells_pixels_in_whole_bands() {
 }
 
 /// The answers the pick reads (10 §8): `ReportCellSize` ended by BEL as well as ST, its scale
-/// applied (none: 1); one that does not parse is still iTerm2's answer; an unended string is
-/// still coming; sixel's cell is the smallest each way of all that were said.
+/// applied (none: 1); an unended string is still coming; sixel's cell is the smallest each way
+/// of all that were said.
 #[test]
 fn x7_the_answers_iterm2s_cell_size_and_sixels_cell() {
     let bel = answers_of(b"\x1b]1337;ReportCellSize=17.0;8.0\x07\x1b[?62;4c");
     assert_eq!((bel.cell_report, bel.reported), (true, Some((8, 17))));
     assert!(bel.sixel);
-    let odd = answers_of(b"\x1b]1337;ReportCellSize=wide\x1b\\");
-    assert_eq!((odd.cell_report, odd.reported), (true, None));
     let coming = answers_of(b"\x1bP>|iTerm2 3.5");
     assert_eq!(coming.version, None, "unended");
     assert_eq!(
@@ -439,4 +437,87 @@ fn x7_the_answers_iterm2s_cell_size_and_sixels_cell() {
     };
     assert_eq!(late.sixel_cell(), Some((16, 37)));
     assert_eq!(Answers::default().sixel_cell(), None);
+}
+
+/// Review round 1: a reply counts only when it is valid, each field at its place — a
+/// `ReportCellSize` empty, garbled, with a field missing, extra or not a positive finite number
+/// is no answer (it picked iTerm2 before); `CSI 6 ; h ; w t` with an empty, a zero or an extra
+/// field is no size (`6;;16;8t` was 8 × 16); DA1 with a field that is not a number says no `4`.
+#[test]
+fn x7_a_malformed_answer_is_no_answer() {
+    for body in [
+        "", "wide", "17;x;2", "17", "17;8;2;9", "-17;8", "0;8", "17;8;0", "NaN;8", "inf;8",
+        "17;8;", ";17;8",
+    ] {
+        for end in ["\x1b\\", "\x07"] {
+            let reply = format!("\x1b]1337;ReportCellSize={body}{end}");
+            let a = answers_of(reply.as_bytes());
+            assert_eq!(
+                (a.cell_report, a.reported),
+                (false, None),
+                "ReportCellSize={body:?}"
+            );
+            assert_eq!(
+                pick(a, &Env::default(), None).pictures,
+                Pictures::Blocks,
+                "{body:?} picks nothing"
+            );
+        }
+    }
+    for params in [
+        "6;;16;8",
+        "6;16",
+        "6;0;8",
+        "6;16;0",
+        "6;16;8;1",
+        "6;16;x8",
+        "6;70000;8",
+    ] {
+        let reply = format!("\x1b[{params}t");
+        assert_eq!(answers_of(reply.as_bytes()).cell, None, "CSI {params} t");
+    }
+    assert_eq!(answers_of(b"\x1b[6;16;8t").cell, Some((8, 16)));
+    for params in ["?62;;4", "?62;4;x", "?62;4:1", "?;4"] {
+        let reply = format!("\x1b[{params}c");
+        assert!(!answers_of(reply.as_bytes()).sixel, "CSI {params} c");
+    }
+    assert!(answers_of(b"\x1b[?62;22;4c").sixel);
+    // A valid reply beside a malformed one still counts.
+    let both = answers_of(b"\x1b]1337;ReportCellSize=\x07\x1b]1337;ReportCellSize=16;8;2\x07");
+    assert_eq!((both.cell_report, both.reported), (true, Some((16, 32))));
+}
+
+/// Review round 1: answers split across reads (the probe reads its input as it comes and reads
+/// all of it again each time) — every prefix of WezTerm's whole reply says nothing the whole
+/// reply does not, never a false capability or another size, and the whole says it all.
+#[test]
+fn x7_an_answer_split_anywhere_says_nothing_false() {
+    let reply: &[u8] = b"\x1b[1;2R\x1b_Gi=31;OK\x1b\\\x1b[6;37;17t\x1bP>|WezTerm 20240203-110809\
+        \x1b\\\x1b]1337;ReportCellSize=18.5;8.5;2.0\x1b\\\x1b[?65;4;6;18;22c";
+    let whole = answers_of(reply);
+    assert!(whole.kitty && whole.sixel && whole.cell_report);
+    assert_eq!(
+        (whole.version, whole.cell, whole.reported),
+        (Some(Version::WezTerm), Some((17, 37)), Some((17, 37)))
+    );
+    for cut in 0..reply.len() {
+        let part = answers_of(&reply[..cut]);
+        let no_more = |p: bool, w: bool| !p || w;
+        let same = |p: Option<(u16, u16)>, w: Option<(u16, u16)>| p.is_none() || p == w;
+        assert!(
+            no_more(part.kitty, whole.kitty)
+                && no_more(part.sixel, whole.sixel)
+                && no_more(part.cell_report, whole.cell_report)
+                && (part.version.is_none() || part.version == whole.version)
+                && same(part.cell, whole.cell)
+                && same(part.reported, whole.reported),
+            "cut at {cut}: {part:?}"
+        );
+    }
+    // Cut inside each number: no smaller size read from the half of it.
+    assert_eq!(answers_of(b"\x1b[6;37;1").cell, None);
+    assert_eq!(
+        answers_of(b"\x1b]1337;ReportCellSize=18.5;8").reported,
+        None
+    );
 }

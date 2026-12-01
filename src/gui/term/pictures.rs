@@ -147,7 +147,8 @@ impl Version {
 /// kitty's `OK` (an error it names is no `OK`); DA1's attributes, after its first number (the
 /// class: a VT132's `4;6` is no sixel); XTVERSION's name (`DCS > | text ST`); `ReportCellSize`
 /// (`OSC 1337 ; ReportCellSize = height ; width [; scale] ST` or BEL, in points); `CSI 6 ;
-/// height ; width t`.
+/// height ; width t`. A reply counts only when it is whole and valid, each field at its place
+/// ([`numbers`]): one garbled, short or long says nothing, not part of what it would.
 pub(crate) fn answers_of(got: &[u8]) -> Answers {
     let mut out = Answers::default();
     let query = format!("\x1b_Gi={QUERY_ID};");
@@ -158,33 +159,47 @@ pub(crate) fn answers_of(got: &[u8]) -> Answers {
         out.version = out.version.or(Version::of(&String::from_utf8_lossy(body)));
     }
     for body in bodies(got, b"\x1b]1337;ReportCellSize=", &[b"\x1b\\", b"\x07"]) {
-        out.cell_report = true;
-        let n: Vec<f64> = (String::from_utf8_lossy(body).split(';'))
-            .filter_map(|n| n.parse().ok())
-            .collect();
-        let scale = n.get(2).copied().unwrap_or(1.0);
-        if let [h, w, ..] = n[..] {
-            let px = |v: f64| (v * scale).round();
-            if px(w) >= 1.0 && px(h) >= 1.0 && px(w) < 4096.0 && px(h) < 4096.0 {
-                out.reported = Some((px(w) as u16, px(h) as u16));
-            }
+        let Some(n) = numbers::<f64>(&String::from_utf8_lossy(body)) else {
+            continue;
+        };
+        let (h, w, scale) = match n[..] {
+            [h, w] => (h, w, 1.0),
+            [h, w, scale] => (h, w, scale),
+            _ => continue,
+        };
+        let px = |v: f64| (v * scale).round();
+        let fine = |v: f64| v.is_finite() && v > 0.0;
+        let room = |v: f64| (1.0..4096.0).contains(&px(v));
+        if fine(h) && fine(w) && fine(scale) && room(h) && room(w) {
+            out.cell_report = true;
+            out.reported = Some((px(w) as u16, px(h) as u16));
         }
     }
     for (params, last) in csis(got) {
         match last {
-            b'c' if params.starts_with('?') => {
-                out.sixel |= params[1..].split(';').skip(1).any(|a| a == "4");
+            b'c' => {
+                let attributes = params.strip_prefix('?').and_then(numbers::<u16>);
+                if let Some([_class, attributes @ ..]) = attributes.as_deref() {
+                    out.sixel |= attributes.contains(&4);
+                }
             }
             b't' => {
-                let n: Vec<u16> = params.split(';').filter_map(|n| n.parse().ok()).collect();
-                if let [6, h, w] = n[..] {
-                    out.cell = Some((w, h));
+                if let Some([6, h, w]) = numbers::<u16>(&params).as_deref() {
+                    if *h > 0 && *w > 0 {
+                        out.cell = Some((*w, *h));
+                    }
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// The `;`-separated fields of `text`, each a number of its own — none if one is empty or not
+/// one (a reply garbled, or cut where a field is missing).
+fn numbers<T: std::str::FromStr>(text: &str) -> Option<Vec<T>> {
+    text.split(';').map(|n| n.parse().ok()).collect()
 }
 
 /// The bodies of the strings in `got` that start with `start` and end with one of `ends`, in

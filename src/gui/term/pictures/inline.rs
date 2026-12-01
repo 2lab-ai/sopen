@@ -1,7 +1,7 @@
 //! iTerm2's inline images and sixel (10 §8, X7-draw2): two protocols that write a picture into
 //! the cells it covers, as a glyph is written — so it has no delete of its own: the cells
-//! printed over it are its delete, and a picture goes when they are [추정: the model of a
-//! terminal that writes pictures into cells; no screen was seen here].
+//! printed over it are its delete, and a picture goes when they are (a sixel: [M XTerm 390,
+//! `-ti vt340`, sopen's bytes replayed]; an iTerm2 image: 추정, no terminal of it run).
 //!
 //! - **iTerm2** ([`iterm2`]): `OSC 1337 ; File = inline=1 ; size ; width ; height ;
 //!   preserveAspectRatio=0 ; doNotMoveCursor=1 : <base64 PNG> BEL` at the region's top-left cell

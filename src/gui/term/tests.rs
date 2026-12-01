@@ -116,7 +116,7 @@ impl Image {
 /// know fails the test: the backend sends nothing else. A sixel or an iTerm2 image is written
 /// into the cells it covers, which hold it (`marks`) until a glyph is printed there, the screen
 /// is erased or the alternate screen is left — the model of a terminal that writes pictures
-/// into cells [추정: no screen seen].
+/// into cells (a sixel's, as XTerm 390 does [M]).
 #[derive(Debug, Clone)]
 pub(super) struct Vt {
     cols: u16,

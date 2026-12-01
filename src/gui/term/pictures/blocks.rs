@@ -7,8 +7,9 @@
 //! `cell.0` × `cell.1 / 2` pixels), centred on the picture's black — magnified by nearest
 //! neighbour as the window's texture is, scaled down with a triangle filter. In an
 //! ambiguous-wide terminal `▀` takes two cells (Unicode's East Asian Width A): a cell there is a
-//! blank in the mean of its two pixels, one pixel a cell. Fitted once per picture, cells, cell's
-//! size and width rule ([`cached`]): a pass that changes nothing scales nothing.
+//! blank in the mean of its two pixels, one pixel a cell. Fitted once per picture, cells and
+//! cell's size ([`cached`]) — the mean is taken from the kept pairs as the cells are laid — so a
+//! pass that changes nothing scales nothing.
 
 use crate::gui::cells::Picture;
 use crate::gui::chrome;

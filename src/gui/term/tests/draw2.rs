@@ -112,6 +112,37 @@ fn x7_an_inline_picture_is_written_into_its_cells_and_printed_over_when_it_goes(
     }
 }
 
+/// Review round 1: the cells under an iTerm2 or a sixel picture are printed blank in the
+/// picture's black before it is written (`blank_under`) — never the region's stand-in, whose
+/// frame and words would show where the picture leaves a margin or a band short; the receipt's
+/// grid (the screen's own cells) still has the stand-in.
+#[test]
+fn x7_the_cells_under_an_inline_picture_are_printed_black_first() {
+    let back = Ink::Rgb(chrome::PALETTE.picture_back);
+    for pictures in [Pictures::Iterm2, Pictures::Sixel] {
+        let at = Cells::new(5, 3, 20, 8);
+        let (mut b, _tape, bytes) = backend_for(pictures, true);
+        let mut win = Pictured::new(at);
+        b.enter().unwrap();
+        frame(&mut b, &bytes, &mut win);
+        let vt = screen(&bytes, 60, 20);
+        assert_eq!(vt.held(), cells_of(at), "{pictures:?}: written");
+        for (x, y) in cells_of(at) {
+            let cell = vt.cell(x, y);
+            assert_eq!(
+                (cell.symbol.as_str(), cell.bg),
+                (" ", back),
+                "{pictures:?}: ({x}, {y}) printed black under it"
+            );
+        }
+        let grid = cells_text(&b.screen(), None);
+        assert!(
+            grid.contains(" picture "),
+            "the receipt has the stand-in:\n{grid}"
+        );
+    }
+}
+
 /// An egui dialog (not cells) over an iTerm2 or a sixel picture: its box covers the picture,
 /// whose cells are printed again — never written over the box.
 #[test]
@@ -255,7 +286,9 @@ fn x7_half_blocks_in_an_ambiguous_wide_terminal_are_blanks_of_the_mean() {
 
 /// TP-1 on a pty (10 §8): WezTerm 20240203's reply to the whole round trip (measured,
 /// 2026-12-01) is read as such — kitty's `OK`, DA1's `4`, XTVERSION's WezTerm,
-/// `ReportCellSize`'s 2× cell, `CSI 16 t`'s — and the probe ends at the attributes.
+/// `ReportCellSize`'s 2× cell, `CSI 16 t`'s — and the probe ends at the attributes; written in
+/// four pieces cut inside XTVERSION's name, inside a number and between `ESC` and `\` (review
+/// round 1: a reply split across reads), it reads the same.
 #[test]
 fn x7_the_probe_reads_wezterms_whole_reply_on_a_pty() {
     let reply = "\x1b[1;2R\x1b_Gi=31;OK\x1b\\\x1b[6;37;17t\x1bP>|WezTerm 20240203-110809-5046fc22\
@@ -281,8 +314,19 @@ fn x7_the_probe_reads_wezterms_whole_reply_on_a_pty() {
                 got.extend_from_slice(&chunk[..n as usize]);
             }
         }
-        // SAFETY: writes a live buffer to the master this test opened.
-        unsafe { libc::write(master, reply.as_ptr().cast(), reply.len()) };
+        let cuts = [
+            reply.find("0203").unwrap(),
+            reply.find("18.").unwrap() + 3,
+            reply.rfind("2.0\x1b").unwrap() + 4,
+        ];
+        let mut from = 0;
+        for to in cuts.into_iter().chain([reply.len()]) {
+            let piece = &reply.as_bytes()[from..to];
+            // SAFETY: writes a live buffer to the master this test opened.
+            unsafe { libc::write(master, piece.as_ptr().cast(), piece.len()) };
+            std::thread::sleep(Duration::from_millis(20));
+            from = to;
+        }
         String::from_utf8(got).unwrap()
     });
     let probed = probed(slave, HANG * 2);
@@ -406,10 +450,21 @@ fn before_leaving(bytes: &Bytes) -> Vt {
     vt
 }
 
+/// The cells holding a picture as the stream leaves the alternate screen (all of it, its erase
+/// included, up to `LEAVE`).
+fn left_holding(bytes: &Bytes) -> Vec<(u16, u16)> {
+    let text = bytes.text();
+    let mut vt = Vt::new(100, 30);
+    vt.cell_px = (8, 16);
+    vt.feed(&text.as_bytes()[..text.rfind(LEAVE).unwrap()]);
+    vt.held()
+}
+
 /// X7-draw2 in the browser (10 §8): the bar on a PNG — its preview side written into its cells
-/// (inside the side, the right half); Enter — the view's picture written over the image window's
-/// frame's inside, from its first column, nearly all of it; Esc — the view's cells printed over:
-/// none of them holds its picture at the end; the end — the screen erased before it is left.
+/// (inside the side, the right half), on screen at the end, which erases it after it and before
+/// the main screen; Enter — the view's picture written over the image window's frame's inside,
+/// from its first column, nearly all of it; Esc — the view's cells printed over: none of them
+/// holds its picture at the end (the preview still reading then: nothing on screen to erase).
 #[test]
 fn x7_an_inline_pictures_preview_and_view_in_the_browser() {
     for pictures in [Pictures::Iterm2, Pictures::Sixel] {
@@ -421,6 +476,21 @@ fn x7_an_inline_pictures_preview_and_view_in_the_browser() {
             preview.x >= 52 && preview.y >= 2,
             "{pictures:?}: inside the preview side: {preview:?}"
         );
+        // Leaving with the picture on screen erases it: held before the erase, after the last
+        // picture written; nothing held when the main screen comes back (review round 1: the
+        // first print's `CSI 2 J` matched alone before).
+        assert!(!vt.held().is_empty(), "{pictures:?}: on screen at the end");
+        let text = bytes.text();
+        let left = text.rfind(LEAVE).unwrap();
+        let last = (text[..left].rfind("\x1bP").into_iter())
+            .chain(text[..left].rfind("\x1b]1337;File="))
+            .max()
+            .unwrap();
+        assert!(
+            text[last..left].contains("\x1b[0m\x1b[2J"),
+            "{pictures:?}: erased after the last picture, before leaving"
+        );
+        assert_eq!(left_holding(&bytes), [], "{pictures:?}");
         // Enter: the view.
         let fx = picture_fixture();
         let events = vec![plain(KeyCode::Down), plain(KeyCode::Enter)];
@@ -451,9 +521,8 @@ fn x7_an_inline_pictures_preview_and_view_in_the_browser() {
         });
         assert_eq!(held_by_view.count(), 0, "{pictures:?}:\n{}", vt.text());
         assert!(vt.text().contains("Name"), "the list:\n{}", vt.text());
-        let text = bytes.text();
-        let erased = text.rfind("\x1b[2J").unwrap();
-        assert!(erased < text.rfind(LEAVE).unwrap(), "erased before leaving");
+        // The view's cells printed over by Esc: nothing held when the main screen comes back.
+        assert_eq!(left_holding(&bytes), [], "{pictures:?}");
     }
 }
 
