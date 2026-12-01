@@ -6,7 +6,7 @@ tags: [sopen, spec, origin, ssh, security]
 
 # 11 — origin: sopen on B reaches the machine the owner came from
 
-Status: planned (2026-11-25). Nothing here is built. The work units start with a spike (OR-0,
+Status: superseded (2026-12-01) by [`16-sopen-ssh.md`](16-sopen-ssh.md): owner message 32 chose `sopen B` in place of `ssh B` over this route; §7's child rules live on there. Was: planned (2026-11-25). Nothing here is built. The work units start with a spike (OR-0,
 §16), and the document waits for its two-engine review (OR-SPEC in [`origin/loop.md`](origin/loop.md)).
 
 Answers [`origin/ssot.md`](origin/ssot.md) (owner message 24) by route a2 of the research,
