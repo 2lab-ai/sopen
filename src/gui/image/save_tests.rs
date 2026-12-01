@@ -1447,6 +1447,163 @@ fn discard_during_a_write_keeps_the_record_without_waiting() {
     assert_eq!(rig.phase().as_deref(), Some("Renaming"), "the record stays");
 }
 
+/// 07 §3, §3.1: Discard while a generation is being written (held on its disk), beside a
+/// cut-off Save's record and without one. The window goes at once and ends the journal off
+/// itself, but its opener (`open`, the file browser) is told the journal is still being ended,
+/// and waits for it: a sopen that ended first would leave the discarded edits on disk for the
+/// next open to offer back. Once it is waited for, the record stays without the edits, or the
+/// journal is gone.
+#[test]
+fn the_opener_waits_for_discards_end_of_the_journal() {
+    for recorded in [true, false] {
+        let mut rig = rig(Side::Local).unwrap();
+        let gates = Arc::new(GatedDisk::default());
+        rig.win.keeper = file::Keeper::at(gates.clone(), &rig.win.file.lock().unwrap());
+        rig.crop();
+        if recorded {
+            rig.cut(Cut::RenameReplyLost);
+            rig.save();
+            rig.cut(Cut::None);
+            assert!(rig.phase().is_some(), "its record");
+        }
+        gates.write_held.store(true, Ordering::SeqCst);
+        gates.write_reached.store(false, Ordering::SeqCst);
+        rig.win.sel.set([0, 0, 10, 10]);
+        rig.drv.idle(&mut rig.win, 1);
+        rig.key(Key::P, Modifiers::NONE);
+        let g = gates.clone();
+        rig.drv
+            .until(&mut rig.win, 5, |_| g.write_reached.load(Ordering::SeqCst));
+        // The click and the window's going must not wait for the write: a supervisor lets it
+        // go after 60 s should they, and the test fails instead of hanging.
+        let supervisor = Supervisor::over(&gates);
+        assert!(!crate::gui::Window::close_requested(&mut rig.win));
+        rig.drv.idle(&mut rig.win, 2);
+        rig.drv.click_text(&mut rig.win, "Discard");
+        assert!(
+            rig.win.keeper.removing(),
+            "recorded={recorded}: the journal waits on the write"
+        );
+        let (leftover, outcome) = (rig.win.leftover.clone(), rig.win.outcome.clone());
+        let journal_end = rig.win.journal_end.clone();
+        close_window(&mut rig);
+        assert!(
+            !supervisor.ended(),
+            "recorded={recorded}: the window waited for the write"
+        );
+        assert!(
+            settle(&leftover, &journal_end, &outcome, false).is_none(),
+            "recorded={recorded}: the window's opener was told nothing is left running while \
+             the discarded journal is still being ended"
+        );
+        gates.write_held.store(false, Ordering::SeqCst);
+        assert!(settle(&leftover, &journal_end, &outcome, true).is_some());
+        let dirs = rig.journals();
+        if recorded {
+            assert_eq!(dirs.len(), 1, "the journal went");
+            assert!(
+                words(&current(&dirs[0])).is_empty(),
+                "the edits stayed: {:?}",
+                words(&current(&dirs[0]))
+            );
+            assert_eq!(rig.phase().as_deref(), Some("Renaming"), "the record stays");
+        } else {
+            assert!(dirs.is_empty(), "the discarded journal stayed: {dirs:?}");
+        }
+    }
+}
+
+/// Lets a held journal write go after 60 s, should a test wait for it where it must not: the
+/// test then fails ([`Supervisor::ended`]) instead of hanging.
+struct Supervisor {
+    done: std::sync::mpsc::Sender<()>,
+    hung: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Supervisor {
+    fn over(gates: &Arc<GatedDisk>) -> Supervisor {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let hung = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (g, hung) = (gates.clone(), hung.clone());
+            std::thread::spawn(move || {
+                if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                    hung.store(true, Ordering::SeqCst);
+                    g.write_held.store(false, Ordering::SeqCst);
+                }
+            })
+        };
+        Supervisor { done, hung, thread }
+    }
+
+    /// Whether it had to let the write go (what it watched waited for it).
+    fn ended(self) -> bool {
+        let _ = self.done.send(());
+        self.thread.join().unwrap();
+        self.hung.load(Ordering::SeqCst)
+    }
+}
+
+/// 07 §3: the window closed with nothing unsaved while a generation is still being written (held
+/// on its disk) — it asks nothing, and does not wait for the write. The journal still goes once
+/// the write is in: whether it goes is not left to whether it could be looked at as the window
+/// closed (the writer holds it then), so the next open offers back nothing already kept
+/// elsewhere. The picture is marked as in a copy here, with the write held: through the window
+/// no write is on its way then (a Save, a Save copy and a Save As wait in their queue until the
+/// journal is settled, and none starts while one runs or once nothing is unsaved), so this holds
+/// the close to the contract on its own, should that ever change.
+#[test]
+fn closing_with_nothing_unsaved_during_a_write_keeps_nothing() {
+    let mut rig = rig(Side::Local).unwrap();
+    let gates = Arc::new(GatedDisk::default());
+    rig.win.keeper = file::Keeper::at(gates.clone(), &rig.win.file.lock().unwrap());
+    gates.write_held.store(true, Ordering::SeqCst);
+    rig.win.sel.set([0, 0, 10, 10]);
+    rig.drv.idle(&mut rig.win, 1);
+    rig.key(Key::P, Modifiers::NONE);
+    let g = gates.clone();
+    rig.drv
+        .until(&mut rig.win, 5, |_| g.write_reached.load(Ordering::SeqCst));
+    let rev = rig.win.doc.rev();
+    rig.win.doc.mark_copied(rev);
+    assert!(!rig.win.doc.unsaved(), "in a copy");
+    let supervisor = Supervisor::over(&gates);
+    assert!(
+        crate::gui::Window::close_requested(&mut rig.win),
+        "nothing unsaved: it closes without asking"
+    );
+    let (leftover, outcome) = (rig.win.leftover.clone(), rig.win.outcome.clone());
+    let journal_end = rig.win.journal_end.clone();
+    close_window(&mut rig);
+    assert!(!supervisor.ended(), "the window waited for the write");
+    gates.write_held.store(false, Ordering::SeqCst);
+    assert!(settle(&leftover, &journal_end, &outcome, true).is_some());
+    // Whatever is left once the write is in and its journal let go (a window gone without
+    // ending it leaves it to the next open).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let dirs = rig.journals();
+        let left = |d: &PathBuf| {
+            d.join("CURRENT").exists()
+                && journal::Fs::lock(&journal::Disk, &d.join("lock"), false)
+                    .is_ok_and(|held| held.is_some())
+        };
+        if dirs.is_empty() || dirs.iter().all(left) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{dirs:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rig.reopen();
+    assert!(
+        rig.win.rows.is_empty(),
+        "the edit kept elsewhere is offered back: {:?}",
+        rig.texts()
+    );
+    assert!(rig.journals().is_empty(), "{:?}", rig.journals());
+}
+
 /// 07 §3.1: a journal whose cut-off Save left a file at its temp name, asked about first. A
 /// Save that landed with edits kept after it: the question's row says those edits are kept,
 /// and once it is answered they are offered — the row becomes theirs, as an open with nothing

@@ -148,6 +148,15 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
   Save cut off with its outcome unknown (§3.1): the record then stays, without the edits, for the
   next open to reconcile. A journal a Restore took over while its bytes are still landing is not
   the window's yet, and stays exactly as it was (below).
+  - With a generation still being written as the window goes (the hex window excepted, which
+    waits for it there), the removal — or the generation without edits beside a record — comes
+    once that generation is in, on a worker: the window goes at once. sopen does not exit before
+    that is done, as it waits for a Save left running, and says so first on its standard error
+    (`sopen: a closed window's kept edits are still being ended; waiting for it to finish (Ctrl+C
+    leaves them to be offered on the next open)`); Ctrl+C then is a kill, below. In the file
+    browser the closed viewer stays among what is still writing until then, its claim on the
+    cached copy with it, and a switch waiting for it says `waiting for the end of the kept edits
+    of <file>…` (10 §7.4).
 - **When it is kept.** On any other ending (a crash, a kill, a power loss). The lock is then free.
   - A scripted run (`SOPEN_SCREENSHOT`, `SOPEN_AUTOSAVE`) keeps nothing when it ends: its edits
     are its `SOPEN_STATE`'s, not the owner's, and would otherwise come back as a recovery row. The
@@ -769,7 +778,8 @@ size rule. Image and media upload their output, as today.
   is out (it would take a journal being made for an earlier one's). A generation due for a
   picture that has nothing to keep any more is dropped, not waited for. The journal's removal
   once nothing is unsaved waits for a generation being written, and a newer edit meanwhile
-  cancels it; Discard's does not.
+  cancels it; Discard's does not. Either one the window leaves waiting as it goes is done off it,
+  and sopen waits for it before it exits (§3 "When it is removed").
 - **A temp asked about** (§3.1: phase `naming`, or one that no longer equals the record) is
   bound to its journal's record and to the file as it was when asked — its stat and, up to
   256 MiB, its content's SHA-256. The record stays until the question is answered, also when

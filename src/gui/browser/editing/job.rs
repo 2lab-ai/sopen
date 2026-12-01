@@ -774,6 +774,7 @@ impl Browser {
             settle: Box::new(settle),
             hold: None,
             file,
+            ending: None,
         });
     }
 

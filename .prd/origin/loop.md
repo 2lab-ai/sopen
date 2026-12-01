@@ -7,10 +7,9 @@ numbered document written after the research; design decisions go there, not her
 
 | ID | Status | What | Who |
 |---|---|---|---|
-| OR-0 | 🔴 open | 11 §16: the spike on both machines before any unit merges; its measurements (a)–(j) gate the decisions they name | research unit |
-| OR-units | 🔴 open | 11 §16's OR-wire → OR-filter → OR-serve → OR-open-a → OR-agent → OR-client → OR-allow → OR-docs, in that order (each shares a file with the next) | coder |
+| SS-units | 🔴 open | [`../16-sopen-ssh.md`](../16-sopen-ssh.md) §9, in order: SS-client (the client and protocol crates, the CI `clients` workflow, embedding) → SS-wrap (`sopen B` / `sopen ssh B`, the A side) → SS-real (B's own sopen follows the session) → SS-docs. They answer message 32 (`ssot.md` scope item 6) | coder |
 
-Closed so far: OR-R (the research) — [`loop.done.md`](loop.done.md), R0 part 1; OR-SPEC (`../11-origin.md`) — R0 part 2.
+Closed so far: OR-R (the research) — [`loop.done.md`](loop.done.md), R0 part 1; OR-SPEC (`../11-origin.md`) — R0 part 2; OR-0 and OR-units, superseded by message 32 — R1 part 1.
 
 Decisions the orchestrator took on OR-R's open questions (2026-11-24; reversible, the owner may change
 them; OR-SPEC writes them down with reasons):

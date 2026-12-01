@@ -66,6 +66,47 @@ Message 29 (2026-12-01):
 >
 > 이부분 충분히 리서치해서 기계적으로 처리할수 있으면 처리해주고 기계적으로 처리할 수 없으면 llmux를 연결하고 llmux를 통해서 모델에게 지시하고 충돌처리할 수 있도록 해줘 (리서치 필요 Ui를 어떻게 할지) 나는 sopen에 llmux 연결해서 충돌 처리 하게 할수 있으면 그렇게 구현해줘
 
+Message 30 (2026-12-01; message 23's pictures, not yet on the installed build):
+
+> 그리고 지금 kitty 터미널에서 왜 이미지 표시안됨? tui 모드에서 그래픽 모드 지원해달라고 했잖아 kitty 에서 kitten icat으로 이미지 표시되는데 왜 sopen tui에서 이미지 표시 못하고 있음?
+
+Message 33 (2026-12-01; messages 31 and 32 are the v0.1.0 release and the origin workstream's):
+
+> 아 그리고 이미지랑 영상은 f로 풀스크린 모드로 보게 해줘 이게 빠졌네 그리고 fit를 height나 wide로 가장 많이 나오는걸로 디폴트로 해주고 마음대로 확대 축소 이동할수 있게 해줘 (영상도 특히)
+
+Message 34 (2026-12-01, sent with message 33's text again):
+
+> 그리고 모니터가 여러곳일경우 모니터를 모두 사용해서 출력하거나 특정 모니터로도 쉽게 이동하게 해줘 f 상태에서도 이거 충분히 리서치해줘 만능 영상 플레이어가 되기도 해야지
+
+Message 35 (2026-12-01):
+
+> f -> 디폴트는 원본 이미지를 최대한 비율유지하고 최대로 보여주게 해줘.
+> - 이상태에서 r이나 l을 누르면 화면이 좌로 우로 90도 회전
+> - 0을 누르면 이 상태에서 화면을 최대한 채우는 모드로 플립. (화면에 검은 화면이 없도록 작은쪽을 최대로 큰쪽은 위아래나 좌우 좀 짤려도
+> - 이상태에서 마우스 드래그, 스크롤로 확대 축소 다 가능해서
+> - 그리고 영상은 디폴트로 루프 모드뭐 루프 모드 온오프 키도 넣어줘
+
+Message 36 (2026-12-01):
+
+> 회전은 뷰어 모드일때는 항상 가능
+
+Message 37 (2026-12-01):
+
+> 화면 돌리고 저장하면 이미지도 그대로 저장 영상도 돌아간채로 저장되야함
+
+Message 38 (2026-12-01):
+
+> 이거 화면 방향은 그냥 이미지에 아마 간단히 저장하고 출력할때만 변경해서 보여주는 식이 맞는데 이거 리서치해서 표준으로 구현해줘
+
+Message 39 (2026-12-01):
+
+> 이미지를 볼때 <- -> 좌우 화살표를 누르면 다음 이미지가 나오도록해주고 디폴트로 해당 디렉토리의 이미지 루프 하게 해줘
+
+The owner's choice on the player's engine (2026-12-01, asked after the research
+[`../research/player.md`](../research/player.md)): "1단계 먼저, 엔진은 나중" — the player's first stage
+on the ffmpeg programs sopen runs today (AGENTS.md's "Do not link libav*" unchanged); ASS subtitles, HDR
+tone mapping, zero-copy hardware decoding and a fast frame-back wait for a later engine decision.
+
 ## Fixed scope
 
 1. **Names (message 22).** The project and its command stay **sopen**: the CLI. The multi-function
@@ -128,6 +169,18 @@ Message 29 (2026-12-01):
    files or chosen ones — out into live changes (4.2), with the commits above rebuilt and their
    conflicts settled mechanically where that loses nothing, and through llmux by a model, accepted per
    hunk, where it does not. Contract: [`../15-history-rewrite.md`](../15-history-rewrite.md).
+10. **Full screen, fit and zoom in the image and video viewers (messages 33, 35, 39).** `F` shows the
+    picture full screen at its largest whole size (contain); `0` flips to filling the screen (no black,
+    the longer side cut) and back; drag and the wheel move and zoom (video too); video loops by default
+    with a key to turn it off; ← / → in the image viewer go to the folder's previous / next image,
+    wrapping at the ends. Contract: 08 (written by VW-zoom's PR).
+11. **Turning a picture (messages 35–38).** `R` / `L` turn the image or the video 90° whenever a viewer
+    shows it; a turn is an edit, and Save writes it the standard way (research
+    [`../research/orientation.md`](../research/orientation.md)). Contract: 08 (written by VW-orient's PR).
+12. **Displays and a full video player (message 34 and the engine choice).** In and out of full screen,
+    the picture moves to another display or spans all of them; the video viewer gains the player
+    features of mpv-class players that the ffmpeg programs allow (research
+    [`../research/player.md`](../research/player.md)). Contract: a player spec (PL-SPEC).
 
 Readings the workstream made on 2026-11-24 (reversible; the owner may change them):
 - "xtools" in message 18 is the same name message 22 gives the tool.
@@ -155,6 +208,23 @@ Readings of message 29 made on 2026-12-01 (reversible; the owner may change them
 - "이건 알아서 처리하도록해줘" and "기계적으로 처리할 수 없으면 llmux": mechanical first (an in-memory
   rebuild with a preflight); a model only for content conflicts, proposing, the owner picking, never
   committing, after a per-repository consent (15 §6).
+
+Readings of messages 33–39 made on 2026-12-01 (reversible; the owner may change them):
+- "가장 많이 나오는걸로" and "원본 이미지를 최대한 비율유지하고 최대로": contain — the whole picture,
+  aspect kept, as large as the screen allows (small pictures grow too).
+- `F` is the full-screen key in both windows, so the image window's fit moves from `F` to `0`, which
+  message 35 names for the flip; `A` stays 100 %.
+- "r이나 l … 좌로 우로": `R` turns clockwise (right), `L` counter-clockwise (left). The video loop key
+  is `Shift+L` (mpv's loop-file key), since `L` turns.
+- "회전은 뷰어 모드일때는 항상 가능" and message 37: a turn is an edit (the title's `*`, Undo, the
+  journal), not a view setting, and lasts until saved or undone.
+- Message 38's standard, one rule in two steps: a turn never costs quality; among the ways that cost
+  none, the one every viewer shows turned. So: JPEG and TIFF the Exif/TIFF orientation tag; PNG, WebP,
+  GIF and BMP the pixels turned exactly; MP4/MOV the track matrix; MKV/WebM the Matroska roll, which
+  some players ignore (the status line says so) — that row is the open trade between messages 37 and
+  38, the owner's to flip.
+- Message 39: the arrows move between images and no longer pan (drag and the trackpad pan); in the
+  video viewer ← / → stay seeks.
 
 ## Not in scope
 

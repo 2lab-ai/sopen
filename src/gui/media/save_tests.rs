@@ -2023,10 +2023,14 @@ fn discard_keeps_a_cut_off_saves_record_without_its_edits() {
             let own = ed.journals()[0].clone();
             let original = ed.links()[0].clone();
             crate::gui::Window::discard(&mut ed.win);
+            // Once the window is gone its opener waits for what it left running — Discard's end
+            // of the journal, when a generation was on its way.
+            let mut settle = ed.win.settle_after();
             let Ed {
                 win, tmp, remote, ..
             } = ed;
             drop(win);
+            assert!(settle(true).is_some(), "{case}");
             assert!(own.join("save").exists(), "{case}: the record went");
             assert!(
                 journal::edits_hold_none(journal::Kind::Media, &kept_edits(&own)),
@@ -2081,6 +2085,99 @@ fn discard_keeps_a_cut_off_saves_record_without_its_edits() {
                 assert!(
                     journal::edits_hold_none(journal::Kind::Media, &kept_edits(&own)),
                     "{case}: without edits"
+                );
+            }
+        }
+    }
+}
+
+/// 07 §3, §3.1: Discard while a generation is on its way (held before it takes the journal),
+/// beside a cut-off Save's record and without one. The window goes at once and ends the journal
+/// off itself, but its opener (`open`, the file browser) is told the journal is still being
+/// ended, and waits for it: a sopen that ended first would leave the discarded edits on disk for
+/// the next open to offer back. Once it is waited for, the record stays without the edits, or the
+/// journal is gone — its lock free.
+#[test]
+fn the_opener_waits_for_discards_end_of_the_journal() {
+    for side in sides() {
+        for recorded in [true, false] {
+            let case = format!("{side:?} recorded={recorded}");
+            let Some(mut ed) = Ed::open(side, Read::Copy, Knobs::default()) else {
+                return;
+            };
+            if recorded {
+                ed.knobs.lose_rename.store(true, SeqCst);
+            }
+            ed.cut_second();
+            if recorded {
+                ed.save();
+                assert_eq!(ed.win.status.text, "save outcome unknown", "{case}");
+            }
+            // Kept, the file's evidence in, and nothing on its way or due: the generation below is
+            // the only one.
+            ed.drv.until(&mut ed.win, 60, |w| {
+                w.journal_dir.is_some()
+                    && w.evidence_known()
+                    && w.writing.is_none()
+                    && !w.write_soon
+                    && w.schedule.due().is_none()
+            });
+            let own = ed.journals()[0].clone();
+            let gate = Arc::new(AtomicBool::new(true));
+            ed.win.generation_gate = Some(gate.clone());
+            ed.win.write_soon = true;
+            ed.drv.idle(&mut ed.win, 1);
+            assert!(ed.win.writing.is_some(), "{case}: a generation on its way");
+            // The window must go without waiting for that generation: a supervisor lets it go
+            // after 60 s should it wait, and the test fails instead of hanging.
+            let (done, finished) = mpsc::channel::<()>();
+            let hung = Arc::new(AtomicBool::new(false));
+            let supervisor = {
+                let (gate, hung) = (gate.clone(), hung.clone());
+                std::thread::spawn(move || {
+                    if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                        hung.store(true, SeqCst);
+                        gate.store(false, SeqCst);
+                    }
+                })
+            };
+            crate::gui::Window::discard(&mut ed.win);
+            let mut settle = ed.win.settle_after();
+            let Ed {
+                win, cache, remote, ..
+            } = ed;
+            drop(win);
+            let _ = done.send(());
+            supervisor.join().unwrap();
+            assert!(
+                !hung.load(SeqCst),
+                "{case}: the window waited for the write"
+            );
+            assert!(
+                settle(false).is_none(),
+                "{case}: the window's opener was told nothing is left running while the \
+                 discarded journal is still being ended"
+            );
+            gate.store(false, SeqCst);
+            assert!(settle(true).is_some(), "{case}");
+            if recorded {
+                assert!(own.join("save").exists(), "{case}: the record went");
+                assert!(
+                    journal::edits_hold_none(journal::Kind::Media, &kept_edits(&own)),
+                    "{case}: the edits stayed: {}",
+                    kept_edits(&own)
+                );
+                assert!(
+                    journal::Fs::lock(&journal::Disk, &own.join("lock"), false)
+                        .unwrap()
+                        .is_some(),
+                    "{case}: its lock is still held"
+                );
+            } else {
+                assert!(
+                    journals_of(&cache, &remote).is_empty(),
+                    "{case}: the discarded journal stayed: {:?}",
+                    journals_of(&cache, &remote)
                 );
             }
         }
