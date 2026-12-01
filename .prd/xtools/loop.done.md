@@ -768,6 +768,7 @@ One PR, the third of the editor units in the order a review of the editor the ow
   - Review round 1 (two engines): an empty epoch-dated file was taken as still absent; two spec sentences missed a `HOST:path` forwarded to HOST itself (HOST's own new file); a state naming its own entry had begun to open the folder. Fixed, each pinned; a test now proves typing is kept by the ordinary frames alone.
   - Measured: 549 product lines added (121 comments), 487 net; 942 of tests.
 - **Carried:** F-timing's WV-B remainder now names `web/gtk/tests.rs:504` and `:1199, :1208` (review note of #217).
+- **Seen on the way:** ED-new's full Linux run failed `s7::el2_the_git_panels_keys_wait_for_the_read` once ("one read, still on its way"; alone 5/5 on that tree) and `media::save_tests::discard_keeps_a_cut_off_saves_record_without_its_edits` once (its second sighting); F-timing's row records both.
 
 ### Closed rows
 
