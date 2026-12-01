@@ -718,20 +718,24 @@ fn tp_kitty_a_tiny_terminal_has_no_picture_and_no_panic() {
     }
 }
 
-/// `b`'s passes, `events` with the first, the screen printed after each, until `done` — at most
-/// [`HANG`], a ceiling for a hang only.
+/// `b`'s passes, `events` with the first, until `done` (asked of `b` after each) — at most
+/// [`HANG`], a ceiling for a hang only. `print`: the screen is printed after each pass, as the
+/// loop prints it when no input waits; else none is, as when input keeps waiting.
 fn passes_until(
     b: &mut Backend<Tape, Bytes>,
     fx: &Fx,
     mut events: Vec<egui::Event>,
-    done: impl Fn() -> bool,
+    print: bool,
+    done: impl Fn(&Backend<Tape, Bytes>) -> bool,
 ) {
     let mut win = Shared(fx.b.clone());
     let at = Instant::now();
     loop {
         b.pass(&mut win, std::mem::take(&mut events)).unwrap();
-        b.draw().unwrap();
-        if done() {
+        if print {
+            b.draw().unwrap();
+        }
+        if done(b) {
             return;
         }
         assert!(at.elapsed() < HANG, "not done within {HANG:?}");
@@ -748,11 +752,21 @@ fn sent_ids(bytes: &Bytes) -> Vec<String> {
         .collect()
 }
 
+/// The first pixel of the picture `b`'s last pass declared, if it declared one: whose pixels the
+/// screen holds.
+fn picture_pixel(b: &Backend<Tape, Bytes>) -> Option<[u8; 4]> {
+    let regions = cells::regions(&b.ctx);
+    let picture = regions.iter().find_map(|r| r.picture.clone())?;
+    Some(picture.pixels.get_pixel(0, 0).0)
+}
+
 /// Review round 1: the file under the bar written again with other pixels — the same name, the
 /// same size in pixels; the list's Ctrl+R reads the folder again, finds its size and time
 /// changed and prepares its preview again — is sent again as a new image, never the old picture
 /// placed under its name (each image window's revisions start at 0: the key has its own
-/// generation too).
+/// generation too). Each wait is for what it is about, never for a count or a change seen
+/// between two passes (main's run under load, 2026-12-01: a Down played before the folder was
+/// listed acted on no row, and the wait for the first picture never ended).
 #[test]
 fn tp_kitty_a_file_written_again_with_other_pixels_is_sent_again() {
     let fx = picture_fixture();
@@ -763,37 +777,40 @@ fn tp_kitty_a_file_written_again_with_other_pixels_is_sent_again() {
         s.cell = Some((8, 16));
     }
     b.enter().unwrap();
+    // The folder listed first, as `play` waits for the browser to settle before each key: a key
+    // played before the listing acts on no row.
+    passes_until(&mut b, &fx, vec![], true, |_| fx.b.borrow().ready());
+    // The bar on the picture: its preview's pixels on screen, sent.
+    let before = [0, 0, 90, 255];
     let down = b.take(&plain(KeyCode::Down)).0;
-    passes_until(&mut b, &fx, down, || sent_ids(&bytes).len() == 1);
+    passes_until(&mut b, &fx, down, true, |b| {
+        fx.b.borrow().ready() && picture_pixel(b) == Some(before) && !sent_ids(&bytes).is_empty()
+    });
+    let earlier = sent_ids(&bytes);
     let file = std::path::Path::new(&fx.root).join("pic.png");
     let other = image::RgbImage::from_fn(48, 32, |x, y| image::Rgb([250, x as u8, y as u8]));
     other.save(&file).unwrap();
     let later = std::time::SystemTime::now() + Duration::from_secs(60);
     let opened = std::fs::File::options().write(true).open(&file).unwrap();
     opened.set_modified(later).unwrap();
-    // Read again, its passes not printed until its new preview is on screen — as when input
-    // keeps waiting (the loop prints only once none does): no frame without the region between.
+    // Read again, its passes not printed until the new file's pixels are the preview's — as when
+    // input keeps waiting (the loop prints only once none does): no frame without the region
+    // between, so only the key can tell the two pictures apart.
+    let after = [250, 0, 0, 255];
     let reread = b.take(&key(KeyCode::Char('r'), KeyModifiers::CONTROL)).0;
-    let mut win = Shared(fx.b.clone());
-    b.pass(&mut win, reread).unwrap();
-    let at = Instant::now();
-    let mut busy = false;
-    loop {
-        b.pass(&mut win, vec![]).unwrap();
-        busy |= !fx.b.borrow().ready();
-        if busy && fx.b.borrow().ready() {
-            break;
-        }
-        assert!(
-            at.elapsed() < HANG,
-            "the preview not ready again within {HANG:?}"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    passes_until(&mut b, &fx, reread, false, |b| {
+        fx.b.borrow().ready() && picture_pixel(b) == Some(after)
+    });
     b.draw().unwrap();
     let ids = sent_ids(&bytes);
-    assert_eq!(ids.len(), 2, "sent again: {ids:?}");
-    assert_ne!(ids[0], ids[1], "a new image");
+    let new: Vec<&String> = ids[earlier.len()..]
+        .iter()
+        .filter(|id| !earlier.contains(id))
+        .collect();
+    assert!(
+        !new.is_empty(),
+        "the new pixels sent as a new image: {ids:?}"
+    );
     let g = graphics_from(&bytes, 100, 30, 0);
     let placed: Vec<&str> = (g.iter())
         .filter(|g| g.action() == "p")
@@ -801,8 +818,8 @@ fn tp_kitty_a_file_written_again_with_other_pixels_is_sent_again() {
         .collect();
     assert_eq!(
         placed.last(),
-        Some(&ids[1].as_str()),
-        "the new one placed: {placed:?}"
+        Some(&new[new.len() - 1].as_str()),
+        "the new one placed last: {placed:?}"
     );
 }
 
