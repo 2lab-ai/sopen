@@ -796,6 +796,13 @@ pub trait Window {
         0
     }
 
+    /// Where the end of its journal goes when it goes while a generation is on its way
+    /// ([`JournalEnd`]): what a host waiting for the window's writes names (10 §7.4). `None` for
+    /// a window that keeps no journal of its edits (the default).
+    fn journal_end(&self) -> Option<JournalEnd> {
+        None
+    }
+
     /// A view key's command for the window itself (08 §4, D35): Enter or Insert starts editing
     /// the hex view (`StartEditing`), Esc or F9 ends it (`EndEditing`, `Arm(Editing)`), a
     /// read-only one says it never edits (`ReadOnly`). The default does nothing.
@@ -1363,6 +1370,59 @@ pub struct Embedded {
     /// does — or `None` while one runs. `true` waits for it.
     pub settle: Box<dyn FnMut(bool) -> Option<Outcome>>,
 }
+
+/// A journal still being ended when its window went (07 §3): Discard (or nothing left unsaved)
+/// came while a generation was on its way, so the journal is removed — or, beside the record of
+/// a Save whose outcome is unknown, given a generation that holds no edit — once that one is in,
+/// on a thread of its own that a stalled disk does not let hold the window. The window's opener
+/// waits for it as for a Save it left running: a sopen that ended first would leave the edits on
+/// disk, and the next open would offer back what was discarded or saved. Shared by the windows
+/// one host makes in turn (the streamed image's), so each one's end is kept.
+#[derive(Clone, Default)]
+pub struct JournalEnd(Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>);
+
+impl JournalEnd {
+    /// A thread that ends a journal.
+    pub(crate) fn set(&self, end: std::thread::JoinHandle<()>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(end);
+    }
+
+    /// Whether every journal has ended (or none was being ended) — waited for with `wait`, else
+    /// only looked at. Once it says so the threads are gone, and their hold on the journal with
+    /// them. A wait for one still running says so first, on the standard error
+    /// ([`JOURNAL_END_WAIT`]).
+    pub(crate) fn settle(&self, wait: bool) -> bool {
+        self.settle_saying(wait, &mut |line| eprintln!("{line}"))
+    }
+
+    /// [`JournalEnd::settle`], what it says before a wait given to `say`.
+    fn settle_saying(&self, wait: bool, say: &mut dyn FnMut(&str)) -> bool {
+        let mut ends = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if wait && ends.iter().any(|end| !end.is_finished()) {
+            say(JOURNAL_END_WAIT);
+        }
+        for end in ends.extract_if(.., |end| wait || end.is_finished()) {
+            // It says what failed itself.
+            let _ = end.join();
+        }
+        ends.is_empty()
+    }
+
+    /// Whether a journal is still being ended (the switch's wait names it: 10 §7.4).
+    pub(crate) fn running(&self) -> bool {
+        let ends = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        ends.iter().any(|end| !end.is_finished())
+    }
+}
+
+/// What the opener says before it waits for a journal still being ended, as it says a Save left
+/// running is waited for: a stalled disk under the journal would otherwise hold sopen's exit
+/// without a word. Ctrl+C then ends sopen as a kill does (07 §3: the journal is kept).
+pub(crate) const JOURNAL_END_WAIT: &str = "sopen: a closed window's kept edits are still being \
+     ended; waiting for it to finish (Ctrl+C leaves them to be offered on the next open)";
 
 impl Outcome {
     /// One window's outcome added to the session's (the browser's viewers, one after
@@ -4580,5 +4640,57 @@ mod tests {
         log::error!(target: "eframe::native::run", "Exiting because of error: outside");
         let ((), heard) = hearing_eframe(|| {});
         assert_eq!(heard, None);
+    }
+
+    /// 07 §3: the opener's wait for a journal still being ended says so before it waits — once,
+    /// whatever the number of ends — and says nothing when there is nothing to wait for, or when
+    /// it only looks. The ends here are held until the line is said; a supervisor lets them go
+    /// after 60 s should the wait start without a word, and the test fails then instead of
+    /// hanging.
+    #[test]
+    fn the_wait_for_a_journals_end_says_so_first() {
+        let held = Arc::new(AtomicBool::new(true));
+        let ends = JournalEnd::default();
+        for _ in 0..2 {
+            let held = held.clone();
+            ends.set(std::thread::spawn(move || {
+                while held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+        let mut said = Vec::new();
+        assert!(!ends.settle_saying(false, &mut |l| said.push(l.to_string())));
+        assert!(said.is_empty(), "a look says nothing: {said:?}");
+        assert!(ends.running());
+        let (done, finished) = mpsc::channel::<()>();
+        let hung = Arc::new(AtomicBool::new(false));
+        let supervisor = {
+            let (held, hung) = (held.clone(), hung.clone());
+            std::thread::spawn(move || {
+                if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                    hung.store(true, Ordering::SeqCst);
+                    held.store(false, Ordering::SeqCst);
+                }
+            })
+        };
+        let settled = ends.settle_saying(true, &mut |l| {
+            said.push(l.to_string());
+            // Said while the ends still run: before the wait, which ends once they are let go.
+            assert!(held.load(Ordering::SeqCst), "said after the wait");
+            held.store(false, Ordering::SeqCst);
+        });
+        let _ = done.send(());
+        supervisor.join().unwrap();
+        assert!(
+            !hung.load(Ordering::SeqCst),
+            "the wait began without a word"
+        );
+        assert!(settled);
+        assert_eq!(said, [JOURNAL_END_WAIT], "once, before the wait");
+        assert!(!ends.running());
+        said.clear();
+        assert!(ends.settle_saying(true, &mut |l| said.push(l.to_string())));
+        assert!(said.is_empty(), "nothing to wait for: {said:?}");
     }
 }

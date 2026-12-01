@@ -274,6 +274,7 @@ fn a_write_left_by_a_closed_viewer_holds_the_switch() {
         settle: Box::new(move |_| ended.load(Ordering::SeqCst).then(Outcome::default)),
         hold: None,
         file: "box:/srv/clip.mp4".to_string(),
+        ending: None,
     });
     assert_eq!(fx.b.before_switch("box"), Before::Held, "it writes");
     fx.drv.idle(&mut fx.b, 2);
@@ -283,6 +284,42 @@ fn a_write_left_by_a_closed_viewer_holds_the_switch() {
     );
     assert!(!fx.b.switch_due(), "not while it writes");
     done.store(true, Ordering::SeqCst);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.b.switch_due(), "asked for again once it has ended");
+    assert_eq!(fx.b.before_switch("box"), Before::Go);
+}
+
+/// A viewer closed while its journal is still being ended (07 §3: Discard during a generation on
+/// its way) holds the switch the same way, and the wait says what it is for: `waiting for the end
+/// of the kept edits of <file>…`.
+#[test]
+fn a_journal_still_being_ended_holds_the_switch_in_its_own_words() {
+    let mut fx = fixture();
+    let done = Arc::new(AtomicBool::new(false));
+    let ending = crate::gui::JournalEnd::default();
+    let ended = done.clone();
+    ending.set(std::thread::spawn(move || {
+        while !ended.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    let watched = ending.clone();
+    fx.b.leftover.borrow_mut().closing.push(Closing {
+        settle: Box::new(move |wait| watched.settle(wait).then(Outcome::default)),
+        hold: None,
+        file: "box:/srv/clip.mp4".to_string(),
+        ending: Some(ending),
+    });
+    assert_eq!(fx.b.before_switch("box"), Before::Held, "it writes");
+    fx.drv.idle(&mut fx.b, 2);
+    assert_eq!(
+        fx.b.status_line().text,
+        "waiting for the end of the kept edits of box:/srv/clip.mp4…"
+    );
+    assert!(!fx.b.switch_due(), "not while it is being ended");
+    done.store(true, Ordering::SeqCst);
+    fx.drv
+        .until(&mut fx.b, 60, |b| b.leftover.borrow().closing.is_empty());
     fx.drv.idle(&mut fx.b, 2);
     assert!(fx.b.switch_due(), "asked for again once it has ended");
     assert_eq!(fx.b.before_switch("box"), Before::Go);
@@ -394,6 +431,7 @@ fn a_wait_after_an_answer_forgets_it() {
         settle: Box::new(move |_| ended.load(Ordering::SeqCst).then(Outcome::default)),
         hold: None,
         file: "/elsewhere".to_string(),
+        ending: None,
     });
     assert_eq!(fx.b.before_switch("box"), Before::Held, "it waits");
     done.store(true, Ordering::SeqCst);

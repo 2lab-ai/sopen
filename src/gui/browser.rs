@@ -811,6 +811,9 @@ struct Closing {
     hold: Option<crate::cache::Claim>,
     /// Its file, as the browser names it (`host:/abs`): what a switch waits for while it writes.
     file: String,
+    /// The end of its window's journal, if that window keeps one ([`Window::journal_end`]): a
+    /// switch waiting for it names it as such.
+    ending: Option<crate::gui::JournalEnd>,
 }
 
 /// What outlives the window: fetches stopping, viewers' writes, a file operation, the viewers'
@@ -879,6 +882,7 @@ impl Leftovers {
             settle,
             hold: None,
             file: "/closed".to_string(),
+            ending: None,
         });
         Leftovers(Rc::new(RefCell::new(left)))
     }
@@ -1046,6 +1050,7 @@ impl Drop for Browser {
         if let Some(viewer) = self.viewer.take() {
             let file = show(self.label.as_deref(), &viewer.abs);
             leftover.closing.push(Closing {
+                ending: viewer.embedded.window.journal_end(),
                 settle: viewer.embedded.settle,
                 hold: viewer.hold,
                 file: file.clone(),
@@ -2098,6 +2103,7 @@ impl Browser {
             let file = show(self.label.as_deref(), &viewer.abs);
             let mut leftover = self.leftover.borrow_mut();
             leftover.closing.push(Closing {
+                ending: viewer.embedded.window.journal_end(),
                 settle: viewer.embedded.settle,
                 hold: viewer.hold,
                 file: file.clone(),
@@ -3270,15 +3276,24 @@ impl Browser {
 
     /// The job that writes and runs now (10 §7.4), as `waiting for <it>…` names it — a job of the
     /// window's ([`Browser::writing_here`]), else a viewer already closed whose save or export
-    /// still writes (its window kept in [`Leftover`] until it settles): every running job that
-    /// writes makes the switch wait.
+    /// still writes, or whose journal is still being ended (its window kept in [`Leftover`] until
+    /// it settles): every running job that writes makes the switch wait.
     pub(crate) fn writing(&mut self) -> Option<String> {
         if let Some(job) = self.writing_here() {
             return Some(job);
         }
         let mut leftover = self.leftover.borrow_mut();
         leftover.settle(false);
-        (leftover.closing.first()).map(|c| format!("the save or export of {}", c.file))
+        (leftover.closing.first()).map(|c| {
+            if c.ending
+                .as_ref()
+                .is_some_and(crate::gui::JournalEnd::running)
+            {
+                format!("the end of the kept edits of {}", c.file)
+            } else {
+                format!("the save or export of {}", c.file)
+            }
+        })
     }
 
     /// The window's own job that writes and runs now: the viewer's Save, a file operation, a git

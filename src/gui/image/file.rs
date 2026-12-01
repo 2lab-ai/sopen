@@ -902,14 +902,15 @@ impl Keeper {
 
     /// The window goes while the journal waits on a generation to be removed (Discard came
     /// during a write): a thread of its own waits for it and removes the journal — or ends its
-    /// edits, a Save's record kept ([`end_journal`]) — so the window's last pass does not.
-    pub(super) fn remove_when_written(&mut self) {
-        let Some(rx) = self.writing.take() else {
-            return;
-        };
+    /// edits, a Save's record kept ([`end_journal`]) — so the window's last pass does not. The
+    /// thread is returned for the window's opener to wait for ([`crate::gui::JournalEnd`]). One
+    /// that cannot be started is said: the journal then stays as the write leaves it, for the
+    /// next open.
+    pub(super) fn remove_when_written(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let rx = self.writing.take()?;
         self.remove_after = false;
         let (slot, basis) = (self.slot.clone(), self.basis.clone());
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("image-journal-discard".into())
             .spawn(move || {
                 let _ = rx.recv();
@@ -917,6 +918,21 @@ impl Keeper {
                     eprintln!("sopen: {e:#}");
                 }
             });
+        match spawned {
+            Ok(end) => Some(end),
+            Err(e) => {
+                let at = self
+                    .dir
+                    .as_deref()
+                    .map(crate::gui::binary::tilde)
+                    .unwrap_or_default();
+                eprintln!(
+                    "sopen: the kept edits at {at} could not be ended (cannot start the \
+                     journal's thread: {e}); they stay for the next open"
+                );
+                None
+            }
+        }
     }
 
     /// Waits for a generation still being written, and what waited on it: only as the window
