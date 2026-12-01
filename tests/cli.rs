@@ -5945,3 +5945,230 @@ fn er1_a_text_in_a_folder_that_cannot_be_listed_opens_the_editor() {
     );
     assert!(!cells.exists(), "xtools ran on after the editor closed");
 }
+
+// ---------------------------------------------------------------------------------------------
+// ED-new (`.prd/12-editor.md` §11, §16, E47): `sopen <path>` where nothing is at the path and its
+// folder is one opens xtools's editor on an empty buffer, as ED-route's start; its first Save
+// creates the file. Run under `--tui --here` on a pty, as ER-1's tests are.
+
+/// Every journal folder under `dir` (`<name>.journal-<stamp>-<hex>`, 07 §3), at any depth.
+fn journals_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().contains(".journal-") {
+            found.push(path.clone());
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            found.extend(journals_under(&path));
+        }
+    }
+    found
+}
+
+/// `sopen --tui --here <file>` on a pty, `SOPEN_KEYS` `keys` played, the umask 027 in the child
+/// (so a file it creates is 0640): its exit and what reached the terminal.
+fn ed_new_run(home: &Path, file: &Path, keys: Option<&str>) -> (std::process::ExitStatus, String) {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = sopen_command(home);
+    cmd.args(["--tui", "--here"])
+        .arg(file)
+        .env("SOPEN_CELLS", home.join("cells.txt"));
+    if let Some(keys) = keys {
+        cmd.env("SOPEN_KEYS", keys);
+    }
+    // SAFETY: umask is async-signal-safe and touches nothing but the child's own mask.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    on_a_terminal(cmd, true, &format!("sopen --tui on a new file ({keys:?})"))
+}
+
+/// `sopen --tui --here <file>` on a pty under `state` (`SOPEN_STATE`, when given), with
+/// `SOPEN_CELLS` set, its standard error written to a file by the `sh` that execs it — not the
+/// pty, whose output a run that ends at once may never hand over on macOS: its exit, that
+/// standard error, and whether a receipt was taken (xtools opened).
+fn ed_new_error(
+    home: &Path,
+    file: &Path,
+    state: Option<&str>,
+) -> (std::process::ExitStatus, String, bool) {
+    let err = home.join("stderr.txt");
+    let cells = home.join("cells.txt");
+    let _ = std::fs::remove_file(&cells);
+    let mut cmd = isolated(Command::new("/bin/sh"), home);
+    cmd.arg("-c")
+        .arg(r#"exec "$0" --tui --here "$1" 2>"$2""#)
+        .arg(env!("CARGO_BIN_EXE_sopen"))
+        .arg(file)
+        .arg(&err)
+        .env("SOPEN_CELLS", &cells);
+    if let Some(state) = state {
+        cmd.env("SOPEN_STATE", state);
+    }
+    let (status, _) = on_a_terminal(
+        cmd,
+        true,
+        &format!("sopen --tui on {} ({state:?})", file.display()),
+    );
+    let said = std::fs::read_to_string(&err).unwrap_or_default();
+    (status, said, cells.exists())
+}
+
+/// The error a path that names nothing was before ED-new: `sopen: <path>: no such file or
+/// directory: <the system's reason>`, one line.
+fn ed_new_was_the_error(said: &str, path: &Path) -> bool {
+    said.starts_with(&format!(
+        "sopen: {}: no such file or directory: ",
+        path.display()
+    )) && said.lines().count() == 1
+}
+
+/// ED-new (E47): `sopen --tui --here new.txt` where nothing is at the path opens the editor at once
+/// on an empty buffer, saying it is new; Esc ends xtools with 0, and leaves no file and no journal.
+#[test]
+fn ed_new_a_path_that_names_nothing_opens_the_editor_and_esc_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("new.txt");
+    let cells = tmp.path().join("cells.txt");
+    let (status, shown) = ed_new_run(tmp.path(), &file, None);
+    assert_eq!(status.code(), Some(0), "{shown}");
+    let grid = std::fs::read_to_string(&cells).expect("its receipt");
+    assert!(
+        grid.contains("[■]") && grid.contains("new.txt") && grid.contains("is new"),
+        "the editor at once, saying the file is new:\n{grid}"
+    );
+    assert!(!file.exists(), "the receipt created nothing");
+    let _ = std::fs::remove_file(&cells);
+    let (status, shown) = ed_new_run(tmp.path(), &file, Some("Esc"));
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
+    assert!(!file.exists(), "Esc on an untouched new file makes none");
+    assert_eq!(
+        journals_under(&tmp.path().join("cache")),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// ED-new (E47): typed, saved (F2) and left, the new file holds the text, with 0666 minus the
+/// umask (027 → 0640); saved untouched, it is an empty file. Each ends with 0 and leaves no journal.
+#[test]
+fn ed_new_the_first_save_creates_the_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("hi.txt");
+    let (status, shown) = ed_new_run(tmp.path(), &file, Some("text:hi,F2,Esc"));
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi", "{shown}");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o640, "0666 minus the umask 027");
+    let empty = tmp.path().join("empty.txt");
+    let (status, shown) = ed_new_run(tmp.path(), &empty, Some("F2,Esc"));
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(std::fs::read(&empty).unwrap(), b"", "{shown}");
+    assert!(
+        !tmp.path().join("cells.txt").exists(),
+        "xtools ended with the editor"
+    );
+    assert_eq!(
+        journals_under(&tmp.path().join("cache")),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// ED-new keeps every other missing path the error it was (12 §11): a folder that does not exist,
+/// a folder that is a file, a name that is no text (`.png`), a path ending in `/`, a link that
+/// names nothing — exit 1, the path and `no such file or directory`, nothing created.
+#[test]
+fn ed_new_any_other_missing_path_is_the_error_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plain = tmp.path().join("plain");
+    std::fs::write(&plain, "x").unwrap();
+    let dangling = tmp.path().join("dangling.txt");
+    std::os::unix::fs::symlink(tmp.path().join("nowhere.txt"), &dangling).unwrap();
+    let cases = [
+        tmp.path().join("missing").join("new.txt"),
+        plain.join("new.txt"),
+        tmp.path().join("new.png"),
+        tmp.path().join("folder.txt/"),
+        dangling.clone(),
+    ];
+    for path in cases {
+        let (status, said, opened) = ed_new_error(tmp.path(), &path, None);
+        assert_eq!(status.code(), Some(1), "{}: {said}", path.display());
+        assert!(
+            ed_new_was_the_error(&said, &path),
+            "{}: {said}",
+            path.display()
+        );
+        assert!(!opened, "{}", path.display());
+    }
+    assert!(!tmp.path().join("new.png").exists() && !tmp.path().join("folder.txt").exists());
+    assert!(
+        !tmp.path().join("nowhere.txt").exists(),
+        "nothing behind the link"
+    );
+}
+
+/// ED-new on Linux with no display (12 §11): a plain `sopen <new path>` on a terminal is the TUI
+/// editor — typed, saved and left, status 0, the file created holding it.
+#[cfg(target_os = "linux")]
+#[test]
+fn ed_new_without_a_display_sopen_new_path_is_the_tui_editor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("new.txt");
+    let cells = tmp.path().join("cells.txt");
+    let mut cmd = sopen_command(tmp.path());
+    cmd.arg("--here")
+        .arg(&file)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("SOPEN_ZED", "")
+        .env_remove("VISUAL")
+        .env("EDITOR", "true")
+        .env("SOPEN_KEYS", "text:X,F2,Esc")
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "sopen <new path> with no display");
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "X", "{shown}");
+    assert!(!cells.exists(), "xtools ran on after the editor closed");
+}
+
+/// ED-new from a pipe (row 6): with no terminal the run is 01 A2's, which a new path never took
+/// — today's error, exit 1, no stand-in editor run and nothing created.
+#[test]
+fn ed_new_from_a_pipe_is_the_error_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("new.txt");
+    let code = tmp.path().join("code");
+    let record = tmp.path().join("code-record");
+    write_stub(&code, recording_stub(&record));
+    let mut cmd = sopen_command(tmp.path());
+    cmd.arg("--here").arg(&file).env("SOPEN_CODE", &code);
+    let out = finished(cmd, "sopen <new path> from a pipe");
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no such file or directory"), "{err}");
+    assert!(!record.exists() && !file.exists());
+}
+
+/// ED-new keeps a run whose `SOPEN_STATE` names its own entry (`open=` or `edit=`) the error it
+/// was (12 §11): `--tui --here` on a path that names nothing under such a state ends with exit 1
+/// and the path's error, nothing opened (no receipt taken) and nothing made.
+#[test]
+fn ed_new_a_state_naming_its_own_entry_keeps_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("new.txt");
+    for state in ["open=other.txt", "edit=other.txt"] {
+        let (status, said, opened) = ed_new_error(tmp.path(), &file, Some(state));
+        assert_eq!(status.code(), Some(1), "{state}: {said}");
+        assert!(ed_new_was_the_error(&said, &file), "{state}: {said}");
+        assert!(!opened, "{state}: nothing opened");
+        assert!(!file.exists(), "{state}");
+    }
+}

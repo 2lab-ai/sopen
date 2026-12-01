@@ -372,6 +372,10 @@ pub struct State {
     pub tab_git: bool,
     /// `exit=editor`: xtools ends when that editor closes (12 E33).
     pub exit_editor: bool,
+    /// `sopen <new file>` (12 §11, ED-new): the start's `edit=` entry is not there yet, so a read
+    /// that finds nothing at it, in a folder that is one, opens an empty buffer whose first Save
+    /// creates the file. The command line's alone: no `SOPEN_STATE` key sets it.
+    pub edit_new: bool,
 }
 
 /// What `SOPEN_STATE dialog=` names (02 §9): an action of 03 §7.1–§7.7

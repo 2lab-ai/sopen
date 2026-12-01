@@ -1979,6 +1979,7 @@ impl Browser {
         self.ed.first = state.edit.clone();
         self.ed.tab_git = state.tab_git;
         self.ed.exit = state.exit_editor;
+        self.ed.new = state.edit_new;
         self.ed.close_ask = state.ask_close && state.edit.is_some();
         self.git.script = GitScript {
             pin: state.git_pin,
@@ -3307,7 +3308,9 @@ impl Browser {
     }
 
     /// The switch to another machine, `to`, asks the browser first (10 §7.4): a job that writes
-    /// makes it wait (`waiting for <it>…` on the status row); unsaved edits in the viewer ask
+    /// makes it wait (`waiting for <it>…` on the status row); an editor on a new file not made
+    /// yet refuses it, one line on the status row and nothing held (ED-new: the state carries
+    /// saved files); unsaved edits in the viewer ask
     /// `Save the changes to host:/abs before switching to HOST?`; the planner's plan, which goes
     /// with the switch, asks too, as does what is typed in a git dialog the state does not carry
     /// ([`Browser::git_dropped`]). An open git dialog the state carries asks nothing.
@@ -3333,6 +3336,9 @@ impl Browser {
             // meanwhile ask).
             answered = Answered::default();
             SwitchStep::Waiting(what)
+        } else if self.editor_refuses_switch(to) {
+            // Refused, not held: no `Switching` is left, so nothing asks for it again.
+            return Before::Held;
         } else if !answered.unsaved && self.viewer_hold() == crate::views::Hold::Unsaved {
             SwitchStep::Asking(Ask::Unsaved, None)
         } else if !answered.git && self.git_dropped(to).is_some() {

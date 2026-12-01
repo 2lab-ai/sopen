@@ -2141,3 +2141,205 @@ fn reconcile_and_act_twice_is_the_same_as_once() {
         assert_eq!(std::fs::read(&r.target).unwrap(), NEW, "{round}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// A new file (ED-new, 12 §11, E47): the session of a file not there yet, its first Save the
+// exclusive create.
+
+/// A rig whose `notes.txt` is not there: the folder and the cache only.
+fn rig_new() -> Rig {
+    let r = rig(b"");
+    std::fs::remove_file(&r.target).unwrap();
+    r
+}
+
+/// The session of `r`'s file, not there yet, and an editor on its empty buffer (UTF-8).
+fn new_file(r: &Rig) -> (Session, Editor) {
+    let s = Session::new_file(p(&r.target), &r.cache, journal::disk());
+    let empty = Original::new(Vec::new(), Encoding::Utf8);
+    let ed = Editor::open(empty.clone(), Doubt::of(&empty, false));
+    (s, ed)
+}
+
+/// ED-new: the first Save creates the file — no backup, nothing left beside it — and the session
+/// is the file's from then on: its baseline the file made (with its device and inode); a second
+/// Save replaces it, still backing nothing up (there was no original), and never says the file
+/// is gone.
+#[test]
+fn ed_new_the_first_save_creates_the_file_and_the_next_replaces_it() {
+    let r = rig_new();
+    let (mut s, mut ed) = new_file(&r);
+    assert!(s.absent());
+    typed(&mut ed, 0, "hi\n");
+    let saved = s.save(&mut ed, &mut LocalFs::new()).unwrap();
+    assert_eq!(written(&saved), (&None, &vec![]), "{saved:?}");
+    assert_eq!(std::fs::read(&r.target).unwrap(), b"hi\n");
+    assert!(!s.absent() && ed.buffer().is_saved());
+    let meta = std::fs::metadata(&r.target).unwrap();
+    use std::os::unix::fs::MetadataExt as _;
+    assert_eq!(
+        s.baseline().id,
+        Some(FileId {
+            dev: meta.dev(),
+            ino: meta.ino()
+        })
+    );
+    assert_eq!(s.baseline().sha256, sha(b"hi\n"));
+    assert_eq!(leftovers(&r.dir), (vec![], vec![]));
+    typed(&mut ed, 3, "there\n");
+    let saved = s.save(&mut ed, &mut LocalFs::new()).unwrap();
+    assert_eq!(
+        written(&saved).0,
+        &None,
+        "no original to back up: {saved:?}"
+    );
+    assert_eq!(std::fs::read(&r.target).unwrap(), b"hi\nthere\n");
+    assert_eq!(walk_files(&r.cache.join(".backup")), 0, "no backup at all");
+    assert_eq!(leftovers(&r.dir), (vec![], vec![]));
+}
+
+/// Every file under `dir`, at any depth.
+fn walk_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| match e.file_type().is_ok_and(|t| t.is_dir()) {
+                true => walk_files(&e.path()),
+                false => 1,
+            })
+            .sum()
+    })
+}
+
+/// ED-new: Save on the untouched buffer creates an empty file (the owner named it), and closing
+/// then leaves no journal.
+#[test]
+fn ed_new_save_untouched_creates_an_empty_file() {
+    let r = rig_new();
+    let (mut s, mut ed) = new_file(&r);
+    assert_eq!(s.keep(&ed), Keep::Clean, "nothing to keep: no journal");
+    written(&s.save(&mut ed, &mut LocalFs::new()).unwrap());
+    assert_eq!(std::fs::read(&r.target).unwrap(), b"");
+    s.close(&ed);
+    assert_eq!(
+        journal::this_files_journals(&r.cache, "local", p(&r.target)),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// ED-new (E22): a file made at the path between the open and the Save is never written over —
+/// the conflict says it appeared, offers Overwrite (a regular file) and keeps the staged copy,
+/// nothing left beside the file; then Overwrite (E23) reads that file as it is now into the
+/// backup folder and writes ours, and the session is the file's.
+#[test]
+fn ed_new_a_file_that_appeared_is_a_conflict_and_overwrite_backs_it_up() {
+    let r = rig_new();
+    let (mut s, mut ed) = new_file(&r);
+    typed(&mut ed, 0, "mine\n");
+    std::fs::write(&r.target, THEIRS).unwrap();
+    let saved = s.save(&mut ed, &mut LocalFs::new()).unwrap();
+    let Saved::Conflict {
+        line,
+        overwrite,
+        staged,
+        ..
+    } = &saved
+    else {
+        panic!("{saved:?}");
+    };
+    assert_eq!(
+        line,
+        "notes.txt appeared on disk since the editor opened: nothing was written over it"
+    );
+    assert!(*overwrite);
+    assert_eq!(std::fs::read(staged).unwrap(), b"mine\n");
+    assert_eq!(
+        std::fs::read(&r.target).unwrap(),
+        THEIRS,
+        "theirs untouched"
+    );
+    assert_eq!(leftovers(&r.dir), (vec![], vec![]), "the temp is removed");
+    assert!(s.absent() && !ed.buffer().is_saved());
+    let saved = s.overwrite(&mut ed, &mut LocalFs::new()).unwrap();
+    let (backup, _) = written(&saved);
+    let backup = backup.as_ref().expect("Overwrite backs their version up");
+    assert_eq!(std::fs::read(backup).unwrap(), THEIRS);
+    assert_eq!(std::fs::read(&r.target).unwrap(), b"mine\n");
+    assert!(!s.absent());
+    assert_eq!(leftovers(&r.dir), (vec![], vec![]));
+}
+
+/// ED-new (E22): a link made at the path meanwhile is a conflict too, without Overwrite (it is no
+/// regular file), and neither the link nor what it names is written.
+#[test]
+fn ed_new_a_link_that_appeared_is_a_conflict_without_overwrite() {
+    let r = rig_new();
+    let (mut s, mut ed) = new_file(&r);
+    typed(&mut ed, 0, "mine\n");
+    let elsewhere = r.dir.join("elsewhere.txt");
+    std::os::unix::fs::symlink(&elsewhere, &r.target).unwrap();
+    let saved = s.save(&mut ed, &mut LocalFs::new()).unwrap();
+    assert!(
+        matches!(
+            saved,
+            Saved::Conflict {
+                overwrite: false,
+                ..
+            }
+        ),
+        "{saved:?}"
+    );
+    assert!(!elsewhere.exists(), "nothing written through the link");
+    assert!(std::fs::symlink_metadata(&r.target).unwrap().is_symlink());
+}
+
+/// ED-new (§9.5): a new file's session keeps a journal once typed in; killed, the next open lists
+/// it, and Restore rebuilds the text as a new file's session again — saying the file is new, not
+/// `changed since` — whose Save creates the file with the restored text.
+#[test]
+fn ed_new_a_killed_new_file_restores_and_save_creates_it() {
+    let r = rig_new();
+    {
+        let (mut s, mut ed) = new_file(&r);
+        typed(&mut ed, 0, "kept text\n");
+        kept(&mut s, &ed);
+        assert!(s.journal_dir().is_some_and(Path::exists));
+    }
+    let mut back = restored(&r);
+    assert_eq!(doc(&back.editor), b"kept text\n");
+    assert_eq!(back.lines, [new_line("notes.txt")]);
+    assert!(back.session.absent());
+    written(
+        &back
+            .session
+            .save(&mut back.editor, &mut LocalFs::new())
+            .unwrap(),
+    );
+    assert_eq!(std::fs::read(&r.target).unwrap(), b"kept text\n");
+    assert_eq!(leftovers(&r.dir), (vec![], vec![]));
+}
+
+/// ED-new (§9.5, E22): a new file's journal restored after a file appeared at its path is still a
+/// new file's — `changed since`, and Save is the conflict, never over that file.
+#[test]
+fn ed_new_restored_after_a_file_appeared_save_is_the_conflict() {
+    let r = rig_new();
+    {
+        let (mut s, mut ed) = new_file(&r);
+        typed(&mut ed, 0, "kept text\n");
+        kept(&mut s, &ed);
+    }
+    std::fs::write(&r.target, THEIRS).unwrap();
+    let mut back = restored(&r);
+    let line = format!("notes.txt {}", journal::NOTE_TEXT_CHANGED);
+    assert_eq!(back.lines, [line]);
+    let saved = back
+        .session
+        .save(&mut back.editor, &mut LocalFs::new())
+        .unwrap();
+    assert!(
+        matches!(&saved, Saved::Conflict { line, overwrite: true, .. } if line.contains("appeared")),
+        "{saved:?}"
+    );
+    assert_eq!(std::fs::read(&r.target).unwrap(), THEIRS);
+}

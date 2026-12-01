@@ -10,8 +10,8 @@ What the machine that shows the file needs, then what the remote needs. Install:
   folder simply shows its list.
 - `sopen stems` needs its model, which the formula installs too (67 MB), and memory: about
   6.5 GB at its peak, whatever the length of the track.
-- Text typed in a terminal (`sopen file.txt`), and F4 in the file browser, open in xtools's own
-  editor, which needs nothing more. Text with input or output not a terminal (and Shift+F4 in
+- Text typed in a terminal (`sopen file.txt`, or a new file's name on this machine), and F4 in the
+  file browser, open in xtools's own editor, which needs nothing more. Text with input or output not a terminal (and Shift+F4 in
   the file browser): local files open in VS Code (`code`) when it is installed;
   remote ones open in VS Code when its Remote - SSH extension is installed (sopen does not install
   it), else in Zed. Without VS Code, sopen uses Zed. On Linux under KDE Plasma, KWin would only
