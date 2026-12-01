@@ -4,8 +4,9 @@
 //! `SOPEN_TARGET` says; `fkeys = "function" | "system"`, whether the Mac's top row sends
 //! F1…F12 without fn while sopen is in front (`"function"`, the default when the key is absent)
 //! or sopen never touches that setting (`"system"`; `.prd/04-file-keys.md` §6.2, [`crate::fnkeys`]);
-//! and `pictures = "kitty" | "none"`, which protocol `sopen --tui` draws pictures with in place of
-//! its pick at start (`.prd/10-tui.md` §8, T20; `SOPEN_PICTURES` overrides it in turn).
+//! and `pictures = "kitty" | "iterm2" | "sixel" | "blocks" | "none"`, which protocol `sopen --tui`
+//! draws pictures with in place of its pick at start (`.prd/10-tui.md` §8, T20; `SOPEN_PICTURES`
+//! overrides it in turn).
 //! A key sopen does not know, a value it cannot use or a file that is not TOML is an error naming
 //! the file — never ignored.
 
@@ -31,22 +32,42 @@ pub struct Config {
 }
 
 /// `pictures` (10 §8): the protocol `sopen --tui` draws a picture with — kitty's graphics
-/// protocol, or none (each picture its hand-off box). iTerm2's, sixel and half blocks are later
-/// units' (10 §17's X7-draw row).
+/// protocol, iTerm2's inline images, sixel, half blocks (two pixels a cell, in cells), or none
+/// (each picture its hand-off box).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Pictures {
     Kitty,
+    Iterm2,
+    Sixel,
+    Blocks,
     None,
 }
 
 impl Pictures {
+    /// Every value, in the order the help and the errors name them.
+    pub const ALL: [Pictures; 5] = [
+        Pictures::Kitty,
+        Pictures::Iterm2,
+        Pictures::Sixel,
+        Pictures::Blocks,
+        Pictures::None,
+    ];
+
     /// The word in the file, in `SOPEN_PICTURES` and in the help.
     pub fn word(self) -> &'static str {
         match self {
             Pictures::Kitty => "kitty",
+            Pictures::Iterm2 => "iterm2",
+            Pictures::Sixel => "sixel",
+            Pictures::Blocks => "blocks",
             Pictures::None => "none",
         }
+    }
+
+    /// The value a word names, exactly ([`Pictures::word`]'s).
+    pub fn of_word(word: &str) -> Option<Pictures> {
+        Pictures::ALL.into_iter().find(|p| p.word() == word)
     }
 }
 
@@ -149,10 +170,9 @@ pub fn pictures_at(path: &Path) -> Result<Option<Pictures>> {
     else {
         return Ok(None);
     };
-    match value.as_str() {
-        Some("kitty") => Ok(Some(Pictures::Kitty)),
-        Some("none") => Ok(Some(Pictures::None)),
-        _ => Err(err),
+    match value.as_str().and_then(Pictures::of_word) {
+        Some(pictures) => Ok(Some(pictures)),
+        None => Err(err),
     }
 }
 
@@ -384,31 +404,29 @@ mod tests {
         );
     }
 
-    /// TP-1's config half (10 §8, T20): `pictures = "kitty" | "none"`; absent until set; any other
-    /// value is an error naming its line, as every key's.
+    /// TP-1's config half (10 §8, T20; X7-draw2): `pictures = "kitty" | "iterm2" | "sixel" |
+    /// "blocks" | "none"`; absent until set; any other value is an error naming its line, as every
+    /// key's. Each word reads back as itself, the file's and `SOPEN_PICTURES`' alike.
     #[test]
-    fn tp1_pictures_is_kitty_or_none() {
+    fn tp1_pictures_is_one_of_five_words() {
         assert_eq!(parse("").unwrap().pictures, None);
-        assert_eq!(
-            parse("pictures = \"kitty\"\n").unwrap().pictures,
-            Some(Pictures::Kitty)
-        );
-        assert_eq!(
-            parse("target = \"box\"\npictures = \"none\"\n")
-                .unwrap()
-                .pictures,
-            Some(Pictures::None)
-        );
+        for p in Pictures::ALL {
+            let text = format!("target = \"box\"\npictures = \"{}\"\n", p.word());
+            assert_eq!(parse(&text).unwrap().pictures, Some(p), "{text}");
+            assert_eq!(Pictures::of_word(p.word()), Some(p));
+        }
+        let words: Vec<&str> = Pictures::ALL.iter().map(|p| p.word()).collect();
+        assert_eq!(words, ["kitty", "iterm2", "sixel", "blocks", "none"]);
         for bad in [
-            "pictures = \"sixel\"\n",
+            "pictures = \"halfblocks\"\n",
             "pictures = 1\n",
             "pictures = \"Kitty\"\n",
+            "pictures = \"iTerm2\"\n",
         ] {
             let e = parse(bad).unwrap_err();
             assert!(e.starts_with("line 1: "), "{bad}: {e}");
         }
-        assert_eq!(Pictures::Kitty.word(), "kitty");
-        assert_eq!(Pictures::None.word(), "none");
+        assert_eq!(Pictures::of_word("Sixel"), None);
     }
 
     /// At `sopen --tui`'s start (10 §8): `pictures`' wrong value is the file's error; a file wrong
@@ -425,13 +443,21 @@ mod tests {
                 "colour = \"red\"\npictures = \"none\"\n",
                 Some(Pictures::None),
             ),
+            (
+                "colour = \"red\"\npictures = \"sixel\"\n",
+                Some(Pictures::Sixel),
+            ),
+            (
+                "colour = \"red\"\npictures = \"blocks\"\n",
+                Some(Pictures::Blocks),
+            ),
             ("target = \n", None),
         ];
         for (text, want) in cases {
             std::fs::write(&file, text).unwrap();
             assert_eq!(pictures_at(&file).unwrap(), want, "{text:?}");
         }
-        for bad in ["pictures = \"sixel\"\n", "colour = \"red\"\npictures = 2\n"] {
+        for bad in ["pictures = \"tmux\"\n", "colour = \"red\"\npictures = 2\n"] {
             std::fs::write(&file, bad).unwrap();
             let e = format!("{:#}", pictures_at(&file).unwrap_err());
             assert!(

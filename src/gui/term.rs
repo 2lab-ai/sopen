@@ -32,20 +32,25 @@
 //!   above it covers it as it covers cells — and are no hand-off box: a page (`Web`) is §8's
 //!   one-row hand-off, `the page is drawn in the window — F12` ([`PAGE_HAND_OFF`]), a picture or a
 //!   video a hand-off box titled with its kind. A click where it shows is the switch.
-//! - **Pictures** ([`pictures`], 10 §8, TP-kitty): the start's round trip asks for kitty's
-//!   graphics protocol and the cell's size in pixels; where it is in force (its `OK`, or
-//!   `SOPEN_PICTURES` / `pictures`), a picture region that carries its pixels
-//!   ([`cells::picture`]) and shows in all its cells is drawn over its stand-in, in-band — sent
-//!   once per picture and size, placed again only when it moves, deleted once a cell layer covers
-//!   any of its cells (the stand-in shows there then), freed when it is gone — every picture
-//!   deleted before a whole reprint and when the terminal is left, however the run ends. A
-//!   click on a picture is the switch, as on its stand-in (a terminal that answers but does not
-//!   draw shows the stand-in). F1's help names the protocol in force and where it came from.
+//! - **Pictures** ([`pictures`], 10 §8, TP-kitty, X7-draw2): the start's round trip asks for
+//!   kitty's graphics protocol, the cell's size in pixels, XTVERSION and iTerm2's cell size, and
+//!   DA1 says whether sixel is drawn; the pick ([`pictures::pick`]) takes kitty's, iTerm2's,
+//!   sixel or half blocks from them and the environment, or `SOPEN_PICTURES` / `pictures`. A
+//!   picture region that carries its pixels ([`cells::picture`]) and shows in all its cells is
+//!   drawn over its stand-in — kitty's in-band, sent once per picture and size, placed again only
+//!   when it moves, deleted once a cell layer covers any of its cells (the stand-in shows there
+//!   then), freed when it is gone; iTerm2's and sixel written into its cells, which are printed
+//!   again as its delete ([`pictures::inline`]) — every picture deleted before a whole reprint and
+//!   when the terminal is left, however the run ends. Half blocks are the stand-in itself: the
+//!   picture as cells ([`pictures::blocks`]). A click on a picture is the switch, as on its
+//!   stand-in (a terminal that answers but does not draw shows the stand-in). F1's help names the
+//!   protocol in force and where it came from.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
-//!   its corner and the cursor report read, with the kitty keyboard query's answer, the graphics
-//!   query's and the cell's size, in one round trip ([`probe`]: two seconds' wait at most). A
+//!   its corner and the cursor report read, with the kitty keyboard query's answer and the
+//!   pictures' ([`pictures::answers_of`]), in one round trip ([`probe`]: two seconds' wait at
+//!   most). A
 //!   terminal that took two cells for it is sent §10's stand-ins for sopen's chrome as each
 //!   screen is printed — frames `+ - = |`, the cut `~` ([`narrow`]) — and any other glyph of
 //!   ambiguous width (a name's `é`, `♥`) in two cells ([`for_ambiguous_wide`]), so no row is
@@ -342,13 +347,16 @@ pub(crate) fn wait_input(fd: libc::c_int, wait: Duration) -> io::Result<Input> {
 
 /// The start's one round trip (10 §4, §8, §10, TS-6): `─` at the screen's corner, then the cursor
 /// position report asked for (DSR 6), the kitty keyboard protocol's flags (`CSI ? u`), kitty's
-/// graphics query ([`pictures::QUERY`]), the cell's size in pixels (`CSI 16 t`) and the device
-/// attributes (DA1) — answered in that order, so the attributes say that the answers are all in.
-/// A terminal that knows none of the middle ones ignores them (an APC string, a window op).
+/// graphics query ([`pictures::QUERY`]), the cell's size in pixels (`CSI 16 t`), the terminal's
+/// name and version (XTVERSION, `CSI > q`), iTerm2's cell size (`OSC 1337 ; ReportCellSize ST`)
+/// and the device attributes (DA1, whose `4` is sixel) — answered in that order, so the
+/// attributes say that the answers are all in. A terminal that knows none of the middle ones
+/// ignores them (an APC string, a window op, an OSC); what one that cannot parse them prints is
+/// on the alternate screen, which the first print clears.
 pub(crate) const PROBE: &str = concat!(
     "\x1b[1;1H─\x1b[6n\x1b[?u",
     pictures::query!(),
-    "\x1b[16t\x1b[c"
+    "\x1b[16t\x1b[>q\x1b]1337;ReportCellSize\x1b\\\x1b[c"
 );
 
 /// The longest the probe waits for the terminal's answers (crossterm's own kitty query waited as
@@ -362,18 +370,17 @@ pub(crate) struct Probed {
     pub kitty: bool,
     /// It drew `─` in two cells: an ambiguous-wide terminal (10 §10).
     pub ambiguous: bool,
-    /// It answered kitty's graphics query `OK` (10 §8; the pick is [`pictures::pick`]'s).
-    pub graphics: bool,
-    /// Its cell's size in pixels (width, height), as it answered `CSI 16 t`.
-    pub cell: Option<(u16, u16)>,
+    /// What it answered of pictures (10 §8: kitty's `OK`, DA1's `4`, XTVERSION, `ReportCellSize`,
+    /// the cell's size; the pick is [`pictures::pick`]'s).
+    pub pictures: pictures::Answers,
 }
 
 /// What the terminal behind `out` and `input` (in raw mode) is ([`Probed`]): [`PROBE`] written,
 /// then its answers read up to the device attributes' — the last cursor report before them (a key
 /// typed ahead can read as one: Shift+F3 is `CSI 1;2R`), whose column is 3 after a glyph that took
-/// two cells from the first, whether the kitty flags came, whether the graphics query was
-/// answered `OK`, and the cell's size. No answer, or nothing within `wait`: one cell, no kitty
-/// protocol, no graphics and no size — the probe never holds the start for longer. A key
+/// two cells from the first, whether the kitty flags came, and what it said of pictures
+/// ([`pictures::answers_of`]). No answer, or nothing within `wait`: one cell, no kitty protocol,
+/// nothing of pictures — the probe never holds the start for longer. A key
 /// typed meanwhile is read with the answers and goes with them: input before the first screen is
 /// dropped (T28). A hung-up input is an error (`BrokenPipe`), as [`wait_input`]'s.
 pub(crate) fn probe(out: libc::c_int, input: libc::c_int, wait: Duration) -> io::Result<Probed> {
@@ -399,8 +406,7 @@ pub(crate) fn probe(out: libc::c_int, input: libc::c_int, wait: Duration) -> io:
             return Ok(Probed {
                 kitty: answered.kitty,
                 ambiguous: answered.report.is_some_and(|(_, column)| column >= 3),
-                graphics: answered.graphics,
-                cell: answered.cell,
+                pictures: answered.pictures,
             });
         }
         if wait_input(input, left)? == Input::Quiet {
@@ -434,10 +440,8 @@ struct Answered {
     report: Option<(u16, u16)>,
     /// The kitty flags came (`CSI ? flags u`).
     kitty: bool,
-    /// Kitty's graphics query was answered `OK` (`ESC _ G i=31;OK ESC \`).
-    graphics: bool,
-    /// The cell's size in pixels, width and height (`CSI 6 ; height ; width t`).
-    cell: Option<(u16, u16)>,
+    /// What they say of pictures ([`pictures::answers_of`]).
+    pictures: pictures::Answers,
     /// The device attributes (`CSI ? … c`), the last answer asked for, came.
     all_in: bool,
 }
@@ -446,31 +450,12 @@ struct Answered {
 /// the device attributes too (a terminal may send them first) — the attributes end the wait, not
 /// the reading.
 fn answers(got: &[u8]) -> Answered {
-    let mut out = Answered::default();
-    // Kitty's graphics answers (an APC string): the query's `OK`, else an error it names.
-    let query = format!("\x1b_Gi={};", pictures::QUERY_ID);
-    let mut from = 0;
-    while let Some(start) = find(&got[from..], query.as_bytes()) {
-        let body = from + start + query.len();
-        let Some(end) = find(&got[body..], b"\x1b\\") else {
-            break;
-        };
-        out.graphics |= &got[body..body + end] == b"OK";
-        from = body + end + 2;
-    }
-    let mut at = 0;
-    while let Some(start) = (got[at..].windows(2)).position(|w| w == b"\x1b[") {
-        let params = at + start + 2;
-        // Parameter and intermediate bytes, then the final one; an unended one is still coming.
-        let Some(end) = (params..got.len()).find(|&i| !(0x20..=0x3f).contains(&got[i])) else {
-            break;
-        };
-        if !(0x40..=0x7e).contains(&got[end]) {
-            at = params;
-            continue;
-        }
-        let body = std::str::from_utf8(&got[params..end]).unwrap_or("");
-        match got[end] {
+    let mut out = Answered {
+        pictures: pictures::answers_of(got),
+        ..Answered::default()
+    };
+    for (body, last) in pictures::csis(got) {
+        match last {
             b'R' => {
                 let read = body
                     .split_once(';')
@@ -479,15 +464,8 @@ fn answers(got: &[u8]) -> Answered {
             }
             b'u' if body.starts_with('?') => out.kitty = true,
             b'c' if body.starts_with('?') => out.all_in = true,
-            b't' => {
-                let n: Vec<u16> = body.split(';').filter_map(|n| n.parse().ok()).collect();
-                if let [6, h, w] = n[..] {
-                    out.cell = Some((w, h));
-                }
-            }
             _ => {}
         }
-        at = end + 1;
     }
     out
 }
@@ -699,7 +677,7 @@ pub(crate) fn truecolor(colorterm: Option<&str>) -> bool {
 /// What the terminal shows: the grid as the layers lay it, the cursor's cell, the hand-off boxes
 /// and the cells the regions' stand-ins show in ([`region_stand_in`]) — a click on any of them is
 /// the switch — and the picture regions that carry their pixels, each whole or not (what a
-/// terminal that draws pictures draws over its stand-in: [`pictures::Kitty::frame`]).
+/// protocol drawing pictures draws over its stand-in: [`pictures::Drawer`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Screen {
     pub buf: Buffer,
@@ -788,6 +766,7 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
     let mut buf = Buffer::empty(all);
     cells::fill(&mut buf, all, Pen::new(p.text, p.back));
     let wide = cells::ambiguous_wide(ctx);
+    let blocks = pictures::blocks::of(ctx);
     let n = usize::from(cols) * usize::from(rows);
     let mut covered = vec![false; n];
     let mut caret = None;
@@ -816,7 +795,11 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
             }
             Laid::Region(r) => {
                 let mut mine = vec![false; n];
-                lay_layer(&mut buf, &mut mine, &region_stand_in(r, wide), cols, rows);
+                let stand_in = match (blocks, &r.picture) {
+                    (Some(cell), Some(picture)) => half_blocks(ctx, r, picture, cell, wide),
+                    _ => region_stand_in(r, wide),
+                };
+                lay_layer(&mut buf, &mut mine, &stand_in, cols, rows);
                 for (cell, &took) in covered.iter_mut().zip(&mine) {
                     *cell |= took;
                 }
@@ -1056,8 +1039,9 @@ fn hand_off(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     cells::put(buf, x, y, &shown, w.into(), Pen::new(p.text, p.back));
 }
 
-/// What region `r` is in the terminal's cells (10 §8, T17) — a picture kitty draws is laid over
-/// it ([`pictures`]), and it shows where none is — laid out after the pass for the screen's own
+/// What region `r` is in the terminal's cells (10 §8, T17) — a picture a protocol draws is laid
+/// over it ([`pictures`]), and it shows where none is; where half blocks draw pictures, a picture's
+/// region is [`half_blocks`] instead — laid out after the pass for the screen's own
 /// terminal (`wide`: an ambiguous-wide one): a layer of its own at the region's cells, origin,
 /// egui layer and clip, laid as the pass's layers are ([`compose`]). A page is §8's one-row
 /// hand-off — [`PAGE_HAND_OFF`] on its first row from its first cell, cut by the cells that
@@ -1077,6 +1061,45 @@ fn region_stand_in(r: &Region, wide: bool) -> Layer {
         }
         Kind::Picture => hand_off(&mut buf, r.cells, "picture", wide),
         Kind::Video => hand_off(&mut buf, r.cells, "video", wide),
+    }
+    Layer {
+        origin: r.origin,
+        layer: r.layer,
+        clip: r.clip,
+        buf,
+        caret: None,
+    }
+}
+
+/// A picture region's pixels as half blocks (10 §8, [`pictures::blocks`]): its stand-in where
+/// half blocks are in force, laid as [`region_stand_in`] is — `▀` a cell, its foreground the upper
+/// pixel and its background the lower; in an ambiguous-wide terminal (`wide`) a blank in the mean
+/// of the two.
+fn half_blocks(
+    ctx: &egui::Context,
+    r: &Region,
+    picture: &cells::Picture,
+    cell: (u16, u16),
+    wide: bool,
+) -> Layer {
+    let c = r.cells;
+    let colours = pictures::blocks::cached(ctx, picture, (c.width, c.height), cell);
+    let mut buf = Buffer::empty(c);
+    for (k, &two) in colours.iter().enumerate() {
+        let (x, y) = (k % usize::from(c.width), k / usize::from(c.width));
+        let cell = &mut buf[(c.x + x as u16, c.y + y as u16)];
+        match wide {
+            true => {
+                cell.set_symbol(" ");
+                cell.fg = rgb(two[0]);
+                cell.bg = rgb(pictures::blocks::mean(two));
+            }
+            false => {
+                cell.set_symbol(pictures::blocks::UPPER);
+                cell.fg = rgb(two[0]);
+                cell.bg = rgb(two[1]);
+            }
+        }
     }
     Layer {
         origin: r.origin,
@@ -1748,8 +1771,9 @@ pub(crate) struct Term<O: Write> {
     columns: Vec<Vec<u16>>,
     /// Where the terminal's cursor is shown (`None`: hidden).
     cursor: Option<Position>,
-    /// Kitty's graphics protocol, where it is in force (10 §8): the pictures sent and placed.
-    pub pictures: Option<pictures::Kitty>,
+    /// The protocol drawing pictures over the cells, where one is in force (10 §8): kitty's, or
+    /// iTerm2's or sixel, which write them into the cells ([`pictures::Drawer`]).
+    pub pictures: Option<pictures::Drawer>,
 }
 
 impl<O: Write> Term<O> {
@@ -1815,6 +1839,9 @@ impl<O: Write> Term<O> {
     /// [`for_ambiguous_wide`] lays it, and every row that changed whole. Where kitty's protocol is
     /// in force its pictures go around the cells ([`pictures::Kitty::frame`]): what is deleted
     /// before them — every picture before a whole reprint — and what is sent and placed after.
+    /// Where iTerm2's or sixel is ([`pictures::inline`]), the cells under each picture it draws
+    /// are printed blank in the picture's black and the picture after them; the cells of one no
+    /// longer drawn where it was are printed again whatever they hold (its delete).
     pub fn draw(&mut self, next: &Screen) -> io::Result<()> {
         let laid;
         let next = if self.wide {
@@ -1828,8 +1855,9 @@ impl<O: Write> Term<O> {
         };
         let mut bytes = String::new();
         let reprint = !matches!(&self.shown, Some(shown) if shown.area == next.buf.area);
+        let mut plan = None;
         let after = match self.pictures.as_mut() {
-            Some(kitty) => {
+            Some(pictures::Drawer::Kitty(kitty)) => {
                 if reprint {
                     bytes.push_str(&kitty.delete_all());
                 }
@@ -1837,33 +1865,50 @@ impl<O: Write> Term<O> {
                 bytes.push_str(&before);
                 after
             }
+            Some(pictures::Drawer::Inline(inline)) => {
+                if reprint {
+                    inline.forget();
+                }
+                let made = inline.plan(&next.pictures, next.buf.area.height);
+                for &r in &made.gone {
+                    forget_cells(self.shown.as_mut(), r);
+                }
+                plan = Some(made);
+                String::new()
+            }
             None => String::new(),
+        };
+        let blanked;
+        let buf = match &plan {
+            Some(plan) if !plan.draw.is_empty() => {
+                let under = plan.draw.iter().map(|&k| next.pictures[k].at);
+                blanked = blank_under(&next.buf, under);
+                &blanked
+            }
+            _ => &next.buf,
         };
         let whole;
         let updates = match &self.shown {
             // The terminal's cursor goes two cells for a glyph the grid has in one: a cell of a
             // row is never printed on its own there.
-            Some(shown) if shown.area == next.buf.area && self.wide => {
-                whole = changed_rows(shown, &next.buf);
-                whole
-                    .iter()
-                    .map(|&(x, y)| (x, y, &next.buf[(x, y)]))
-                    .collect()
+            Some(shown) if shown.area == buf.area && self.wide => {
+                whole = changed_rows(shown, buf);
+                whole.iter().map(|&(x, y)| (x, y, &buf[(x, y)])).collect()
             }
-            Some(shown) if shown.area == next.buf.area => shown.diff(&next.buf),
+            Some(shown) if shown.area == buf.area => shown.diff(buf),
             _ => {
                 // The cursor hidden first: where the terminal shows it is not known (a resize),
                 // and it stays hidden unless the screen has a caret.
                 bytes.push_str("\x1b[?25l\x1b[2J");
                 self.cursor = None;
-                whole = every_cell(&next.buf);
-                whole
-                    .iter()
-                    .map(|&(x, y)| (x, y, &next.buf[(x, y)]))
-                    .collect()
+                whole = every_cell(buf);
+                whole.iter().map(|&(x, y)| (x, y, &buf[(x, y)])).collect()
             }
         };
         let moved = !updates.is_empty();
+        // The cells printed (a glyph's two when it takes two): a picture written into cells
+        // under one of them is drawn again.
+        let mut printed: Vec<(u16, u16)> = vec![];
         let mut at: Option<(u16, u16)> = None;
         let mut pen: Option<(Color, Color)> = None;
         for (x, y, cell) in updates {
@@ -1878,7 +1923,11 @@ impl<O: Write> Term<O> {
             // first, so that one whose table draws it in one cell shows no stale cell there.
             let laid = self.wide
                 && cells::width(symbol) == 1
-                && (next.buf.cell((x + 1, y))).is_some_and(|c| c.symbol().is_empty());
+                && (buf.cell((x + 1, y))).is_some_and(|c| c.symbol().is_empty());
+            printed.push((x, y));
+            if laid || cells::width(symbol) > 1 {
+                printed.push((x + 1, y));
+            }
             if laid {
                 bytes.push_str(&format!("\x1b[{};{}H ", y + 1, x + 2));
                 at = None;
@@ -1894,6 +1943,12 @@ impl<O: Write> Term<O> {
             let sure = !self.wide || w > 1 || symbol.is_ascii();
             at = sure.then_some((x + w.max(1), y));
         }
+        let after = match (self.pictures.as_mut(), &plan) {
+            (Some(pictures::Drawer::Inline(inline)), Some(plan)) => {
+                inline.send(&next.pictures, plan, &printed, reprint)
+            }
+            _ => after,
+        };
         // A placement moves the cursor to its cell: the caret is put back after it.
         let moved = moved || !after.is_empty();
         bytes.push_str(&after);
@@ -1909,7 +1964,7 @@ impl<O: Write> Term<O> {
         }
         self.out.write_all(bytes.as_bytes())?;
         self.out.flush()?;
-        self.shown = Some(next.buf.clone());
+        self.shown = Some(buf.clone());
         self.cursor = next.caret;
         Ok(())
     }
@@ -1919,6 +1974,33 @@ impl<O: Write> Term<O> {
         write!(self.out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
         self.out.flush()
     }
+}
+
+/// Cells `r` of `shown` (what the terminal shows, when known) forgotten: whatever the next screen
+/// holds there differs, so it is printed — the delete of a picture written into them
+/// ([`pictures::inline`]). A cell the screen never holds: no colour (every screen's cell has an
+/// RGB one).
+fn forget_cells(shown: Option<&mut Buffer>, r: Cells) {
+    let Some(shown) = shown else {
+        return;
+    };
+    let r = r.intersection(shown.area);
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            shown[(x, y)] = ratatui_core::buffer::Cell::default();
+        }
+    }
+}
+
+/// `buf` with each of cells `under` a blank in the picture's black: under a picture written into
+/// the cells, which a picture's margin or a band it draws short shows.
+fn blank_under(buf: &Buffer, under: impl Iterator<Item = Cells>) -> Buffer {
+    let mut out = buf.clone();
+    let back = chrome::PALETTE.picture_back;
+    for r in under {
+        cells::fill(&mut out, r.intersection(buf.area), Pen::new(back, back));
+    }
+    out
 }
 
 /// Every cell of `buf` that starts a glyph, row by row — a wide glyph's second cell left out, and
@@ -2001,9 +2083,9 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     /// What the terminal answered at start (asked once, [`probe`]).
     probed: Option<Probed>,
     /// The owner's pictures (`SOPEN_PICTURES`, the config's `pictures`), read at start; and
-    /// whether `HC_TERMINAL_ID` is set (10 §8, T20).
+    /// what the pick reads of the environment (10 §8, T20: none in a test's backend).
     pub pictures_set: Option<pictures::Pick>,
-    pub herdr: bool,
+    pub env: pictures::Env,
     /// The pictures in force, picked once the probe has answered ([`pictures::pick`]).
     pub pick: Option<pictures::Pick>,
     /// The kitty flag is pushed now.
@@ -2061,7 +2143,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
             size: (80, 24),
             probed: None,
             pictures_set: None,
-            herdr: false,
+            env: pictures::Env::default(),
             pick: None,
             pushed: false,
             held: false,
@@ -2123,16 +2205,20 @@ impl<T: Tty, O: Write> Backend<T, O> {
         }
         self.term.wide = probed.ambiguous;
         cells::set_ambiguous_wide(&self.ctx, self.term.wide);
+        let mut answers = probed.pictures;
+        answers.window = pictures::of_winsize(self.tty.pixels());
+        let (env, set) = (&self.env, self.pictures_set);
         let pick = *self
             .pick
-            .get_or_insert_with(|| pictures::pick(probed.graphics, self.herdr, self.pictures_set));
+            .get_or_insert_with(|| pictures::pick(answers, env, set));
         super::help::set_terminal_line(&self.ctx, Some(pick.line()));
-        if pick.pictures == crate::config::Pictures::Kitty {
-            let cell = pictures::cell_size(probed.cell, self.tty.pixels());
-            match self.term.pictures.as_mut() {
-                Some(kitty) => kitty.cell = cell,
-                None => self.term.pictures = Some(pictures::Kitty::new(cell)),
-            }
+        let cell = self.picture_cell(pick.pictures, false);
+        match self.term.pictures.as_mut() {
+            Some(drawer) => drawer.set_cell(cell),
+            None => self.term.pictures = pictures::Drawer::of(pick.pictures, cell),
+        }
+        if pick.pictures == crate::config::Pictures::Blocks {
+            pictures::blocks::set(&self.ctx, Some(cell));
         }
         if probed.kitty {
             self.term.out.write_all(KITTY_PUSH.as_bytes())?;
@@ -2145,14 +2231,14 @@ impl<T: Tty, O: Write> Backend<T, O> {
     }
 
     /// Gives the terminal back as it was (T19, TL-1): once, every write's error ignored — every
-    /// picture deleted first, where kitty's protocol is in force.
+    /// picture deleted first, where a protocol draws them over the cells.
     pub fn leave(&mut self) {
         if !std::mem::take(&mut self.held) {
             return;
         }
         let mut bytes = String::new();
-        if let Some(kitty) = self.term.pictures.as_mut() {
-            bytes.push_str(&kitty.leave());
+        if let Some(drawer) = self.term.pictures.as_mut() {
+            bytes.push_str(&drawer.leave());
         }
         if std::mem::take(&mut self.pushed) {
             bytes.push_str(KITTY_POP);
@@ -2167,6 +2253,31 @@ impl<T: Tty, O: Write> Backend<T, O> {
 
     fn now(&self) -> f64 {
         self.offset + self.started.elapsed().as_secs_f64()
+    }
+
+    /// The cell's size in pixels `pictures` draws with (10 §8): kitty's the answer to `CSI 16 t`,
+    /// else the window size's ([`pictures::cell_size`]; after a resize the window size's first,
+    /// [`pictures::resized_cell_size`]); iTerm2's and half blocks' alike, `ReportCellSize`'s
+    /// standing in for `CSI 16 t`'s; sixel's the smallest each way of all that were said, the
+    /// window size's as it is now ([`pictures::Answers::sixel_cell`]), else 8 × 16.
+    fn picture_cell(&mut self, pictures: crate::config::Pictures, resized: bool) -> (u16, u16) {
+        let answers = self.probed.map(|p| p.pictures).unwrap_or_default();
+        let winsize = self.tty.pixels();
+        let answer = match pictures {
+            crate::config::Pictures::Kitty => answers.cell,
+            _ => answers.cell.or(answers.reported),
+        };
+        match pictures {
+            crate::config::Pictures::Sixel => {
+                let now = pictures::Answers {
+                    window: pictures::of_winsize(winsize),
+                    ..answers
+                };
+                now.sixel_cell().unwrap_or(pictures::CELL_PX)
+            }
+            _ if resized => pictures::resized_cell_size(answer, winsize),
+            _ => pictures::cell_size(answer, winsize),
+        }
     }
 
     /// One pass of `win` with `events`, as the shell runs a window's (and the test kit's driver
@@ -2280,9 +2391,14 @@ impl<T: Tty, O: Write> Backend<T, O> {
                 self.term.forget();
                 // The cell's size again, the window size's first: a font changed size is a resize
                 // too, and the start's answer is stale then.
-                let answered = self.probed.and_then(|p| p.cell);
-                if let Some(kitty) = self.term.pictures.as_mut() {
-                    kitty.cell = pictures::resized_cell_size(answered, self.tty.pixels());
+                if let Some(pick) = self.pick {
+                    let cell = self.picture_cell(pick.pictures, true);
+                    if let Some(drawer) = self.term.pictures.as_mut() {
+                        drawer.set_cell(cell);
+                    }
+                    if pictures::blocks::of(&self.ctx).is_some() {
+                        pictures::blocks::set(&self.ctx, Some(cell));
+                    }
                 }
             }
             CEvent::Key(k) if k.kind != KeyEventKind::Release => self.said = None,
@@ -2784,7 +2900,7 @@ fn here(
     backend.receipt = receipt;
     backend.help_first = help;
     backend.pictures_set = set;
-    backend.herdr = std::env::var_os("HC_TERMINAL_ID").is_some_and(|v| !v.is_empty());
+    backend.env = pictures::Env::of_process();
     let due = shared.clone();
     backend.switch_due = Some(Box::new(move || due.borrow_mut().switch_due()));
     let mut switch = |b: &mut Backend<Real, _>| {

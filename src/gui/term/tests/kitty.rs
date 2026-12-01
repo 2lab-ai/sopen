@@ -200,11 +200,15 @@ fn tp1_the_probe_reads_kittys_ok_and_the_cells_size() {
             "the query asked: {asked:?}"
         );
         assert!(
-            asked.ends_with(&format!("{}\x1b[16t\x1b[c", pictures::QUERY)),
-            "the query and the size before the attributes: {asked:?}"
+            asked.ends_with(&format!(
+                "{}\x1b[16t\x1b[>q\x1b]1337;ReportCellSize\x1b\\\x1b[c",
+                pictures::QUERY
+            )),
+            "the query, the size, XTVERSION and iTerm2's cell size before the attributes \
+             (X7-draw2 added the last two): {asked:?}"
         );
-        assert_eq!(probed.graphics, graphics, "{reply:?}");
-        assert_eq!(probed.cell, cell, "{reply:?}");
+        assert_eq!(probed.pictures.kitty, graphics, "{reply:?}");
+        assert_eq!(probed.pictures.cell, cell, "{reply:?}");
     }
     assert!(
         pictures::QUERY.contains(&format!("i={},", pictures::QUERY_ID)),
@@ -243,12 +247,12 @@ fn tp1_the_pick_and_the_cells_size_reach_the_backend() {
     let sent = frame(&mut b, &bytes, &mut Pictured::new(at));
     assert!(!sent.contains("\x1b_G"), "nothing drawn: {sent:?}");
     assert!(sent.contains(" picture "), "the stand-in, titled: {sent:?}");
-    // No answer: none.
+    // No answer: half blocks since X7-draw2 (none before) — no kitty command either way.
     let (mut b, tape, bytes) = kitty_backend();
     tape.0.borrow_mut().graphics = false;
     b.enter().unwrap();
     assert!(!frame(&mut b, &bytes, &mut Pictured::new(at)).contains("\x1b_G"));
-    assert_eq!(b.pick.unwrap().pictures, Pictures::None);
+    assert_eq!(b.pick.unwrap().pictures, Pictures::Blocks);
     // SOPEN_PICTURES=kitty with no answer, the cell from the winsize: 600 × 400 pixels over 60
     // × 20 cells.
     let (mut b, tape, bytes) = kitty_backend();
@@ -415,7 +419,7 @@ fn tl1_a_signal_or_a_panic_deletes_every_picture_before_leaving() {
 }
 
 /// The browser on a folder holding one picture, `pic.png` (48 × 32): `..`, then it.
-fn picture_fixture() -> Fx {
+pub(super) fn picture_fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap().join("pictures");
     std::fs::create_dir_all(&root).unwrap();

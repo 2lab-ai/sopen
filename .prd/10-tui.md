@@ -345,23 +345,37 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 - **Which protocol**, at start: (1) queries — kitty `a=q`, DA1's sixel attribute `4`, XTVERSION and
   iTerm2's `ReportCellSize`; (2) `TERM` / `TERM_PROGRAM`; (3) else half blocks (two pixels a cell).
   `SOPEN_PICTURES=kitty|iterm2|sixel|blocks` (environment, or `pictures` in the config) overrides
-  the pick (T20). **As built (TP-kitty)**: kitty's query (`ESC _ G i=31,s=1,v=1,a=q,t=d,f=24;AAAA`)
-  and `CSI 16 t` (the cell's size) are in the start's one round trip, before DA1; its `OK` is
-  kitty, anything else none — no environment step yet, so none of (2) and no half blocks: with none
-  a picture region is its hand-off box, as before. `SOPEN_PICTURES` or else `pictures` takes
-  `kitty` or `none`; any other value is an error before the terminal is taken. A config wrong
-  elsewhere (another key, its TOML) starts as it did before the key, its readable `pictures` kept:
-  its error is the switch's to say, when F12 reads the target (`config::pictures_at`). F1's help ends with `pictures: kitty (answered)` — or `none
-  (no answer)`, `(SOPEN_PICTURES)`, `(the config's pictures)`, and `; HC_TERMINAL_ID is set` where
-  it is: the terminal's one line the window's help has not.
+  the pick (T20). **As built (TP-kitty, then X7-draw2)**: the start's one round trip asks kitty's
+  query (`ESC _ G i=31,s=1,v=1,a=q,t=d,f=24;AAAA`), `CSI 16 t` (the cell's size), XTVERSION
+  (`CSI > q`) and iTerm2's `ReportCellSize` (`OSC 1337 ; ReportCellSize ST`), DA1 last, whose
+  answer ends the wait (2 s at most, as before). The pick, in order: kitty's `OK` → kitty; an
+  answer to `ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm → iTerm2's protocol; a
+  multiplexer — XTVERSION's `tmux`, `TMUX` set, a `TERM` of `tmux…` or `screen…` — → half blocks
+  (tmux 3.7b answers DA1 for itself with `4` though nothing behind it may draw a sixel [M, no
+  terminal attached], and screen passes on the `TERM_PROGRAM` it started with); DA1's `4` → sixel
+  where the cell's size is known (answered, or the window size's), else half blocks; then, unless
+  `HC_TERMINAL_ID` is set, `TERM_PROGRAM` `iTerm.app` or `WezTerm` → iTerm2's, `TERM`
+  `xterm-kitty` → kitty; else half blocks. iTerm2's answers rank above DA1's `4` (both answer it:
+  WezTerm 20240203 says `?65;4;6;18;22c` [M]) because its protocol sends whole colours and lets
+  the terminal scale; WezTerm answers kitty's `OK` as well [M], so it is kitty's. With `none` a
+  picture region is its hand-off box, as before. `SOPEN_PICTURES` or else `pictures` takes `kitty`,
+  `iterm2`, `sixel`, `blocks` or `none`; any other value is an error before the terminal is taken.
+  A config wrong elsewhere (another key, its TOML) starts as it did before the key, its readable
+  `pictures` kept: its error is the switch's to say, when F12 reads the target
+  (`config::pictures_at`). F1's help ends with the pick and why — `pictures: kitty (answered)`,
+  `iterm2 (ReportCellSize answered)`, `iterm2 (XTVERSION says WezTerm)`, `sixel (DA1 says 4)`,
+  `blocks (DA1 says 4, the cell's size unknown)`, `blocks (a multiplexer: XTVERSION says tmux)`,
+  `iterm2 (TERM_PROGRAM=iTerm.app)`, `blocks (no answer)`, `(SOPEN_PICTURES)`, `(the config's
+  pictures)`, and `; HC_TERMINAL_ID is set` where it is: the terminal's one line the window's
+  help has not.
 - **An answer is not proof of drawing.** herdr's libghostty-vt parses kitty frames [M strings], so an
   `a=q` OK there proves parsing only; whether herdr-app draws is [owner, TP-2]. herdr-core sets
   `TERM_PROGRAM=ghostty`, so the environment cannot tell herdr from Ghostty: until the probe answers,
   a TUI with `HC_TERMINAL_ID` in its environment (seen in the laptop's herdr panes [M], on the Mac
   [추정]) uses half blocks (T20). A TUI reached by ssh from inside a herdr pane has no such variable.
-  As built (TP-kitty), with kitty or none to pick, the query's `OK` decides in herdr as anywhere:
-  `HC_TERMINAL_ID` changes no pick until an environment step or half blocks exist, and is said in
-  the help.
+  As built (X7-draw2): with `HC_TERMINAL_ID` the environment is not read; the answers are, kitty's
+  `OK` among them, as anywhere — herdr is half blocks until it answers more — and the help says
+  the variable was seen.
 - **Placement**: scaled by the reported cell size (else 8×16 px [추정]); deleted under a cell layer.
   As built (TP-kitty, kitty in-band): the cell's size is the answer to `CSI 16 t`, else the window
   size's pixels over its cells (`TIOCGWINSZ`) where they are not zero, else 8×16; after a resize
@@ -380,7 +394,41 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   reprint (kitty's `CSI 2 J` frees what is on screen [M kitty 0.51.1]) and sent again after it, and
   when the terminal is left — the in-process switch, the end, a panic, a signal — and the remote
   switch's dimmed screen has none. Its encoder is sopen's own (`term::pictures`, flate2 for zlib,
-  already in the tree): no crate for the protocol.
+  already in the tree): no crate for the protocol. **As built (X7-draw2)**: iTerm2's inline image
+  (`OSC 1337 ; File = inline=1 ; size ; width ; height ; preserveAspectRatio=0 ;
+  doNotMoveCursor=1 : <base64 PNG> BEL`, the picture fitted as kitty's and stretched by the
+  terminal over its cells, an RGB PNG by `image`) and sixel (the picture fitted to exactly the
+  cells' pixels, its height cut to whole 6-pixel bands, through a fixed palette — the 256-colour
+  table's cube and greys, T15's own colours — run-length encoded, raster 1:1; sopen's own encoder,
+  about 100 lines, where `icy_sixel` or `sixel-rs` (libsixel, C) would add a dependency and a
+  licence) are written into the cells at the region's top-left: the cells under it are printed
+  blank in the picture's black first, the picture after them, again only when new, moved, a cell
+  inside it was printed (an ambiguous-wide row printed whole) or after a whole reprint. Neither
+  has a delete: a picture no longer drawn where it was — covered by a cell layer or an egui
+  dialog's box, moved, gone — has its cells printed again whatever they hold (a glyph printed over
+  such a cell takes the picture there — a sixel: [M XTerm 390 `-ti vt340` under Xvfb, sopen's own
+  bytes replayed key by key: gone under F1's help, the cells beside the help reprinted as the
+  stand-in, back after Esc, the view's gone under the list after Esc; an iTerm2 image: 추정, no
+  xterm equivalent]), and leaving the terminal erases the screen first. One reaching the screen's
+  last row is not drawn: WezTerm leaves the
+  cursor on a picture's last row (a sixel's, and an iTerm2 image's without `doNotMoveCursor`:
+  rows 2–4 → 4, 3–7 → 7 [M]); a terminal that moves it to the row below would scroll the screen
+  from the last row [추정]. Sixel's cell is the smallest each way of what was said (`CSI 16 t`,
+  `ReportCellSize`, the window size): a window just opened answered its 1× cell, 8 × 16, while
+  its window size had the 2× one, 17 × 37 [M WezTerm], and a sixel is drawn pixel for pixel —
+  too small leaves black, never a spill. **Half blocks** are cells of the screen's own, laid
+  where the region's stand-in is (`term::compose`): `▀`, its foreground the upper pixel and its
+  background the lower, the picture fitted with its aspect by the cell's pixel ratio, centred on
+  black (nearest neighbour magnified, a triangle filter down), its colours sent as every cell's
+  (T15) — so a layer above covers them as any cells, `SOPEN_CELLS`' grid has them, and they need
+  no delete; in an ambiguous-wide terminal `▀` takes two cells (East Asian Width A), so a cell
+  there is a blank in the mean of its two pixels. Measured in WezTerm 20240203 (the bytes it was
+  sent decoded back: the sixel by a decoder of the receipt's own — ImageMagick 7.1.2-30 decodes no
+  sixel, not even its own — the PNG by ImageMagick) and tmux 3.7b (half blocks by `capture-pane
+  -e`), and the sixel's delete in XTerm 390; iTerm2 itself, Terminal.app and herdr not run
+  [추정: iTerm2's own answers, its delete and its `doNotMoveCursor`]). The remote switch's dimmed
+  screen blanks half blocks' cells, as it deletes
+  a protocol's picture.
 - **Local fast path**: kitty by temp file (94 fps vs 59 in-band [M]); over ssh it showed nothing, the
   file being on the other machine [M], so it is used only when a query sent by that medium is answered
   OK [추정: kitty's query by medium, not tried]; else in-band, zlib.
@@ -397,7 +445,7 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   screen the TUI plays none; the waveform and F12 instead (T22).
 - **Views in a terminal** keep 08 §3's slots in both backends, so the strip is 1:1 and the state's
   `view` means the same after F12. An image opens on view 1 (a terminal picture, half blocks at
-  worst — as built, kitty's picture or the hand-off box: TP-kitty); a video on view 1 (it plays,
+  worst — as built: X7-draw2; the hand-off box only with `none`); a video on view 1 (it plays,
   or its first frame). A page: HTML, HTM and styled XML open on
   their source slot, 3, with view 1 a one-row hand-off (`the page is drawn in the window — F12`);
   plain XML and RSS open on 1, which is already their source (09 §5). No snapshot: the engine runs
@@ -577,7 +625,7 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 | 01 §3a "Without a display"; A6, §3, §6a (no display) | the folder to the editor; a file fetched, its path printed | the TUI, where input and output are terminals (row 10) | XF |
 | 01 A9, A10, §4a | `target` = where SOURCE opens | the switch's destination (X2, for `--tui`); for `sopen <folder>`, where the window opens on a switch; GUI kinds as today (XF) | X2, XF |
 | 01 §4a, the forward | HOST runs `sopen --here …` | every forwarded window run passes `--gui` (`--target`'s when the owner gives it from X2, by kind from XF); the switch's half `--gui --state-stdin` with `BatchMode=yes`, the `sopen-xtools-state` and `sopen-xtools-kept` cues | X2 |
-| 01 §4a, the config | `target`, `fkeys` | plus `screen` (T12) and `pictures` (T20) | X7 (`pictures`, `kitty` or `none`: TP-kitty) |
+| 01 §4a, the config | `target`, `fkeys` | plus `screen` (T12) and `pictures` (T20) | X7 (`pictures`: `kitty` or `none` by TP-kitty, `iterm2`, `sixel` and `blocks` by X7-draw2) |
 | 01 A14 | every window | the HID switch and the inhibitor are the window's; the TUI has the row, Alt+digits, real F-keys | X1b |
 | 01 §3a, the skin | translucent shadows and overlays, half-cell paddings | §6's look | each step, for its screens |
 | 01 §3a, 04 §3 rule 4 | no plain F-key acts while a field has the typing | except F12 and Alt+G, which type nothing (as 08 D29 excepts F9) | X1b |
@@ -973,9 +1021,10 @@ cut).**
 
 | ID | Unit | Owns | Size | After | Ships alone as |
 |---|---|---|---|---|---|
-| X7-pick | §8's pick at start: kitty's `a=q`, DA1's `4`, XTVERSION and iTerm2's `ReportCellSize`, in XW-receipts's one round trip; else `TERM` and `TERM_PROGRAM`; `HC_TERMINAL_ID` gives half blocks (T20); `SOPEN_PICTURES` or `pictures` overrides it. The screen (T12): `SSH_CONNECTION` or `SSH_TTY`, overridden by `SOPEN_SCREEN` or `screen`, shown in help and on the status row with where it came from. 01 §4a's config sentences and AGENTS.md's rows (§12). TP-1, and TP-3's screen half. **TP-kitty cut kitty's part**: the query and `CSI 16 t` in the round trip, `Probed`'s `graphics` and `cell`, the pick (`term::pictures::pick`: `kitty` or `none`), `SOPEN_PICTURES` and `pictures` with `kitty` or `none`, the help's line, TP-1's kitty rows. **Left**: DA1's `4`, XTVERSION, `ReportCellSize`, `TERM` / `TERM_PROGRAM`, half blocks and `HC_TERMINAL_ID`'s rule with them, the other values of `SOPEN_PICTURES`; the screen (T12) all of it | `src/gui/term.rs` (the probe); `src/gui/term/pictures.rs` (the pick, since TP-kitty); `src/config.rs` (`screen`; `pictures` since TP-kitty); `src/gui/help.rs` (the line, since TP-kitty); `AGENTS.md` | ≈350 | X6-regions | help names the protocol and the screen in force |
-| X7-draw | A `Picture` region drawn in the terminal: kitty (by temp file on a local screen when a query by that medium is answered, else in-band with zlib), iTerm2, sixel, half blocks; scaled by the reported cell size, else 8×16 px; deleted under a cell layer, on leaving and before a switch (T28, TL-1). **Decision to take in the unit**: XR-T's prototype encoders or a crate (*tui* §12 names ratatui-image). **TP-kitty cut kitty in-band** (§8's as-built sentences) and took the decision for kitty: sopen's own encoder, flate2 (in the tree) for zlib, no crate. **Left**: kitty by temp file, iTerm2, sixel, half blocks, each with its delete and leave as kitty's | `src/gui/term/pictures.rs`; `src/gui/term.rs` (placing and deleting); `Cargo.toml`, `Cargo.lock` if a crate | ≈600 | X7-pick, X6-image | an image on view 1 drawn in kitty, iTerm2, a sixel terminal, and as half blocks (TP-5) |
+| X7-pick | §8's pick at start: kitty's `a=q`, DA1's `4`, XTVERSION and iTerm2's `ReportCellSize`, in XW-receipts's one round trip; else `TERM` and `TERM_PROGRAM`; `HC_TERMINAL_ID` gives half blocks (T20); `SOPEN_PICTURES` or `pictures` overrides it. The screen (T12): `SSH_CONNECTION` or `SSH_TTY`, overridden by `SOPEN_SCREEN` or `screen`, shown in help and on the status row with where it came from. 01 §4a's config sentences and AGENTS.md's rows (§12). TP-1, and TP-3's screen half. **TP-kitty cut kitty's part**: the query and `CSI 16 t` in the round trip, `Probed`'s `graphics` and `cell`, the pick (`term::pictures::pick`: `kitty` or `none`), `SOPEN_PICTURES` and `pictures` with `kitty` or `none`, the help's line, TP-1's kitty rows. **X7-draw2 cut the rest of the pick**: DA1's `4`, XTVERSION, `ReportCellSize`, `TERM` / `TERM_PROGRAM`, a multiplexer's half blocks, half blocks and `HC_TERMINAL_ID`'s rule with them, every value of `SOPEN_PICTURES` (§8's as-built sentences). **Left**: the screen (T12), all of it | `src/gui/term.rs` (the probe); `src/gui/term/pictures.rs` (the pick, since TP-kitty); `src/config.rs` (`screen`; `pictures` since TP-kitty); `src/gui/help.rs` (the line, since TP-kitty); `AGENTS.md` | ≈350 | X6-regions | help names the protocol and the screen in force |
+| X7-draw | A `Picture` region drawn in the terminal: kitty (by temp file on a local screen when a query by that medium is answered, else in-band with zlib), iTerm2, sixel, half blocks; scaled by the reported cell size, else 8×16 px; deleted under a cell layer, on leaving and before a switch (T28, TL-1). **Decision to take in the unit**: XR-T's prototype encoders or a crate (*tui* §12 names ratatui-image). **TP-kitty cut kitty in-band** (§8's as-built sentences) and took the decision for kitty: sopen's own encoder, flate2 (in the tree) for zlib, no crate. **X7-draw2 cut iTerm2, sixel and half blocks**, each with its delete and leave as kitty's, and took the decision for them: sopen's own encoders, `image`'s PNG (in the tree), no crate. **Left**: kitty by temp file on a local screen (with the screen, T12: X7-video's) | `src/gui/term/pictures.rs`; `src/gui/term.rs` (placing and deleting); `Cargo.toml`, `Cargo.lock` if a crate | ≈600 | X7-pick, X6-image | an image on view 1 drawn in kitty, iTerm2, a sixel terminal, and as half blocks (TP-5) |
 | TP-kitty | Shipped (owner, 2026-12-01: "kitty 터미널에서 왜 이미지 표시안됨?"): an image drawn in kitty in the TUI — its preview side and its view 1 — in-band (local and over ssh alike), a cut of X6-preview, X6-image, X7-pick and X7-draw (their rows say what is left). The pick: kitty's query and `CSI 16 t` in the start's round trip; its `OK` kitty, else none; `SOPEN_PICTURES` / `pictures` = `kitty` or `none` (else an error at start — a config wrong only elsewhere starts as before, its error the switch's to say); the help's last line `pictures: kitty (answered)`. Regions carry their pixels (`cells::picture`: an `Arc<RgbaImage>` and a key, the file and its revision). In a terminal an image's preview side is cells — its frame, the image window's frame, the picture a region fitted with its aspect — and its view 1 the image window's frame filled by the picture's region, under one row `crop and pixelize: F12 in the window`, its status row and rows to read whole in cells; the window as before. Drawing (§8's as-built sentences): sent once per picture and size, placed when new or moved, deleted under a cell layer or an egui dialog's box, freed when gone, all deleted before a whole reprint and on leaving (the end, a panic, a signal, the in-process switch) and under the remote switch's dimmed screen. With none, each region its hand-off box as before. TP-1's kitty rows; TL-1's pictures; the composition (`term/tests/kitty.rs`); the pty run (`tests/cli.rs`, `tp_kitty_…`) | `src/gui/term/pictures.rs`, `src/gui/term/pictures/tests.rs`, `src/gui/term/tests/kitty.rs` (new); `src/gui/term.rs`, `src/gui/term/remote.rs`; `src/gui/cells.rs`; `src/gui/image.rs`; `src/gui/browser/preview.rs`; `src/gui/help.rs`; `src/gui/mod.rs` (`paints_cells_in`); `src/config.rs`; `Cargo.toml` (flate2) | +1,103 / −94 product lines (`src/config.rs`'s two in-file tests, about 47, among them), +1,807 / −46 test lines, review rounds 1 and 2 included [M: `git diff --numstat` from origin/main's merge base, 2026-12-01] | X3-preview, X6-regions | an image's preview and view drawn in kitty |
+| X7-draw2 | Shipped with this row (message 23, ssot item 2: pictures in the terminals that can, what a text screen can elsewhere): an image's preview side and its view 1 drawn in every terminal — iTerm2's inline images, sixel, and half blocks as the floor (tmux, a terminal that answers none of the queries; herdr until it answers more, T20 — an `OK` it gives is taken as any terminal's, so `SOPEN_PICTURES=blocks` there while whether it draws is TP-2's) — the rest of X7-pick (the screen aside) and of X7-draw (kitty by temp file aside). The pick, the encoders and the drawing are §8's as-built sentences; `SOPEN_PICTURES` / `pictures` take `kitty`, `iterm2`, `sixel`, `blocks` or `none`. The probe's round trip gains XTVERSION and `ReportCellSize` (DA1 still last, the wait still 2 s); its answers are read in `term::pictures::answers_of`. iTerm2 and sixel share kitty's lifecycle with the cells' reprint as their delete (`term::pictures::inline`); half blocks are the screen's cells (`term::pictures::blocks`, laid by `term::compose`). The tests: TP-1's whole table against WezTerm 20240203's and tmux 3.7b's measured answers; the cells of a 4 × 4 picture in half blocks, a dialog's winning; a sixel decoded back by the tests' own decoder within the palette's error, a 2 × 2 sixel's and iTerm2's golden bytes, its PNG decoded back; an answer counted only when valid, each field at its place, and one split anywhere across reads saying nothing false (review round 1); the composition through the strict model, which holds a written picture in its cells until a glyph, an erase or the main screen takes it (`term/tests/draw2.rs`); a pty run per protocol (`tests/cli.rs`, `x7_draw2_…`) | `src/gui/term/pictures.rs`, `src/gui/term/pictures/inline.rs`, `src/gui/term/pictures/blocks.rs` (new); `src/gui/term.rs`; `src/gui/term/remote.rs` (the dimmed screen blanks half blocks); `src/config.rs`; `src/gui/term/tests.rs`, `src/gui/term/tests/draw2.rs`, `src/gui/term/pictures/tests/draw2.rs` (new), `src/gui/term/remote/tests.rs`; `tests/cli.rs` | +1,071 / −152 product lines (`src/config.rs`'s in-file tests not among them), +1,834 / −64 test lines, review round 1 included [M: `git diff --numstat` against e7fdd3b, 2026-12-01] | TP-kitty | an image's preview and view drawn in iTerm2, a sixel terminal and as half blocks |
 | X7-video | Video on a local screen at the protocol's rate (T8); on a remote screen the first frame and `F12 plays it in the window`, with no sound (T22). TP-3 | `src/gui/term/pictures.rs`; `src/gui/media.rs` (the frame handed to its region) | ≈300 | X7-draw, X6-media | a video plays in a local terminal; over ssh, its first frame and the F12 line |
 
 **XF — the flip (first cut).**
@@ -997,7 +1046,10 @@ cut).**
   keeps today's egui, a hand-off box in its `SOPEN_CELLS` receipt: with the bar on a picture the
   two receipts differ (measured: `cmp` of the two at 100×30). Kept so until X6-image and
   X6-preview make the window's the same cells, when TS-1 holds for them again; F1's help in the
-  terminal likewise has one line the window's has not (the pictures in force, §8).
+  terminal likewise has one line the window's has not (the pictures in force, §8). Since X7-draw2
+  the terminal's receipt holds the picture itself where half blocks draw it (`▀` cells of the
+  picture's colours) and the region's stand-in where a protocol does: the same difference, kept so
+  for the same reason.
 - ***tui* §12 X2 vs T2.** XR-T made "TUI by default" step 2, with the cross-machine switch; T2 makes
   the flip a late step behind a gate. §16 splits it: the switch keeps its place, the flip is XF.
 - **T2's gate vs T24.** The gate alone could hold after X3, with pictures handed off; T24 waits for

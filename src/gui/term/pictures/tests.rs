@@ -1,41 +1,72 @@
-//! TP-1's kitty rows (10 §14) and kitty's encoder and drawer (10 §8, TP-kitty): the pick from the
-//! query's answer, `HC_TERMINAL_ID` and the owner's setting; the cell's size; a picture's exact
-//! bytes, its chunks and its zlib; what a frame sends, places and deletes.
+//! TP-1 (10 §14) and the encoders and drawers (10 §8): the pick from the start's answers, the
+//! environment, `HC_TERMINAL_ID` and the owner's setting; the cell's size; kitty's exact bytes,
+//! its chunks and its zlib, and what a frame sends, places and deletes (TP-kitty); half blocks'
+//! cells, sixel's bytes decoded back, iTerm2's OSC and its PNG, and what a frame of the
+//! cell-reprinted protocols sends and has reprinted (X7-draw2).
 
 use super::*;
 use std::io::Read as _;
+
+mod draw2;
 
 fn set(pictures: Pictures, from: From) -> Option<Pick> {
     Some(Pick { pictures, from })
 }
 
-/// TP-1 (kitty's rows): kitty's `OK` → kitty; no answer → none; `HC_TERMINAL_ID` with no answer
-/// → none, with `OK` → kitty (its `OK` is taken as any terminal's, 10 §8); `SOPEN_PICTURES` or
-/// the config overrides each. The help's line says which and why.
+/// The answers of a terminal that answered kitty's query `OK` (`ok`) and nothing else of
+/// pictures, its cell's size known.
+fn kitty_ok(ok: bool) -> Answers {
+    Answers {
+        kitty: ok,
+        cell: Some((8, 16)),
+        ..Answers::default()
+    }
+}
+
+/// No environment step: no `TERM`, `TERM_PROGRAM` or `TMUX`; `HC_TERMINAL_ID` when `herdr`.
+fn bare(herdr: bool) -> Env {
+    Env {
+        herdr,
+        ..Env::default()
+    }
+}
+
+/// TP-1 (kitty's rows, as TP-kitty built them): kitty's `OK` → kitty, with `HC_TERMINAL_ID` too
+/// (its `OK` is taken as any terminal's, 10 §8); no answer → half blocks (X7-draw2: none before);
+/// `SOPEN_PICTURES` or the config overrides each, every word. The help's line says which and why.
 #[test]
 fn tp1_the_pick_from_the_answer_herdr_and_the_setting() {
     let kitty = |p: Pick| p.pictures == Pictures::Kitty;
-    assert!(kitty(pick(true, false, None)), "OK → kitty");
-    assert!(!kitty(pick(false, false, None)), "no answer → none");
     assert!(
-        !kitty(pick(false, true, None)),
-        "HC_TERMINAL_ID, no answer → none"
+        kitty(pick(kitty_ok(true), &bare(false), None)),
+        "OK → kitty"
+    );
+    assert_eq!(
+        pick(kitty_ok(false), &bare(false), None).pictures,
+        Pictures::Blocks,
+        "no answer → half blocks"
+    );
+    assert_eq!(
+        pick(kitty_ok(false), &bare(true), None).pictures,
+        Pictures::Blocks,
+        "HC_TERMINAL_ID, no answer → half blocks"
     );
     assert!(
-        kitty(pick(true, true, None)),
+        kitty(pick(kitty_ok(true), &bare(true), None)),
         "HC_TERMINAL_ID with OK → kitty"
     );
     for (ok, herdr) in [(true, false), (false, false), (false, true), (true, true)] {
-        for (word, pictures) in [("kitty", Pictures::Kitty), ("none", Pictures::None)] {
+        for pictures in Pictures::ALL {
+            let word = pictures.word();
             let by_env = setting(Some(word), Some(Pictures::None)).unwrap();
-            let got = pick(ok, herdr, by_env);
+            let got = pick(kitty_ok(ok), &bare(herdr), by_env);
             assert_eq!(
                 got.pictures, pictures,
                 "SOPEN_PICTURES={word} over ({ok}, {herdr})"
             );
             assert_eq!(got.from, From::Variable);
             let by_config = setting(None, Some(pictures)).unwrap();
-            let got = pick(ok, herdr, by_config);
+            let got = pick(kitty_ok(ok), &bare(herdr), by_config);
             assert_eq!(
                 got.pictures, pictures,
                 "pictures = {word} over ({ok}, {herdr})"
@@ -43,31 +74,203 @@ fn tp1_the_pick_from_the_answer_herdr_and_the_setting() {
             assert_eq!(got.from, From::Config);
         }
     }
-    assert_eq!(pick(true, false, None).line(), "pictures: kitty (answered)");
+    let line = |a: Answers, herdr: bool| pick(a, &bare(herdr), None).line();
+    assert_eq!(line(kitty_ok(true), false), "pictures: kitty (answered)");
+    assert_eq!(line(kitty_ok(false), false), "pictures: blocks (no answer)");
     assert_eq!(
-        pick(false, false, None).line(),
-        "pictures: none (no answer)"
+        line(kitty_ok(false), true),
+        "pictures: blocks (no answer; HC_TERMINAL_ID is set)"
     );
     assert_eq!(
-        pick(false, true, None).line(),
-        "pictures: none (no answer; HC_TERMINAL_ID is set)"
-    );
-    assert_eq!(
-        pick(true, true, None).line(),
+        line(kitty_ok(true), true),
         "pictures: kitty (answered; HC_TERMINAL_ID is set)"
     );
     assert_eq!(
-        pick(false, false, set(Pictures::Kitty, From::Variable)).line(),
+        pick(
+            kitty_ok(false),
+            &bare(false),
+            set(Pictures::Kitty, From::Variable)
+        )
+        .line(),
         "pictures: kitty (SOPEN_PICTURES)"
     );
     assert_eq!(
-        pick(true, false, set(Pictures::None, From::Config)).line(),
+        pick(
+            kitty_ok(true),
+            &bare(false),
+            set(Pictures::None, From::Config)
+        )
+        .line(),
         "pictures: none (the config's pictures)"
     );
 }
 
-/// `SOPEN_PICTURES` over the config; empty is unset; any value but `kitty` and `none` is an
-/// error naming it.
+/// TP-1's whole table (10 §8, X7-draw2): each query's answer, then the environment, then half
+/// blocks — with the help's line for each. kitty's `OK` wins over every other answer; iTerm2's
+/// `ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm, → iterm2; then a multiplexer
+/// (XTVERSION's `tmux`, `TMUX`, a `TERM` of `tmux…` or `screen…`), which answers DA1 for itself —
+/// its `4` is not the screen's, nor is the `TERM_PROGRAM` it inherited — → half blocks; DA1's `4`
+/// → sixel, only with the cell's size known (a sixel is drawn pixel for pixel); `HC_TERMINAL_ID`
+/// leaves the environment out (herdr's `TERM_PROGRAM` says ghostty); `TERM_PROGRAM` `iTerm.app`
+/// / `WezTerm` → iterm2, `TERM` `xterm-kitty` → kitty; else half blocks. The answers are the ones
+/// measured (2026-12-01): WezTerm 20240203's and tmux 3.7b's.
+#[test]
+fn tp1_the_whole_pick_table() {
+    let answered = |s: &str| answers_of(s.as_bytes());
+    // WezTerm 20240203 in a window laid out (its own reply, measured): kitty's OK among all.
+    let wezterm = answered(
+        "\x1b[1;2R\x1b_Gi=31;OK\x1b\\\x1b[6;37;17t\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\
+         \x1b]1337;ReportCellSize=18.5;8.5;2.0\x1b\\\x1b[?65;4;6;18;22c",
+    );
+    assert_eq!(
+        wezterm,
+        Answers {
+            kitty: true,
+            sixel: true,
+            cell_report: true,
+            version: Some(Version::WezTerm),
+            cell: Some((17, 37)),
+            reported: Some((17, 37)),
+            window: None,
+        }
+    );
+    // tmux 3.7b, no terminal attached (measured): DA1's 4 and its own name.
+    let tmux = answered("\x1b[1;2R\x1b[6;32;16t\x1bP>|tmux 3.7b\x1b\\\x1b[?1;2;4c");
+    assert_eq!(
+        (tmux.sixel, tmux.version, tmux.kitty),
+        (true, Some(Version::Tmux), false)
+    );
+    let env = |term: Option<&str>, program: Option<&str>| Env {
+        term: term.map(str::to_string),
+        term_program: program.map(str::to_string),
+        ..Env::default()
+    };
+    let none = Env::default();
+    let wezterm_no_kitty = Answers {
+        kitty: false,
+        ..wezterm
+    };
+    let no_report = Answers {
+        cell_report: false,
+        version: None,
+        ..wezterm_no_kitty
+    };
+    let no_size = Answers {
+        cell: None,
+        reported: None,
+        ..no_report
+    };
+    let iterm2_by_name = Answers {
+        cell_report: false,
+        version: Some(Version::Iterm2),
+        ..wezterm_no_kitty
+    };
+    let only_da1 = answered("\x1b[?62;22c");
+    let vt132 = answered("\x1b[?4;6c");
+    let rows: Vec<(Answers, Env, &str)> = vec![
+        (wezterm, none.clone(), "pictures: kitty (answered)"),
+        (
+            wezterm_no_kitty,
+            none.clone(),
+            "pictures: iterm2 (ReportCellSize answered)",
+        ),
+        (
+            iterm2_by_name,
+            none.clone(),
+            "pictures: iterm2 (XTVERSION says iTerm2)",
+        ),
+        (
+            Answers {
+                cell_report: false,
+                ..wezterm_no_kitty
+            },
+            none.clone(),
+            "pictures: iterm2 (XTVERSION says WezTerm)",
+        ),
+        (no_report, none.clone(), "pictures: sixel (DA1 says 4)"),
+        (
+            no_size,
+            none.clone(),
+            "pictures: blocks (DA1 says 4, the cell's size unknown)",
+        ),
+        (
+            tmux,
+            none.clone(),
+            "pictures: blocks (a multiplexer: XTVERSION says tmux)",
+        ),
+        (
+            no_report,
+            Env {
+                tmux: true,
+                ..Env::default()
+            },
+            "pictures: blocks (a multiplexer: TMUX is set)",
+        ),
+        (
+            no_report,
+            env(Some("screen.xterm-256color"), Some("iTerm.app")),
+            "pictures: blocks (a multiplexer: TERM=screen*)",
+        ),
+        (
+            only_da1,
+            env(Some("xterm-256color"), Some("iTerm.app")),
+            "pictures: iterm2 (TERM_PROGRAM=iTerm.app)",
+        ),
+        (
+            only_da1,
+            env(None, Some("WezTerm")),
+            "pictures: iterm2 (TERM_PROGRAM=WezTerm)",
+        ),
+        (
+            only_da1,
+            env(Some("xterm-kitty"), None),
+            "pictures: kitty (TERM=xterm-kitty)",
+        ),
+        (
+            only_da1,
+            env(Some("xterm-256color"), Some("Apple_Terminal")),
+            "pictures: blocks (no answer)",
+        ),
+        (
+            Answers::default(),
+            none.clone(),
+            "pictures: blocks (no answer)",
+        ),
+        // DA1's first number is the class, never an attribute: a VT132's `4;6` is no sixel.
+        (vt132, none.clone(), "pictures: blocks (no answer)"),
+        // herdr: the environment is not read; its own answers are.
+        (
+            only_da1,
+            Env {
+                herdr: true,
+                ..env(Some("xterm-256color"), Some("ghostty"))
+            },
+            "pictures: blocks (no answer; HC_TERMINAL_ID is set)",
+        ),
+        (
+            only_da1,
+            Env {
+                herdr: true,
+                ..env(Some("xterm-kitty"), Some("WezTerm"))
+            },
+            "pictures: blocks (no answer; HC_TERMINAL_ID is set)",
+        ),
+        (
+            no_report,
+            Env {
+                herdr: true,
+                ..Env::default()
+            },
+            "pictures: sixel (DA1 says 4; HC_TERMINAL_ID is set)",
+        ),
+    ];
+    for (a, env, want) in rows {
+        assert_eq!(pick(a, &env, None).line(), want, "{a:?} {env:?}");
+    }
+}
+
+/// `SOPEN_PICTURES` over the config; empty is unset; every word of `pictures` is taken; any
+/// other value is an error naming it and the five.
 #[test]
 fn tp1_sopen_pictures_overrides_the_config_and_refuses_what_it_does_not_know() {
     assert_eq!(setting(None, None).unwrap(), None);
@@ -80,13 +283,19 @@ fn tp1_sopen_pictures_overrides_the_config_and_refuses_what_it_does_not_know() {
         setting(Some("none"), Some(Pictures::Kitty)).unwrap(),
         set(Pictures::None, From::Variable)
     );
-    for bad in ["sixel", "Kitty", "blocks", "iterm2", "1"] {
+    for p in Pictures::ALL {
+        assert_eq!(
+            setting(Some(p.word()), Some(Pictures::Kitty)).unwrap(),
+            set(p, From::Variable)
+        );
+    }
+    for bad in ["Kitty", "half", "iTerm2", "1"] {
         let e = setting(Some(bad), Some(Pictures::Kitty))
             .unwrap_err()
             .to_string();
         assert_eq!(
             e,
-            format!("SOPEN_PICTURES must be kitty or none (got '{bad}')")
+            format!("SOPEN_PICTURES must be kitty, iterm2, sixel, blocks or none (got '{bad}')")
         );
     }
 }
