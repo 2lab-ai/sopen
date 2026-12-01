@@ -233,6 +233,36 @@ fn a_file_that_appears_under_a_clean_buffer_is_read() {
     assert!(!fx.nw_absent(), "that file's session");
 }
 
+/// §9.4 on a new file: what is there decides, never its stat — an empty file dated the Unix epoch,
+/// as `Baseline::absent` is, is a file that appeared all the same: read into a clean editor (the
+/// session that file's), and said over typed text.
+#[test]
+fn an_empty_file_dated_the_epoch_that_appears_is_a_file() {
+    let epoch_file = |path: &str| {
+        let f = std::fs::File::create(path).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH).unwrap();
+    };
+    let mut fx = wide();
+    fx.nw_start();
+    epoch_file(&fx.nw_path());
+    fx.nw_files_changed();
+    fx.nw_quiet();
+    assert!(!fx.nw_absent(), "read: that file's session");
+    let said = fx.nw_said();
+    assert!(said.contains("the file was read again"), "{said}");
+    let mut fx = wide();
+    fx.nw_start();
+    fx.typed("mine");
+    epoch_file(&fx.nw_path());
+    fx.nw_files_changed();
+    let said = fx.nw_said();
+    assert!(
+        said.contains("new.txt appeared on disk — Save will ask"),
+        "{said}"
+    );
+    assert_eq!(fx.nw_bytes(), b"mine");
+}
+
 /// The switch to another machine (10 §7.4) carries the editor's path, read there: refused while
 /// the file is not made, one line, nothing held for later; once F2 has made it, it goes.
 #[test]
@@ -354,4 +384,47 @@ fn ctrl_r_and_f4_on_a_file_not_there_yet() {
     assert!(said.contains("No such file"), "{said}");
     assert!(!Path::new(&fx.nw_path()).exists());
     assert_eq!(fx.nw_journals(), Vec::<PathBuf>::new());
+}
+
+/// §9.5 on a new file, by the window's own passes (no direct `keep`): typed text is told to the
+/// journal within its 250 ms, and the row says `unsaved — kept`; the window then goes (the
+/// browser dropped, its session closed with the edits unsaved), and a start again on the same
+/// path offers the row, whose Restore gives the typed text back.
+#[test]
+fn text_the_passes_kept_comes_back_after_the_window_went() {
+    let mut fx = wide();
+    fx.nw_start();
+    fx.typed("kept by the passes");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fx.nw_said().contains("unsaved — kept") {
+        assert!(Instant::now() < deadline, "never kept: {}", fx.nw_said());
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fx.nw_journals().len(), 1, "its journal");
+    // The window goes: a browser of its own on the same folder and cache, as the next run's.
+    let fresh = Browser::new(Start {
+        fs: Box::new(LocalFs::new()),
+        connect: local_connect(),
+        label: None,
+        destination: None,
+        abs: fx.root.clone(),
+        cache: fx.cache.clone(),
+        state_dir: fx._tmp.path().join("state"),
+        launch: Arc::new(|abs: &str, _| Ok(abs.to_string())),
+        git: None,
+    });
+    drop(std::mem::replace(&mut fx.b, fresh));
+    assert_eq!(fx.nw_journals().len(), 1, "the unsaved edits stay kept");
+    assert!(!Path::new(&fx.nw_path()).exists());
+    fx.drv = Driver::new(1600.0, 640.0);
+    fx.settle();
+    fx.nw_start();
+    let screen = fx.nw_screen();
+    assert!(screen.contains("[ Restore ]"), "{screen}");
+    fx.key(Key::ArrowLeft);
+    fx.key(Key::Enter);
+    fx.nw_quiet();
+    assert_eq!(fx.nw_bytes(), b"kept by the passes");
+    assert!(fx.nw_absent(), "a new file's session again");
 }

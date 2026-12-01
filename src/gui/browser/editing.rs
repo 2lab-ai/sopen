@@ -1716,13 +1716,14 @@ impl Browser {
         let seen: Seen = now.as_ref().map(|(s, id)| (s.size, s.mtime, *id));
         let baseline = Some((base.size, base.mtime, base.id.map(|b| (b.dev, b.ino))));
         let id_known = base.id.is_some();
-        // Locally the device and inode count only when the baseline has them. A new file not
-        // there yet (ED-new) is as it was while nothing is there.
+        // A new file not there yet (ED-new) is as it was exactly while nothing is there: any file
+        // that is — one as empty and as dated as `Baseline::absent` too — appeared. Else, locally,
+        // the device and inode count only when the baseline has them.
         let same = match (&seen, &baseline) {
+            _ if absent => seen.is_none(),
             (Some((size, mtime, id)), Some((bs, bm, bid))) => {
                 (size, mtime) == (bs, bm) && (!id_known || id == bid)
             }
-            (None, _) => absent,
             _ => false,
         };
         if same {

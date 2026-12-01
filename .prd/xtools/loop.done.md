@@ -755,3 +755,22 @@ One PR, a test-only F row made a unit by the owner's rule of 2026-11-30 (a flake
 | ID | Status | What | Who |
 |---|---|---|---|
 | F-timing-web | ✅ done 2026-12-01 | The macOS WebKit scenarios (WV-A) wait at `PATIENCE` for what WebKit must do by itself (they waited 2, 5, 10 s); there WV-L1's 2 s is printed, not a bound (WV-B keeps it). Two sightings (#209's and #216's macOS CI, `its web process ended: not within 2 s`). A SIGSTOP'd web process at the close pins it: RED at 2 s with CI's line, GREEN at `PATIENCE`; the module 5/5 (21 tests) with `SOPEN_REQUIRE_WEBKIT=1`. Its PR is the one this ledger rides in | coder |
+
+## R1 (part 19) — a new file from the command line, 2026-12-01
+
+One PR, the third of the editor units in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"). It carries part 18 of this ledger: F-timing-web's PR is #217 · da21a4993d05 · preview-2026-11-30-2349-da21a4993d05, installed on both hosts (`sopen 0.1.0 (preview da21a4993d05)`); its macOS and Ubuntu CI passed on the first run.
+
+- **ED-new** (this ledger's PR): E47 cut to a local path that does not exist (12 §11, §16).
+  - `sopen <path>` (and `--tui`) where nothing is at the path — not even a link — its folder is one, the name is text by its extension or sniff, and xtools would edit an empty file of that name, opens xtools's editor on an empty buffer with `<name> is new — created at its first Save`. Any other path that names nothing is the error it was, word for word: a pipe or hook run, `--app` / `--hex`, a missing folder, a trailing `/`, a dangling link, a non-text name, a state naming its own `open=` / `edit=`, a `host:path` over SFTP, a local path forwarded to a target.
+  - The buffer has a new file's session, so typing is journaled from the first edit and a killed run's text comes back at the next start.
+  - Its first Save stages the copy and moves it into place with the no-replace rename (`RENAME_EXCL` / `RENAME_NOREPLACE`, else a hard link): mode 0666 minus the umask, no backup. A file that appeared meanwhile is E22's conflict (`<name> appeared on disk since the editor opened: nothing was written over it`), never written over; Overwrite backs that file up first. Esc untyped leaves no file and no journal, exit 0.
+  - While the file is not there, §9.4's look says nothing; any file that appears — an empty one dated the epoch too — is said, or read when the buffer is clean. The switch to another machine waits for the first Save.
+  - Review round 1 (two engines): an empty epoch-dated file was taken as still absent; two spec sentences missed a `HOST:path` forwarded to HOST itself (HOST's own new file); a state naming its own entry had begun to open the folder. Fixed, each pinned; a test now proves typing is kept by the ordinary frames alone.
+  - Measured: 549 product lines added (121 comments), 487 net; 942 of tests.
+- **Carried:** F-timing's WV-B remainder now names `web/gtk/tests.rs:504` and `:1199, :1208` (review note of #217).
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| ED-new | ✅ done 2026-12-01 | E47 cut to a local path: `sopen new.txt` opens xtools's editor on an empty buffer with a new file's session (journal from the first edit); the first Save creates the file with the no-replace rename, a file that appeared meanwhile is E22's conflict, never written over; Esc untyped leaves nothing, exit 0; every other missing path is the error it was. Its PR is the one this ledger rides in | coder |

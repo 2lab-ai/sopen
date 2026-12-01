@@ -64,10 +64,11 @@ Rest the bar on a file and the other side previews it; `Enter` opens it in the v
 column with Dir and Git tabs, `F2` saves); `Shift+F4` opens it in VS Code / Zed instead.
 `sopen file.txt` typed in a terminal opens the same editor on the file — in the window, or in the
 terminal where there is no display — and returns when you leave it (`Esc`, asking first when there
-are unsaved edits), so `EDITOR=sopen` works; `sopen new.txt` where no such file is yet (on this
-machine, in a folder that exists, not forwarded to a `--target`) opens it empty, and its first Save
-creates it, never over a file that appeared there meanwhile; with its input or output not a
-terminal (a pipe, a launcher), text goes to VS Code / Zed.
+are unsaved edits), so `EDITOR=sopen` works; `sopen new.txt` where no such file is yet, in a
+folder that exists on the machine the editor runs on (here; or `sopen --target <host>
+<host>:/path/new.txt`, which is that host's own path there — never over SFTP), opens it empty, and
+its first Save creates it, never over a file that appeared there meanwhile; with its input or
+output not a terminal (a pipe, a launcher), text goes to VS Code / Zed.
 `F5` / `F6` copy and move (to a `host:/path` too) and `F7` makes a folder, never over anything;
 `F8` deletes, asking first. Inside a git work tree the other side is the repository's git panel:
 the graph, a commit's details and diffs, and every Git Graph action, each shown in a dialog first

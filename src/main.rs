@@ -37,8 +37,9 @@ const EXIT_CONFLICT: u8 = 3;
         opens VS Code or Zed). Text, when sopen's input and output are both a terminal, opens in \
         xtools's editor — in a window, or with no display in the terminal — and sopen ends when \
         the editor closes, so EDITOR=sopen works; a text above 256 MiB opens in its viewer \
-        instead, and a local text file that does not exist yet (its folder does) opens empty, \
-        created at its first Save (not when forwarded to a --target HOST). With input or \
+        instead, and a text file that does not exist yet on the machine sopen runs on (its \
+        folder does; HOST:path given to --target HOST is HOST's own) opens empty, created at its \
+        first Save — never over SFTP. With input or \
         output not a terminal (a pipe, a launcher) text opens in VS Code \
         when present, otherwise Zed. Images, video and audio open in an xtools window. Any other \
         file (a \
@@ -876,13 +877,20 @@ fn new_text(target: &Target, given: bool) -> Option<String> {
     matches!(fs.lstat_opt(&abs), Ok(None)).then_some(abs)
 }
 
-/// [`new_text`] where an empty text file's run would be xtools's ([`text_run`]: terminals, no
-/// hook that keeps the run without one): its path and its start. Else `None` — 01 A2's route
-/// never took a path that names nothing, so a pipe's run keeps the error it had.
+/// [`new_text`] where an empty text file's run would be xtools's on it ([`new_text_starts`]): its
+/// path and its start. Else `None`, the error it was.
 fn new_text_run(target: &Target, given: bool) -> Option<(String, TextStart)> {
     let abs = new_text(target, given)?;
     let start = text_start(0, true).ok()?;
-    (start.run != TextRun::Editor).then_some((abs, start))
+    new_text_starts(start.run, &start.hooks.state).then_some((abs, start))
+}
+
+/// Whether a new text file starts xtools's editor (ED-new), as `run` ([`text_run`]) and the
+/// state the hooks read say: xtools's run, and a state that names no entry of its own (`open=`,
+/// `edit=`), so the start is the new file's. 01 A2's route never took a path that names nothing,
+/// nor did a state's own entry: either keeps the error it had.
+fn new_text_starts(run: TextRun, state: &gui::State) -> bool {
+    run != TextRun::Editor && state.open.is_none() && state.edit.is_none()
 }
 
 /// What the usage log records of a new text file (ED-new): text, its extension, no bytes.
@@ -1224,6 +1232,13 @@ fn run_tui(
             let (Some(abs), Ok(hooks)) = (new_text(&target, false), gui::Hooks::from_env()) else {
                 return Err(gone);
             };
+            let tui = TextRun::Xtools {
+                tui: true,
+                edit: true,
+            };
+            if !new_text_starts(tui, &hooks.state) {
+                return Err(gone);
+            }
             new_text_record(rec, &abs);
             let file = FileStart {
                 kind: Kind::Text,
@@ -2601,6 +2616,29 @@ mod tests {
                 .unwrap()
                 .edit_new
         );
+    }
+
+    /// ED-new (12 §11): a new text file starts xtools's editor only on xtools's run and with no
+    /// entry of the state's own — 01 A2's route, or a `SOPEN_STATE` naming `open=` or `edit=`,
+    /// keeps the error it was ([`new_text_starts`], both `run_open`'s and `run_tui`'s).
+    #[test]
+    fn ed_new_a_state_naming_its_own_entry_keeps_the_error() {
+        let state = |text: &str| gui::State::parse(text).unwrap();
+        let window = TextRun::Xtools {
+            tui: false,
+            edit: true,
+        };
+        let tui = TextRun::Xtools {
+            tui: true,
+            edit: true,
+        };
+        for run in [window, tui] {
+            assert!(new_text_starts(run, &state("")), "{run:?}");
+            assert!(new_text_starts(run, &state("at=3;tab=git")), "{run:?}");
+            assert!(!new_text_starts(run, &state("open=other.txt")), "{run:?}");
+            assert!(!new_text_starts(run, &state("edit=other.txt")), "{run:?}");
+        }
+        assert!(!new_text_starts(TextRun::Editor, &state("")));
     }
 
     /// ED-new (12 §11, E47): which SOURCE that names nothing is a new text file ([`new_text`]) —

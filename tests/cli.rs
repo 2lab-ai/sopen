@@ -5987,6 +5987,46 @@ fn ed_new_run(home: &Path, file: &Path, keys: Option<&str>) -> (std::process::Ex
     on_a_terminal(cmd, true, &format!("sopen --tui on a new file ({keys:?})"))
 }
 
+/// `sopen --tui --here <file>` on a pty under `state` (`SOPEN_STATE`, when given), with
+/// `SOPEN_CELLS` set, its standard error written to a file by the `sh` that execs it — not the
+/// pty, whose output a run that ends at once may never hand over on macOS: its exit, that
+/// standard error, and whether a receipt was taken (xtools opened).
+fn ed_new_error(
+    home: &Path,
+    file: &Path,
+    state: Option<&str>,
+) -> (std::process::ExitStatus, String, bool) {
+    let err = home.join("stderr.txt");
+    let cells = home.join("cells.txt");
+    let _ = std::fs::remove_file(&cells);
+    let mut cmd = isolated(Command::new("/bin/sh"), home);
+    cmd.arg("-c")
+        .arg(r#"exec "$0" --tui --here "$1" 2>"$2""#)
+        .arg(env!("CARGO_BIN_EXE_sopen"))
+        .arg(file)
+        .arg(&err)
+        .env("SOPEN_CELLS", &cells);
+    if let Some(state) = state {
+        cmd.env("SOPEN_STATE", state);
+    }
+    let (status, _) = on_a_terminal(
+        cmd,
+        true,
+        &format!("sopen --tui on {} ({state:?})", file.display()),
+    );
+    let said = std::fs::read_to_string(&err).unwrap_or_default();
+    (status, said, cells.exists())
+}
+
+/// The error a path that names nothing was before ED-new: `sopen: <path>: no such file or
+/// directory: <the system's reason>`, one line.
+fn ed_new_was_the_error(said: &str, path: &Path) -> bool {
+    said.starts_with(&format!(
+        "sopen: {}: no such file or directory: ",
+        path.display()
+    )) && said.lines().count() == 1
+}
+
 /// ED-new (E47): `sopen --tui --here new.txt` where nothing is at the path opens the editor at once
 /// on an empty buffer, saying it is new; Esc ends xtools with 0, and leaves no file and no journal.
 #[test]
@@ -6059,14 +6099,14 @@ fn ed_new_any_other_missing_path_is_the_error_it_was() {
         dangling.clone(),
     ];
     for path in cases {
-        let (status, shown) = ed_new_run(tmp.path(), &path, None);
-        assert_eq!(status.code(), Some(1), "{}: {shown}", path.display());
+        let (status, said, opened) = ed_new_error(tmp.path(), &path, None);
+        assert_eq!(status.code(), Some(1), "{}: {said}", path.display());
         assert!(
-            shown.contains("no such file or directory"),
-            "{}: {shown}",
+            ed_new_was_the_error(&said, &path),
+            "{}: {said}",
             path.display()
         );
-        assert!(!tmp.path().join("cells.txt").exists(), "{}", path.display());
+        assert!(!opened, "{}", path.display());
     }
     assert!(!tmp.path().join("new.png").exists() && !tmp.path().join("folder.txt").exists());
     assert!(
@@ -6115,4 +6155,20 @@ fn ed_new_from_a_pipe_is_the_error_it_was() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("no such file or directory"), "{err}");
     assert!(!record.exists() && !file.exists());
+}
+
+/// ED-new keeps a run whose `SOPEN_STATE` names its own entry (`open=` or `edit=`) the error it
+/// was (12 §11): `--tui --here` on a path that names nothing under such a state ends with exit 1
+/// and the path's error, nothing opened (no receipt taken) and nothing made.
+#[test]
+fn ed_new_a_state_naming_its_own_entry_keeps_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("new.txt");
+    for state in ["open=other.txt", "edit=other.txt"] {
+        let (status, said, opened) = ed_new_error(tmp.path(), &file, Some(state));
+        assert_eq!(status.code(), Some(1), "{state}: {said}");
+        assert!(ed_new_was_the_error(&said, &file), "{state}: {said}");
+        assert!(!opened, "{state}: nothing opened");
+        assert!(!file.exists(), "{state}");
+    }
 }
