@@ -1364,6 +1364,38 @@ pub struct Embedded {
     pub settle: Box<dyn FnMut(bool) -> Option<Outcome>>,
 }
 
+/// A journal still being ended when its window went (07 §3): Discard (or nothing left unsaved)
+/// came while a generation was on its way, so the journal is removed — or, beside the record of
+/// a Save whose outcome is unknown, given a generation that holds no edit — once that one is in,
+/// on a thread of its own that a stalled disk does not let hold the window. The window's opener
+/// waits for it as for a Save it left running: a sopen that ended first would leave the edits on
+/// disk, and the next open would offer back what was discarded or saved. Shared by the windows
+/// one host makes in turn (the streamed image's), so each one's end is kept.
+#[derive(Clone, Default)]
+pub(crate) struct JournalEnd(Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>);
+
+impl JournalEnd {
+    /// A thread that ends a journal.
+    pub(crate) fn set(&self, end: std::thread::JoinHandle<()>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(end);
+    }
+
+    /// Whether every journal has ended (or none was being ended) — waited for with `wait`, else
+    /// only looked at. Once it says so the threads are gone, and their hold on the journal with
+    /// them.
+    pub(crate) fn settle(&self, wait: bool) -> bool {
+        let mut ends = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for end in ends.extract_if(.., |end| wait || end.is_finished()) {
+            // It says what failed itself.
+            let _ = end.join();
+        }
+        ends.is_empty()
+    }
+}
+
 impl Outcome {
     /// One window's outcome added to the session's (the browser's viewers, one after
     /// another): any save or export counts, and a window whose last save was refused makes it

@@ -1173,15 +1173,12 @@ fn open_media(
     // A scripted run's edits are its state's, not the owner's: nothing of them is kept (07 §3).
     window.scripted = hooks.scripted();
     window.save_as_hook = save_as_hook();
-    let outcome = window.outcome.clone();
-    let leftover = window.leftover.clone();
+    let mut settle = window.settle_after();
     let run = super::run_window(&title, size, window, hooks);
-    // Never exit with a write in flight without its outcome on the terminal.
-    if let Some(job) = leftover.lock().unwrap().take() {
-        job.settle(true, &mut outcome.lock().unwrap());
-    }
+    // Never exit with a write in flight without its outcome on the terminal, nor before
+    // Discard's end of the journal is on disk.
+    let outcome = settle(true).unwrap_or_default();
     run?;
-    let outcome = outcome.lock().unwrap().clone();
     // The window found it cannot show the file: the open failed, as a file ffprobe cannot read
     // fails it.
     if let Some(why) = &outcome.failed {
@@ -1430,19 +1427,10 @@ fn hosted_window(origin: Origin, media: Media, cache: &Path, notices: Vec<String
 
 /// `window` as the file browser hosts it: its outcome settled once its writes are done.
 fn hosted(window: MediaWindow) -> super::Embedded {
-    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let settle = window.settle_after();
     super::Embedded {
         window: Box::new(window),
-        settle: Box::new(move |wait| {
-            let mut slot = leftover.lock().unwrap();
-            if let Some(job) = slot.as_ref() {
-                if !job.settle(wait, &mut outcome.lock().unwrap()) {
-                    return None;
-                }
-                *slot = None;
-            }
-            Some(outcome.lock().unwrap().clone())
-        }),
+        settle,
     }
 }
 
@@ -1487,21 +1475,7 @@ pub fn served_input(source: Source, name: &str, shown: &str, cancel: &AtomicBool
 /// pass, showing what the preview's preparation made ([`preview::prepare`]). Its hand-over is
 /// [`super::Window::set_preview`] `false`.
 pub fn embed_preview(origin: Origin, made: preview::Prepared, cache: &Path) -> super::Embedded {
-    let window = MediaWindow::previewing(origin, made, cache);
-    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
-    super::Embedded {
-        window: Box::new(window),
-        settle: Box::new(move |wait| {
-            let mut slot = leftover.lock().unwrap();
-            if let Some(job) = slot.as_ref() {
-                if !job.settle(wait, &mut outcome.lock().unwrap()) {
-                    return None;
-                }
-                *slot = None;
-            }
-            Some(outcome.lock().unwrap().clone())
-        }),
-    }
+    hosted(MediaWindow::previewing(origin, made, cache))
 }
 
 /// Prints a finished export to the terminal — on the standard error, which `sopen --tui` keeps
@@ -1769,6 +1743,9 @@ struct MediaWindow {
     stale: bool,
     /// Where a write still in flight goes if the window is dropped; `open` waits for it.
     leftover: Arc<Mutex<Option<Leftover>>>,
+    /// The end of the journal (Discard, or nothing left to keep) when the window went while a
+    /// generation was on its way ([`MediaWindow::settle_journal`]); `open` waits for it too.
+    journal_end: super::JournalEnd,
     /// Receipt hook: start an Export on open and hold it at 30 % (AGENTS.md "Receipts").
     export_hold: Option<std::time::Duration>,
     /// Playback paused by a timeline drag, to resume on release.
@@ -1867,6 +1844,10 @@ struct MediaWindow {
     /// clock.
     #[cfg(test)]
     tick_held: bool,
+    /// Tests: a background generation waits here before it takes the journal (a keep on its
+    /// way, held on a slow disk, whatever the journal holds).
+    #[cfg(test)]
+    generation_gate: Option<Arc<AtomicBool>>,
     /// Closing waits for that generation; it is asked again once it is written.
     close_after_kept: bool,
     /// What a generation holds besides the edits, the window's own copy (never the file's,
@@ -1965,6 +1946,8 @@ impl MediaWindow {
             write_soon: false,
             #[cfg(test)]
             tick_held: false,
+            #[cfg(test)]
+            generation_gate: None,
             close_after_kept: false,
             baseline,
             home,
@@ -2033,6 +2016,7 @@ impl MediaWindow {
             ask_close: false,
             stale: false,
             leftover: Arc::default(),
+            journal_end: super::JournalEnd::default(),
             export_hold: None,
             resume: false,
             drag: None,
@@ -3132,7 +3116,13 @@ impl MediaWindow {
         let rev = self.schedule.taking();
         let slot = self.journal.clone();
         let (epochs, epoch) = (self.journal_epoch.clone(), self.journal_epoch.load(SeqCst));
+        #[cfg(test)]
+        let gate = self.generation_gate.clone();
         let work = move || -> std::result::Result<Option<PathBuf>, String> {
+            #[cfg(test)]
+            while gate.as_ref().is_some_and(|g| g.load(SeqCst)) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
             if epochs.load(SeqCst) != epoch {
                 return Ok(None);
@@ -3207,7 +3197,8 @@ impl MediaWindow {
         }
         // Discarded (or nothing left to keep) while a generation is on its way: that one writes
         // nothing more once it sees the epoch moved, and the journal goes once it is done — on
-        // a thread of its own, never holding the window (07 §3: Discard removes the journal).
+        // a thread of its own, never holding the window (07 §3: Discard removes the journal),
+        // which the window's opener waits for ([`MediaWindow::settle_after`]).
         let keeps = !self.discard && !self.scripted && self.journal_wants();
         // What the edits leave beside the record of a Save whose outcome is unknown when they
         // go: a generation that holds none.
@@ -3216,7 +3207,7 @@ impl MediaWindow {
             if let Some(rx) = self.writing.take() {
                 self.journal_epoch.fetch_add(1, SeqCst);
                 let slot = self.journal.clone();
-                std::thread::spawn(move || {
+                let end = std::thread::spawn(move || {
                     let _ = rx.recv();
                     let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
                     match slot.as_mut() {
@@ -3235,6 +3226,7 @@ impl MediaWindow {
                         None => {}
                     }
                 });
+                self.journal_end.set(end);
                 return;
             }
         }
@@ -3274,6 +3266,28 @@ impl MediaWindow {
                 eprintln!("sopen: the kept edits could not be removed: {e:#}");
             }
         }
+    }
+
+    /// What its opener ([`open`], the file browser: [`hosted`]) runs once the window is gone:
+    /// `Some(outcome)` once nothing it left is still running — a Save or an Export, printed and
+    /// counted, and the end of its journal ([`super::JournalEnd`]) — or `None` while something
+    /// is. `true` waits for it.
+    fn settle_after(&self) -> Box<dyn FnMut(bool) -> Option<Outcome>> {
+        let (outcome, leftover) = (self.outcome.clone(), self.leftover.clone());
+        let journal_end = self.journal_end.clone();
+        Box::new(move |wait| {
+            let mut slot = leftover.lock().unwrap();
+            if let Some(job) = slot.as_ref() {
+                if !job.settle(wait, &mut outcome.lock().unwrap()) {
+                    return None;
+                }
+                *slot = None;
+            }
+            if !journal_end.settle(wait) {
+                return None;
+            }
+            Some(outcome.lock().unwrap().clone())
+        })
     }
 
     /// The status row's words for edits written nowhere else (07 §3): `unsaved — keeping…`,

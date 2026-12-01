@@ -1654,8 +1654,8 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
     window.restore_first = hooks.state.restore;
     window.scripted = hooks.screenshot.is_some();
     window.script = keys_hook()?;
-    let outcome = window.outcome.clone();
-    let leftover = window.leftover.clone();
+    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     // A window that shows the image near 1:1 where the screen allows (the two toolbar rows,
     // the frame, the status bar and the F-key row around it); eframe clamps to it.
     let size = [
@@ -1663,17 +1663,10 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
         (h as f32 + 121.0).clamp(420.0, 940.0),
     ];
     let run = super::run_window(&title, size, window, hooks);
-    // Never exit with a write in flight without its outcome on the terminal.
-    if let Some(job) = leftover.lock().unwrap().take() {
-        eprintln!("sopen: the window closed during a save; waiting for it to finish");
-        let result = job
-            .rx
-            .recv()
-            .unwrap_or_else(|_| Err(anyhow!("the save stopped without a result")));
-        let _ = report(&result, &mut outcome.lock().unwrap());
-    }
+    // Never exit with a write in flight without its outcome on the terminal, nor before
+    // Discard's end of the journal is on disk.
+    let outcome = settle(&leftover, &journal_end, &outcome, true).unwrap_or_default();
     run?;
-    let outcome = outcome.lock().unwrap().clone();
     Ok(outcome)
 }
 
@@ -2031,6 +2024,9 @@ struct ImageWindow {
     close_when_done: bool,
     /// Where a save still in flight goes if the window is dropped anyway; `open` waits for it.
     leftover: Arc<Mutex<Option<Job>>>,
+    /// The end of the journal Discard left waiting on a generation being written when the
+    /// window went ([`file::Keeper::remove_when_written`]); `open` waits for it too.
+    journal_end: super::JournalEnd,
     painted: bool,
     /// Device pixels per image pixel, for the status bar.
     zoom: f32,
@@ -2158,9 +2154,11 @@ impl Drop for ImageWindow {
             *self.leftover.lock().unwrap() = Some(job);
         }
         // Discard came while a generation was being written: the journal goes once it is in —
-        // waited for on a thread of its own.
+        // waited for on a thread of its own, which the window's opener waits for.
         if self.keeper.removing() {
-            self.keeper.remove_when_written();
+            if let Some(end) = self.keeper.remove_when_written() {
+                self.journal_end.set(end);
+            }
         }
         // A scripted run's edits are its state's, not the owner's: nothing of them is kept —
         // unless a Save's outcome is unknown (the next open reconciles it).
@@ -2210,6 +2208,7 @@ impl ImageWindow {
             close_ok: false,
             close_when_done: false,
             leftover: Arc::default(),
+            journal_end: super::JournalEnd::default(),
             painted: false,
             zoom: 1.0,
             map: None,
@@ -4219,9 +4218,10 @@ impl super::Window for ImageWindow {
 pub fn embed(file: ImageFile, doc: Doc, notices: Vec<String>) -> super::Embedded {
     let window = ImageWindow::new(file, doc, Selection::default(), DEFAULT_BLOCK, notices);
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     super::Embedded {
         window: Box::new(window),
-        settle: Box::new(move |wait| settle(&leftover, &outcome, wait)),
+        settle: Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait)),
     }
 }
 
@@ -4235,16 +4235,23 @@ pub fn embed_preview(
 ) -> super::Embedded {
     let window = ImageWindow::previewing(file, doc, shown);
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     super::Embedded {
         window: Box::new(window),
-        settle: Box::new(move |wait| settle(&leftover, &outcome, wait)),
+        settle: Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait)),
     }
 }
 
 /// A save the window left running when it went away, as [`open`] waits for it: with `wait`
-/// waited for, else taken only once it has finished; printed and counted either way. The
-/// window's outcome once none runs.
-fn settle(leftover: &Mutex<Option<Job>>, outcome: &Mutex<Outcome>, wait: bool) -> Option<Outcome> {
+/// waited for, else taken only once it has finished; printed and counted either way. Then the
+/// end of its journal Discard left running ([`super::JournalEnd`]). The window's outcome once
+/// neither runs.
+fn settle(
+    leftover: &Mutex<Option<Job>>,
+    journal_end: &super::JournalEnd,
+    outcome: &Mutex<Outcome>,
+    wait: bool,
+) -> Option<Outcome> {
     let mut slot = leftover.lock().unwrap();
     if let Some(job) = slot.as_ref() {
         let stopped = || Err(anyhow!("the save stopped without a result"));
@@ -4260,6 +4267,9 @@ fn settle(leftover: &Mutex<Option<Job>>, outcome: &Mutex<Outcome>, wait: bool) -
         };
         *slot = None;
         let _ = report(&result, &mut outcome.lock().unwrap());
+    }
+    if !journal_end.settle(wait) {
+        return None;
     }
     Some(outcome.lock().unwrap().clone())
 }
@@ -4811,6 +4821,7 @@ struct Streaming {
     image: Option<Box<ImageWindow>>,
     outcome: Arc<Mutex<Outcome>>,
     leftover: Arc<Mutex<Option<Job>>>,
+    journal_end: super::JournalEnd,
     /// Why the file cannot be shown after all ([`super::Window::failure`]).
     failed: Arc<Mutex<Option<String>>>,
     tex: Option<(Sketch, TextureHandle)>,
@@ -4889,6 +4900,7 @@ impl Streaming {
             image: None,
             outcome: Arc::default(),
             leftover: Arc::default(),
+            journal_end: super::JournalEnd::default(),
             failed: Arc::default(),
             tex: None,
             tex_in: 0,
@@ -5091,6 +5103,7 @@ impl Streaming {
         window.script = std::mem::take(&mut self.script);
         window.outcome = self.outcome.clone();
         window.leftover = self.leftover.clone();
+        window.journal_end = self.journal_end.clone();
         window.preview = self.preview;
         window.shown = loaded.shown.filter(|_| self.preview);
         super::Window::set_read_only(&mut window, self.read_only);
@@ -5415,6 +5428,7 @@ fn run_streaming(mut window: Streaming, hooks: &Hooks) -> Result<Outcome> {
     window.script = keys_hook()?;
     let title = window.title.clone();
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     let failed = window.failed.clone();
     let host = Switching {
         switch: window.switch.clone(),
@@ -5427,8 +5441,9 @@ fn run_streaming(mut window: Streaming, hooks: &Hooks) -> Result<Outcome> {
     };
     let (hex_outcome, hex_leftover) = (host.hex_outcome.clone(), host.hex_leftover.clone());
     let run = super::run_window(&title, LOADING_SIZE, host, hooks);
-    // Never exit with a write in flight without its outcome on the terminal.
-    let mut outcome = settle(&leftover, &outcome, true).unwrap_or_default();
+    // Never exit with a write in flight without its outcome on the terminal, nor before
+    // Discard's end of the journal is on disk.
+    let mut outcome = settle(&leftover, &journal_end, &outcome, true).unwrap_or_default();
     super::hex::finish(&hex_leftover, &hex_outcome);
     outcome.merge(
         hex_outcome
@@ -5582,9 +5597,10 @@ pub fn embed_asking(
     )?
     .switching(switch);
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     Ok(super::Embedded {
         window: Box::new(window),
-        settle: Box::new(move |wait| settle(&leftover, &outcome, wait)),
+        settle: Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait)),
     })
 }
 
@@ -5605,9 +5621,10 @@ pub fn embed_stream(
     let window = Streaming::new(input, origin, cache_root, &hooks, notices, probe::BUDGET)?
         .switching(switch);
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
     Ok(super::Embedded {
         window: Box::new(window),
-        settle: Box::new(move |wait| settle(&leftover, &outcome, wait)),
+        settle: Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait)),
     })
 }
 

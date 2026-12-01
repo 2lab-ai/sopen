@@ -1447,6 +1447,65 @@ fn discard_during_a_write_keeps_the_record_without_waiting() {
     assert_eq!(rig.phase().as_deref(), Some("Renaming"), "the record stays");
 }
 
+/// 07 §3, §3.1: Discard while a generation is being written (held on its disk), beside a
+/// cut-off Save's record and without one. The window goes at once and ends the journal off
+/// itself, but its opener (`open`, the file browser) is told the journal is still being ended,
+/// and waits for it: a sopen that ended first would leave the discarded edits on disk for the
+/// next open to offer back. Once it is waited for, the record stays without the edits, or the
+/// journal is gone.
+#[test]
+fn the_opener_waits_for_discards_end_of_the_journal() {
+    for recorded in [true, false] {
+        let mut rig = rig(Side::Local).unwrap();
+        let gates = Arc::new(GatedDisk::default());
+        rig.win.keeper = file::Keeper::at(gates.clone(), &rig.win.file.lock().unwrap());
+        rig.crop();
+        if recorded {
+            rig.cut(Cut::RenameReplyLost);
+            rig.save();
+            rig.cut(Cut::None);
+            assert!(rig.phase().is_some(), "its record");
+        }
+        gates.write_held.store(true, Ordering::SeqCst);
+        gates.write_reached.store(false, Ordering::SeqCst);
+        rig.win.sel.set([0, 0, 10, 10]);
+        rig.drv.idle(&mut rig.win, 1);
+        rig.key(Key::P, Modifiers::NONE);
+        let g = gates.clone();
+        rig.drv
+            .until(&mut rig.win, 5, |_| g.write_reached.load(Ordering::SeqCst));
+        assert!(!crate::gui::Window::close_requested(&mut rig.win));
+        rig.drv.idle(&mut rig.win, 2);
+        rig.drv.click_text(&mut rig.win, "Discard");
+        assert!(
+            rig.win.keeper.removing(),
+            "recorded={recorded}: the journal waits on the write"
+        );
+        let (leftover, outcome) = (rig.win.leftover.clone(), rig.win.outcome.clone());
+        let journal_end = rig.win.journal_end.clone();
+        close_window(&mut rig);
+        assert!(
+            settle(&leftover, &journal_end, &outcome, false).is_none(),
+            "recorded={recorded}: the window's opener was told nothing is left running while \
+             the discarded journal is still being ended"
+        );
+        gates.write_held.store(false, Ordering::SeqCst);
+        assert!(settle(&leftover, &journal_end, &outcome, true).is_some());
+        let dirs = rig.journals();
+        if recorded {
+            assert_eq!(dirs.len(), 1, "the journal went");
+            assert!(
+                words(&current(&dirs[0])).is_empty(),
+                "the edits stayed: {:?}",
+                words(&current(&dirs[0]))
+            );
+            assert_eq!(rig.phase().as_deref(), Some("Renaming"), "the record stays");
+        } else {
+            assert!(dirs.is_empty(), "the discarded journal stayed: {dirs:?}");
+        }
+    }
+}
+
 /// 07 §3.1: a journal whose cut-off Save left a file at its temp name, asked about first. A
 /// Save that landed with edits kept after it: the question's row says those edits are kept,
 /// and once it is answered they are offered — the row becomes theirs, as an open with nothing

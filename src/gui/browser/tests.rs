@@ -451,11 +451,10 @@ fn an_edited_image_is_asked_before_it_goes() {
         "Discard after closing the window closes it"
     );
     assert!(Window::close_requested(&mut fx.b));
-    fx.drv.idle(&mut fx.b, 1);
-    assert!(
-        fx.b.leftover.borrow().closing.is_empty(),
-        "nothing left running"
-    );
+    // Nothing left running once the journal's end is on disk: the closing wrote a generation at
+    // once, and Discard's removal of the journal waits for it, off the window (07 §3).
+    fx.drv
+        .until(&mut fx.b, 60, |b| b.leftover.borrow().closing.is_empty());
 }
 
 /// Typing in the hex viewer (Tab, letters, arrows) is the viewer's: the list's bar and panel
