@@ -249,7 +249,7 @@ Readings of message 29 (reversible; the owner may change them):
   conflict in each file: base, ours, theirs (diff3) with 3 lines around; files over 1 MiB are not sent
   (that conflict stays for a person). Non-content conflicts are never sent.
 - **A request is bounded**: past `llmux.timeout` it is given up (`llmux did not answer in 60 s — resolve
-  by hand or ask again`), and Esc stops it at once (`stopped — nothing was asked`); the other choices
+  by hand or ask again`), and Esc stops it at once (`stopped — no proposal applied`); the other choices
   stay either way.
 - **What comes back**: JSON — per conflict its replacement text, a short reason per file. sopen
   validates: one replacement per conflict, no marker lines, the spliced file has no conflict left;
@@ -299,10 +299,11 @@ Readings of message 29 (reversible; the owner may change them):
 - HR-4 Each conflict choice of §5 on a fixture, one per type: content, modify/delete, rename/delete,
   binary, mode, file/folder. Enter refused while a choice that loses work has no pick; Take it out
   too pre-filled and Enter accepted.
-- HR-5 Undo (03 §8.3) after each of HR-2, HR-3 returns refs and work tree. HR-3's Undo (§4): with a
-  staged and an unstaged change before the landing → HEAD, the index's tree, the status and every
-  file's bytes equal to before; an edit made to a live change after the landing → still there,
-  unstaged.
+- HR-5 Undo (03 §8.3) returns refs and work tree. [HR-chain] the primitive: a rewrite landed by §2's
+  transaction on a fixture (a drop with its preflight) → Undo → every moved ref and the work tree as
+  before. [HR-edit] after HR-2 → the same. [HR-uncommit] after HR-3 (§4's undo): with a staged and an
+  unstaged change before the landing → HEAD, the index's tree, the status and every file's bytes equal
+  to before; an edit made to a live change after the landing → still there, unstaged.
 - HR-6 Model: a fake llmux (a local test server) returning a valid proposal, an invalid one (markers
   left), nothing (down), and no answer (the timeout line; Esc before it → the stop line) — each shown as
   §6 says; no request is made before consent; a non-content conflict is never in a request body;
@@ -324,8 +325,8 @@ Readings of message 29 (reversible; the owner may change them):
 
 | ID | Scope | Rewrites when it lands | Depends |
 |---|---|---|---|
-| HR-chain | §2: the loop, the map, removal of commits that became empty, the landing transaction (a detached HEAD too), backups, the checks, tiers, refusals, a root X; drop's preflight and in-memory run; HR-1, HR-5, HR-7, HR-9, HR-11 | 03 §7.8.1's `drop` row and the `--autostash` paragraph under its table; 03 §7.8's intro line on 15 | — |
-| HR-uncommit | §4: the dialog and its file list, X′, dependents' choices (no model yet), landing with `reset --mixed`, its undo (the mixed reset, then the index from the `worktree` backup); HR-3, HR-4 | 03 §7.1's history-edits row and §7.8.1's table (the new id); 03 §8.2's `worktree` row (written before Take out) and §8.3's table (the index form); AGENTS.md's list of history edits | HR-chain |
-| HR-edit | §3: Edit this file here… in the file row menu, the editor at a revision with its history keyed by (repository, commit, path), Save → the dialog, X′ from the blob, the folder moved to X′'s key; HR-2, HR-10 | 03 §6.3's file-row menu (the new item) | HR-chain, VE-look (the badge), 13's UH-keep (the history folder) |
+| HR-chain | §2: the loop, the map, removal of commits that became empty, the landing transaction (a detached HEAD too), backups, the checks, tiers, refusals, a root X; drop's preflight and in-memory run; HR-1, HR-5's primitive row, HR-7, HR-9, HR-11 | 03 §7.8.1's `drop` row and the `--autostash` paragraph under its table; 03 §7.8's intro line on 15 | — |
+| HR-uncommit | §4: the dialog and its file list, X′, dependents' choices (no model yet), landing with `reset --mixed`, its undo (the mixed reset, then the index from the `worktree` backup); HR-3, HR-4, HR-5's HR-uncommit row | 03 §7.1's history-edits row and §7.8.1's table (the new id); 03 §8.2's `worktree` row (written before Take out) and §8.3's table (the index form); AGENTS.md's list of history edits | HR-chain |
+| HR-edit | §3: Edit this file here… in the file row menu, the editor at a revision with its history keyed by (repository, commit, path), Save → the dialog, X′ from the blob, the folder moved to X′'s key; HR-2, HR-5's HR-edit row, HR-10 | 03 §6.3's file-row menu (the new item) | HR-chain, VE-look (the badge), 13's UH-keep (the history folder) |
 | HR-model | §5's model choice and §6: the HTTP client, settings, the key, consent, the timeout and Esc, request/validation, the proposals view, Accept every valid proposal, by hand in the editor; HR-6 | — | HR-uncommit, HR-edit |
 | HR-mergiraf | §5's optional structured merge, the owner's attributes kept | — | HR-chain |
