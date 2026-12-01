@@ -71,10 +71,12 @@ Readings of message 29 (reversible; the owner may change them):
   it: `commit-tree` takes the message's bytes as they are and, under 03 §3.3's
   `i18n.commitEncoding=UTF-8`, writes no `encoding` header [추정], so such a message would be
   relabelled.
-- **Refused**, with the reason: a merge commit in the range (as the planner); a range not on HEAD's
-  branch or detached HEAD; a branch in the range checked out in another worktree; a path with a
+- **Refused**, with the reason: a merge commit in the range (as the planner); a range that is not
+  ancestors of HEAD (HEAD's branch, or a detached HEAD, which the landing moves); a branch in the range checked out in another worktree; a path with a
   `filter` attribute (LFS, clean/smudge) in the files the rewrite changes; a commit to rebuild that is
-  not UTF-8 (above); an operation in progress (03 §8.5).
+  not UTF-8 (above); an operation in progress (03 §8.5); an index holding intent-to-add entries (the
+  `worktree` backup's `stash create` refuses them, and 03 §8.2 runs no action whose backup failed:
+  `stage or remove <path>'s intent-to-add entry first`).
 - **A root X**: 4.1 makes X′ with no parent (`commit-tree T′` without `-p`); 4.2 takes chosen files
   out of it (all of them were added by X). Taking every file out of a root commit is refused — the
   commits above would have no parent — with `F8 drops it (rebase --root, 03 §7.8.1)`.
@@ -177,7 +179,9 @@ Readings of message 29 (reversible; the owner may change them):
   goes (refused at a root, §2).
 - **Move semantics**: the work tree's bytes are kept exactly; only history changes; landing ends in
   `reset --mixed NEW`, so the taken changes are unstaged beside any change that was already there
-  (research E4, E5), and the files X added are **untracked**, as `split` leaves them (03 §7.8.1).
+  (research E4b, E5), and the files X added are **untracked**, as `split` leaves them (03 §7.8.1); an
+  added file that `.gitignore` matches is untracked *and ignored*, so the dialog and the result line
+  name it (`check-ignore` on X's added files), as 03 §7.8.1's split records the same trap.
   Not `-N` (research E4's intent-to-add): with such an entry in the index `stash create` refuses
   (`error: Entry 'new.txt' not uptodate. Cannot merge.`, *measured, git 2.56.1*), so every action of
   03 that writes a `worktree` backup — Discard, Reset hard, `fold`, an `--autostash` run, and this
@@ -303,7 +307,9 @@ Readings of message 29 (reversible; the owner may change them):
   transaction on a fixture (a drop with its preflight) → Undo → every moved ref and the work tree as
   before. [HR-edit] after HR-2 → the same. [HR-uncommit] after HR-3 (§4's undo): with a staged and an
   unstaged change before the landing → HEAD, the index's tree, the status and every file's bytes equal
-  to before; an edit made to a live change after the landing → still there, unstaged.
+  to before; an edit made to a live change after the landing → still there, unstaged; Undo → Redo →
+  Undo leaves the same (03 §8.3's promise; the undo's own group records the mixed move with the index
+  form).
 - HR-6 Model: a fake llmux (a local test server) returning a valid proposal, an invalid one (markers
   left), nothing (down), and no answer (the timeout line; Esc before it → the stop line) — each shown as
   §6 says; no request is made before consent; a non-content conflict is never in a request body;
@@ -313,7 +319,8 @@ Readings of message 29 (reversible; the owner may change them):
   line match §2.
 - HR-8 Receipts: the TUI dialogs captured in cells; the window's in a screenshot.
 - HR-9 A landing cut short (the work-tree step made to fail after the ref transaction): the status line
-  of §2, and Undo restores refs and work tree.
+  of §2, and Undo restores refs and work tree — 15's backup groups have their `worktree` item chosen by
+  default in 03 §8.3's restore, as `fold`'s, so its `reset --hard HEAD` runs before the refs move back.
 - HR-10 Edit at X, kill sopen, open a new window → the commit's file row says `unsaved edit at <short
   X> — Restore · Discard`; Restore → the editor at X with the edits; Discard → the row gone, the
   nodes still in the history's tree. A rewrite that lands → the folder under X′'s key, its node

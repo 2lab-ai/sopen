@@ -120,7 +120,8 @@ Message 29 (2026-12-01):
    VE-look).
 8. **VS Code's source control (message 29, item 3).** Changes and staged changes, staging by file, hunk
    and line, committing only what is staged, and every other command VS Code's built-in git extension
-   has, each given a place in sopen or a stated reason. Contract:
+   has — with its merge-conflict extension and the core source-control pieces they rely on (14 §9) —
+   each given a place in sopen or a stated reason. Contract:
    [`../14-source-control.md`](../14-source-control.md).
 9. **History edits Git Graph lacks (message 29, item 4).** Drop a middle commit (there since 03 §7.8),
    edit a file as of a middle commit and fold the edit into it (4.1), take a commit's changes — all

@@ -43,6 +43,7 @@ Repo: P0 → X (a.txt a3, b.txt b5, adds new.txt) → D1 (edits X's a3) → D2 (
 | E2 | drop X: chain vs `rebase -i` drop | chain: first conflict D1 (contents a.txt), then D4 (modify/delete new.txt); rebase stopped at D1 `UU a.txt` |
 | E3 | drop X with `-Xours` | both stop at D4 (modify/delete); D3′ identical |
 | E4 | 4.2 uncommit all of X, dependents carried out, CAS `update-ref`, `reset --mixed -N N` | work-tree checksums identical; history P0, D2′, D3′ (D1, D4 emptied, removed); status ` M a`, ` M b`, ` A new` (intent-to-add); a prior local edit kept |
+| E4b | 4.2 landing with plain `reset --mixed NEW` (no `-N`), measured while writing 15 §4 | added files untracked (as split leaves them); work-tree bytes equal; Undo = `reset --mixed OLD` + `read-tree <worktree>^2` → HEAD, index tree, status, bytes as before |
 | E5 | 4.2 partial: only b.txt | every step clean; X′ keeps a.txt, new.txt |
 | E6-A | land 4.1 on a dirty tree: `update-ref` then `reset --keep N` | fails: ref already at N, reset does nothing, a.txt stale |
 | E6-B | `read-tree -n -m OLD N` (dry run), one `update-ref --stdin` CAS transaction (main + side), `read-tree -m -u OLD N` | works: edit in a.txt, unrelated dirty b.txt kept, side moved; dirty a.txt → dry run refuses, nothing moves |

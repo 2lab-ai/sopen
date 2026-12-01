@@ -179,9 +179,11 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
 ## 6. Persistence (UH-keep)
 
 - **Where**: a folder of its own under the cache, beside the journals:
-  `<cache>/.history/<host>/<abs path>.history/` — owner-only, created exclusively, never through a
-  link (07 §3's rules), keyed by the host (`cache::host_key`, as 12 §9.5's journals) and the file's
-  real path. It is **kept after a clean close**, which removes 12 §9.5's journal today, until the
+  `<cache>/.history/<host>/<abs path>.<encoding>[-bom].history/` — owner-only, created exclusively,
+  never through a link (07 §3's rules), keyed by the host (`cache::host_key`, as 12 §9.5's journals),
+  the file's real path, and the encoding and BOM it is read in, named with journal_home's strict-suffix
+  rule (`src/journal.rs:1199-1232`) so a file named like another's history folder never nests in it.
+  A file read in two encodings has two histories, each attached when the file is read in its own. It is **kept after a clean close**, which removes 12 §9.5's journal today, until the
   owner forgets it (§8).
 - **What it holds**:
   - `original-<k>`: each original's bytes, written once, fsynced and named once — **never renamed
@@ -220,10 +222,12 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
 - **Memory**: an original leaves memory once its file is durable and is read back — mapped — from
   its file when a node or the text on screen needs it; an add chunk likewise.
 - **On open (attach)**, after F4's read:
-  - **Encoding and BOM first.** The history attaches only when the read's encoding and BOM are the
-    last ORIGINAL's. Otherwise it is not attached: the folder is renamed aside
-    (`….history-aside-<stamp>`, never removed), a new history starts, and the status row says why —
-    `editor.rs's history was made in UTF-16LE (BOM); the file reads as UTF-8 now — kept aside`.
+  - **Encoding and BOM first**: the folder is the one keyed by the read's encoding and BOM, so a read
+    in another encoding attaches that encoding's history (or starts one) and leaves the other folder
+    as it is; the status row says so when another encoding's history exists —
+    `editor.rs also has a history in UTF-16LE (BOM): F4 in that encoding attaches it`. Only a log that
+    fails its checks (version, CRC before any record, owner) is renamed aside
+    (`….history-aside-<stamp>`, never removed), with the line saying why.
   - Then the file's raw-bytes SHA-256 against the log's SAVE and ORIGINAL records:
     - **the last CURRENT of every dead session is a saved node** (or the root) that equals the file
       → the history attaches there, silently but for one line: `history: 1,912 steps, 4 leaves —
@@ -270,7 +274,8 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
 
 - Edit ▸ History ▸ **Forget history…**: a confirmation names the file, the steps, leaves and
   originals it removes, the room they take on disk, and that the current text stays; then the folder
-  is removed and the root becomes the current text. Kept-aside folders of the file (§6) are listed
+  is removed and the root becomes the current text. Kept-aside folders of the file and its histories in
+  other encodings (§6) are listed
   in the same confirmation, each with a check box.
 - Nothing else removes history: not a Save, a Reload, a change on disk, a close, a crash, a Discard,
   nor a size.
@@ -310,8 +315,10 @@ keys in the browser kit and in cells. The unit that brings each row is in bracke
 - UH-12 [UH-keep] (model) Two sessions on one file append alternately: each reads the other's nodes
   at its next append and every id is unique; a kill of one keeps the other's records; a record cut in
   half at the tail (a test hook) is cut back by the next append, and no record after it is lost.
-- UH-13 [UH-keep] (model) A history made in UTF-16LE with a BOM, the file then rewritten as UTF-8 →
-  not attached, the folder kept aside, the line; a new history starts.
+- UH-13 [UH-keep] (model) A history made in UTF-16LE with a BOM, the file then read as UTF-8 → a
+  UTF-8 history starts beside it, the UTF-16LE folder untouched, the line names it; F4 again in
+  UTF-16LE (BOM) → the first history attaches with every node. A log with a bad CRC before any record
+  → kept aside, the line says why.
 - UH-14 [UH-view] (screen) `D` before SC-diff → a `.diff` read-only in the text viewer; with SC-diff
   → its diff view.
 
