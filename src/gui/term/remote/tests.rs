@@ -1748,3 +1748,38 @@ fn t28_the_dimmed_screen_deletes_every_picture_first() {
     );
     assert!(!text.contains(LEAVE), "the terminal is kept");
 }
+
+/// T28 with X7-draw2's pictures: the dimmed screen while the window is on HOST has none — an
+/// iTerm2 image or a sixel written into the cells is printed over (no cell holds it), and half
+/// blocks, which are cells, are blanks there, not dimmed bars of `▀`; the terminal is not left.
+#[test]
+fn x7_the_dimmed_screen_has_no_picture_in_any_protocol() {
+    use super::super::tests::draw2::{backend_for, four_by_four, screen};
+    use super::super::tests::kitty::Pictured;
+    use crate::config::Pictures;
+    for pictures in [Pictures::Iterm2, Pictures::Sixel, Pictures::Blocks] {
+        let (mut b, _tape, bytes) = backend_for(pictures, true);
+        let mut win = Pictured::new(Cells::new(5, 3, 20, 8));
+        win.picture = four_by_four();
+        b.enter().unwrap();
+        b.pass(&mut win, vec![]).unwrap();
+        b.draw().unwrap();
+        let drawn = screen(&bytes, 60, 20);
+        assert!(
+            !drawn.held().is_empty() || drawn.text().contains('▀'),
+            "{pictures:?}: drawn first"
+        );
+        b.pass(&mut win, vec![]).unwrap();
+        let away = Away {
+            host: "box".to_string(),
+            err: None,
+            ending: false,
+        };
+        draw_away(&mut b, &away).unwrap();
+        let vt = screen(&bytes, 60, 20);
+        assert_eq!(vt.held(), [], "{pictures:?}: printed over");
+        let text = vt.text();
+        assert!(!text.contains('▀'), "{pictures:?}: no half blocks:\n{text}");
+        assert!(!bytes.text().contains(LEAVE), "the terminal is kept");
+    }
+}

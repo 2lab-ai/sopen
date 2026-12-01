@@ -31,6 +31,10 @@ fn isolated(mut cmd: Command, home: &Path) -> Command {
         .env_remove("SOPEN_TARGET")
         // A test run under a terminal editor sopen started (12 §11's re-entry guard).
         .env_remove(sopen::zed::IN_TERMINAL_EDITOR);
+    // What `sopen --tui` picks pictures by (10 §8): not the terminal the tests run in.
+    for key in ["SOPEN_PICTURES", "TERM_PROGRAM", "TMUX", "HC_TERMINAL_ID"] {
+        cmd.env_remove(key);
+    }
     for key in sopen::forward::FORWARDED_ENV {
         cmd.env_remove(key);
     }
@@ -6254,6 +6258,16 @@ fn tp_pictures(home: &Path) -> PathBuf {
 /// `sopen --tui --here <pictures>` on a pty with `SOPEN_PICTURES=kitty`, the bar on the PNG,
 /// `keys` played, ending at its `SOPEN_CELLS` receipt: the exit status and the stream.
 fn tp_run(home: &Path, dir: &Path, keys: Option<&str>) -> (std::process::ExitStatus, String) {
+    pictures_run(home, dir, "kitty", keys)
+}
+
+/// [`tp_run`] with `SOPEN_PICTURES=<pictures>` (empty: unset).
+fn pictures_run(
+    home: &Path,
+    dir: &Path,
+    pictures: &str,
+    keys: Option<&str>,
+) -> (std::process::ExitStatus, String) {
     let config = home.join("empty-config.toml");
     std::fs::write(&config, "").unwrap();
     let cells = home.join("cells.txt");
@@ -6262,14 +6276,17 @@ fn tp_run(home: &Path, dir: &Path, keys: Option<&str>) -> (std::process::ExitSta
     cmd.args(["--tui", "--here"])
         .arg(dir)
         .env("SOPEN_CONFIG", &config)
-        .env("SOPEN_PICTURES", "kitty")
-        .env_remove("HC_TERMINAL_ID")
+        .env("SOPEN_PICTURES", pictures)
         .env("SOPEN_STATE", "bar=photo.png")
         .env("SOPEN_CELLS", &cells);
     if let Some(keys) = keys {
         cmd.env("SOPEN_KEYS", keys);
     }
-    on_a_terminal(cmd, true, &format!("sopen --tui on pictures ({keys:?})"))
+    on_a_terminal(
+        cmd,
+        true,
+        &format!("sopen --tui on pictures ({pictures}, {keys:?})"),
+    )
 }
 
 /// TP-kitty under a pty: the bar on a PNG — one transmit (`a=t`, RGBA zlib-compressed) and one
@@ -6342,4 +6359,232 @@ fn tp_kitty_a_png_is_drawn_in_the_preview_and_the_view_and_deleted_on_leaving() 
         (g[view + 1..again].iter()).any(|d| d.get("a") == Some("d") && d.get("i") == id),
         "the view's picture deleted before the preview's is placed: {g:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// X7-draw2 (`.prd/10-tui.md` §8, §17's X7-draw2 row): iTerm2's inline images, sixel and half
+// blocks, under a pty that answers nothing — `SOPEN_PICTURES` picks each, and with none the run
+// is half blocks.
+
+/// A picture sopen wrote into cells — a sixel or an iTerm2 image — and the cells it covers
+/// (0-based): a sixel's pixels over 8 × 16 (the cell's size where nothing says it), an iTerm2
+/// image's `width` × `height`.
+#[derive(Debug, Clone)]
+struct Written {
+    sixel: bool,
+    x: u16,
+    y: u16,
+    cols: u16,
+    rows: u16,
+}
+
+/// The pictures written into cells in `stream`, in order, and the cells each still holds at the
+/// stream's end: a glyph printed over a cell, `CSI 2 J` or leaving the alternate screen takes it
+/// off (the model of a terminal that writes pictures into cells: a sixel's, as XTerm 390 does [M]).
+fn written(stream: &str) -> (Vec<Written>, std::collections::HashMap<(u16, u16), usize>) {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut out: Vec<Written> = vec![];
+    let mut held = std::collections::HashMap::new();
+    let (mut x, mut y) = (0u16, 0u16);
+    let b = stream.as_bytes();
+    let mut i = 0;
+    let end_of = |from: usize, ends: &[&str]| {
+        (ends.iter())
+            .filter_map(|e| stream[from..].find(e).map(|k| (from + k, e.len())))
+            .min()
+    };
+    type Held = std::collections::HashMap<(u16, u16), usize>;
+    let write = |out: &mut Vec<Written>, held: &mut Held, w: Written| {
+        for dy in 0..w.rows {
+            for dx in 0..w.cols {
+                held.insert((w.x + dx, w.y + dy), out.len());
+            }
+        }
+        out.push(w);
+    };
+    while i < b.len() {
+        if b[i] != 0x1b {
+            let c = stream[i..].chars().next().unwrap();
+            if !c.is_control() {
+                let w = c.width().unwrap_or(1).max(1) as u16;
+                for k in 0..w {
+                    held.remove(&(x + k, y));
+                }
+                x += w;
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'[') => {
+                let Some(end) = (i + 2..b.len()).find(|&k| (0x40..=0x7e).contains(&b[k])) else {
+                    break;
+                };
+                let params = &stream[i + 2..end];
+                match b[end] {
+                    b'H' => {
+                        if let Some((r, c)) = params.split_once(';') {
+                            y = r.parse::<u16>().unwrap() - 1;
+                            x = c.parse::<u16>().unwrap() - 1;
+                        }
+                    }
+                    b'J' if params == "2" => held.clear(),
+                    b'l' if params == "?1049" => held.clear(),
+                    _ => {}
+                }
+                i = end + 1;
+            }
+            Some(b']') => {
+                let Some((end, len)) = end_of(i, &["\x07", "\x1b\\"]) else {
+                    break;
+                };
+                if let Some(keys) = stream[i + 2..end].strip_prefix("1337;File=") {
+                    let keys = keys.split(':').next().unwrap();
+                    let get = |k: &str| -> u16 {
+                        (keys.split(';'))
+                            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or_else(|| panic!("{k} in {keys}"))
+                    };
+                    let (cols, rows) = (get("width"), get("height"));
+                    let w = Written {
+                        sixel: false,
+                        x,
+                        y,
+                        cols,
+                        rows,
+                    };
+                    write(&mut out, &mut held, w);
+                }
+                i = end + len;
+            }
+            Some(b'P') => {
+                let Some((end, len)) = end_of(i, &["\x1b\\"]) else {
+                    break;
+                };
+                let raster = (stream[i + 2..end].split_once("q\""))
+                    .expect("a sixel's raster")
+                    .1;
+                let n: Vec<u32> = (raster.split('#').next().unwrap().split(';'))
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                let w = Written {
+                    sixel: true,
+                    x,
+                    y,
+                    cols: n[2].div_ceil(8) as u16,
+                    rows: n[3].div_ceil(16) as u16,
+                };
+                write(&mut out, &mut held, w);
+                i = end + len;
+            }
+            Some(b'_') => {
+                let Some((end, len)) = end_of(i, &["\x1b\\"]) else {
+                    break;
+                };
+                i = end + len;
+            }
+            _ => i += 2,
+        }
+    }
+    (out, held)
+}
+
+/// No kitty graphics command in `stream` but the start's query (`a=q`, the probe's).
+fn no_kitty(stream: &str) -> bool {
+    graphics(stream).iter().all(|g| g.get("a") == Some("q"))
+}
+
+/// The stream up to the erase leaving writes before the main screen comes back, where a picture
+/// is written into cells: what the screen held at the end.
+fn before_the_erase(stream: &str) -> &str {
+    let left = stream.rfind("\x1b[?1049l").expect("the terminal left");
+    let erased = stream[..left]
+        .rfind("\x1b[0m\x1b[2J")
+        .expect("erased first");
+    &stream[..erased]
+}
+
+/// X7-draw2 under a pty, iTerm2's and sixel (`SOPEN_PICTURES=iterm2|sixel`): the bar on a PNG —
+/// the picture written at the preview's cells (the right half below the title row; written
+/// again or not, never elsewhere), every one of them holding it, no kitty command; Enter, Esc — the view's picture (from the frame's first
+/// column, nearly all its width) printed over: no cell holds it, the preview's written again
+/// after it; the end — the screen erased before the main screen is back, nothing left.
+#[test]
+fn x7_draw2_an_inline_png_in_the_preview_and_the_view_and_nothing_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tp_pictures(tmp.path());
+    for pictures in ["iterm2", "sixel"] {
+        let (status, shown) = pictures_run(tmp.path(), &dir, pictures, None);
+        assert!(status.success(), "{pictures}: {shown:?}");
+        assert!(no_kitty(&shown), "{pictures}: no kitty command");
+        let (w, held) = written(before_the_erase(&shown));
+        let p = w
+            .last()
+            .unwrap_or_else(|| panic!("{pictures}: a picture: {shown:?}"));
+        for p in &w {
+            assert_eq!(p.sixel, pictures == "sixel");
+            assert!(
+                p.x > 51 && p.y > 1 && p.y + p.rows < 29,
+                "{pictures}: inside the preview's cells: {p:?}"
+            );
+        }
+        assert_eq!(
+            held.len(),
+            usize::from(p.cols) * usize::from(p.rows),
+            "{pictures}: every cell of the last one holds it"
+        );
+        let (_, after) = written(&shown);
+        assert!(after.is_empty(), "{pictures}: nothing left at the end");
+        // Enter, Esc.
+        let (status, shown) = pictures_run(tmp.path(), &dir, pictures, Some("Enter,Esc"));
+        assert!(status.success(), "{pictures}: {shown:?}");
+        let (w, held) = written(before_the_erase(&shown));
+        let view = (w.iter().position(|w| w.cols >= 90))
+            .unwrap_or_else(|| panic!("{pictures}: the view's picture: {w:?}"));
+        assert!(w[view].x == 1 && w[view].y <= 3, "{:?}", w[view]);
+        assert!(
+            held.values().all(|&k| k != view),
+            "{pictures}: the view's cells printed over after Esc"
+        );
+        assert!(
+            w[view + 1..].iter().any(|p| p.x > 51),
+            "{pictures}: the preview written again after Esc: {w:?}"
+        );
+        let (_, after) = written(&shown);
+        assert!(after.is_empty(), "{pictures}: nothing left at the end");
+    }
+}
+
+/// X7-draw2 under a pty, half blocks: `SOPEN_PICTURES=blocks` — the preview's picture is `▀`
+/// cells in the right half, nothing written but cells (no kitty command, no sixel, no iTerm2
+/// image), and `SOPEN_CELLS`' grid has them; with no `SOPEN_PICTURES` the pty, which answers
+/// nothing, gets half blocks too (after the probe's 2 s).
+#[test]
+fn x7_draw2_half_blocks_in_the_preview_and_with_no_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tp_pictures(tmp.path());
+    let cells = tmp.path().join("cells.txt");
+    for pictures in ["blocks", ""] {
+        let (status, shown) = pictures_run(tmp.path(), &dir, pictures, None);
+        assert!(status.success(), "{pictures:?}: {shown:?}");
+        assert!(no_kitty(&shown), "{pictures:?}: no kitty command");
+        assert!(
+            written(&shown).0.is_empty(),
+            "{pictures:?}: no sixel, no iTerm2 image"
+        );
+        let grid = std::fs::read_to_string(&cells).unwrap();
+        let rows: Vec<&str> = grid.lines().skip(1).take(30).collect();
+        let lit = (rows.iter())
+            .filter(|r| r.chars().skip(52).any(|c| c == '▀'))
+            .count();
+        assert!(
+            lit >= 5,
+            "{pictures:?}: the preview in half blocks:\n{grid}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.chars().take(50).any(|c| c == '▀')),
+            "{pictures:?}: only in the preview side:\n{grid}"
+        );
+    }
 }
