@@ -1087,9 +1087,10 @@ fn a_hook_driven_run_hands_back_its_last_pass() {
     assert!(!said.gone.get());
 }
 
-/// 08 §4a: a window that closes full screen leaves it first, as the shell runs it — the closing
-/// pass applies "not full screen" (`gui::full_screen_after`), F12's return here; Cmd+W in a
-/// window of its own is `image::input_tests`'.
+/// 08 §4a: a window that closes full screen leaves it first, as the shell runs it — here F12's
+/// return from a switched window, whose closing pass asks no full screen twice over: the browser
+/// drops its viewer as it agrees to close, and the pass's close drops what is asked
+/// (`gui::full_screen_after`); Cmd+W in a window of its own is `image::input_tests`'.
 #[test]
 fn f12_from_a_full_screen_image_leaves_full_screen() {
     let (_tmp, root) = root();
@@ -1105,10 +1106,23 @@ fn f12_from_a_full_screen_image_leaves_full_screen() {
         key(drv, w, Key::F);
         assert!(drv.full_screen.is_some(), "F: full screen");
         drv.take_viewport_commands();
-        key(drv, w, Key::F12);
-        drv.idle(w, 2);
+        // F12's pass asks to close; the next carries the close and is the window's last: what
+        // it ends with is what the shell applies (the kit records nothing for a window gone).
+        let f12 = |pressed| egui::Event::Key {
+            key: Key::F12,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        drv.frame(w, vec![f12(true)], Modifiers::NONE);
+        assert!(
+            !drv.window_closed && drv.full_screen.is_some(),
+            "still open"
+        );
+        drv.frame(w, vec![f12(false)], Modifiers::NONE);
         assert!(drv.window_closed, "F12 returns");
-        assert_eq!(drv.full_screen, None, "left as the window closed");
+        assert_eq!(drv.full_screen, None, "left in the closing pass");
         assert!(drv
             .take_viewport_commands()
             .contains(&egui::ViewportCommand::Fullscreen(false)));

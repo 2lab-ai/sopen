@@ -5414,7 +5414,9 @@ impl super::Window for MediaWindow {
             // Over the picture's foot, in a layer above it, as wide as the screen.
             let room = central.response.rect;
             let shown = egui::Area::new(egui::Id::unique("sopen-transport-over"))
-                .order(egui::Order::Foreground)
+                // Above the picture (a panel's layer), under every dialog (the close prompt,
+                // Save As, F1's help): they keep their clicks.
+                .order(egui::Order::Middle)
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(room.left_bottom())
                 .show(&ctx, |ui| {

@@ -4308,6 +4308,8 @@ pub struct Broken {
     full: bool,
     fill: bool,
     step: Option<i8>,
+    /// What its host told it ([`super::Window::tell`]), after the reason on the status row.
+    told: Option<String>,
 }
 
 impl Broken {
@@ -4318,6 +4320,7 @@ impl Broken {
             full: false,
             fill: false,
             step: None,
+            told: None,
         }
     }
 }
@@ -4339,7 +4342,10 @@ impl super::Window for Broken {
             super::full_screen(&ctx, super::Display::Current);
         }
         super::own_keys_shown(ui, &[], !self.full);
-        let status = Status::error(format!("{}: {}", self.title, self.why));
+        let status = match &self.told {
+            Some(told) => Status::error(format!("{}: {} · {told}", self.title, self.why)),
+            None => Status::error(format!("{}: {}", self.title, self.why)),
+        };
         if super::in_terminal(&ctx) {
             super::chrome::status_panel_cells(ui, "status", &status);
         } else {
@@ -4395,6 +4401,10 @@ impl super::Window for Broken {
     fn keep(&mut self, kept: super::Kept) {
         self.full = kept.full;
         self.fill = kept.fill;
+    }
+
+    fn tell(&mut self, line: Status) {
+        self.told = Some(line.text);
     }
 }
 
@@ -5052,6 +5062,8 @@ struct Streaming {
     stepped: bool,
     /// That file, said in place.
     broken: Option<Broken>,
+    /// What its host told it while it loads ([`super::Window::tell`]), on its status row.
+    told: Option<Status>,
 }
 
 /// A local file opened for the hex window on a thread of its own — a disk (a network mount
@@ -5123,6 +5135,7 @@ impl Streaming {
             kept: super::Kept::default(),
             stepped: false,
             broken: None,
+            told: None,
         })
     }
 
@@ -5433,9 +5446,16 @@ impl Streaming {
                 }
             }
             super::own_keys_shown(ui, &[], !self.kept.full);
+            let said = match &self.told {
+                Some(told) => Status {
+                    text: format!("{line} · {}", told.text),
+                    error: told.error,
+                },
+                None => Status::info(line.clone()),
+            };
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.add_space(2.0);
-                ui.horizontal(|ui| Status::info(line.clone()).show(ui));
+                ui.horizontal(|ui| said.show(ui));
                 ui.add_space(2.0);
             });
             if !lines.is_empty() {
@@ -5653,8 +5673,10 @@ impl super::Window for Streaming {
     }
 
     fn tell(&mut self, line: Status) {
-        if let Some(image) = &mut self.image {
-            image.tell(line);
+        match (&mut self.image, &mut self.broken) {
+            (Some(image), _) => image.tell(line),
+            (None, Some(broken)) => broken.tell(line),
+            (None, None) => self.told = Some(line),
         }
     }
 

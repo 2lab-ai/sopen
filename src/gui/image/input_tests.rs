@@ -1565,10 +1565,16 @@ fn a_is_100_percent_and_plus_and_minus_step() {
         "- and Cmd+-: {}",
         scale(&fx)
     );
-    // Alt with them is another key.
+    // Alt with them is another key, and so is Shift with `-` (08 §4a; `+` takes the Shift its
+    // layout needs).
     fx.key(Key::Plus, Modifiers::ALT);
     fx.key(Key::Minus, Modifiers::ALT);
-    assert!((scale(&fx) - 1.0).abs() < 1e-4, "Alt: {}", scale(&fx));
+    fx.key(Key::Minus, Modifiers::SHIFT);
+    assert!(
+        (scale(&fx) - 1.0).abs() < 1e-4,
+        "Alt, Shift: {}",
+        scale(&fx)
+    );
     fx.settle();
     let status = fx.drv.text_starting_with("240×160").unwrap();
     assert!(
@@ -1753,4 +1759,26 @@ fn closing_a_full_screen_window_leaves_full_screen() {
         .drv
         .take_viewport_commands()
         .contains(&egui::ViewportCommand::Fullscreen(false)));
+}
+
+/// 08 §4a: what the host tells an image that does not decode (why ← / → went nowhere) is on its
+/// own status row, after the reason — full screen keeps that row.
+#[test]
+fn a_broken_image_shows_what_it_is_told() {
+    let mut win = Broken::new("host:/b.png".into(), "not a picture".into());
+    let mut drv = Driver::new(800.0, 500.0);
+    crate::gui::Window::keep(
+        &mut win,
+        crate::gui::Kept {
+            full: true,
+            fill: false,
+        },
+    );
+    crate::gui::Window::tell(&mut win, Status::info("no other image in this folder"));
+    drv.idle(&mut win, 2);
+    let row = drv.text_starting_with("host:/b.png").unwrap_or_default();
+    assert!(
+        row.contains("not a picture") && row.contains("no other image"),
+        "{row}"
+    );
 }

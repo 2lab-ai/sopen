@@ -941,3 +941,30 @@ fn the_full_screen_transport_never_moves_the_picture() {
     assert!(fx.win.decode_wish.is_none());
     assert_eq!(fx.win.plays, plays);
 }
+
+/// 08 §4a: the full-screen transport is under the window's dialogs — with the close prompt up,
+/// a click on the transport's Play reaches nothing.
+#[test]
+fn the_full_screen_transport_is_under_the_close_prompt() {
+    let Some(mut fx) = fixture() else { return };
+    // An unsaved edit: the first second removed.
+    fx.key(Key::I);
+    fx.key(Key::ArrowRight);
+    fx.key(Key::O);
+    fx.key(Key::Delete);
+    assert!(fx.win.unsaved());
+    fx.key(Key::F);
+    assert!(!crate::gui::Window::close_requested(&mut fx.win), "it asks");
+    let centre = fx.at(160.0, 120.0);
+    fx.drv.move_to(&mut fx.win, centre);
+    fx.drv.move_to(&mut fx.win, centre + Vec2::new(4.0, 4.0));
+    assert!(fx.win.prompt && fx.win.transport_rect.is_some());
+    // A layer shown again is laid out unseen in its first pass (egui's sizing pass).
+    fx.drv.idle(&mut fx.win, 1);
+    let play = fx.drv.find_text("Play").expect("the transport's Play");
+    fx.drv.click(&mut fx.win, play.center());
+    assert!(
+        fx.win.player.is_none(),
+        "the click did not reach the transport"
+    );
+}

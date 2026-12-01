@@ -3919,11 +3919,9 @@ impl Window for Browser {
         let stepping_full = self.viewer.is_none()
             && self.opening.is_some()
             && self.step_kept.is_some_and(|k| k.full);
-        // A view the terminal shows as a hand-off box (a video, 10 §8) is never full screen.
-        let boxed =
-            |v: &Viewer| super::in_terminal(&ctx) && !v.embedded.window.paints_cells_in(&ctx);
+        // (A video has no full screen in a terminal: the media window drops its own there.)
         let full = stepping_full
-            || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen() && !boxed(v));
+            || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen());
         if stepping_full {
             super::full_screen(&ctx, super::Display::Current);
         }

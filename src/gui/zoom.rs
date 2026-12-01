@@ -206,10 +206,12 @@ pub fn keys(ctx: &egui::Context, view: &mut View, room: Vec2, shape: Vec2, one: 
     let only = |key: egui::Key| exactly(ctx, key, egui::Modifiers::NONE);
     // `+` is Shift+= on most layouts: egui names it Plus, Shift with it or not; Alt with any of
     // them is another key.
-    let plus = step_key(ctx, egui::Key::Plus, false)
-        | step_key(ctx, egui::Key::Equals, true)
-        | step_key(ctx, egui::Key::Plus, true);
-    let minus = step_key(ctx, egui::Key::Minus, true) | step_key(ctx, egui::Key::Minus, false);
+    let plus = step_key(ctx, egui::Key::Plus, false, true)
+        | step_key(ctx, egui::Key::Equals, true, true)
+        | step_key(ctx, egui::Key::Plus, true, true);
+    // `-` needs no Shift on any layout: with it, it is another key (08 §4a).
+    let minus = step_key(ctx, egui::Key::Minus, true, false)
+        | step_key(ctx, egui::Key::Minus, false, false);
     // A toggle: a key held down flips it once, its auto-repeat is not another press.
     if pressed_once(ctx, egui::Key::Num0, egui::Modifiers::NONE) {
         view.flip_fill();
@@ -257,13 +259,17 @@ pub fn key_lines(one: bool) -> Vec<(String, String)> {
 }
 
 /// A zoom step's key, every press of it (a held one steps on): with Cmd/Ctrl or not as
-/// `command` says, Shift either way (`+` is Shift+= on most layouts), never with Alt.
-fn step_key(ctx: &egui::Context, key: egui::Key, command: bool) -> bool {
+/// `command` says, with Shift only where `shift` lets it (`+` is Shift+= on most layouts),
+/// never with Alt.
+fn step_key(ctx: &egui::Context, key: egui::Key, command: bool, shift: bool) -> bool {
     ctx.input_mut(|i| {
         let before = i.events.len();
         i.events.retain(|e| {
             !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
-                if *k == key && !m.alt && (m.command || m.ctrl || m.mac_cmd) == command)
+                if *k == key
+                    && !m.alt
+                    && (shift || !m.shift)
+                    && (m.command || m.ctrl || m.mac_cmd) == command)
         });
         i.events.len() != before
     })

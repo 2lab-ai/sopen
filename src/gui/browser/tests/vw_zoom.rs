@@ -377,3 +377,33 @@ fn vz8_no_other_image_is_said_full_screen() {
         "said on the viewer's row: {all:?}"
     );
 }
+
+/// 10 §8, 08 §4a: a remote image in the terminal (its viewer the loading window, then the
+/// image in it) goes full screen as a local one does — `F` hides the browser's title, F-key and
+/// status rows.
+#[test]
+fn vz9_a_remote_image_in_the_terminal_is_full_screen_too() {
+    if SftpRemote::local_server().is_none() {
+        assert!(
+            std::env::var_os("SOPEN_REQUIRE_SFTP_SERVER").is_none(),
+            "SOPEN_REQUIRE_SFTP_SERVER is set but there is no sftp-server"
+        );
+        return;
+    }
+    let connect: Connect = Arc::new(|| {
+        let server = SftpRemote::local_server().expect("sftp-server");
+        Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+    });
+    let mut fx = fixture_with(Some("box"), connect, None);
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    pics(&mut fx);
+    fx.key(Key::F9);
+    fx.open("2.png");
+    assert!(fx.drv.text_starting_with("1Help").is_some() || fx.drv.find_text("Exit   ").is_some());
+    fx.key(Key::F);
+    fx.settle();
+    assert!(
+        fx.drv.find_text("Exit   ").is_none() && fx.drv.text_starting_with("1Help").is_none(),
+        "the browser's F-key row hidden"
+    );
+}
