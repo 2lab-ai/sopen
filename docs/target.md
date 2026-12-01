@@ -69,5 +69,5 @@ must be reachable without a question first: run `ssh <host>` once in a shell oth
 receipt hooks that script a run (`SOPEN_STATE`, `SOPEN_SCREENSHOT`, `SOPEN_AUTOSAVE`, `SOPEN_LIST`,
 …) stay here for this switch. See [In the terminal](tui.md).
 
-A web address with `--target` opens in `<host>`'s browser, a loopback one through a tunnel: see
+A web address with `--target` opens in an xtools window on `<host>`'s screen, a loopback one through a tunnel: see
 [Web addresses](urls.md).

@@ -15,7 +15,8 @@ folders, then the files (Name · Ext · Size · Date · Time; hidden files dimme
 
 The window opens in **preview mode**: rest the bar on a file and the other side shows it — text
 (wrapped, highlighted), an image, a video's first frame, a sound's waveform (its first 10
-minutes), or the hex rows of anything else, whatever the file's size. On a folder the other side is
+minutes), a page (an `.html` or `.htm` file, scripts off; `Enter` opens it, `1 Page · 2 Hex · 3
+Text`), or the hex rows of anything else, whatever the file's size. On a folder the other side is
 its own list again — or, inside a git work tree, the **git panel** (below). `F9` switches
 to two plain lists (**dual mode**) and back. A preview is only looked at: `Enter` makes it the
 viewer.
