@@ -30,6 +30,40 @@ fn shown(fx: &Fx) -> String {
     crate::remote::split_parent(abs).1.to_string()
 }
 
+/// `F` in the viewer, then passes until the view says it is full screen (a loaded machine may
+/// take passes more): a key after it meets the view as F left it.
+fn full_screen_on(fx: &mut Fx) {
+    fx.key(Key::F);
+    fx.drv.until(&mut fx.b, 20, |b| {
+        b.viewer
+            .as_ref()
+            .is_some_and(|v| v.embedded.window.full_screen())
+    });
+    fx.drv.idle(&mut fx.b, 1);
+    assert_eq!(
+        fx.drv.full_screen,
+        Some(Display::Current),
+        "full screen asked"
+    );
+}
+
+/// Passes until the viewer holds the crop `C` made (an unsaved edit), then until it has
+/// settled: the arrow after it meets the edit (`hold` asks `&mut`, so not through `until`).
+fn crop_made(fx: &mut Fx) {
+    let began = std::time::Instant::now();
+    while (fx.b.viewer.as_mut()).map(|v| v.embedded.window.hold())
+        != Some(crate::views::Hold::Unsaved)
+    {
+        assert!(
+            began.elapsed() < crate::gui::testkit::HANG,
+            "the crop never came"
+        );
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fx.settle();
+}
+
 /// One arrow, then passes until the folder's next image is on screen and ready.
 fn step(fx: &mut Fx, key: Key) {
     fx.key(key);
@@ -47,9 +81,8 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
     let mut fx = fixture();
     fx.open("photo.png");
     assert!(fx.drv.find_text("Exit   ").is_some(), "the F-key row");
-    fx.key(Key::F);
+    full_screen_on(&mut fx);
     fx.settle();
-    assert_eq!(fx.drv.full_screen, Some(Display::Current));
     assert!(fx.drv.find_text("Exit   ").is_none(), "no F-key row");
     assert!(
         fx.drv.text_starting_with("64×48").is_some(),
@@ -66,7 +99,7 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
     // meets the viewer as it is then — 2 chooses the hex view (an Esc that was the viewer's
     // Leave would drop it: 08 §4's "Leave wins").
     fx.open("photo.png");
-    fx.key(Key::F);
+    full_screen_on(&mut fx);
     let press = |key, pressed| Event::Key {
         key,
         physical_key: Some(key),
@@ -102,14 +135,12 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
 fn vz2_f3_or_another_view_leaves_full_screen() {
     let mut fx = fixture();
     fx.open("photo.png");
-    fx.key(Key::F);
-    assert!(fx.drv.full_screen.is_some());
+    full_screen_on(&mut fx);
     fx.key(Key::F3);
     assert!(fx.b.viewer.is_none());
     assert_eq!(fx.drv.full_screen, None);
     fx.open("photo.png");
-    fx.key(Key::F);
-    assert!(fx.drv.full_screen.is_some());
+    full_screen_on(&mut fx);
     fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
     fx.settle();
     assert_eq!(fx.drv.full_screen, None, "the hex view is not full screen");
@@ -131,9 +162,19 @@ fn vz3_arrows_step_through_the_folders_images_and_wrap() {
     let mut fx = fixture();
     pics(&mut fx);
     fx.open("3.png");
-    fx.key(Key::F);
+    full_screen_on(&mut fx);
     fx.key(Key::Num0);
     fx.drv.key(&mut fx.b, Key::Plus, Modifiers::SHIFT);
+    // What the step carries is the view as it is now: wait for it.
+    fx.drv.until(&mut fx.b, 20, |b| {
+        b.viewer.as_ref().is_some_and(|v| {
+            v.embedded.window.kept()
+                == crate::gui::Kept {
+                    full: true,
+                    fill: true,
+                }
+        })
+    });
     let mut seen = Vec::new();
     for _ in 0..4 {
         step(&mut fx, Key::ArrowRight);
@@ -169,7 +210,7 @@ fn vz4_an_edit_then_an_arrow_asks_first() {
     let (a, b) = (disp.left_top() + Vec2::splat(2.0), disp.center());
     fx.drv.drag(&mut fx.b, PointerButton::Primary, a, b);
     fx.key(Key::C);
-    fx.settle();
+    crop_made(&mut fx);
     fx.key(Key::ArrowRight);
     fx.settle();
     assert_eq!(shown(&fx), "1.png", "not yet");
@@ -198,7 +239,7 @@ fn vz4b_the_prompts_save_then_the_step_goes_on() {
     let (a, b) = (disp.left_top() + Vec2::splat(2.0), disp.center());
     fx.drv.drag(&mut fx.b, PointerButton::Primary, a, b);
     fx.key(Key::C);
-    fx.settle();
+    crop_made(&mut fx);
     fx.key(Key::ArrowRight);
     fx.settle();
     assert!(fx.drv.find_text("Discard").is_some(), "the close prompt");
@@ -341,7 +382,7 @@ fn vz7_a_step_after_a_refused_close_does_not_quit() {
     let (a, b) = (disp.left_top() + Vec2::splat(2.0), disp.center());
     fx.drv.drag(&mut fx.b, PointerButton::Primary, a, b);
     fx.key(Key::C);
-    fx.settle();
+    crop_made(&mut fx);
     fx.drv
         .key(&mut fx.b, Key::W, crate::gui::testkit::command(false));
     fx.drv.idle(&mut fx.b, 2);
@@ -367,7 +408,7 @@ fn vz7_a_step_after_a_refused_close_does_not_quit() {
 fn vz8_no_other_image_is_said_full_screen() {
     let mut fx = fixture();
     fx.open("photo.png");
-    fx.key(Key::F);
+    full_screen_on(&mut fx);
     fx.key(Key::ArrowRight);
     fx.drv.idle(&mut fx.b, 2);
     assert!(fx.b.viewer.is_some(), "the viewer stays");
@@ -400,7 +441,7 @@ fn vz9_a_remote_image_in_the_terminal_is_full_screen_too() {
     fx.key(Key::F9);
     fx.open("2.png");
     assert!(fx.drv.text_starting_with("1Help").is_some() || fx.drv.find_text("Exit   ").is_some());
-    fx.key(Key::F);
+    full_screen_on(&mut fx);
     fx.settle();
     assert!(
         fx.drv.find_text("Exit   ").is_none() && fx.drv.text_starting_with("1Help").is_none(),
