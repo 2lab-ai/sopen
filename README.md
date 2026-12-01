@@ -11,7 +11,7 @@ another's.
   <a href="#streaming-any-file-however-big-opens-at-once">streaming</a> · <a href="#on-another-machines-screen---target">--target</a> · <a href="#folders-the-file-browser-with-git">folders and git</a> · <a href="#text-the-viewer-and-xtoolss-editor">text and the editor</a> · <a href="#web-pages-sopen-url">web pages</a> · <a href="#images-crop-pixelize-paste-save-back">images</a> · <a href="#video-and-audio-cut-on-the-timeline-save-back">video and audio</a> · <a href="#big-and-binary-files">big files</a> · <a href="#in-the-terminal---tui">--tui</a> · <a href="#from-the-command-line-sopen-cut-sopen-stems---app">cut and stems</a> · <a href="#install">install</a> · <a href="docs/README.md">docs</a>
 </p>
 
-[![sopen: the tutorial and the short demos at 2lab.ai/sopen — streaming, another machine's screen, the file browser and its git panel, the text editor, web pages, image, video and audio editing saved back, a 24 GB file in the hex editor, --tui, sopen cut and sopen stems](screenshots/sopen-film-poster.png)](https://www.2lab.ai/sopen)
+[![sopen: the tutorial and 13 demos at 2lab.ai/sopen, with English and Korean captions — over a terminal on laptop where "sopen --target laptop dashboard.png" was typed on server, and the image window it opened on laptop's screen](screenshots/sopen-film-poster.png)](https://www.2lab.ai/sopen)
 
 <p align="center"><sub>▶ <a href="https://www.2lab.ai/sopen">The tutorial and a short demo of each part</a>, recorded on the real sopen with demo data, with English and Korean captions.</sub></p>
 
