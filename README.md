@@ -2,29 +2,32 @@
 
 **Open a file or folder on another machine as if it were local. Same syntax as `scp`; the remote needs only sshd.**
 
-`sopen` is the command; xtools is the multi-function tool it opens — the file browser, the
-viewers, the image, video, audio and hex editors, the git panel and the directory tree.
+`sopen` is the command; xtools is the multi-function tool it opens — a two-panel file browser with
+a git panel and a directory tree, a text viewer and editor, image, video, audio and hex editors, and
+a web view. One tool with the same keys, in a window or in the terminal, on this machine's screen or
+another's.
 
 <p align="center">
-  <a href="#streaming-any-file-however-big-opens-at-once">streaming</a> · <a href="#folders-the-file-browser-with-git">folders</a> · <a href="#images-crop-pixelize-paste-save-back">images</a> · <a href="#video-and-audio-cut-on-the-timeline-save-back">video and audio</a> · <a href="#big-and-binary-files">big files</a> · <a href="#in-the-terminal---tui">--tui</a> · <a href="#on-another-machines-screen---target">--target</a> · <a href="#from-the-command-line-sopen-cut-sopen-stems">cut and stems</a> · <a href="#install">install</a> · <a href="docs/README.md">docs</a>
+  <a href="#streaming-any-file-however-big-opens-at-once">streaming</a> · <a href="#on-another-machines-screen---target">--target</a> · <a href="#folders-the-file-browser-with-git">folders and git</a> · <a href="#text-the-viewer-and-xtoolss-editor">text and the editor</a> · <a href="#web-pages-sopen-url">web pages</a> · <a href="#images-crop-pixelize-paste-save-back">images</a> · <a href="#video-and-audio-cut-on-the-timeline-save-back">video and audio</a> · <a href="#big-and-binary-files">big files</a> · <a href="#in-the-terminal---tui">--tui</a> · <a href="#from-the-command-line-sopen-cut-sopen-stems---app">cut and stems</a> · <a href="#install">install</a> · <a href="docs/README.md">docs</a>
 </p>
 
-[![sopen: the tutorial and ten short demos at 2lab.ai/sopen — the file browser and its git panel, huge logs, image, video and audio editing saved back, a 24 GB file in the hex editor, --tui, sopen cut and sopen stems](screenshots/sopen-film-poster.png)](https://www.2lab.ai/sopen)
+[![sopen: the tutorial and the short demos at 2lab.ai/sopen — streaming, another machine's screen, the file browser and its git panel, the text editor, web pages, image, video and audio editing saved back, a 24 GB file in the hex editor, --tui, sopen cut and sopen stems](screenshots/sopen-film-poster.png)](https://www.2lab.ai/sopen)
 
-<p align="center"><sub>▶ <a href="https://www.2lab.ai/sopen">The tutorial, the streaming comparison and ten short demos</a>, recorded on the real sopen with demo data, with English and Korean captions.</sub></p>
+<p align="center"><sub>▶ <a href="https://www.2lab.ai/sopen">The tutorial and a short demo of each part</a>, recorded on the real sopen with demo data, with English and Korean captions.</sub></p>
 
 ```sh
-sopen myserver:~/project           # folder → the xtools file browser: two panels, Enter views any file
-sopen --tui myserver:~/project     # the same file browser in this terminal; F12 moves it into a window and back
-sopen myserver:/etc/app.conf       # text → xtools's own editor on it; sopen ends when you leave it
-EDITOR=sopen git commit            # so sopen works as $EDITOR (no terminal: VS Code / Zed)
-sopen myserver:/tmp/shot.png       # image → view, rectangle crop / pixelize, cut / copy / paste, save back
-sopen myserver:/tmp/talk.mp4       # video → play, cut / copy / paste, crop → save back or a new file
-sopen myserver:/tmp/a.mp3          # audio → play, cut / copy / paste, mono → stereo → save back or a new file
-sopen stems myserver:/tmp/a.mp3    # voice and music → two new files next to it
-sopen myserver:/tmp/a.zip          # anything else → asks: hex editor (default) or save it to a path
-sopen --target <host> myserver:/tmp/a.mp3   # the same, on <host>'s screen instead of this one
-sopen --target <host> http://127.0.0.1:1234/  # this machine's web page in xtools on <host>, tunnelled
+sopen myserver:~/project             # a folder → the xtools file browser: two panels and the git panel
+sopen myserver:/etc/app.conf         # text, typed in a terminal → xtools's editor; sopen returns when you leave it
+EDITOR=sopen git commit              # …so sopen works as $EDITOR
+sopen myserver:/tmp/shot.png         # an image → crop, pixelize, cut / copy / paste, save back
+sopen myserver:/tmp/talk.mp4         # a video → play, cut / copy / paste on the timeline, crop → save back or export
+sopen myserver:/tmp/a.mp3            # audio → cut / copy / paste, mono → stereo → save back or export
+sopen myserver:/srv/disk.img         # anything else → asks: the hex editor (the default) or save it to a path
+sopen http://127.0.0.1:3000/         # a web address → the page in an xtools window
+sopen --tui myserver:~/project       # the same file browser in this terminal; F12 moves it into a window
+sopen --target laptop myserver:/tmp/a.mp3   # any of these on laptop's screen instead of this one
+sopen cut myserver:/tmp/talk.mp4 1:05 1:20  # a clip next to the original
+sopen stems myserver:/tmp/a.mp3      # voice and music → two new files next to it
 ```
 
 Same syntax as `scp`. Uses your `ssh` and `~/.ssh/config`; the remote needs nothing but sshd.
@@ -34,9 +37,9 @@ Same syntax as `scp`. Uses your `ssh` and `~/.ssh/config`; the remote needs noth
 [![scp and sopen side by side, both started on the same 24 GB video on the same server over the same 100 Mbit/s link, 29.5 s after Enter: on the left scp has copied 331 MB (1 %) at 11.4 MB/s with 33:30 to go, so nothing can play yet; on the right sopen is playing the video at 0:50:02, after a jump to minute 50](screenshots/streaming-24gb-video.png)](https://www.2lab.ai/sopen#streaming)
 
 A remote file is never copied first just to be looked at. Every viewer — video and audio, the hex
-editor, the file browser's text viewer, images — reads what is on screen and a little around it,
-then the rest as you move, like a video stream: however big the file, it shows at once. Measured
-from one server over a link held to 100 Mbit/s:
+editor, the text viewer and editor, images — reads what is on screen and a little around it, then
+the rest as you move, like a video stream: however big the file, it shows at once. Measured from
+one server over a link held to 100 Mbit/s:
 
 | Opening | Copied first with `scp` | With `sopen` |
 | --- | --- | --- |
@@ -49,33 +52,110 @@ from one server over a link held to 100 Mbit/s:
 bytes are sopen's own stream counters. ▶ <a href="https://www.2lab.ai/sopen#streaming">The
 comparison, recorded</a> on the real sopen in two Linux containers.</sub>
 
+## On another machine's screen: `--target`
+
+![A terminal on the machine laptop: "ssh server", then on server "cd report && ls" lists dashboard.png, and "sopen --target laptop dashboard.png"; beside the terminal, on laptop's own screen, the xtools image window has opened on the server's dashboard.png](screenshots/target.png)
+
+You sit at one machine and work on another over ssh. Tell sopen there which screen is yours, and a
+file you open on the server shows up on your screen, in xtools, read from the server as it is.
+`laptop` runs its own installed sopen (it gets `--here`, so it never sends the file on again); the
+file's machine still needs only sshd.
+
+```sh
+sopen --target laptop ~/report/dashboard.png    # typed on the server: opens on laptop's screen
+sopen config target laptop                      # from now on `sopen SOURCE` opens on laptop
+sopen --here ~/notes.txt                        # …but this one here
+sopen --tui --target laptop ~/src               # the file browser in this terminal; F12 moves it to a window on laptop
+sopen --target laptop http://127.0.0.1:8000/    # a page served here, in xtools on laptop, through an ssh tunnel
+```
+
+From `sopen --tui` with a target, `F12` opens the window on that screen at the same folders, bars,
+selections, open dialog and viewer, and `F12` there — or closing the window — brings the terminal
+back with what was done in it. Unsaved edits are asked about first, a running copy or save is
+waited for, and `Ctrl+C` in the waiting terminal ends the window there. The target reaches this
+machine's files by its own ssh, by this machine's short host name. Details:
+[docs/target.md](docs/target.md) and [docs/tui.md](docs/tui.md).
+
 ## Folders: the file browser, with git
 
 ```sh
 sopen myserver:/srv/app        # two panels on the folder, as in Total Commander
 ```
 
-![The xtools file browser on /srv/app: the left panel lists the folder (.git, assets, docs, src, tests, .gitignore, Cargo.toml, README.md, server.log) with the bar on "..", and the right panel is the repository's git panel: the uncommitted changes on top, a stash, the branches feature/tags, main, fix/empty-title and feature/search, the tags v0.3.1, v0.2.0 and v0.1.0, merge lanes, and "17 commits · all loaded"](screenshots/browse-git-graph.png)
+![The xtools file browser on /srv/app: the left panel lists the folder (.git, assets, docs, src, tests, .gitignore, Cargo.toml, README.md, server.log) with the bar on "..", and the right panel is the repository's git panel: the uncommitted changes on top, a stash, the branches feature/tags, main, fix/empty-title and feature/search, the tags v0.3.1, v0.2.0 and v0.1.0, the lanes drawn in text cells, and "17 commits · all loaded"](screenshots/browse-git-graph.png)
 
 <sub>Every screenshot is the real app, recorded in a Linux container with demo data under `/srv`.</sub>
 
 Rest the bar on a file and the other side previews it; `Enter` opens it in the viewer for its kind.
-`F4` edits a text file right there, in xtools's own editor (Turbo C keys, the list narrowed to a
-column with Dir and Git tabs, `F2` saves); `Shift+F4` opens it in VS Code / Zed instead.
-`sopen file.txt` typed in a terminal opens the same editor on the file — in the window, or in the
-terminal where there is no display — and returns when you leave it (`Esc`, asking first when there
-are unsaved edits), so `EDITOR=sopen` works; with its input or output not a terminal (a pipe, a
-launcher), text goes to VS Code / Zed.
-`F5` / `F6` copy and move (to a `host:/path` too) and `F7` makes a folder, never over anything;
-`F8` deletes, asking first. Inside a git work tree the other side is the repository's git panel:
-the graph, a commit's details and diffs, and every Git Graph action, each shown in a dialog first
-with the exact git command lines and the backup refs it writes before anything rewrites or
-deletes; `⌘Z` undoes the newest backup. It runs the host's own `git`; nothing is installed.
+`F5` / `F6` copy and move (to a `host:/path` too) and `F7` makes a folder, never over anything; `F8`
+deletes, asking first — a local entry into the Trash. `F9` puts two folders side by side, `F10`
+shows the directory tree with the size of every folder.
 
-![The git panel's dialog "Cherry-pick 1 commit onto main" over the graph: the options Record origin (-x) and Don't commit, the change "main: + 8603a0fd", the command it runs, "git cherry-pick 8603a0fd50f7…", and the buttons Run and Cancel](screenshots/git-cherry-pick.png)
+Inside a git work tree the other side is the repository's git panel: the graph, with branches, tags,
+the stash and the uncommitted changes on top. `Enter` on a commit shows its details and the files it
+changed, `Enter` on a file its diff; a file's `F10` menu has the file as it was at that commit, the
+version before, and its diff against your working file now. Every Git Graph action is there —
+cherry-pick, rebase, branch, reword, drop, and free history editing up to a planned `rebase -i`
+(`⌘E`) — each shown first in a dialog with the exact git command lines and the backup refs it
+writes; `⌘Z` undoes the newest backup. It runs the host's own `git`; nothing is installed.
 
-The panels, the git panel, the directory tree, file operations, the text viewer and every key:
+<p align="center">
+  <img src="screenshots/git-file-menu.png" width="49%" alt="The git panel with the commit 8603a0fd &quot;Graceful shutdown on SIGTERM&quot; open below the graph: its parents, author, date and the changed file src/notes.rs (+1 -0), and that file's menu open: File at this revision (Shift+F3), Version before, Diff against the working file, Repository…">
+  <img src="screenshots/git-cherry-pick.png" width="49%" alt="The git panel's dialog &quot;Cherry-pick 1 commit onto main&quot; over the graph: the options Record origin (-x) and Don't commit, the change &quot;main: + 8603a0fd&quot;, the command it runs, &quot;git cherry-pick 8603a0fd50f7…&quot;, and the buttons Run and Cancel">
+</p>
+
+The panels, the git panel and history editing, the directory tree, file operations and every key:
 [docs/file-browser.md](docs/file-browser.md).
+
+## Text: the viewer and xtools's editor
+
+```sh
+sopen myserver:/etc/app.conf     # typed in a terminal: the editor on it; sopen returns when you leave it
+EDITOR=sopen git commit          # so sopen works as $EDITOR
+```
+
+![xtools's editor on /srv/app/src/notes.rs: the title row's menus File, Edit, Search, Block, Git and Options; the list narrowed to a column at the left with its Dir and Git tabs; the Rust source highlighted, with a line added at the end and the last lines selected; the status row reads Insert Indent, Rust, UTF-8, LF and "unsaved — kept"](screenshots/editor.png)
+
+`Enter` on a text file opens the viewer, which reads a chunk at a time: a 180 MB log with a 150 MB
+line opens at once, wrapped, anywhere in it, and an old encoding such as CP949 reads as sopen
+guesses it (`F8` picks another).
+
+`F4` edits the file right there, in xtools's own editor: the list narrows into a column with Dir and
+Git tabs, and the keys are Turbo C's — `F10` for the menus, `F2` saves, `⌘F` finds and replaces,
+`⌘K` marks blocks, `Shift` with a move selects, `Tab` indents the selected lines. A remote file is
+edited on the stream its preview already read. Save writes back only if the file has not changed
+meanwhile (otherwise Reload · Overwrite · Save As… · Cancel); unsaved edits are kept on this
+machine, and after a crash the next `F4` offers them back (Restore · Later · Discard).
+
+`sopen file.txt` typed in a terminal opens the same editor — in a window, or in the terminal where
+there is no display — and returns when you leave it (`Esc`, asking first about unsaved edits), so
+`EDITOR=sopen` works. With its input or output not a terminal (a pipe, a launcher), text goes to VS
+Code / Zed, as `Shift+F4` does. Details: [docs/editor.md](docs/editor.md) and
+[the text viewer](docs/file-browser.md#the-text-viewer).
+
+![The xtools text viewer on /srv/data/app.log (401,001 lines, 181.6 MB, plain text, UTF-8) at line 400001 of 401001: one log line, "2026-11-25T10:00:00.000Z WARN payload" and then x after x, wrapped over every row of the window; the title row offers 1 Text · 2 Hex · 3 Raw](screenshots/text-giant-line.png)
+
+## Web pages: `sopen URL`
+
+```sh
+sopen http://127.0.0.1:3000/                     # the page in an xtools window; sopen returns when it closes
+sopen --target laptop http://127.0.0.1:3000/     # this machine's dev server, on laptop's screen, through an ssh tunnel
+sopen --browser http://127.0.0.1:3000/           # the default browser instead
+```
+
+<p align="center">
+  <img src="screenshots/web-page.png" width="49%" alt="sopen http://127.0.0.1:8000/ in an xtools Web Page window: a dev server's page, notes-api v0.3.1, with the cards Notes 1216, Requests / min 42 and Status healthy and the line &quot;Scripts: on — counted in this page&quot;; the top bar says scripts ON and the F-key row offers 2 JS off and 3 Exit">
+  <img src="screenshots/page-preview.png" width="49%" alt="The xtools file browser on /srv/site with the bar on index.html: the other side previews the file as its page, scripts off, so the Notes card shows a dash and the page says &quot;Scripts: off&quot;">
+</p>
+
+An `http://` or `https://` address opens in an xtools window with its scripts on (`F2` turns them
+off), kept to the address's origin — a link elsewhere goes to the default browser — and sopen
+returns when the window is closed (`Esc`); `⌘R` reloads. With a target, a loopback address
+(`localhost`, `127.x.y.z`, `[::1]`) is served from this machine through an ssh tunnel of its own,
+closed with the window there. In the file browser an `.html` or `.htm` file previews and opens as
+its page, scripts off (`1 Page · 2 Hex · 3 Text`). macOS draws pages with its WebKit, Linux with
+WebKitGTK 4.1; without a web engine a page shows its source and an address goes to the default
+browser. Details: [docs/urls.md](docs/urls.md).
 
 ## Images: crop, pixelize, paste, save back
 
@@ -83,7 +163,7 @@ The panels, the git panel, the directory tree, file operations, the text viewer 
 sopen myserver:/tmp/shot.png
 ```
 
-![The xtools image window pixelizing a 492×99 rectangle of a 1920×1080 PNG in 16 px blocks; the toolbar holds Crop, Pixelize, the block-size slider, Undo, Redo, Save and Save copy, then the Paste choice (Stretch, Fit, 1:1) and the Background and Text colours; the status row says the edit is unsaved and already kept on disk](screenshots/image-pixelize.png)
+![The xtools image window on a 1920×1080 PNG at 75 %: a 335×180 rectangle over the account names, pixelized in 16 px blocks; the toolbar holds Crop, Pixelize, the block-size slider at 16, Undo, Redo, Save and Save copy, then the Paste choice (Stretch, Fit, 1:1) and the Background and Text colours; the status row says the edit is unsaved and already kept on disk](screenshots/image-pixelize.png)
 
 Drag a rectangle, then `C` crops, `P` pixelizes, and `⌘X` / `⌘C` / `⌘V` cut, copy and paste a
 picture or text into it (Ctrl on Linux). `⌘S` backs the original up locally and saves over the
@@ -97,7 +177,7 @@ sopen myserver:/tmp/talk.mp4
 sopen myserver:/tmp/a.mp3
 ```
 
-![The xtools audio window on a 24-second mono 44100 Hz file: a green waveform with the stretch from In 0:09.45 to Out 0:14.07 (4.63 s) selected, and the buttons Play, In, Out, Undo, Redo, Mono → Stereo, Save, Save As… and Export](screenshots/audio-select.png)
+![The xtools audio window on a 19-second mono 44100 Hz file: a green waveform with the stretch from In 0:06.35 to Out 0:10.94 (4.59 s) selected, and the buttons Play, In, Out, Undo, Redo, Mono → Stereo, Save, Save As… and Export](screenshots/audio-select.png)
 
 Drag on the timeline to select a stretch; `⌘X`, `⌘C` and `⌘V` cut, copy and paste it, and playback
 shows the edit at once. ffmpeg renders only when you Save — over the original, which is kept first
@@ -114,17 +194,12 @@ sopen --hex myserver:/srv/notes.txt           # any file straight in the hex edi
 
 ![The xtools hex editor on /srv/data/backup-2026-11.img, a 25.8 GB (24 GiB) disk image, gone to offset 0x500000000: the three bytes overwritten there with C0 FF EE are highlighted, the status row says "3 bytes changed … unsaved — kept", and the toolbar holds Go to, Undo, Redo, Save, Save copy and Save As…](screenshots/hex-24gb.png)
 
-Anything that is not a folder, text, an image or media opens a small dialog first; nothing is
-downloaded yet. `Enter` opens the hex editor at once, reading only the rows on screen — here a 24 GB
-disk image, three bytes overwritten far into it. On a server with `copy-data` (OpenSSH 9.0 or
+Anything that is not a folder, text, a page, an image or media opens a small dialog first; nothing
+is downloaded yet. `Enter` opens the hex editor at once, reading only the rows on screen — here a 24
+GB disk image, three bytes overwritten far into it. On a server with `copy-data` (OpenSSH 9.0 or
 later) Save copies the file on the server, writes your changed bytes into the copy and puts it in
-place of the original: a 4-byte change to a 24 GB file sends 4 bytes, not the file.
-
-![The xtools text viewer on /srv/data/app.log (401,001 lines, 181.6 MB, plain text, UTF-8) at line 400001 of 401001: one log line, "2026-11-25T10:00:00.000Z WARN payload" and then x after x, wrapped over every row of the window; the title row offers 1 Text · 2 Hex · 3 Raw](screenshots/text-giant-line.png)
-
-Text is read a chunk at a time too: a single 150 MB line of a log opens wrapped, from wherever you
-are in it. Details: [docs/binary.md](docs/binary.md) and
-[the text viewer](docs/file-browser.md#the-text-viewer).
+place of the original: a 4-byte change to a 24 GB file sends 4 bytes, not the file. Details:
+[docs/binary.md](docs/binary.md).
 
 ## In the terminal: `--tui`
 
@@ -133,47 +208,16 @@ sopen --tui myserver:/srv/app      # the file browser in this terminal
 sopen --tui notes.txt              # its folder, the editor open on it; leaving the editor ends it
 ```
 
-![sopen --tui in a terminal: the file browser on /srv/app drawn in text cells, the folder listed on the left, "[GUI]" on the title row, and on the right, where the preview would be, a box saying "F12 shows it in the window"](screenshots/tui.png)
+![sopen --tui in a terminal: the file browser on /srv/app drawn in text cells, the folder listed on the left and the repository's git panel on the right with its lanes, labels and commits, and "[GUI]" on the title row](screenshots/tui.png)
 
-The same file browser in the terminal you typed it in — the same frames, colours and keys. `F12`
-(or `Alt+G`, or a click on `[GUI]`) moves it into a window on this machine and back, with
-everything as it was — or, with a target, into a window on that machine's screen (below).
-Details: [docs/tui.md](docs/tui.md).
+The same xtools in the terminal you typed it in, drawn in the same cells with the same keys and the
+mouse: the file browser, the text viewer and editor, the hex editor, the directory tree and the
+whole git panel. Pictures, video, sound and pages are drawn in the window: `F12` (or `Alt+G`, or a
+click on `[GUI]`) moves xtools into a window and back with everything as it was — on this machine,
+or [with a target](#on-another-machines-screen---target) on that one's screen. Details:
+[docs/tui.md](docs/tui.md).
 
-## On another machine's screen: `--target`
-
-```sh
-sopen --target <host> myserver:/tmp/a.html    # opens on <host>'s screen (sopen runs there, over ssh)
-sopen config target <host>                    # from now on `sopen SOURCE` opens on <host>
-sopen --here myserver:/tmp/a.html             # …but this one here
-sopen --target <host> http://127.0.0.1:1234/  # a page served here, in xtools on <host> through an ssh tunnel
-```
-
-Type on one machine, see it on another: `<host>` runs its own installed sopen with `--here`, and
-the file's remote still needs only sshd. An `http://` or `https://` address opens in an xtools
-window on the machine that shows things — its scripts on (`F2` turns them off), kept to the
-address's origin, a link clicked elsewhere handed to the default browser — and `sopen` returns when
-the window is closed; `--browser` opens the default browser instead, as does a machine with no
-display or no web engine (on Linux, until sopen's Linux web engine lands, after one line saying
-so). With a target, a loopback one (`localhost`, `127.x.y.z`, `[::1]`) is served from this machine
-through an ssh tunnel of its own, closed when this sopen ends or the window there is closed.
-
-```sh
-sopen --tui --target <host> ~/src   # the file browser here; F12 moves it to a window on <host>
-```
-
-From `sopen --tui` with a target, `F12` opens the window on `<host>`'s screen at the same folders,
-selections, dialog and viewer, and closing it there (or `F12` there) brings the terminal back with
-whatever was done in it. Meanwhile the terminal waits, dimmed; `Ctrl+C` there ends the window on
-`<host>` — or leaves it open if it has unsaved edits. Unsaved edits here are asked about first
-(Save, Save As…, Discard, Cancel), so is the plan of a git planner on screen (it goes with the
-switch, as that panel's bar, marks, filters, Find's text and one dialog with what is typed in it
-do — an action's, a history edit's, the planner's own, the filters' or the history search's, the
-one in front; one behind it, one too long to carry, what is chosen in a restore's and a panel not
-on screen do not cross, and the question names them), and a running copy or save is waited for. `<host>` reaches this machine's files by its own ssh.
-Details: [docs/target.md](docs/target.md) and [docs/urls.md](docs/urls.md).
-
-## From the command line: `sopen cut`, `sopen stems`
+## From the command line: `sopen cut`, `sopen stems`, `--app`
 
 ```sh
 sopen cut myserver:/tmp/talk.mp4 1:05 1:20.5 --crop 0,0,1280,720
@@ -193,16 +237,15 @@ fetches a copy for any local app and uploads your changes when you press Enter. 
   reads what is on screen and a little around it, the rest as you move, like a video stream — a
   24 GB file in the hex editor shows its first screen after reading 64 KiB of it. It all comes over
   SFTP; video and audio are decoded here by ffmpeg from that stream.
-- **Edits stay on this machine until Save.** Edits in the xtools image, video, audio and hex
-  windows are kept on this machine until you save — in memory and, a moment later, on disk, so a
-  crash loses at most that moment's — and Save writes back to the remote file, Save As to a local
+- **Edits stay on this machine until Save.** Edits in the editor and in the image, video, audio and
+  hex windows are kept on this machine until you save — in memory and, a moment later, on disk, so
+  a crash loses at most that moment's — and Save writes back to the remote file, Save As to a local
   one. After a crash the next open offers them back.
 - **Nothing is installed on the remote.** It needs only sshd with its SFTP subsystem (the default);
   sopen installs and runs nothing there. The git panel runs the remote's own `git` over the same
   connection and uploads nothing. Text that goes to VS Code Remote - SSH or Zed (`Shift+F4`, or
-  `sopen file.txt` with no terminal) is theirs: they install their own remote server — that
-  is the editor's, not sopen's.
-  [What the remote needs](docs/requirements.md#what-the-remote-needs).
+  `sopen file.txt` with no terminal) is theirs: they install their own remote server — that is the
+  editor's, not sopen's. [What the remote needs](docs/requirements.md#what-the-remote-needs).
 - **Nothing is overwritten silently.** Every write first re-checks the remote file and writes
   nothing if it changed; a write goes to a temporary file that is renamed over the original.
   [Safety](docs/safety.md).
@@ -240,6 +283,8 @@ source is not brew's and does not update itself this way. A file named `channel`
 - Text: xtools's own editor for `sopen file.txt` in a terminal and for F4 in the file browser;
   otherwise (input or output not a terminal, and `Shift+F4`) VS Code — for a remote file with
   its Remote - SSH extension — else Zed.
+- Web pages: macOS's WebKit; on Linux WebKitGTK 4.1 (`libwebkit2gtk-4.1`) with `bwrap` and
+  `xdg-dbus-proxy` for its sandbox.
 - Linux: the ALSA and C++ runtimes, and a desktop session (X11 or Wayland) for the windows — or
   `--tui`.
 - The remote: only sshd with its SFTP subsystem.
@@ -250,12 +295,13 @@ Full list: [docs/requirements.md](docs/requirements.md).
 
 - [requirements](docs/requirements.md) — this machine and the remote
 - [the file browser](docs/file-browser.md) — panels, preview, the git panel, history editing, the directory tree, file operations, the text viewer, every key
-- [`--tui`](docs/tui.md) — the file browser in the terminal
+- [the editor](docs/editor.md) — xtools's text editor: keys, menus, blocks, Find and Replace, saving and recovery
+- [`--tui`](docs/tui.md) — xtools in the terminal, F12 into a window here or on another machine
 - [images](docs/images.md) — crop, pixelize, cut / copy / paste, saving
 - [video and audio](docs/video-audio.md) — the timeline, Mono → Stereo, Save and Export
 - [binary files](docs/binary.md) — the binary-file dialog and the hex editor
 - [`--target`](docs/target.md) — another machine's screen, the config file, `fkeys`
-- [web addresses](docs/urls.md) — `sopen URL` and the tunnel
+- [web addresses](docs/urls.md) — `sopen URL`, the window and the tunnel
 - [command line](docs/cli.md) — `--app`, `sopen cut`, `sopen stems`
 - [safety](docs/safety.md) — how writes are checked, backups, kept edits
 - [docs index](docs/README.md)
@@ -268,6 +314,8 @@ Full list: [docs/requirements.md](docs/requirements.md).
   says where things go: a remote entry is deleted permanently (SFTP has no Trash).
 - A remote media Save keeps the original as a hidden hard link beside it — not a copy: a program
   that still has it open can change it ([video and audio](docs/video-audio.md)).
+- The editor's Save keeps a version it replaced but could not check as
+  `<name>.sopen-replaced-<stamp>` and names it ([the editor](docs/editor.md#saving)).
 - The `--target` tunnel is tested against a stand-in `ssh`, not yet a real one, and an address is in
   the ssh command line, so `ps` on either machine can show it ([web addresses](docs/urls.md)).
 - On macOS, by default, the top row sends F1–F12 without fn while xtools is in front — a global

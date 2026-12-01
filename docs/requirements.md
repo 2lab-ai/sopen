@@ -17,6 +17,10 @@ What the machine that shows the file needs, then what the remote needs. Install:
   it), else in Zed. Without VS Code, sopen uses Zed. On Linux under KDE Plasma, KWin would only
   flag the editor's window (often on another desktop), so sopen brings it to your current desktop
   and screen and activates it; `SOPEN_RAISE=0` turns that off.
+- Web pages (`sopen URL`, and an `.html` / `.htm` file in the file browser) are drawn by macOS's
+  WebKit; on Linux by WebKitGTK 4.1 (`libwebkit2gtk-4.1`), with `bwrap` (bubblewrap) and
+  `xdg-dbus-proxy` for its sandbox. Without them every other window works: a page file shows its
+  source, and an address opens in the default browser after one line saying why.
 - Linux: the ALSA runtime library (libasound2 / alsa-lib) and the C++ runtime (libstdc++, for
   `sopen stems`) — both present on desktop Linux; sopen runs
   on the machine whose screen shows the file (the one you sit at, or the `--target`), not on the
