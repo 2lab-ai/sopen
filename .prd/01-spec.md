@@ -143,6 +143,15 @@ Owner message 25 (2026-11-27) adds llmux's channel commands; it adds no edit:
 | audio | `mp3 wav flac m4a aac ogg opus` | media window |
 | other | everything else | the binary dialog: hex window (default) or Save to… (A6, §6a) |
 
+- A path on this machine that names nothing — not even a link — in a folder that is one, under a
+  name an empty file would be text by (`new.txt`, `Makefile`), with neither `--app` nor `--hex`,
+  is a new text file ([12](12-editor.md) §11, ED-new): with input and output terminals xtools's
+  editor on an empty buffer, as an empty file of that name would open, whose first Save creates
+  the file without replacing anything that appeared there meanwhile; Esc with nothing typed makes
+  no file. Any other path that names nothing — a remote one (no remote create), a link to
+  nothing, a missing folder, another kind's name, a run with no terminal, or a run forwarded to a
+  target (§4a; `--here` or `--tui` opens it here) — is an error, exit 1.
+
 - A remote file that opens in one of sopen's windows is read as a stream ([06](06-streaming.md)
   §13): nothing is fetched before the window shows, whatever the file's size. The connection
   that resolved the path, stat'ed it and sniffed its kind becomes the stream's transport, and

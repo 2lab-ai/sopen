@@ -46,6 +46,11 @@
 //!   after the read, and offered over the editor as it opens — Restore · Later · Discard
 //!   ([`recover`]); where the read failed but a journal is kept, the editor opens on nothing
 //!   behind the row.
+//! - **A new file** (ED-new, 12 §11): the command line's `edit=` start of a file that is not there
+//!   yet (`State::edit_new`) whose read finds nothing, its folder a folder, opens on an empty
+//!   buffer with a new file's session (`Session::new_file`), saying so; its first Save creates the
+//!   file. §9.4's look finds nothing there the same, and the switch to another machine is refused
+//!   until it is made.
 
 mod job;
 mod recover;
@@ -165,6 +170,9 @@ pub(crate) struct Around {
     pub(super) first: Option<String>,
     pub(super) tab_git: bool,
     pub(super) exit: bool,
+    /// The command line's new file (ED-new, `State::edit_new`): the `edit=` start's entry is not
+    /// there yet.
+    pub(super) new: bool,
     /// The start's editor closed (E33): xtools ends — a close asked for at each pass until it
     /// does, so a window the switch opened (10 §7.2), which a close only returns from, ends the
     /// terminal's run too.
@@ -203,6 +211,9 @@ pub(crate) struct Reading {
     /// `exit=editor` (12 E33): the editor this read opens ends xtools as it closes — the one an
     /// `edit=` start opens; nothing else does, nor a later one when this read fails or goes.
     pub(super) exit: bool,
+    /// The `edit=` start of a new file (ED-new): this read finding nothing at its path, in a
+    /// folder that is one, opens an empty buffer on a new file's session.
+    new: bool,
     /// The worker has sent its result (the tests wait on it with no pass between).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) done: Arc<AtomicBool>,
@@ -219,6 +230,24 @@ struct Opened {
     read: Read,
     fs: Origin,
     guessed: bool,
+}
+
+/// What the editor opens on ([`Browser::open_editor`]).
+enum Got {
+    /// The file, read whole.
+    Read(Box<Opened>),
+    /// Nothing: the read failed (why), and a journal of the file is kept (§9.5).
+    Unread(String),
+    /// Nothing: the command line's new file is not there yet (ED-new).
+    New,
+}
+
+/// Nothing is at `path` on this machine — not even a link — and its folder is a folder: where a
+/// new file's read that failed opens the new file's editor (ED-new).
+fn not_there(path: &str) -> bool {
+    let gone = matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let folder = crate::remote::split_parent(path).0;
+    !path.is_empty() && gone && std::path::Path::new(folder).is_dir()
 }
 
 /// The line for a file that is not text (12 §6.2).
@@ -844,6 +873,7 @@ impl Browser {
             given: None,
             parked: None,
             exit: false,
+            new: false,
             done,
         });
         true
@@ -851,12 +881,14 @@ impl Browser {
 
     /// An `edit=` start ([`Browser::edit_here`] on `SOPEN_STATE`'s entry, 12 §15): `exit=editor`
     /// goes with the read it started (12 E33), and with nothing when it started none — refused
-    /// at once — so no editor opened later ends xtools.
+    /// at once — so no editor opened later ends xtools. So does the command line's new file
+    /// (ED-new): only this read opens an empty buffer where it finds nothing.
     pub(super) fn edit_start(&mut self, ctx: &egui::Context, abs: String) {
         self.edit_here(ctx, abs);
         let exit = std::mem::take(&mut self.ed.exit);
+        let new = std::mem::take(&mut self.ed.new);
         if let Some(reading) = self.ed.reading.as_mut() {
-            reading.exit = exit;
+            (reading.exit, reading.new) = (exit, new);
         }
     }
 
@@ -898,7 +930,8 @@ impl Browser {
     }
 
     /// The whole read's news: the editor opens — on nothing where the read failed but a journal
-    /// of the file is kept, its recovery row up (§9.5) — or the status row says why not.
+    /// of the file is kept, its recovery row up (§9.5), or on a new file's empty buffer where the
+    /// command line's new file is still not there (ED-new) — or the status row says why not.
     pub(super) fn poll_reading(&mut self, ctx: &egui::Context) {
         let Some(reading) = self.ed.reading.as_ref() else {
             return;
@@ -912,9 +945,11 @@ impl Browser {
             ),
         };
         let reading = self.ed.reading.take().expect("polled");
+        let new = reading.new && self.label.is_none() && not_there(listed.target());
         match result {
-            Ok(opened) => self.open_editor(ctx, reading, Ok(opened), listed),
-            Err(why) if listed.offers() => self.open_editor(ctx, reading, Err(why), listed),
+            Ok(opened) => self.open_editor(ctx, reading, Got::Read(Box::new(opened)), listed),
+            Err(_) if new => self.open_editor(ctx, reading, Got::New, listed),
+            Err(why) if listed.offers() => self.open_editor(ctx, reading, Got::Unread(why), listed),
             Err(why) => self.reading_ended(reading, Status::error(listed.unoffered(why))),
         }
     }
@@ -946,21 +981,31 @@ impl Browser {
 
     /// The editor on the file just read, with the keyboard; the active list in the column. The
     /// journals of the file `listed` found are offered over it (§9.5) — and where the read failed
-    /// (`Err`, a journal being kept) it opens on nothing, with no session, behind their row.
+    /// (`Unread`, a journal being kept) it opens on nothing, with no session, behind their row.
+    /// A new file (`New`, ED-new) opens on nothing too, but with a new file's session, saying so:
+    /// its journals' row is offered over it as over a file read, Later and Discard leaving it.
     fn open_editor(
         &mut self,
         ctx: &egui::Context,
         mut reading: Reading,
-        opened: Result<Opened, String>,
+        got: Got,
         listed: recover::Listed,
     ) {
-        let (read, fs, guessed, unread) = match opened {
-            Ok(Opened { read, fs, guessed }) => (Some(read), fs, guessed, None),
+        let new = matches!(got, Got::New);
+        let (read, fs, guessed, unread) = match got {
+            Got::Read(opened) => {
+                let Opened { read, fs, guessed } = *opened;
+                (Some(read), fs, guessed, None)
+            }
             // Nothing read: an `Origin` of its own for Restore's checks and the Saves after it —
             // here the local disk; on a remote one that connects at its first use (E14).
-            Err(why) => {
+            Got::Unread(why) => {
                 let fs = recover::unread_origin(self.connect.clone(), self.label.clone(), &listed);
                 (None, fs, false, Some(why))
+            }
+            Got::New => {
+                let fs = recover::unread_origin(self.connect.clone(), self.label.clone(), &listed);
+                (None, fs, false, None)
             }
         };
         // A given state's encoding is its own, guessed or not as it says (v4).
@@ -1017,14 +1062,21 @@ impl Browser {
         if let Some(line) = view.editor().opening_line(&name) {
             view.say(Said::Warned(line));
         }
-        let session = read.as_ref().map(|read| {
-            Session::new(
+        let session = match (read.as_ref(), new) {
+            (Some(read), _) => Some(Session::new(
                 read,
                 self.label.as_deref(),
                 &self.cache,
                 crate::journal::disk(),
-            )
-        });
+            )),
+            // A mistyped path is seen at once (ED-new).
+            (None, true) => {
+                view.say(Said::Warned(file::new_line(&name)));
+                let disk = crate::journal::disk();
+                Some(Session::new_file(listed.target(), &self.cache, disk))
+            }
+            (None, false) => None,
+        };
         let path = read.map_or_else(|| listed.target().to_string(), |read| read.path);
         view.set_file(FileState {
             shown: show(self.label.as_deref(), &path),
@@ -1648,7 +1700,9 @@ impl Browser {
     /// on only when it is not the baseline, once a change: a clean editor here reads the file
     /// again at its place, on the editor's worker; a clean remote one says Ctrl+R reads it again
     /// (the owner asks for a read over the network); one with unsaved edits says Save will ask; a
-    /// file gone keeps the buffer and says so.
+    /// file gone keeps the buffer and says so. A new file not there yet (ED-new) is as it was
+    /// while nothing is there; one that appears is that change — `appeared on disk` with unsaved
+    /// edits, a clean editor reading it, whose session is then that file's.
     fn editor_looked(&mut self, ctx: &egui::Context, now: Option<(Stat, Option<(u64, u64)>)>) {
         let remote = self.label.is_some();
         let Some(e) = self.editing.as_mut() else {
@@ -1658,14 +1712,17 @@ impl Browser {
             return;
         };
         let base = *session.baseline();
+        let absent = session.absent();
         let seen: Seen = now.as_ref().map(|(s, id)| (s.size, s.mtime, *id));
         let baseline = Some((base.size, base.mtime, base.id.map(|b| (b.dev, b.ino))));
         let id_known = base.id.is_some();
-        // Locally the device and inode count only when the baseline has them.
+        // Locally the device and inode count only when the baseline has them. A new file not
+        // there yet (ED-new) is as it was while nothing is there.
         let same = match (&seen, &baseline) {
             (Some((size, mtime, id)), Some((bs, bm, bid))) => {
                 (size, mtime) == (bs, bm) && (!id_known || id == bid)
             }
+            (None, _) => absent,
             _ => false,
         };
         if same {
@@ -1684,9 +1741,12 @@ impl Browser {
             return;
         }
         if !e.view.editor().buffer().is_saved() {
-            e.view.say(Said::Warned(format!(
-                "{name} changed on disk — Save will ask"
-            )));
+            let what = match absent {
+                true => "appeared on disk",
+                false => "changed on disk",
+            };
+            e.view
+                .say(Said::Warned(format!("{name} {what} — Save will ask")));
             return;
         }
         if remote {
@@ -1733,6 +1793,27 @@ impl Browser {
         let e = self.editing.as_ref()?;
         let writes = e.job.as_ref().is_some_and(job::Job::writes);
         writes.then(|| format!("the save of {}", show(self.label.as_deref(), &e.abs)))
+    }
+
+    /// The switch to `to`, another machine, refused while the editor's file is not there yet
+    /// (ED-new): its state carries the editor's path and the file is read there (10 §7.4), so a
+    /// file never saved would arrive as nothing. One line, on the editor's status row and the
+    /// browser's (the column's). Whether it refused.
+    pub(super) fn editor_refuses_switch(&mut self, to: &str) -> bool {
+        let Some(e) = self.editing.as_mut() else {
+            return false;
+        };
+        if !e.session.as_ref().is_some_and(Session::absent) {
+            return false;
+        }
+        let line = format!(
+            "not switched to {to}: {} is not created yet — Save it first; the switch carries \
+             saved files",
+            e.name
+        );
+        e.view.say(Said::Refused(line.clone()));
+        self.status = Status::error(line);
+        true
     }
 
     /// The column's keys on its Dir tab (12 §6.3): the list's, but for its own rows.

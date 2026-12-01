@@ -37,7 +37,9 @@ const EXIT_CONFLICT: u8 = 3;
         opens VS Code or Zed). Text, when sopen's input and output are both a terminal, opens in \
         xtools's editor — in a window, or with no display in the terminal — and sopen ends when \
         the editor closes, so EDITOR=sopen works; a text above 256 MiB opens in its viewer \
-        instead. With input or output not a terminal (a pipe, a launcher) text opens in VS Code \
+        instead, and a local text file that does not exist yet (its folder does) opens empty, \
+        created at its first Save (not when forwarded to a --target HOST). With input or \
+        output not a terminal (a pipe, a launcher) text opens in VS Code \
         when present, otherwise Zed. Images, video and audio open in an xtools window. Any other \
         file (a \
         zip, a binary) asks first: open it in the xtools hex editor (the default) or save it to a \
@@ -805,7 +807,19 @@ fn run_open(
     gui::fkeys_for_run(dirs.state.clone());
     let target = target::parse(arg).map_err(anyhow::Error::msg)?;
     let (mut place, path) = Place::connect(&target, dirs, rec)?;
-    let abs = place.fs().realpath(&path)?;
+    let abs = match place.fs().realpath(&path) {
+        Ok(abs) => abs,
+        // ED-new (12 §11): nothing there — a new text file opens as an empty one of its name
+        // would; any other path that names nothing is the error it was.
+        Err(gone) => {
+            let given = app_name.is_some() || hex;
+            let Some((abs, start)) = new_text_run(&target, given) else {
+                return Err(gone);
+            };
+            new_text_record(rec, &abs);
+            return open_text(place, &target, &abs, start, to, dirs, rec);
+        }
+    };
     let stat = place.fs().stat(&abs)?;
     let (kind, sniff) = kind::detect_sniffed(place.fs(), &abs, &stat)?;
     rec.kind = Some(kind);
@@ -828,35 +842,111 @@ fn run_open(
     }
     match route(kind) {
         Route::Browser => open_in_browser(place, &abs, dirs, rec),
-        Route::Text => open_text(place, &target, &abs, stat.size, to, dirs, rec),
+        Route::Text => {
+            let start = text_start(stat.size, false)?;
+            open_text(place, &target, &abs, start, to, dirs, rec)
+        }
         Route::Window => open_in_window(place, &abs, kind, sniff, dirs, rec),
         Route::Binary => open_binary(place, &abs, stat.size, sniff, None, false, dirs, rec),
     }
 }
 
-/// A text file of `size` bytes (12 §11, E29, E33), as [`text_run`] says: with input and output
+/// A text file that is not there yet (12 §11, ED-new), as SOURCE names it: a path on this machine
+/// at which nothing is — not even a link — not ending in `/`, in a folder that is one, whose name
+/// an empty file would be text by (`kind::classify`), with neither `--app` nor `--hex` (`given`).
+/// Its path: the folder's real path and the name. Anything else is `None`, the error it was.
+fn new_text(target: &Target, given: bool) -> Option<String> {
+    let Target::Local(path) = target else {
+        return None;
+    };
+    let path = path.to_str()?;
+    if given || path.ends_with('/') {
+        return None;
+    }
+    let (folder, name) = remote::split_parent(path);
+    if matches!(name, "" | "." | "..") || kind::classify(name, Vec::new, 0) != Kind::Text {
+        return None;
+    }
+    let mut fs = LocalFs::new();
+    let folder = fs.realpath(folder).ok()?;
+    if !fs.stat(&folder).ok()?.is_dir {
+        return None;
+    }
+    let abs = remote::join(&folder, name);
+    matches!(fs.lstat_opt(&abs), Ok(None)).then_some(abs)
+}
+
+/// [`new_text`] where an empty text file's run would be xtools's ([`text_run`]: terminals, no
+/// hook that keeps the run without one): its path and its start. Else `None` — 01 A2's route
+/// never took a path that names nothing, so a pipe's run keeps the error it had.
+fn new_text_run(target: &Target, given: bool) -> Option<(String, TextStart)> {
+    let abs = new_text(target, given)?;
+    let start = text_start(0, true).ok()?;
+    (start.run != TextRun::Editor).then_some((abs, start))
+}
+
+/// What the usage log records of a new text file (ED-new): text, its extension, no bytes.
+fn new_text_record(rec: &mut Record, abs: &str) {
+    rec.kind = Some(Kind::Text);
+    rec.ext = kind::extension(remote::split_parent(abs).1);
+    rec.bytes = 0;
+    rec.action = Some("open");
+}
+
+/// How a text SOURCE starts (12 §11): [`text_run`] with the hooks it read (only with terminals: a
+/// pipe's run reads nothing more than before), its size, and whether it is a new file not there
+/// yet (ED-new), which opens as an empty file of its name.
+struct TextStart {
+    run: TextRun,
+    hooks: gui::Hooks,
+    size: u64,
+    new: bool,
+}
+
+/// [`TextStart`] for a text of `size` bytes, `new` or not, in this run.
+fn text_start(size: u64, new: bool) -> Result<TextStart> {
+    let terminals = on_terminals();
+    let hooks = match terminals {
+        true => gui::Hooks::from_env()?,
+        false => gui::Hooks::default(),
+    };
+    let run = text_run(terminals, gui::display_available(), size, &hooks);
+    Ok(TextStart {
+        run,
+        hooks,
+        size,
+        new,
+    })
+}
+
+/// A text file (12 §11, E29, E33), as its start's [`text_run`] says: with input and output
 /// terminals, xtools on its folder, the bar on it and its editor open, ending when that editor
 /// closes — in the window as its folder opens, or with no display in this terminal ([`tui_on`]);
-/// above 256 MiB its viewer, after §6.2's line. Else 01 A2's route ([`open_in_editor`]), which
-/// reads no hook: a pipe's run reads nothing more than before.
+/// above 256 MiB its viewer, after §6.2's line; a new file (ED-new) its editor on an empty
+/// buffer. Else 01 A2's route ([`open_in_editor`]), which reads no hook.
 fn open_text(
     mut place: Place,
     target: &Target,
     abs: &str,
-    size: u64,
+    start: TextStart,
     to: (Option<&str>, bool),
     dirs: &Dirs,
     rec: &mut Record,
 ) -> Result<()> {
-    let terminals = on_terminals();
-    let mut hooks = match terminals {
-        true => gui::Hooks::from_env()?,
-        false => gui::Hooks::default(),
-    };
-    let edit = match text_run(terminals, gui::display_available(), size, &hooks) {
+    let TextStart {
+        run,
+        mut hooks,
+        size,
+        new,
+    } = start;
+    let edit = match run {
         TextRun::Editor => return open_in_editor(&mut place, abs, Kind::Text, dirs, rec),
         TextRun::Xtools { tui: true, .. } => {
-            let file = Some((Kind::Text, size));
+            let file = Some(FileStart {
+                kind: Kind::Text,
+                size,
+                new,
+            });
             return tui_on(place, target, abs, file, hooks, to, dirs, rec);
         }
         TextRun::Xtools { tui: false, edit } => edit,
@@ -865,7 +955,7 @@ fn open_text(
     if !edit {
         eprintln!("sopen: {}", too_big_to_edit(name, size));
     }
-    file_start(&mut hooks.state, name, edit);
+    file_start(&mut hooks.state, name, edit, new);
     browse(place, folder, &hooks, dirs, rec)
 }
 
@@ -1126,7 +1216,32 @@ fn run_tui(
     gui::fkeys_for_run(dirs.state.clone());
     let target = target::parse(source).map_err(anyhow::Error::msg)?;
     let (mut place, path) = Place::connect(&target, dirs, rec)?;
-    let abs = place.fs().realpath(&path)?;
+    let abs = match place.fs().realpath(&path) {
+        Ok(abs) => abs,
+        // ED-new (12 §11): nothing there — a new text file is its editor on an empty buffer, as
+        // `sopen <new file>`'s run here; any other path that names nothing is the error it was.
+        Err(gone) => {
+            let (Some(abs), Ok(hooks)) = (new_text(&target, false), gui::Hooks::from_env()) else {
+                return Err(gone);
+            };
+            new_text_record(rec, &abs);
+            let file = FileStart {
+                kind: Kind::Text,
+                size: 0,
+                new: true,
+            };
+            return tui_on(
+                place,
+                &target,
+                &abs,
+                Some(file),
+                hooks,
+                (flag, here),
+                dirs,
+                rec,
+            );
+        }
+    };
     let stat = place.fs().stat(&abs)?;
     let kind = if stat.is_dir {
         Kind::Directory
@@ -1138,22 +1253,35 @@ fn run_tui(
     rec.bytes = stat.size;
     rec.action = Some("open");
     let hooks = gui::Hooks::from_env()?;
-    let file = (!stat.is_dir).then_some((kind, stat.size));
+    let file = (!stat.is_dir).then_some(FileStart {
+        kind,
+        size: stat.size,
+        new: false,
+    });
     tui_on(place, &target, &abs, file, hooks, (flag, here), dirs, rec)
+}
+
+/// A file SOURCE xtools starts on (12 §11): its kind and size, and whether it is a new file not
+/// there yet (ED-new), which starts as an empty text file of its name.
+#[derive(Debug, Clone, Copy)]
+struct FileStart {
+    kind: Kind,
+    size: u64,
+    new: bool,
 }
 
 /// xtools in this terminal on `abs` over `place` (10 §11 row 3, T39; 12 §11): a folder in its
 /// file browser; a file (`file`: its kind and size) in its folder's, the bar on it — text of at
-/// most 256 MiB in xtools's editor, xtools ending with it (E33); any other file, and text above
-/// it, in its viewer — unless `SOPEN_STATE` names its own entry ([`file_start`]). `to`: the
-/// `--target` given and `--here`, where F12's window opens (10 §7.1). `target` makes the browser
-/// again for a switch's state.
+/// most 256 MiB in xtools's editor, xtools ending with it (E33), a new file's on an empty buffer
+/// (ED-new); any other file, and text above it, in its viewer — unless `SOPEN_STATE` names its
+/// own entry ([`file_start`]). `to`: the `--target` given and `--here`, where F12's window opens
+/// (10 §7.1). `target` makes the browser again for a switch's state.
 #[allow(clippy::too_many_arguments)]
 fn tui_on(
     place: Place,
     target: &Target,
     abs: &str,
-    file: Option<(Kind, u64)>,
+    file: Option<FileStart>,
     mut hooks: gui::Hooks,
     (flag, here): (Option<&str>, bool),
     dirs: &Dirs,
@@ -1161,13 +1289,13 @@ fn tui_on(
 ) -> Result<()> {
     let folder = match file {
         None => abs.to_string(),
-        Some((kind, size)) => {
+        Some(FileStart { kind, size, new }) => {
             let (parent, name) = remote::split_parent(abs);
             let edit = edits(kind, size);
             if kind == Kind::Text && !edit {
                 eprintln!("sopen: {}", too_big_to_edit(name, size));
             }
-            file_start(&mut hooks.state, name, edit);
+            file_start(&mut hooks.state, name, edit, new);
             parent.to_string()
         }
     };
@@ -1198,8 +1326,10 @@ fn tui_on(
 
 /// The entry xtools starts on for a file SOURCE named `name`, put in `state` (12 §11, E33; 10
 /// T39) unless the state names its own: with `edit` ([`edits`]) the file in xtools's editor,
-/// xtools ending with that editor (`edit=NAME`, `exit=editor`); else its viewer (`open=NAME`).
-fn file_start(state: &mut gui::State, name: &str, edit: bool) {
+/// xtools ending with that editor (`edit=NAME`, `exit=editor`) — `new`, a file not there yet
+/// whose read finding nothing opens an empty buffer (ED-new, `edit_new`); else its viewer
+/// (`open=NAME`). A state's own entry is never new: its `edit=` of nothing is the error it was.
+fn file_start(state: &mut gui::State, name: &str, edit: bool, new: bool) {
     if state.open.is_some() || state.edit.is_some() {
         return;
     }
@@ -1207,6 +1337,7 @@ fn file_start(state: &mut gui::State, name: &str, edit: bool) {
         true => {
             state.edit = Some(name.to_string());
             state.exit_editor = true;
+            state.edit_new = new;
         }
         false => state.open = Some(name.to_string()),
     }
@@ -2422,7 +2553,7 @@ mod tests {
     fn er1_a_file_starts_xtools_on_its_entry_unless_the_state_names_one() {
         let start = |state: &str, edit: bool| {
             let mut state = gui::State::parse(state).unwrap();
-            file_start(&mut state, "notes.txt", edit);
+            file_start(&mut state, "notes.txt", edit, false);
             (state.open, state.edit, state.exit_editor)
         };
         let some = |s: &str| Some(s.to_string());
@@ -2450,6 +2581,64 @@ mod tests {
             start("edit=other.txt", false),
             (None, some("other.txt"), false)
         );
+    }
+
+    /// ED-new (12 §11): a new file's start marks its `edit=` entry new; a state that names its own
+    /// entry keeps it, never marked — its `edit=` of nothing is the error it was.
+    #[test]
+    fn ed_new_marks_the_starts_entry_only() {
+        let start = |state: &str| {
+            let mut state = gui::State::parse(state).unwrap();
+            file_start(&mut state, "new.txt", true, true);
+            (state.edit, state.exit_editor, state.edit_new)
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(start(""), (some("new.txt"), true, true));
+        assert_eq!(start("edit=other.txt"), (some("other.txt"), false, false));
+        assert_eq!(start("open=other.txt"), (None, false, false));
+        assert!(
+            !gui::State::parse("edit=new.txt;exit=editor")
+                .unwrap()
+                .edit_new
+        );
+    }
+
+    /// ED-new (12 §11, E47): which SOURCE that names nothing is a new text file ([`new_text`]) —
+    /// one row per condition: here, not `host:path`; nothing at it, not a link that names nothing
+    /// nor a file that is there; no `/` at its end; a folder that is one; a name an empty file
+    /// would be text by (`.txt`, no extension), not `.png`; neither `--app` nor `--hex`. Its path
+    /// is the folder's real path and the name.
+    #[test]
+    fn ed_new_which_missing_path_is_a_new_text_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let at = |rel: &str| root.join(rel).to_str().unwrap().to_string();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/there.txt"), "x").unwrap();
+        std::fs::write(root.join("plain"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("dir/nowhere.txt"), root.join("dir/dangling.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("dir"), root.join("linked")).unwrap();
+        let new = |path: &str, given: bool| new_text(&target::parse(path).unwrap(), given);
+        // Here, nothing at it, in a folder, named as text: its path.
+        assert_eq!(new(&at("dir/new.txt"), false), Some(at("dir/new.txt")));
+        assert_eq!(new(&at("dir/Makefile"), false), Some(at("dir/Makefile")));
+        // The folder's real path: through a link to it.
+        assert_eq!(new(&at("linked/new.txt"), false), Some(at("dir/new.txt")));
+        // `host:path`: no remote create.
+        assert_eq!(new("box:/tmp/new.txt", false), None);
+        // Something there: a file, or a link that names nothing.
+        assert_eq!(new(&at("dir/there.txt"), false), None);
+        assert_eq!(new(&at("dir/dangling.txt"), false), None);
+        // A path ending in `/`.
+        assert_eq!(new(&at("dir/new.txt/"), false), None);
+        // The folder missing, or a file.
+        assert_eq!(new(&at("missing/new.txt"), false), None);
+        assert_eq!(new(&at("plain/new.txt"), false), None);
+        // A name an empty file would not be text by.
+        assert_eq!(new(&at("dir/new.png"), false), None);
+        // `--app` or `--hex` given.
+        assert_eq!(new(&at("dir/new.txt"), true), None);
     }
 
     /// X2-gui, until XF: a forward passes `--gui` only when the owner gave it ([`AUTO_GUI`] off);

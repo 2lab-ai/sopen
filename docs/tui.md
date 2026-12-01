@@ -11,7 +11,9 @@ same frames, colours and keys — Korean and other wide names two cells a charac
 output must be that terminal (in a pipe it is a usage error, exit 2). A text file opens in
 xtools's editor (above 256 MiB, in its viewer, with a line saying why), and sopen ends when you
 leave that editor — `Esc` or `F3`, asking first when there are unsaved edits; `F4` to its viewer,
-or another file opened from the column, keeps xtools running.
+or another file opened from the column, keeps xtools running. A text file that does not exist yet
+(`sopen --tui ./new.txt`, its folder there) opens the editor empty, and its first Save creates it;
+`Esc` with nothing typed leaves no file.
 
 Without `--tui`, a folder still opens in a window. A text file typed in a terminal (sopen's input
 and output both that terminal) opens the same editor and ends with it the same way: in a window

@@ -9,6 +9,7 @@ use eframe::egui::{Event, PointerButton, Vec2};
 use std::io::Write;
 use std::path::Path;
 
+mod ed_new;
 mod ed_sel;
 mod f_git_own_two;
 mod f_ime_rest;
