@@ -3,7 +3,10 @@
 Status: round 1 (code), opened 2026-11-25; round 0 (research and specs) is closed. Target:
 [`ssot.md`](ssot.md). Contracts: [`../08-viewer.md`](../08-viewer.md) (view modes and encodings),
 [`../09-web-view.md`](../09-web-view.md) (web pages), [`../10-tui.md`](../10-tui.md) (TUI first, the
-GUI the same cells), [`../12-editor.md`](../12-editor.md) (the built-in editor). Design decisions go there, not here; each unit's row in those documents' work
+GUI the same cells), [`../12-editor.md`](../12-editor.md) (the built-in editor),
+[`../13-undo-history.md`](../13-undo-history.md) (the undo tree),
+[`../14-source-control.md`](../14-source-control.md) (VS Code's source control),
+[`../15-history-rewrite.md`](../15-history-rewrite.md) (edit at a commit, take out to live changes). Design decisions go there, not here; each unit's row in those documents' work
 unit tables says what it owns and what it waits for.
 
 ## Round 0 — research
@@ -14,12 +17,27 @@ Closed: VR-M, VR-W, XR-T, XR-E and X-SPEC — [`loop.done.md`](loop.done.md) R0 
 
 Open units, in each document's order. Closed units are in [`loop.done.md`](loop.done.md) R1.
 
+**Drive order** (2026-12-01; reversible): after ED-new (closed, #219), first the oldest ask still
+unmet on the installed build — message 23's pictures in the terminal ("kitty 터미널에서 왜 이미지
+표시안됨? … 그래픽 모드 지원해달라고 했잖아", 2026-12-01): **TP-kitty**, a cut of 10 §17's X6-preview,
+X6-image, X7-pick and X7-draw that draws an image's preview and its Enter view in kitty (its row is
+written by its PR in 10 §17), then the rest of X7-draw (iTerm2, sixel, half blocks) and X7-video. Then
+message 29's four asks, each core first — VE-look → UH-tree → UH-ask → HR-chain → HR-uncommit →
+SC-matrix → SC-view → SC-diff → SC-hunks → UH-view → UH-keep → HR-edit → HR-model → SC-gutter →
+SC-merge → SC-remote → SC-more → ED-units (VW-syntax, ED-find-wrap, ED-comment, ED-bracket) →
+HR-mergiraf → the rest of X-units. SC-matrix comes before every other SC unit (14 §9). WIP stays 1
+(the owner's plan of 2026-11-30).
+
 | ID | Status | What | Who |
 |---|---|---|---|
+| VE-look | 🔴 open | 12 §4.1: the viewer's text area on the skin's `view_paper` (black), single frame, ` VIEW ` badge and status field; the editor on Turbo blue, its frame as today, ` EDIT ` / ` EDIT* ` badge after `[■]` and status field, a bright yellow caret in the window; a text preview on the viewer's paper. It rewrites the 12 rows its §16 row names (owner message 29, item 2) | coder |
+| UH-units | 🔴 open | 13 §10's units, in the drive order: UH-tree (the arena, redo child, moves through the common ancestor, no step limit; 12's re-read reset kept), UH-ask (the branch-point question through Ctrl+K, earlier / later by node, time, save, branch point, Redo to this branch's leaf; Edit ▸ History), UH-view (the tree view in cells and the window; `D` by a `.diff` until SC-diff), UH-keep (the history folder with `original-<k>` and the log, a re-read as a node, attach on open, the recovery row by the last CURRENT, two sessions, forget; memory measured). Each rewrites the 12 rows its 13 §10 row names (owner message 29, item 1) | coder |
+| HR-units | 🔴 open | 15 §8's units, in the drive order: HR-chain (the in-memory rebuild, preflight, landing transaction, checks, tiers; drop's preflight), HR-uncommit (Take out to live changes…, its file list and dependents), HR-edit (Edit this file here… in the file row menu, its history keyed by commit; after UH-keep), HR-model (llmux: consent, request with timeout and Esc, validation, the proposals view), HR-mergiraf (optional structured merge). Each rewrites the 03 rows its 15 §8 row names (owner message 29, item 4) | coder |
+| SC-units | 🔴 open | 14 §10's units, in the drive order: SC-matrix (first: the index of the git and merge-conflict manifests and the core workbench list), SC-view, SC-diff, SC-hunks, SC-gutter (it takes 12's ED-git, EG-1 and the border's status letter), SC-merge, SC-remote, SC-more. Each rewrites the 03, 04 and 12 rows its 14 §10 row names (owner message 29, item 3) | coder |
 | VM-D0 | 🔴 open | 08 §13: 04 §2 and K-R1 brought to the shipped code | orchestrator |
 | WV-rest | 🔴 open | 09 §12's WV-C2 and WV-F, in its order (X-W1, WV-0, WV-E1, WV-C, WV-A, WV-B and WV-E2 are closed) | coder |
 | X-units | 🔴 open | 10 §17's units after X1–X5, which are closed (X4 with X4-state2, #190; X5 with 12's ED-layout, ED-stream, ED-recover and ED-progress, #196, #198, #200, #203; X6-regions, #211): X6-image, X6-image2, X6-media, X6-timeline, X6-media2, X6-preview; X7-pick, X7-draw, X7-video; XF. X4 has merged whole, so X6, X7 and XF are cut again from their code first (10 §17) | coder |
-| ED-units | 🔴 open | 12 §16's units after ED-buf, ED-enc, ED-ops, ED-save, ED-screen, ED-dialogs, ED-layout, ED-stream, ED-recover, ED-progress, ED-sel, ED-route and ED-new (closed), in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"): VW-syntax (E18: TOML, TypeScript, TSX, Dockerfile), ED-find-wrap (E45), ED-comment (E43 and §4's delete to line end), ED-git (E27), ED-bracket (E44). Each unit's PR writes its own rows of 12 | coder |
+| ED-units | 🔴 open | 12 §16's units after ED-buf, ED-enc, ED-ops, ED-save, ED-screen, ED-dialogs, ED-layout, ED-stream, ED-recover, ED-progress, ED-sel, ED-route and ED-new (closed), in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"): VW-syntax (E18: TOML, TypeScript, TSX, Dockerfile), ED-find-wrap (E45), ED-comment (E43 and §4's delete to line end), ED-bracket (E44) (ED-git is SC-gutter's, 14 §4.4). Each unit's PR writes its own rows of 12 | coder |
 
 ## Follow-ups found on the way (not units yet)
 

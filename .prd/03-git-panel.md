@@ -794,7 +794,8 @@ git 작업할 수 있도록").
 
 These rewrite commits of the current branch (or of a detached HEAD): ancestors of HEAD, from a base
 up to HEAD. Every one of them is a run of the **planner**; the quick edits are plans with one change,
-shown in their confirmation.
+shown in their confirmation. 15 adds two edits run in memory — Edit this file here… and Take out to
+live changes… — and gives `drop` a preflight of the commits above it (planned, 15 §1, §5).
 
 #### 7.8.1 Quick edits (from a commit's menu)
 
@@ -1219,13 +1220,13 @@ slot keeps the meaning it has in the file list where git has one, so a mis-press
 
 | Left out | Why |
 |---|---|
-| Code reviews kept across sessions (start, end, resume) | they need stored state per workspace and sopen saves nothing for the panel; the window-only `√` viewed mark (§6.1) keeps the useful part |
+| Code reviews kept across sessions (start, end, resume) | they need stored state per workspace and sopen saves nothing for the panel; the window-only `√` viewed mark (§6.1) keeps the useful part. 14 and 15 will keep per-repository state: the commit message history and drafts (14 §2), the llmux consent (15 §6) (planned) |
 | External directory diff (`difftool --dir-diff`) | a GUI diff tool runs where git runs — on a remote, nowhere useful; sopen's text viewer shows every diff |
 | Open a terminal in the repository | sopen has no terminal; F4 opens the editor, whose terminal is there |
 | File tree view of a commit's files (the inventory's tree / list switch) | the list with full paths fits a text pane; a tree is UI for little gain |
 | Every Git Graph setting (columns, date format and type, label alignment, graph style and colours, muting, tab icon, status-bar item, editor group, extension settings, menu-item visibility, shortcut settings, branch globs, emoji, Markdown, file encoding, initial branches, repository name, exported repository settings) | they configure VS Code integration or Git Graph's look; sopen's panel has one look (AGENTS.md) and window-only state |
 | Signature status of commits | needs the signer on the host where git runs, and is slow; git's config still decides signing (§3.3) |
-| Parts of a file when splitting or staging (hunks) | needs a patch editor; splitting and staging go file by file |
+| Parts of a file when splitting or staging (hunks) | needs a patch editor; splitting and staging go file by file. 14 reopens it (SC-hunks, planned) |
 | Plans over merge commits (`--rebase-merges`) | refused with the reason (§7.8.2); a base above the newest merge works |
 | Todo verbs `exec` (the owner's own commands), `break`, `label`, `reset`, `merge` in the planner | not asked for; `exec` is used only for sopen's message and author lines, `update-ref` only as `--update-refs` needs it (§7.8.2) |
 | A merge message typed in the merge dialog | git's message is used (`--no-edit`); Reword changes it after |

@@ -2,9 +2,9 @@
 
 Status: in-progress (opened 2026-11-24)
 
-This file fixes the target of the xtools workstream, which covers owner messages 18 and 20–23. It
-is not reinterpreted during the loop; a change of scope comes only from a new owner message, quoted
-here verbatim. (Message 19, the F-keys, belongs to the browser workstream: `../browser/ssot.md`.)
+This file fixes the target of the xtools workstream, which covers owner messages 18, 20–23 and 29.
+It is not reinterpreted during the loop; a change of scope comes only from a new owner message,
+quoted here verbatim. (Message 19, the F-keys, belongs to the browser workstream: `../browser/ssot.md`.)
 
 ## Owner messages (verbatim)
 
@@ -46,6 +46,25 @@ Message 25 (2026-11-27; it belongs to the CLI, 01 A18 — recorded here because 
 Message 26 (2026-11-27):
 
 > sopen 으로 url 넣으면 디폴트로 target의 xtools에서 브라우징해줘 지금은 아무것도 안되고 있음
+
+Message 29 (2026-12-01):
+
+> 1./ 그리고 에디터 중요한 것: undo랑 redo가 완벽하게 항상 모두 기록해서 10시간 테긋트 작업을 했어도 ctlr+z로 처음으로 돌아오고 다시 redo로 10시간 작업 끝까지 돌아갈수 있어야하고 중간에 undo하다가 분기점에서 직접 에디팅을 해도 이거 트리 구조로 작업 했던 모든 leaf 노드로 돌아갈수 있어야함 ctrl+z로 undo를 하다가 분기점에 도달하면 유저에게 물어줘 루트 노드가 출발점이고 처음 작업을 진행한 곳이 첫번째 leaf 노드고 거기서 undo를 해서 중간까지 왔다가 작업을 하면 새로운 leaf 노드가 생기는거고 이걸 완벽하게 트리구조로 어떻게든 보여주고 이런 트리를 완벽하게 서로 트래벌할 수 있게 해줘
+>
+> 이거 충분히 리서치하고 작업해줘 아마 비슷한 작업을 한 사람이 있을꺼야 에디터면 이 기능은 필수라고 생각함
+>
+>
+> 2. 그리고 텍스트 뷰어랑 에디터랑 지금 구분이 안감. 뭔가 ui적으로 뷰어와 에디터를 구분해줘야함
+>
+> 3. 그리고 git을 추가 해달란건 vscode에서 git 폴더에서 변경점과 staged로 옮기고 해당 staged된 내역만 커밋할수 있고 이런 작업을 할수 있는 그거 리서치해서 추가해줘
+> vscode에서 할수 있는 모든 기능이 다 들어가야함 /zworkflow:using-dotprd
+>
+> 4. git graph에서 있으면 좋은데 없는 기능 추가해줘.
+> 4.1 drop (commit) - 커밋 히스토리 중간에 있는 커밋 drop, edit (commit) 중간에 있는 커밋에서 편집하면 해당 시점의 diff가 적용된 파일을 불러와서 원하는대로 편집하고 저장하면 해당 커밋에 추가 됨. -> 이러면 아마 이후 커밋 떄문에 충돌날수 있는데 이건 알아서 처리하도록해줘. 어케 하지? 이거 아마 ai model로 충돌 처리 해야하려나? 이거 기계적으로 처리할수 있는지 리서치하고 없으면 prd까지만 만들어줘.
+>
+> 4.2 커밋 드랍하고 해당 드랍한 변겨점을 live changes로 갖구오는거 원하는대로 편집하거나 아니면 커밋하지 않고 버릴수도 있는걸 유저가 선택할수 있도록해줘. 이 기능 아주 필요함. 이때 해당 커밋에서 변경된 파일 리스트에서 고를수 있어야함. 모두 고르거나 일부만 고르거나 일부만 고르면 해당 커밋은 남는거고
+>
+> 이부분 충분히 리서치해서 기계적으로 처리할수 있으면 처리해주고 기계적으로 처리할 수 없으면 llmux를 연결하고 llmux를 통해서 모델에게 지시하고 충돌처리할 수 있도록 해줘 (리서치 필요 Ui를 어떻게 할지) 나는 sopen에 llmux 연결해서 충돌 처리 하게 할수 있으면 그렇게 구현해줘
 
 ## Fixed scope
 
@@ -90,6 +109,25 @@ Message 26 (2026-11-27):
      `--browser` keeps the system browser (09 §7). Its "nothing happens" half was a forward bug:
      a KDE HOST's `xdg-open` ran a missing `kfmclient` and reported success, because the forward
      did not import `KDE_SESSION_VERSION` (#160).
+6. **Undo that keeps everything, as a tree (message 29, item 1).** xtools's editor keeps every step
+   from the moment a file is opened — no count or size limit, nothing dropped by a Save, a re-read or a
+   change on disk — as a tree whose branches start where an undo was followed by an edit. Undo held
+   reaches the file as opened and Redo held returns along the same path; at a branch point sopen asks;
+   every leaf is numbered and a tree view reaches any node; the history outlives a close or a crash.
+   Contract: [`../13-undo-history.md`](../13-undo-history.md).
+7. **The viewer and the editor look different (message 29, item 2).** The text area's paper, the
+   frame, a mode badge and the status row's first field tell them apart at a glance (12 §4.1,
+   VE-look).
+8. **VS Code's source control (message 29, item 3).** Changes and staged changes, staging by file, hunk
+   and line, committing only what is staged, and every other command VS Code's built-in git extension
+   has — with its merge-conflict extension and the core source-control pieces they rely on (14 §9) —
+   each given a place in sopen or a stated reason. Contract:
+   [`../14-source-control.md`](../14-source-control.md).
+9. **History edits Git Graph lacks (message 29, item 4).** Drop a middle commit (there since 03 §7.8),
+   edit a file as of a middle commit and fold the edit into it (4.1), take a commit's changes — all
+   files or chosen ones — out into live changes (4.2), with the commits above rebuilt and their
+   conflicts settled mechanically where that loses nothing, and through llmux by a model, accepted per
+   hunk, where it does not. Contract: [`../15-history-rewrite.md`](../15-history-rewrite.md).
 
 Readings the workstream made on 2026-11-24 (reversible; the owner may change them):
 - "xtools" in message 18 is the same name message 22 gives the tool.
@@ -104,6 +142,19 @@ Readings the workstream made on 2026-11-24 (reversible; the owner may change the
 - What "3, the other view" is for a file whose default view is already text is decided in the spec.
 - Item 2 decides the architecture of items 3 and 4: they are not built as GUI-only screens before
   XR-T's decision.
+
+Readings of message 29 made on 2026-12-01 (reversible; the owner may change them):
+- "분기점에 도달하면 유저에게 물어줘": the Undo that lands on a branch point stops there with the
+  question on the status row; the next Ctrl+Z goes on; Ctrl+K then a digit, ← / → or Z (the tree), or
+  the window's buttons, answer it; every other key types or acts as usual (13 §4.2).
+- "뭔가 ui적으로 뷰어와 에디터를 구분": the editor's text area is blue and framed double with an
+  ` EDIT ` badge; the viewer's is black with ` VIEW ` (12 §4.1) — one skin token each.
+- "vscode에서 할수 있는 모든 기능": the index is VS Code 1.148.0's built-in git extension (183
+  commands), its merge-conflict extension (10) and the core workbench pieces the research lists; VS
+  Code UI that has no meaning in sopen is listed with the reason (14 §7, §9).
+- "이건 알아서 처리하도록해줘" and "기계적으로 처리할 수 없으면 llmux": mechanical first (an in-memory
+  rebuild with a preflight); a model only for content conflicts, proposing, the owner picking, never
+  committing, after a per-repository consent (15 §6).
 
 ## Not in scope
 
