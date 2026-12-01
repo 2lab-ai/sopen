@@ -109,8 +109,8 @@ Readings of message 29 (reversible; the owner may change them):
   `saving folds into <short X> "<subject>"`.
 - **Its history** — and with it its unsaved state, 12 §9.5's journal once 13's UH-keep has moved that
   into the history (13 §6) — is keyed by (repository, commit, path), not by the file's place:
-  `<cache>/.history/<host>/<top level>/@<commit>/<path>.history/`, 13 §6's folder in every other
-  respect. The bytes sit in the window's revision space (`<cache>/.revisions/<window>/<n>/<name>`,
+  `<cache>/.history/<host>/<sha256 of top level, commit and path>.<encoding>[-bom]/`, 13 §6's folder in
+  every other respect (its `path` file names the three). The bytes sit in the window's revision space (`<cache>/.revisions/<window>/<n>/<name>`,
   removed when the window closes, 03 §6.2–§6.3), whose folder the next window sweeps after a crash
   (`src/cache.rs:733-735`), and 12 §9.5 finds a journal only by F4 on the same path; neither could
   find these edits again.

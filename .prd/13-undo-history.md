@@ -179,10 +179,11 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
 ## 6. Persistence (UH-keep)
 
 - **Where**: a folder of its own under the cache, beside the journals:
-  `<cache>/.history/<host>/<abs path>.<encoding>[-bom].history/` — owner-only, created exclusively,
-  never through a link (07 §3's rules), keyed by the host (`cache::host_key`, as 12 §9.5's journals),
-  the file's real path, and the encoding and BOM it is read in, named with journal_home's strict-suffix
-  rule (`src/journal.rs:1199-1232`) so a file named like another's history folder never nests in it.
+  `<cache>/.history/<host>/<sha256 of the real path>.<encoding>[-bom]/` — owner-only, created
+  exclusively, never through a link (07 §3's rules), keyed by the host (`cache::host_key`, as 12 §9.5's
+  journals), the file's real path (hashed, and written in full in the folder's `path` file, which the
+  attach checks), and the encoding and BOM it is read in. The hashed name keeps every history its own
+  folder: none sits inside another's, whatever the files are called.
   A file read in two encodings has two histories, each attached when the file is read in its own. It is **kept after a clean close**, which removes 12 §9.5's journal today, until the
   owner forgets it (§8).
 - **What it holds**:
@@ -225,8 +226,9 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
   - **Encoding and BOM first**: the folder is the one keyed by the read's encoding and BOM, so a read
     in another encoding attaches that encoding's history (or starts one) and leaves the other folder
     as it is; the status row says so when another encoding's history exists —
-    `editor.rs also has a history in UTF-16LE (BOM): F4 in that encoding attaches it`. Only a log that
-    fails its checks (version, CRC before any record, owner) is renamed aside
+    `editor.rs also has a history in UTF-16LE (BOM): F4 in that encoding attaches it` — and when that
+    history has unsaved edits from a dead session, `editor.rs has unsaved edits from <date> in UTF-16LE
+    (BOM): F4 in that encoding restores them`. Only a log that fails its checks (below) is renamed aside
     (`….history-aside-<stamp>`, never removed), with the line saying why.
   - Then the file's raw-bytes SHA-256 against the log's SAVE and ORIGINAL records:
     - **the last CURRENT of every dead session is a saved node** (or the root) that equals the file
@@ -241,8 +243,8 @@ command, so a terminal that cannot send a key loses nothing. None of these asks:
       says which (`at S2, 2026-11-30 14:02`);
     - equal to nothing → attaches, and a node `changed outside sopen` (the new bytes as original
       k + 1) is added as a child of the last saved node, so every older state stays reachable.
-  - A log that fails its checks — its version, a bad record before its last, an ORIGINAL whose file
-    is missing or whose hash fails, not the owner's — is not used: the folder is kept aside as above,
+  - **A log that fails its checks** — its version, a bad record before its last, an ORIGINAL whose file
+    is missing or whose hash fails, a folder not the owner's — is not used: the folder is kept aside as above,
     and the status row says why.
 - **Discard** — the close prompt's or the recovery row's — drops the unsaved state as current and
   keeps every node: it appends a CURRENT at the file's saved node. Nothing in the folder is removed.
