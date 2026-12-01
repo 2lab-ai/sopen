@@ -14,12 +14,13 @@
 //!   else the window size's pixel fields over its cells (`TIOCGWINSZ`) when they are not zero,
 //!   else 8×16; after a resize the window size's first ([`resized_cell_size`]: a font size
 //!   changed is a resize), else the start's answer, else 8×16.
-//! - **Drawing** ([`Kitty::frame`]): a picture is sent once per picture and size — scaled into its
+//! - **Drawing** ([`Kitty::frame`]): a picture is sent once per picture and size — fitted to its
 //!   region's pixels (its cells × the cell's size), its aspect kept, centred on the picture's black
-//!   as the window paints it ([`fitted`]); a picture smaller than that goes at its own size in the
-//!   region's shape, which the terminal scales up ([`sent_size`]) — RGBA zlib-compressed at its
-//!   fast level, base64 in chunks of at most 4096 ([`transmit`]), with `q=2` on each so the
-//!   terminal answers nothing — and placed at its region's
+//!   as the window paints it ([`fitted`]): scaled down into them, or a smaller one magnified by
+//!   nearest neighbour as the window's texture is, by its whole factor, on a canvas of the
+//!   region's shape with even margins that the terminal stretches by the rest (less than 2) —
+//!   RGBA zlib-compressed at its default level, base64 in chunks of at most 4096 ([`transmit`]), with
+//!   `q=2` on each so the terminal answers nothing — and placed at its region's
 //!   top-left cell over all its cells ([`place`]; `C=1`, the cursor stays) only when it is new or
 //!   has moved: a frame where nothing changed sends nothing for it. A region a cell layer covers
 //!   any cell of (a dialog, the key help) has its placement deleted ([`unplace`]: the data kept,
@@ -33,6 +34,7 @@ use crate::config::Pictures;
 use crate::gui::cells::{Cells, Picture};
 use crate::gui::chrome;
 use anyhow::{bail, Result};
+use image::imageops::FilterType;
 use image::RgbaImage;
 use std::io::Write;
 
@@ -178,12 +180,14 @@ fn command(keys: &str, payload: &str) -> String {
 }
 
 /// `picture` sent as image `id`, nothing shown yet: RGBA (`f=32`) zlib-compressed (`o=z`, its
-/// fast level), base64 in chunks of at most [`CHUNK`] — the first with the keys, each after it
+/// default level: a picture magnified by nearest neighbour repeats its rows, which the fast level
+/// misses — 947 KB against 195 KB for kitty's 2170 × 1100 view of a 320 × 200 PNG [M]), base64 in
+/// chunks of at most [`CHUNK`] — the first with the keys, each after it
 /// with only `m` (`m=1` while more follow, `m=0` the last) and `q` — `q=2` on every chunk: the
 /// terminal answers none of them, not even an error (an answer would reach the input as keys).
 pub(crate) fn transmit(id: u32, picture: &RgbaImage) -> String {
     let (w, h) = picture.dimensions();
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     // A write into memory does not fail.
     let _ = z.write_all(picture.as_raw());
     let packed = z.finish().unwrap_or_default();
@@ -226,54 +230,60 @@ pub(crate) fn free(id: u32) -> String {
 /// Every picture on the screen deleted, its data with it (`d=A`).
 pub(crate) const DELETE_ALL: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 
-/// `picture` as it is sent for a region of `w` × `h` pixels: scaled to fit — nearest-neighbour up,
-/// as the window's texture magnifies; a triangle filter down — its aspect kept, centred on the
-/// picture's black and laid over it, every pixel opaque (a transparent one shows that black, as
-/// the window paints its own under the texture), so the cells under the region never show
-/// through.
+/// `picture` as it is sent for a region of `w` × `h` pixels (its cells × the cell's size),
+/// which the terminal stretches this canvas over (`c`, `r`): its aspect kept, every pixel opaque —
+/// centred on the picture's black and laid over it (a transparent pixel shows that black, as the
+/// window paints its own under the texture), so the cells under the region never show through.
+///
+/// - **No larger than the region** (it fills it at its size or less): scaled down into the
+///   region's pixels with a triangle filter, at a whole pixel's offset from the centre at most.
+/// - **Smaller**: magnified as the window magnifies its texture, by nearest neighbour — by the
+///   whole factor k = ⌊fit⌋ here, each pixel a k × k block, and by the terminal for the rest of
+///   it, at least 1 and less than 2 (kitty smooths that part) — on a canvas of the region's shape
+///   at that scale, its margins even, so the picture's centre is the canvas's and the region's
+///   (review round 2: a margin of an odd number of the picture's own pixels cannot be split, and
+///   put a 2 × 1 picture in the top half of a square). A canvas side is the region's over the
+///   rest of the factor, rounded to whole pixels: less than one in error, so the aspect is kept
+///   within two of the region's pixels.
 pub(crate) fn fitted(picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let back = chrome::PALETTE.picture_back;
-    let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([back.r(), back.g(), back.b(), 255]));
+    let back = image::Rgba([back.r(), back.g(), back.b(), 255]);
     let (pw, ph) = picture.dimensions();
     if pw == 0 || ph == 0 || w == 0 || h == 0 {
-        return canvas;
-    }
-    let scale = (f64::from(w) / f64::from(pw)).min(f64::from(h) / f64::from(ph));
-    let side = |n: u32, room: u32| ((f64::from(n) * scale).round() as u32).clamp(1, room);
-    let (sw, sh) = (side(pw, w), side(ph, h));
-    let filter = match scale > 1.0 {
-        true => image::imageops::FilterType::Nearest,
-        false => image::imageops::FilterType::Triangle,
-    };
-    let scaled;
-    let shown = match (sw, sh) == (pw, ph) {
-        true => picture,
-        false => {
-            scaled = image::imageops::resize(picture, sw, sh, filter);
-            &scaled
-        }
-    };
-    let (x, y) = (i64::from((w - sw) / 2), i64::from((h - sh) / 2));
-    image::imageops::overlay(&mut canvas, shown, x, y);
-    canvas
-}
-
-/// The pixels a picture of `own` pixels is sent at for a region of `region` pixels: the region's
-/// own when the picture fills it at its size or less (it is scaled down into it); else — a
-/// picture smaller than the region — the region's shape at the picture's scale, so the picture
-/// goes at its own size, its margins with it, and the terminal scales it up to the cells (never
-/// more pixels than the picture has along the side it fills).
-pub(crate) fn sent_size(own: (u32, u32), region: (u32, u32)) -> (u32, u32) {
-    let ((pw, ph), (w, h)) = (own, region);
-    if pw == 0 || ph == 0 || w == 0 || h == 0 {
-        return region;
+        return RgbaImage::from_pixel(w.max(1), h.max(1), back);
     }
     let fit = (f64::from(w) / f64::from(pw)).min(f64::from(h) / f64::from(ph));
-    if fit <= 1.0 {
-        return region;
-    }
-    let side = |n: u32| ((f64::from(n) / fit).round() as u32).max(1);
-    (side(w), side(h))
+    let scaled;
+    let (canvas, shown) = if fit >= 1.0 {
+        let k = (fit.floor() as u32).max(1);
+        let rest = fit / f64::from(k);
+        let (sw, sh) = (pw * k, ph * k);
+        // Half of the canvas's room around the picture, whole pixels: even margins.
+        let margin = |room: u32, n: u32| {
+            ((f64::from(room) / rest - f64::from(n)) / 2.0)
+                .round()
+                .max(0.0) as u32
+        };
+        let canvas = (sw + 2 * margin(w, sw), sh + 2 * margin(h, sh));
+        let shown = match k {
+            1 => picture,
+            _ => {
+                scaled = image::imageops::resize(picture, sw, sh, FilterType::Nearest);
+                &scaled
+            }
+        };
+        (canvas, shown)
+    } else {
+        let side = |n: u32, room: u32| ((f64::from(n) * fit).round() as u32).clamp(1, room);
+        let (sw, sh) = (side(pw, w), side(ph, h));
+        scaled = image::imageops::resize(picture, sw, sh, FilterType::Triangle);
+        ((w, h), &scaled)
+    };
+    let mut out = RgbaImage::from_pixel(canvas.0, canvas.1, back);
+    let (sw, sh) = shown.dimensions();
+    let (x, y) = ((canvas.0 - sw) / 2, (canvas.1 - sh) / 2);
+    image::imageops::overlay(&mut out, shown, i64::from(x), i64::from(y));
+    out
 }
 
 /// A picture region of a screen, as the terminal lays it (`term::compose`): its pixels, its
@@ -384,7 +394,7 @@ impl Kitty {
                 None => {
                     let id = self.next;
                     self.next = self.next.checked_add(1).unwrap_or(1);
-                    let (w, h) = sent_size(s.picture.pixels.dimensions(), want.1);
+                    let (w, h) = want.1;
                     after.push_str(&transmit(id, &fitted(&s.picture.pixels, w, h)));
                     self.sent.push(Sent {
                         key: want.0,

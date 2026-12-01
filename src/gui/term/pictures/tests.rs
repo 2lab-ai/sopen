@@ -167,7 +167,7 @@ fn tp_kitty_a_3_by_2_picture_is_these_bytes() {
     let sent = transmit(7, &picture);
     assert_eq!(
         sent,
-        "\x1b_Ga=t,f=32,s=3,v=2,o=z,i=7,q=2,m=0;eAFjYGD4n8Kg8f8EQ8B/hhMa/1NOBPw/caLiPwB4XgwT\x1b\\"
+        "\x1b_Ga=t,f=32,s=3,v=2,o=z,i=7,q=2,m=0;eJxjYGD4n8Kg8f8EQ8B/hhMa/1NOBPw/caLiPwB4XgwT\x1b\\"
     );
     assert_eq!(
         unpacked(&sent),
@@ -210,20 +210,27 @@ fn tp_kitty_a_large_picture_goes_in_chunks_of_4096() {
     assert_eq!(unpacked(&sent), picture.as_raw().as_slice());
 }
 
-/// What a picture is sent at (review round 1): the region's pixels when the picture is as large
-/// or larger; a smaller one at its own size along the side it fills, the region's shape kept.
+/// What a picture is sent at: the region's pixels when the picture is as large or larger; a
+/// smaller one at its whole factor of its own size, nearest neighbour, on a canvas of the region's
+/// shape at that scale — the terminal stretches it by the rest, less than 2 (review round 2;
+/// round 1 sent its own size, padded unevenly).
 #[test]
-fn tp_kitty_a_picture_is_sent_at_no_more_than_its_own_size() {
-    assert_eq!(sent_size((3, 2), (200, 200)), (3, 3));
-    assert_eq!(sent_size((100, 50), (200, 200)), (100, 100));
+fn tp_kitty_a_picture_is_sent_at_its_whole_factor_at_most() {
+    let px = |w, h| RgbaImage::from_pixel(w, h, image::Rgba([9, 9, 9, 255]));
+    let sent = |own: (u32, u32), w, h| fitted(&px(own.0, own.1), w, h).dimensions();
+    // 3 × 2 in 200 × 200: fit 66.7, k 66 — 198 × 132 on a 198 × 198 canvas.
+    assert_eq!(sent((3, 2), 200, 200), (198, 198));
+    // 100 × 50: k 2, its own fill.
+    assert_eq!(sent((100, 50), 200, 200), (200, 200));
     assert_eq!(
-        sent_size((200, 100), (200, 200)),
+        sent((200, 100), 200, 200),
         (200, 200),
         "it fills one side: the region"
     );
-    assert_eq!(sent_size((800, 400), (200, 200)), (200, 200));
-    // The 2170 × 1100 view of a 320 × 200 picture (kitty, 2026-12-01): 395 × 200.
-    assert_eq!(sent_size((320, 200), (2170, 1100)), (395, 200));
+    assert_eq!(sent((800, 400), 200, 200), (200, 200), "larger: the region");
+    // The 2170 × 1100 view of a 320 × 200 picture (kitty, 2026-12-01): k 5, 1600 × 1000 on a
+    // 1972 × 1000 canvas.
+    assert_eq!(sent((320, 200), 2170, 1100), (1972, 1000));
 }
 
 /// A picture is scaled into its region's pixels with its aspect kept, centred on black, every
@@ -297,12 +304,12 @@ fn tp_kitty_a_picture_is_sent_once_placed_when_it_moves_and_deleted_when_covered
         (actions(&before), actions(&after)),
         (vec![], vec!["t1".into(), "p1".into()])
     );
-    // A 3 × 2 picture for 200 × 200 pixels of cells: sent at no more than its own size, its
-    // margins kept — 3 × 3 — and placed over all the cells, which the terminal scales it to
-    // (review round 1).
+    // A 3 × 2 picture for 200 × 200 pixels of cells: sent at its whole factor 66 by nearest
+    // neighbour on a 198 × 198 canvas, and placed over all the cells, which the terminal
+    // stretches it to (review rounds 1 and 2).
     assert!(
-        after.contains("s=3,v=3,"),
-        "at most its own size: {after:?}"
+        after.contains("s=198,v=198,"),
+        "its whole factor: {after:?}"
     );
     assert!(
         after.contains("\x1b[4;5H\x1b_Ga=p,i=1,p=1,c=20,r=10,C=1,q=2\x1b\\"),
@@ -365,4 +372,174 @@ fn tp_kitty_two_regions_of_one_picture_are_two_placements_of_one_image() {
     );
     let (before, _) = k.frame(&[shown(1, a, true), shown(1, b, false)]);
     assert!(before.contains("a=d,d=i,i=1,p=2"), "{before:?}");
+}
+
+/// What the terminal shows of one picture drawn by `Kitty::frame` alone in cells `at` with cells
+/// of `cell` pixels: the rendered content's bounds on screen, in pixels from the region's corner
+/// (left, top, right, bottom) — read back from the transmit's size and payload (the picture's
+/// own pixels told from the black padding around them), the place's `c` / `r` and `X` / `Y`
+/// (none: 0), and the cell's size, as kitty lays a placement over its `c` × `r` cells.
+fn rendered(own: (u32, u32), at: Cells, cell: (u16, u16)) -> (f64, f64, f64, f64) {
+    // Red where the picture is: the padding is the picture's black.
+    let red = RgbaImage::from_pixel(own.0, own.1, image::Rgba([255, 0, 0, 255]));
+    let mut k = Kitty::new(cell);
+    let picture = Picture {
+        key: 1,
+        pixels: std::sync::Arc::new(red),
+    };
+    let (_, after) = k.frame(&[Shown {
+        picture,
+        at,
+        whole: true,
+    }]);
+    let first = after.split("\x1b_G").nth(1).expect("a transmit");
+    let keys = first.split(';').next().unwrap();
+    let get = |keys: &str, k: &str| -> Option<f64> {
+        (keys.split(','))
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(|v| v.parse().unwrap())
+    };
+    let (s, v) = (get(keys, "s").unwrap(), get(keys, "v").unwrap());
+    // The transmit's chunks, before the cursor's move to the place.
+    let sent = &after[..after.find("\x1b[").expect("the cursor moved to the place")];
+    let raw = unpacked(sent);
+    assert_eq!(raw.len() as f64, s * v * 4.0, "the payload is s × v RGBA");
+    let place = after
+        .split("\x1b_G")
+        .find(|c| c.starts_with("a=p"))
+        .expect("a place");
+    let place = place.trim_end_matches("\x1b\\");
+    let (c, r) = (get(place, "c").unwrap(), get(place, "r").unwrap());
+    let (x0, y0) = (
+        get(place, "X").unwrap_or(0.0),
+        get(place, "Y").unwrap_or(0.0),
+    );
+    let (shown_w, shown_h) = (c * f64::from(cell.0) - x0, r * f64::from(cell.1) - y0);
+    let (sx, sy) = (shown_w / s, shown_h / v);
+    let (w, h) = (s as usize, v as usize);
+    let red_at = |x: usize, y: usize| raw[(y * w + x) * 4] == 255 && raw[(y * w + x) * 4 + 1] == 0;
+    let cols: Vec<usize> = (0..w).filter(|&x| (0..h).any(|y| red_at(x, y))).collect();
+    let rows: Vec<usize> = (0..h).filter(|&y| (0..w).any(|x| red_at(x, y))).collect();
+    let (l, rgt) = (
+        *cols.first().unwrap() as f64,
+        *cols.last().unwrap() as f64 + 1.0,
+    );
+    let (t, b) = (
+        *rows.first().unwrap() as f64,
+        *rows.last().unwrap() as f64 + 1.0,
+    );
+    (x0 + l * sx, y0 + t * sy, x0 + rgt * sx, y0 + b * sy)
+}
+
+/// Review round 2: a picture drawn small in a large region, or large, is centred within ±1
+/// screen pixel and keeps its aspect within 1 % — read from what is rendered (payload, padding,
+/// `c` / `r`, `X` / `Y`, the cell's size), not from the transmitted size: a 2 × 1, a 16 × 16 and
+/// a 320 × 200 picture in a square region (20 × 10 cells of 10 × 20) and a wide one (155 × 44
+/// of 14 × 25, the 2170 × 1100 view of kitty's receipt).
+#[test]
+fn tp_kitty_the_rendered_picture_is_centred_and_keeps_its_aspect() {
+    let regions = [
+        (Cells::new(3, 2, 20, 10), (10, 20)),
+        (Cells::new(1, 3, 155, 44), (14, 25)),
+    ];
+    for (at, cell) in regions {
+        let (w, h) = (
+            f64::from(at.width) * f64::from(cell.0),
+            f64::from(at.height) * f64::from(cell.1),
+        );
+        for own in [(2, 1), (16, 16), (320, 200)] {
+            let (l, t, r, b) = rendered(own, at, cell);
+            let what = format!("{own:?} in {w}×{h}: ({l:.1}, {t:.1})–({r:.1}, {b:.1})");
+            assert!(
+                ((l + r) / 2.0 - w / 2.0).abs() <= 1.0,
+                "centred across: {what}"
+            );
+            assert!(
+                ((t + b) / 2.0 - h / 2.0).abs() <= 1.0,
+                "centred down: {what}"
+            );
+            let fit = (w / f64::from(own.0)).min(h / f64::from(own.1));
+            let (fw, fh) = (f64::from(own.0) * fit, f64::from(own.1) * fit);
+            assert!(
+                ((r - l) - fw).abs() <= 1.0 && ((b - t) - fh).abs() <= 1.0,
+                "fitted: {what}"
+            );
+            let aspect = ((r - l) / (b - t)) / (f64::from(own.0) / f64::from(own.1));
+            assert!(
+                (aspect - 1.0).abs() <= 0.01,
+                "its aspect: {what} ({aspect:.4})"
+            );
+        }
+    }
+}
+
+/// Review round 2: a picture smaller than its region is sent upscaled by its whole factor
+/// k = ⌊fit⌋ with nearest neighbour, as the window magnifies its texture — each source pixel a
+/// k × k block of its own colour in the payload, nothing smoothed — and the terminal scales only
+/// the rest, at least 1 and less than 2: a 16 × 16 picture in 2170 × 1100 pixels (fit 68.75) is
+/// 1088 × 1088 of it, 68 a pixel.
+#[test]
+fn tp_kitty_a_small_picture_is_sent_nearest_upscaled_by_its_whole_factor() {
+    let own = RgbaImage::from_fn(16, 16, |x, y| {
+        image::Rgba([(x * 16) as u8, (y * 16) as u8, 7, 255])
+    });
+    let mut kitty = Kitty::new((14, 25));
+    let picture = Picture {
+        key: 1,
+        pixels: std::sync::Arc::new(own.clone()),
+    };
+    let at = Cells::new(0, 0, 155, 44);
+    let (_, after) = kitty.frame(&[Shown {
+        picture,
+        at,
+        whole: true,
+    }]);
+    let keys = after
+        .split("\x1b_G")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let get = |k: &str| -> usize {
+        (keys.split(','))
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (s, v) = (get("s"), get("v"));
+    let raw = unpacked(&after[..after.find("\x1b[").unwrap()]);
+    let px = |x: usize, y: usize| &raw[(y * s + x) * 4..(y * s + x) * 4 + 4];
+    // The content's corner: the first pixel of the picture's own blue.
+    let corner = (0..s * v).find(|&i| raw[i * 4 + 2] == 7).unwrap();
+    let (ox, oy) = (corner % s, corner / s);
+    let k = 68;
+    for y in 0..16 {
+        for x in 0..16 {
+            let want = own.get_pixel(x as u32, y as u32).0;
+            for (dx, dy) in [
+                (0, 0),
+                (k - 1, 0),
+                (0, k - 1),
+                (k - 1, k - 1),
+                (k / 2, k / 3),
+            ] {
+                assert_eq!(
+                    px(ox + x * k + dx, oy + y * k + dy),
+                    want,
+                    "source ({x},{y}) is a {k} × {k} block of its colour"
+                );
+            }
+        }
+    }
+    // It fills the height (1088 of 1088); across, its margins are black and even.
+    assert_eq!((oy, v), (0, 16 * k), "the height filled");
+    assert_eq!(s - (ox + 16 * k), ox, "even margins across");
+    assert_eq!(px(ox + 16 * k, 0), [0, 0, 0, 255], "black beside it");
+    let rest = (155.0 * 14.0) / s as f64;
+    assert!(
+        (1.0..2.0).contains(&rest),
+        "the terminal scales the rest: {rest}"
+    );
 }
