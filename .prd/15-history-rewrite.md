@@ -319,8 +319,12 @@ Readings of message 29 (reversible; the owner may change them):
   line match §2.
 - HR-8 Receipts: the TUI dialogs captured in cells; the window's in a screenshot.
 - HR-9 A landing cut short (the work-tree step made to fail after the ref transaction): the status line
-  of §2, and Undo restores refs and work tree — 15's backup groups have their `worktree` item chosen by
-  default in 03 §8.3's restore, as `fold`'s, so its `reset --hard HEAD` runs before the refs move back.
+  of §2, and Undo restores refs and work tree. For a work-tree-updating landing (4.1's Edit this file
+  here…, drop's in-memory run) the group's `worktree` item is chosen by default in 03 §8.3's restore,
+  as `fold`'s, so its `reset --hard HEAD` runs before the refs move back; a Take out landing (4.2)
+  keeps §4's mixed route even after a failed landing — `reset --mixed OLD` and the index from the
+  `worktree` backup, never the hard reset, which would leave the taken files at NEW and delete an
+  added one (§4).
 - HR-10 Edit at X, kill sopen, open a new window → the commit's file row says `unsaved edit at <short
   X> — Restore · Discard`; Restore → the editor at X with the edits; Discard → the row gone, the
   nodes still in the history's tree. A rewrite that lands → the folder under X′'s key, its node
