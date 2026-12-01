@@ -8,7 +8,9 @@
 //!   the F-key aliases and the clickable row (04 §6.1), then where ⌘ and Ctrl apply.
 //! - **One text in both backends** (10 T27): keys are named by [`Mods::prefix`], the same on
 //!   every machine (`Ctrl/⌘+R`, `⌘+Backspace`), so the window and the terminal on one machine
-//!   read alike; it lists the rows this machine can press ([`keys::rows`]: no ⌘⌫ off a Mac).
+//!   read alike; it lists the rows this machine can press ([`keys::rows`]: no ⌘⌫ off a Mac). The
+//!   terminal's page has one line more, its last: the pictures in force and where they came from
+//!   (10 §8, `pictures: kitty (answered)`; [`set_terminal_line`]), which a window has none of.
 //! - **Who opens it**: a window of its own on F1 ([`super::own_keys`]); the browser on
 //!   `keys::Command::Help` with its context's page (S1-E). [`open`] puts it on screen.
 //! - **It is cells** (10 §4–§6), the same in the window and the terminal (TS-1): a box on the
@@ -413,8 +415,15 @@ fn open_id() -> egui::Id {
     egui::Id::unique("sopen-key-help")
 }
 
-/// Shows `page` over the window, from the next pass on (and this one's end).
-pub(crate) fn open(ctx: &egui::Context, page: Page) {
+/// Shows `page` over the window, from the next pass on (and this one's end) — in the terminal
+/// with the terminal's own line last ([`set_terminal_line`]).
+pub(crate) fn open(ctx: &egui::Context, mut page: Page) {
+    if let Some(TerminalLine(line)) = ctx.data(|d| d.get_temp(terminal_line_id())) {
+        page.lines.push(Line {
+            keys: String::new(),
+            what: line,
+        });
+    }
     ctx.data_mut(|d| {
         d.insert_temp(
             open_id(),
@@ -425,6 +434,28 @@ pub(crate) fn open(ctx: &egui::Context, page: Page) {
         )
     });
     ctx.request_repaint();
+}
+
+/// The terminal's line of every page: the pictures in force and where they came from (10 §8,
+/// `pictures: kitty (answered)`). A window has none.
+#[derive(Debug, Clone, Default)]
+struct TerminalLine(String);
+
+fn terminal_line_id() -> egui::Id {
+    egui::Id::unique("sopen-help-terminal-line")
+}
+
+/// The line the help shows last in `ctx`, the terminal's (`term`, once its probe has answered);
+/// `None` when it is let go.
+pub(crate) fn set_terminal_line(ctx: &egui::Context, line: Option<String>) {
+    ctx.data_mut(|d| match line {
+        Some(line) => {
+            d.insert_temp(terminal_line_id(), TerminalLine(line));
+        }
+        None => {
+            d.remove_temp::<TerminalLine>(terminal_line_id());
+        }
+    });
 }
 
 /// Whether the help screen is on screen (the viewer's view keys wait for it: 08 §4's Question).

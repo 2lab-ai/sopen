@@ -838,6 +838,7 @@ mod legacy {
             term::Probed {
                 kitty: false,
                 ambiguous: false,
+                ..Default::default()
             }
         }
         fn drop_input(&mut self) {}

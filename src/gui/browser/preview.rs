@@ -24,7 +24,9 @@
 //!   (`Window::set_shown(false)`), so a streamed one does not poll its file (06 §5).
 //! - **The side in cells** ([`Host::ui`], 10 §17's X3-preview): its frame titled with the file,
 //!   and the line of what is known of its preparation, wrapped by cells; a text or hex preview
-//!   paints its own cells inside the frame. A preview egui draws keeps egui's frame until X6.
+//!   paints its own cells inside the frame, and so does an image's in a terminal (TP-kitty: its
+//!   frame, the picture a region the terminal draws where it can). A preview egui draws keeps
+//!   egui's frame until X6.
 
 use super::ops::dialog;
 use super::prepare::{self, Budget, HandedOver, Pages, Preview, PreviewRequest, Previewed};
@@ -527,11 +529,12 @@ impl Host {
     /// pass's input withheld (02 §4.4: no key, click, drag or wheel reaches a previewed viewer), or
     /// what is known of its preparation. The frame and that line are cells — those `under` a
     /// dialog of the list's, and under the key help, blanked first (cells.rs: one buffer over
-    /// another) — and a text or hex preview paints its own cells inside them. A preview egui
-    /// still draws (an image, a video, a sound, a page, the info card) keeps egui's frame, its
-    /// line egui's too, until X6: its side is egui's whole, one hand-off box in a terminal, never
-    /// a box in a frame. Which frame ([`Frame`]): a ready preview's own; else the last ready one's
-    /// of the same file (it is prepared again); else the file's name's ([`Host::frame_by_name`]).
+    /// another) — and a text or hex preview paints its own cells inside them, as an image's does
+    /// in a terminal (TP-kitty). A preview egui still draws (a video, a sound, a page, the info
+    /// card; an image in a window) keeps egui's frame, its line egui's too, until X6: its side is
+    /// egui's whole, one hand-off box in a terminal, never a box in a frame. Which frame
+    /// ([`Frame`]): a ready preview's own; else the last ready one's of the same file (it is
+    /// prepared again); else the file's name's ([`Host::frame_by_name`]).
     pub fn ui(&mut self, ui: &mut egui::Ui, grid: &Grid, side: Cells, under: &[Cells]) {
         let Some(want) = self.display.clone() else {
             return;
@@ -549,7 +552,7 @@ impl Host {
             None => Some(self.progress(&want)),
         };
         let frame = match &self.shown {
-            Some(Shown::Ready(preview)) if in_cells(preview) => Frame::Cells,
+            Some(Shown::Ready(preview)) if in_cells(&ctx, preview) => Frame::Cells,
             Some(Shown::Ready(_)) => Frame::Egui,
             _ => match self.framed {
                 Some(frame) => frame,
@@ -622,18 +625,20 @@ impl Host {
     }
 
     /// The frame of a side whose file, named `name`, has no ready preview yet: egui's where
-    /// what is made of it is egui's by its name — a picture, a video or a sound by their
-    /// extension, a page file whose page is its default view by its name alone (`.html`,
-    /// `.htm`: 09 §5) where pages show (09 §4) — and cells otherwise. Where the name does not
-    /// tell, the side changes frames once, when its preview is ready: a name framed in cells
-    /// whose preview is the info card (its time budget hit; a file missing, unreadable, special
-    /// or a broken link), a link whose target is of another kind than its name, a `.ts` that is
-    /// a video, a styled `.xml` (its page).
+    /// what is made of it is egui's by its name — a picture (in a window: a terminal frames it
+    /// in cells, TP-kitty), a video or a sound by their extension, a page file whose page is its
+    /// default view by its name alone (`.html`, `.htm`: 09 §5) where pages show (09 §4) — and
+    /// cells otherwise. Where the name does not tell, the side changes frames once, when its
+    /// preview is ready: a name framed in cells whose preview is the info card (its time budget
+    /// hit; a file missing, unreadable, special or a broken link), a link whose target is of
+    /// another kind than its name, a `.ts` that is a video, a styled `.xml` (its page).
     fn frame_by_name(&self, ctx: &egui::Context, name: &str) -> Frame {
-        let egui = matches!(
-            crate::kind::by_extension(name),
-            Some(Kind::Image | Kind::Video | Kind::Audio)
-        ) || (crate::kind::page_default(name, &[])
+        let terminal = crate::gui::in_terminal(ctx);
+        let egui = match crate::kind::by_extension(name) {
+            Some(Kind::Image) => !terminal,
+            Some(Kind::Video | Kind::Audio) => true,
+            _ => false,
+        } || (crate::kind::page_default(name, &[])
             && self.pages_here(ctx, name).shown());
         if egui {
             Frame::Egui
@@ -671,12 +676,13 @@ impl Host {
     }
 }
 
-/// Whether `preview` paints its own cells (10 §4, [`crate::gui::Window::paints_cells`]): the
-/// text and hex views, in cells since X3-text and X3-hex, a page file's source among them (how
-/// a terminal previews a page, VM-8). An image, a video, a sound, a page and the info card are
-/// egui's until X6.
-fn in_cells(preview: &Preview) -> bool {
-    preview.embedded.window.paints_cells()
+/// Whether `preview` paints its own cells in `ctx`'s backend (10 §4,
+/// [`crate::gui::Window::paints_cells_in`]): the text and hex views, in cells since X3-text and
+/// X3-hex, a page file's source among them (how a terminal previews a page, VM-8); an image in a
+/// terminal (TP-kitty: its frame in cells, the picture a region). A video, a sound, a page, the
+/// info card — and an image in a window — are egui's until X6.
+fn in_cells(ctx: &egui::Context, preview: &Preview) -> bool {
+    preview.embedded.window.paints_cells_in(ctx)
 }
 
 /// `text` at the top of `inner` in an egui frame, wrapped at its width by egui: in a terminal the

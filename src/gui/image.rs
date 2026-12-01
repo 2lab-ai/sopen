@@ -17,6 +17,11 @@
 //! [`Doc::decode_checked`] are the preview's budget checks (the header before the decode, a stop
 //! at every read of it), [`fitted`] the picture it shows, made off the window's thread.
 //!
+//! In a terminal (`sopen --tui`, 10 §8, TP-kitty) its frame, status row and rows to read whole are
+//! cells and the picture a region that carries its pixels (`cells::picture`), which the terminal
+//! draws where it can; the toolbar is one row, [`CROP_IN_THE_WINDOW`]: its edits are the window's
+//! (F12). No zoom, pan or selection there. A window keeps its egui as before.
+//!
 //! A file at a revision (03 §6.3, [`super::Window::set_read_only`]) is shown as any other, but
 //! read-only: the picture's own read-only reason is [`AT_A_REVISION`] then, so no edit, Save,
 //! Save copy or Save As starts, and no journal is kept or looked for.
@@ -56,6 +61,9 @@ pub const DEFAULT_BLOCK: u32 = 16;
 pub const AT_A_REVISION: &str = "a file at a revision has no place to be saved";
 /// The window's title in its frame, in the manner of PC Shell's `File Edit`.
 const TITLE: &str = "Image Edit";
+/// What a terminal shows in place of the toolbar (TP-kitty): the edits are the window's until its
+/// chrome is cells (10 §17's X6-image).
+pub(crate) const CROP_IN_THE_WINDOW: &str = "crop and pixelize: F12 in the window";
 /// Undo history bound: whichever of these is hit first drops the oldest step.
 const HISTORY_STEPS: usize = 32;
 const HISTORY_BYTES: usize = 1 << 30;
@@ -2054,6 +2062,9 @@ struct ImageWindow {
     /// The picture a preview shows when the image is larger ([`fitted`], made off this thread);
     /// the hand-over shows the image itself again.
     shown: Option<image::RgbaImage>,
+    /// The picture a terminal draws ([`ImageWindow::terminal_picture`]), and what it was made
+    /// of: the picture's revision, and whether it is the preview's `shown`.
+    in_terminal: Option<(u64, bool, super::cells::Picture)>,
     /// A file at a revision ([`super::Window::set_read_only`]): the picture's own read-only
     /// reason (an animated image's), set aside while [`AT_A_REVISION`] stands for it. Nothing
     /// is edited or saved then, no journal is written and none of an earlier session's is
@@ -2210,6 +2221,7 @@ impl ImageWindow {
             restore_first: false,
             preview: false,
             shown: None,
+            in_terminal: None,
             at_revision: None,
             keeper,
             kept_rev: 0,
@@ -3691,6 +3703,154 @@ impl ImageWindow {
         }
     }
 
+    /// The picture a terminal draws (10 §8, TP-kitty): the preview's [`fitted`] one, else the
+    /// image — at most [`PREVIEW_SIDE`] on its longer side, as the preview's (the terminal scales
+    /// it to its region's pixels) — made again only when the picture changes (an edit's revision,
+    /// the hand-over); its key is the file's and that revision's.
+    fn terminal_picture(&mut self) -> super::cells::Picture {
+        let fitted = self.preview && self.shown.is_some();
+        let rev = self.doc.rev();
+        match &self.in_terminal {
+            Some((r, f, picture)) if *r == rev && *f == fitted => return picture.clone(),
+            _ => {}
+        }
+        let pixels = match self.shown.as_ref().filter(|_| fitted) {
+            Some(shown) => shown.clone(),
+            None => {
+                let (w, h) = self.doc.size();
+                match w > PREVIEW_SIDE || h > PREVIEW_SIDE {
+                    true => self
+                        .doc
+                        .img
+                        .thumbnail(PREVIEW_SIDE, PREVIEW_SIDE)
+                        .to_rgba8(),
+                    false => self.doc.img.to_rgba8(),
+                }
+            }
+        };
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(&self.title, rev, fitted), &mut hasher);
+        let picture = super::cells::Picture {
+            key: std::hash::Hasher::finish(&hasher),
+            pixels: Arc::new(pixels),
+        };
+        self.in_terminal = Some((rev, fitted, picture.clone()));
+        picture
+    }
+
+    /// [`ImageWindow::central`] in a terminal (TP-kitty): the frame and the black inside it in
+    /// cells, and the picture a region ([`super::cells::picture`]) — the terminal draws it there,
+    /// or shows its hand-off box — filling the inside in the view, fitted to it with its aspect
+    /// (on the 8 × 16 cell, rounded to whole cells, centred) in a preview. No zoom, pan or
+    /// selection: those are the window's (`crop and pixelize: F12 in the window`). Returns the
+    /// zoom the window would show at this size, fitted.
+    fn central_cells(&mut self, ui: &mut egui::Ui) -> f32 {
+        use super::cells::{self, Buffer, Cells, Grid, Pen};
+        let p = super::chrome::PALETTE;
+        let grid = Grid::over(ui.max_rect());
+        let all = grid.all();
+        let mut buf = Buffer::empty(all);
+        // Single-lined in a preview: it does not have the keyboard.
+        let inner = cells::frame(&mut buf, all, TITLE, !self.preview);
+        cells::fill(&mut buf, inner, Pen::new(p.text, p.picture_back));
+        let painter = ui.painter_at(grid.rect(all));
+        cells::paint(&painter, grid.origin, &buf, None);
+        let src = self.bounds();
+        let room = grid.rect(inner).size();
+        let fit = (room.x / src.x).min(room.y / src.y);
+        let at = match self.preview {
+            false => inner,
+            true => {
+                let whole = |v: f32, cell: f32, n: u16| ((v / cell).round() as u16).clamp(1, n);
+                let w = whole(src.x * fit, super::chrome::CELL.x, inner.width);
+                let h = whole(src.y * fit, super::chrome::CELL.y, inner.height);
+                let (x, y) = (inner.width - w, inner.height - h);
+                Cells::new(inner.x + x / 2, inner.y + y / 2, w, h)
+            }
+        };
+        if !inner.is_empty() {
+            let picture = self.terminal_picture();
+            cells::picture(&painter, grid.origin, at, picture);
+        }
+        self.painted = true;
+        fit * ui.ctx().pixels_per_point()
+    }
+
+    /// [`ImageWindow::status_bar`] in a terminal (TP-kitty): its row in cells — the size and
+    /// format, the rectangle, where unsaved edits are kept, the status — one line, `·` between,
+    /// in the error colour when the status or the keeping is an error. No zoom: the terminal
+    /// scales the picture to its region by its own cell's pixels, which the window does not know.
+    fn status_cells(&mut self, ui: &mut egui::Ui) {
+        let (w, h) = self.doc.size();
+        let mut parts = vec![format!("{w}×{h} {}", format_name(self.doc.format))];
+        if let Some([x, y, rw, rh]) = self.rect() {
+            parts.push(format!("rect {x},{y} {rw}×{rh}"));
+        }
+        let mut error = self.status.error;
+        if self.doc.unsaved() {
+            let (line, colour) = self.keep_line(ui);
+            error |= colour == ui.visuals().error_fg_color;
+            parts.push(line);
+        }
+        if !self.status.text.is_empty() {
+            parts.push(self.status.text.clone());
+        }
+        let status = Status {
+            text: parts.join(" · "),
+            error,
+        };
+        super::chrome::status_panel_cells(ui, "status", &status);
+    }
+
+    /// What a terminal shows in place of the toolbar (TP-kitty): the one row that says where the
+    /// edits are, until the image window's chrome is cells (10 §17's X6-image).
+    fn terminal_note(ui: &mut egui::Ui) {
+        egui::Panel::top("tools")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(super::chrome::CELL.y)
+            .show(ui, |ui| {
+                super::chrome::status_cells(ui, &Status::info(CROP_IN_THE_WINDOW))
+            });
+    }
+
+    /// The rows the window must have read whole (read-only, what Save will not keep, notices), in
+    /// a terminal (TP-kitty): rows of cells at the bottom, wrapped by cells at the row's width,
+    /// each line in its colour.
+    fn disclosure_cells(ui: &mut egui::Ui, lines: &[(String, Color32)]) {
+        use super::cells::{self, Buffer, Grid, Pen};
+        let p = super::chrome::PALETTE;
+        let cols = Grid::over(ui.max_rect()).cols;
+        let room = usize::from(cols.saturating_sub(2)).max(1);
+        let rows: Vec<(String, Color32)> = (lines.iter())
+            .flat_map(|(line, colour)| {
+                let wrapped = super::browser::ops::dialog::wrap(line, room);
+                wrapped.into_iter().map(|row| (row, *colour))
+            })
+            .collect();
+        let height = rows.len() as f32 * super::chrome::CELL.y;
+        egui::Panel::bottom("disclosures")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(height)
+            .show(ui, |ui| {
+                let grid = Grid::over(ui.max_rect());
+                let mut buf = Buffer::empty(grid.all());
+                cells::fill(&mut buf, grid.all(), Pen::new(p.text, p.back));
+                for (y, (row, colour)) in (0..grid.rows).zip(&rows) {
+                    cells::put(&mut buf, 1, y, row, room, Pen::new(*colour, p.back));
+                }
+                cells::paint(
+                    &ui.painter_at(grid.rect(grid.all())),
+                    grid.origin,
+                    &buf,
+                    None,
+                );
+            });
+    }
+
     fn central(&mut self, ui: &mut egui::Ui) -> f32 {
         let ctx = ui.ctx().clone();
         // The window's frame; the picture on black inside it.
@@ -3800,11 +3960,19 @@ impl ImageWindow {
 impl super::Window for ImageWindow {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // In a terminal (TP-kitty) the frame, the rows and the status row are cells and the
+        // picture a region; the toolbar is one row saying where its edits are.
+        let terminal = super::in_terminal(&ctx);
         if self.preview {
             // The picture alone, fitted (02 §4.2): no keys, clipboard, toolbars, rows or prompt.
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ui, |ui| self.zoom = self.central(ui));
+                .show(ui, |ui| {
+                    self.zoom = match terminal {
+                        true => self.central_cells(ui),
+                        false => self.central(ui),
+                    }
+                });
             return;
         }
         // The journals earlier sessions left, on the first pass as the image window.
@@ -3830,12 +3998,16 @@ impl super::Window for ImageWindow {
         self.keys(&ctx);
         self.clipboard(&ctx);
         self.progress();
-        egui::Panel::top("tools").show(ui, |ui| {
-            ui.add_space(3.0);
-            self.toolbar(ui);
-            self.paste_row(ui);
-            ui.add_space(1.0);
-        });
+        if terminal {
+            Self::terminal_note(ui);
+        } else {
+            egui::Panel::top("tools").show(ui, |ui| {
+                ui.add_space(3.0);
+                self.toolbar(ui);
+                self.paste_row(ui);
+                ui.add_space(1.0);
+            });
+        }
         // The F-key row, the window's last (on its own: the browser around it has the row).
         super::own_keys(ui, super::chrome::IMAGE_KEYS);
         // A report that lands while the button is down (a drag, or a press that may become one)
@@ -3846,11 +4018,15 @@ impl super::Window for ImageWindow {
                 self.notices = next;
             }
         }
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
-            self.status_bar(ui);
-            ui.add_space(2.0);
-        });
+        if terminal {
+            self.status_cells(ui);
+        } else {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.status_bar(ui);
+                ui.add_space(2.0);
+            });
+        }
         let warn = ui.visuals().warn_fg_color;
         let error = ui.visuals().error_fg_color;
         let lines: Vec<(String, Color32)> = match &self.doc.read_only {
@@ -3866,7 +4042,9 @@ impl super::Window for ImageWindow {
                 .map(|n| (n.clone(), error)),
         )
         .collect();
-        if !lines.is_empty() {
+        if !lines.is_empty() && terminal {
+            Self::disclosure_cells(ui, &lines);
+        } else if !lines.is_empty() {
             egui::Panel::bottom("disclosures").show(ui, |ui| {
                 ui.add_space(2.0);
                 super::disclosures(ui, &lines);
@@ -3883,10 +4061,20 @@ impl super::Window for ImageWindow {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.zoom = self.central(ui));
+            .show(ui, |ui| {
+                self.zoom = match terminal {
+                    true => self.central_cells(ui),
+                    false => self.central(ui),
+                }
+            });
         self.save_as_pass(&ctx);
         self.close_prompt(&ctx);
         self.keep(&ctx);
+    }
+
+    /// In a terminal its screen is cells, the picture a region (TP-kitty); in a window egui's.
+    fn paints_cells_in(&self, ctx: &egui::Context) -> bool {
+        super::in_terminal(ctx)
     }
 
     /// Painted, no save running, and the journal holding the edits on screen (a receipt of

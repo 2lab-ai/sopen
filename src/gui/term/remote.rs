@@ -24,9 +24,10 @@
 //! - **Meanwhile** (T28): raw mode and the alternate screen stay, nothing is left; the screen is
 //!   printed whole once more, dimmed — every cell's glyph in the skin's shadow colours (dark grey
 //!   on black, 10 §6's shadow) — under a box with [`away_line`], HOST's last standard-error line
-//!   on the status row. No protocol picture is drawn in the terminal before X7, so none is left
-//!   to delete: the whole reprint is what clears a cell-drawn one. Only Ctrl+C is read; every
-//!   other key goes unread, and a resize lays the browser out again under the dimming.
+//!   on the status row. The dimmed screen has no pictures: every picture the terminal drew
+//!   (kitty's, 10 §8) is deleted before it is printed, and sent again when the browser is back.
+//!   Only Ctrl+C is read; every other key goes unread, and a resize lays the browser out again
+//!   under the dimming.
 //! - **Ctrl+C** closes ssh's input: HOST's input ends, and its window closes, or stays with
 //!   something to lose and says so ([`forward::SwitchSaid::Kept`]) — then HOST has let the
 //!   session go, but its script's shell holds it open while that window lives, so this run's ssh
@@ -371,10 +372,11 @@ fn take_said(
 }
 
 /// The last pass's screen dimmed (see the module's header), the box with the line over it,
-/// HOST's last line on the status row; no caret.
+/// HOST's last line on the status row; no caret, and no picture (T28: they are deleted).
 fn away_screen<T: Tty, O: Write>(b: &Backend<T, O>, line: &str, err: Option<&str>) -> Screen {
     let mut screen = b.screen();
     screen.caret = None;
+    screen.pictures.clear();
     let buf = &mut screen.buf;
     let a = buf.area;
     for y in a.top()..a.bottom() {

@@ -1,9 +1,10 @@
 //! The preview side in cells (10 §17, X3-preview): its frame titled with the file and its lines
 //! — the read's progress, `…`, why there is none — are cells, wrapped by cells; a text or hex
 //! preview paints its own cells inside the frame's, so a terminal shows no hand-off box there (a
-//! page file's preview there is its source, VM-8); an image's or a sound's side stays egui's
-//! whole, one box in a terminal, from its first pass and across a refresh; and the window paints
-//! the cells a terminal shows (TS-1).
+//! page file's preview there is its source, VM-8), and so does an image's in a terminal — its
+//! picture a region (TP-kitty) — while in a window an image's side stays egui's whole; a video's
+//! or a sound's side stays egui's whole, one box in a terminal, from its first pass and across a
+//! refresh; and the window paints the cells a terminal shows (TS-1).
 
 use super::*;
 use crate::gui::cells::{self, Cells, Grid, Layer};
@@ -388,9 +389,10 @@ fn terminal_screen(drv: &Driver) -> crate::gui::term::Screen {
     crate::gui::term::compose(&drv.ctx, &layers, 100, 30)
 }
 
-/// In a terminal (its context marked so) a text preview, a hex one and a page file's — its
-/// source there (VM-8) — are cells over all of the side, the ring around the preview too: no
-/// hand-off box. An image's side is egui's whole: one box, never a box inside a frame of cells.
+/// In a terminal (its context marked so) a text preview, a hex one, a page file's — its source
+/// there (VM-8) — and an image's (TP-kitty) are cells over all of the side, the ring around the
+/// preview too: no hand-off box. In a window an image's side is egui's whole: one box in the
+/// terminal's terms, never a box inside a frame of cells.
 #[test]
 fn in_a_terminal_a_text_or_hex_preview_and_a_pages_source_show_no_hand_off_box() {
     let files = [
@@ -399,7 +401,7 @@ fn in_a_terminal_a_text_or_hex_preview_and_a_pages_source_show_no_hand_off_box()
         ("index.html", b"<!doctype html><p>hello page</p>\n".to_vec()),
         ("photo.png", png(40, 30)),
     ];
-    for name in ["한글 노트.txt", "data.bin", "index.html"] {
+    for name in ["한글 노트.txt", "data.bin", "index.html", "photo.png"] {
         let (_tmp, mut pane) = pane_on(&files, name, all);
         let mut drv = Driver::new(SIZE.x, SIZE.y);
         crate::gui::mark_terminal(&drv.ctx);
@@ -422,11 +424,10 @@ fn in_a_terminal_a_text_or_hex_preview_and_a_pages_source_show_no_hand_off_box()
             "{name}: the preview's own frame inside the side's: {inner:?}"
         );
     }
-    // The negative control: an image's side is egui's, a hand-off box — the whole side, one box,
-    // never a box inside a frame.
+    // The negative control: in a window an image's side is egui's — the whole side, one box,
+    // never a box inside a frame — and declares no region.
     let (_tmp, mut pane) = pane_on(&files, "photo.png", all);
     let mut drv = Driver::new(SIZE.x, SIZE.y);
-    crate::gui::mark_terminal(&drv.ctx);
     drv.until(&mut pane, 20, |p| p.ready());
     drv.idle(&mut pane, 2);
     let screen = terminal_screen(&drv);
@@ -434,6 +435,48 @@ fn in_a_terminal_a_text_or_hex_preview_and_a_pages_source_show_no_hand_off_box()
     assert!(
         layer_at(&drv, grid().all()).is_none(),
         "no frame of cells under it"
+    );
+    assert!(cells::regions(&drv.ctx).is_empty(), "no region in a window");
+}
+
+/// TP-kitty (X6-preview's image part): in a terminal an image's side is its frame of cells, the
+/// image window's own frame in it, and the picture a region inside that — fitted with its aspect
+/// on the 8 × 16 cell and centred, carrying the picture's pixels: what a terminal that draws
+/// pictures draws (10 §8).
+#[test]
+fn tp_kitty_in_a_terminal_an_images_preview_is_a_picture_region_in_its_frame() {
+    // 40 × 30 pixels: 4 : 3, in cells 8 × 16 that is 2 : 0.75.
+    let files = [("photo.png", png(40, 30))];
+    let (_tmp, mut pane) = pane_on(&files, "photo.png", all);
+    let mut drv = Driver::new(SIZE.x, SIZE.y);
+    crate::gui::mark_terminal(&drv.ctx);
+    drv.until(&mut pane, 20, |p| p.ready());
+    drv.idle(&mut pane, 2);
+    let screen = terminal_screen(&drv);
+    assert_eq!(screen.hand_offs, [], "cells and a region, no hand-off box");
+    let regions = cells::regions(&drv.ctx);
+    assert_eq!(regions.len(), 1, "{regions:?}");
+    let r = &regions[0];
+    assert_eq!(r.kind, cells::Kind::Picture);
+    let picture = r.picture.as_ref().expect("it carries its pixels");
+    assert_eq!(picture.pixels.dimensions(), (40, 30), "the picture itself");
+    // Inside the side's frame (1 cell) and the image window's (1 more): 96 × 26 cells, 768 × 416
+    // points; 4 : 3 there is 416 points tall and 555 wide, 69 cells, centred.
+    let cell = chrome::CELL;
+    let (ox, oy) = (r.origin.x / cell.x, r.origin.y / cell.y);
+    let at = Cells::new(ox as u16 + r.cells.x, oy as u16 + r.cells.y, 0, 0);
+    assert_eq!((r.cells.width, r.cells.height), (69, 26), "{r:?}");
+    assert_eq!((at.x, at.y), (2 + 13, 2), "centred in the inside: {r:?}");
+    assert_eq!(screen.pictures.len(), 1);
+    assert!(screen.pictures[0].whole, "nothing over it");
+    let rows: Vec<String> = (0..2).map(|y| cells::row_text(&screen.buf, y).0).collect();
+    assert!(
+        rows[0].contains("photo.png ─"),
+        "the side's frame: {rows:?}"
+    );
+    assert!(
+        rows[1].starts_with("│┌") && rows[1].contains("Image Edit"),
+        "the image window's frame inside it: {rows:?}"
     );
 }
 
@@ -448,17 +491,20 @@ fn one_box(drv: &Driver, what: &str) {
     );
 }
 
-/// An image's, a video's or a sound's side is egui's from its first pass (10 §17: its side is
-/// the hand-off box until X6): while its file is read and when its preparation failed, the
-/// frame and the line are egui's — one box in a terminal, never cells first and a box once it
-/// is ready.
+/// A video's or a sound's side — and an image's in a window — is egui's from its first pass (10
+/// §17: its side is the hand-off box until X6): while its file is read and when its preparation
+/// failed, the frame and the line are egui's — one box in a terminal's terms, never cells first
+/// and a box once it is ready. In a terminal an image's side is cells from its first pass
+/// (TP-kitty): its line in cells while it is read and when it failed, no box.
 #[test]
 fn an_images_or_medias_side_is_one_box_while_it_is_read_and_when_it_fails() {
-    for name in ["photo.png", "clip.mp4", "song.wav"] {
+    for (name, terminal) in [("photo.png", false), ("clip.mp4", true), ("song.wav", true)] {
         let mut pane = pane_at(&format!("/d/{name}"), all);
         let _tx = reading(&mut pane, 1 << 20, 4 << 20);
         let mut drv = Driver::new(SIZE.x, SIZE.y);
-        crate::gui::mark_terminal(&drv.ctx);
+        if terminal {
+            crate::gui::mark_terminal(&drv.ctx);
+        }
         drv.idle(&mut pane, 2);
         one_box(&drv, name);
         let line = format!("reading {name} 25%");
@@ -471,11 +517,24 @@ fn an_images_or_medias_side_is_one_box_while_it_is_read_and_when_it_fails() {
         drv.idle(&mut pane, 2);
         one_box(&drv, &format!("{name}, failed"));
     }
+    let mut pane = pane_at("/d/photo.png", all);
+    let _tx = reading(&mut pane, 1 << 20, 4 << 20);
+    let mut drv = Driver::new(SIZE.x, SIZE.y);
+    crate::gui::mark_terminal(&drv.ctx);
+    drv.idle(&mut pane, 2);
+    assert_eq!(terminal_screen(&drv).hand_offs, [], "in a terminal: cells");
+    let frame = layer_at(&drv, grid().all()).expect("the side in cells");
+    let rows = said(&frame, inside(grid().all()));
+    assert!(rows[0].starts_with("reading photo.png 25%"), "{rows:?}");
+    pane.host.prep = None;
+    pane.host.shown = Some(Shown::Failed("no preview: it failed".to_string()));
+    drv.idle(&mut pane, 2);
+    assert_eq!(terminal_screen(&drv).hand_offs, [], "failed: cells");
 }
 
-/// A picture ready, then its file changed (`refresh`): it is prepared again, and its side stays
-/// egui's meanwhile — one box in a terminal, never the cells of a side being read; a text
-/// file's side stays cells across the same.
+/// A picture ready in a window, then its file changed (`refresh`): it is prepared again, and its
+/// side stays egui's meanwhile — one box, never the cells of a side being read; in a terminal
+/// it stays cells across the same (TP-kitty), and so does a text file's side.
 #[test]
 fn a_refresh_keeps_the_sides_frame_while_the_file_is_read_again() {
     let files = [
@@ -484,7 +543,6 @@ fn a_refresh_keeps_the_sides_frame_while_the_file_is_read_again() {
     ];
     let (_tmp, mut pane) = pane_on(&files, "photo.png", all);
     let mut drv = Driver::new(SIZE.x, SIZE.y);
-    crate::gui::mark_terminal(&drv.ctx);
     drv.until(&mut pane, 20, |p| p.ready());
     drv.idle(&mut pane, 2);
     one_box(&drv, "ready");
@@ -495,23 +553,35 @@ fn a_refresh_keeps_the_sides_frame_while_the_file_is_read_again() {
     one_box(&drv, "read again");
     drv.until(&mut pane, 20, |p| p.ready());
     one_box(&drv, "ready again");
-    // The text file: cells, ready, read again and ready again.
-    let mut pane = pane_in(&_tmp, "notes.txt", all);
-    let mut drv = Driver::new(SIZE.x, SIZE.y);
-    crate::gui::mark_terminal(&drv.ctx);
-    drv.until(&mut pane, 20, |p| p.ready());
-    drv.idle(&mut pane, 2);
-    assert_eq!(terminal_screen(&drv).hand_offs, [], "ready: cells");
-    let path = pane.want.path.clone();
-    pane.host.refresh(&path);
-    drv.idle(&mut pane, 1);
-    assert!(pane.host.busy(), "prepared again");
-    assert_eq!(terminal_screen(&drv).hand_offs, [], "read again: cells");
-    let frame = layer_at(&drv, grid().all()).expect("the side in cells");
-    assert!(
-        said(&frame, inside(grid().all()))[0].starts_with("reading notes.txt"),
-        "its line in cells"
-    );
+    // In a terminal the picture, and the text file: cells, ready, read again and ready again.
+    for name in ["photo.png", "notes.txt"] {
+        let mut pane = pane_in(&_tmp, name, all);
+        let mut drv = Driver::new(SIZE.x, SIZE.y);
+        crate::gui::mark_terminal(&drv.ctx);
+        drv.until(&mut pane, 20, |p| p.ready());
+        drv.idle(&mut pane, 2);
+        assert_eq!(terminal_screen(&drv).hand_offs, [], "{name} ready: cells");
+        let path = pane.want.path.clone();
+        pane.host.refresh(&path);
+        drv.idle(&mut pane, 1);
+        assert!(pane.host.busy(), "{name} prepared again");
+        assert_eq!(
+            terminal_screen(&drv).hand_offs,
+            [],
+            "{name} read again: cells"
+        );
+        let frame = layer_at(&drv, grid().all()).expect("the side in cells");
+        assert!(
+            said(&frame, inside(grid().all()))[0].starts_with(&format!("reading {name}")),
+            "{name}: its line in cells"
+        );
+        drv.until(&mut pane, 20, |p| p.ready());
+        assert_eq!(
+            terminal_screen(&drv).hand_offs,
+            [],
+            "{name} ready again: cells"
+        );
+    }
 }
 
 /// A file whose name says cells but whose ready preview is egui's — a missing `.txt`: its lstat
@@ -562,7 +632,7 @@ fn in_a_window_with_pages_a_plain_xml_is_cells_while_it_is_read() {
 }
 
 /// The bar moves to another file (the display commits it): its side's frame is decided again —
-/// a text file's cells while it is read after a picture's box, and back.
+/// in a window, a text file's cells while it is read after a picture's box, and back.
 #[test]
 fn another_file_on_display_decides_its_frame_again() {
     let files = [
@@ -573,7 +643,6 @@ fn another_file_on_display_decides_its_frame_again() {
     let notes = pane_in(&tmp, "notes.txt", all).want;
     let photo = pane.want.clone();
     let mut drv = Driver::new(SIZE.x, SIZE.y);
-    crate::gui::mark_terminal(&drv.ctx);
     drv.until(&mut pane, 20, |p| p.ready());
     drv.idle(&mut pane, 2);
     one_box(&drv, "the picture, ready");

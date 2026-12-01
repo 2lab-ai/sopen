@@ -118,6 +118,10 @@ encoding_rs = "0.8.35"
 ratatui-core = "0.1.2"
 crossterm = "0.29.0"
 unicode-width = "=0.2.2"
+# A picture drawn in the terminal through kitty's graphics protocol is sent zlib-compressed
+# (`o=z`, `.prd/10-tui.md` §8, `gui::term::pictures`). Already in the tree (png, syntect, tiff),
+# at the same version and default features: nothing new in the lock.
+flate2 = "1.1.11"
 
 [build-dependencies]
 # build.rs checks the downloaded sherpa-onnx archive against its pinned SHA-256.

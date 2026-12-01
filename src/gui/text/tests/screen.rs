@@ -697,6 +697,7 @@ impl Tty for Tape {
         term::Probed {
             kitty: false,
             ambiguous: false,
+            ..Default::default()
         }
     }
 

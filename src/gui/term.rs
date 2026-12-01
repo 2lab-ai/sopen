@@ -21,24 +21,35 @@
 //!   window paints them. The cursor stands at the caret's cell (a field's: the terminal draws a
 //!   Hangul composition there, 10 §4), else it is hidden.
 //! - **Hand-off boxes** (T17, 10 §11): cells no layer and no region covers are a pane the window
-//!   draws in egui (a viewer not yet in cells; the preview side of an image, a video, a sound or
-//!   the info card; the git panel) — in the terminal a frame saying `F12 shows it in the window`;
-//!   a click on it is the switch. The text viewer (X3-text), the hex view (X3-hex), the preview
-//!   side around them (X3-preview) and the directory tree (X4-tree) are cells, so they are drawn
-//!   here as in the window.
+//!   draws in egui (a viewer not yet in cells; the preview side of a video, a sound or the info
+//!   card; the git panel) — in the terminal a frame saying `F12 shows it in the window`; a click
+//!   on it is the switch. The text viewer (X3-text), the hex view (X3-hex), the preview side
+//!   around them (X3-preview) and the directory tree (X4-tree) are cells, so they are drawn here
+//!   as in the window. An image's preview side and its view's frame and rows are cells here only
+//!   (TP-kitty): the window keeps its egui for them (10 §17's TP-kitty row).
 //! - **Regions** (10 §4, §8): the cells a screen declared pixels ([`cells::region`]) have a
-//!   stand-in here until X7 ([`region_stand_in`]), laid at its place in the painting order — a
-//!   cell layer above it covers it as it covers cells — and are no hand-off box: a page (`Web`) is
-//!   §8's one-row hand-off, `the page is drawn in the window — F12` ([`PAGE_HAND_OFF`]), a
-//!   picture or a video a hand-off box titled with its kind. A click where it shows is the switch.
+//!   stand-in here ([`region_stand_in`]), laid at its place in the painting order — a cell layer
+//!   above it covers it as it covers cells — and are no hand-off box: a page (`Web`) is §8's
+//!   one-row hand-off, `the page is drawn in the window — F12` ([`PAGE_HAND_OFF`]), a picture or a
+//!   video a hand-off box titled with its kind. A click where it shows is the switch.
+//! - **Pictures** ([`pictures`], 10 §8, TP-kitty): the start's round trip asks for kitty's
+//!   graphics protocol and the cell's size in pixels; where it is in force (its `OK`, or
+//!   `SOPEN_PICTURES` / `pictures`), a picture region that carries its pixels
+//!   ([`cells::picture`]) and shows in all its cells is drawn over its stand-in, in-band — sent
+//!   once per picture and size, placed again only when it moves, deleted once a cell layer covers
+//!   any of its cells (the stand-in shows there then), freed when it is gone — every picture
+//!   deleted before a whole reprint and when the terminal is left, however the run ends. A
+//!   click on a picture is the switch, as on its stand-in (a terminal that answers but does not
+//!   draw shows the stand-in). F1's help names the protocol in force and where it came from.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
-//!   its corner and the cursor report read, with the kitty query's answer, in one round trip
-//!   ([`probe`]: two seconds' wait at most). A terminal that took two cells for it is sent §10's
-//!   stand-ins for sopen's chrome as each screen is printed — frames `+ - = |`, the cut `~`
-//!   ([`narrow`]) — and any other glyph of ambiguous width (a name's `é`, `♥`) in two cells
-//!   ([`for_ambiguous_wide`]), so no row is broken; the grid itself is the window's.
+//!   its corner and the cursor report read, with the kitty keyboard query's answer, the graphics
+//!   query's and the cell's size, in one round trip ([`probe`]: two seconds' wait at most). A
+//!   terminal that took two cells for it is sent §10's stand-ins for sopen's chrome as each
+//!   screen is printed — frames `+ - = |`, the cut `~` ([`narrow`]) — and any other glyph of
+//!   ambiguous width (a name's `é`, `♥`) in two cells ([`for_ambiguous_wide`]), so no row is
+//!   broken; the grid itself is the window's.
 //! - **The receipt** (10 §15): with `SOPEN_CELLS` the grid is written as text once the screen has
 //!   settled ([`cells_text`]), and the run ends; a window writes its own the same way
 //!   ([`window_receipt`]), so the two are compared by a diff. Both leave the title row blank from
@@ -53,6 +64,7 @@
 //!   window closes (Cmd/Ctrl+Q and +W too); the focused field's edit state goes and comes back
 //!   with it. A window that does not open brings the terminal back with the reason (T31).
 
+pub(crate) mod pictures;
 mod remote;
 
 use super::browser::{self, Browser};
@@ -118,9 +130,16 @@ pub(crate) trait Tty {
     fn raw(&mut self, on: bool) -> io::Result<()>;
     /// The terminal's size in cells.
     fn size(&mut self) -> io::Result<(u16, u16)>;
-    /// Whether the terminal answers `CSI ? u` (the kitty keyboard protocol) and draws a glyph of
-    /// ambiguous width in two cells (10 §10, TS-6): asked once, in one round trip, in raw mode on
-    /// the alternate screen ([`probe`]).
+    /// The window size's four fields — columns, rows, then its width and height in pixels, which
+    /// many terminals leave zero — where the system tells them (`TIOCGWINSZ`): the cell's size
+    /// when the terminal does not answer `CSI 16 t` ([`pictures::cell_size`]).
+    fn pixels(&mut self) -> Option<[u16; 4]> {
+        None
+    }
+    /// Whether the terminal answers `CSI ? u` (the kitty keyboard protocol), draws a glyph of
+    /// ambiguous width in two cells (10 §10, TS-6), answers kitty's graphics query `OK` and how
+    /// many pixels its cell is (10 §8): asked once, in one round trip, in raw mode on the
+    /// alternate screen ([`probe`]).
     fn probe(&mut self) -> Probed;
     /// Drops what the terminal sent that nobody read (10 §4, T28).
     fn drop_input(&mut self);
@@ -229,6 +248,14 @@ impl Tty for Real {
         crossterm::terminal::size()
     }
 
+    fn pixels(&mut self) -> Option<[u16; 4]> {
+        // SAFETY: a zeroed winsize, filled in by the ioctl on the standard output, a terminal.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: TIOCGWINSZ writes one winsize into the live one given.
+        let got = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+        (got == 0).then_some([size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel])
+    }
+
     fn probe(&mut self) -> Probed {
         let probed = probe(libc::STDOUT_FILENO, libc::STDIN_FILENO, PROBE_WAIT);
         probed.map_err(Self::hung_up).unwrap_or_default()
@@ -313,11 +340,16 @@ pub(crate) fn wait_input(fd: libc::c_int, wait: Duration) -> io::Result<Input> {
     })
 }
 
-/// The start's one round trip (10 §4, §10, TS-6): `─` at the screen's corner, then the cursor
-/// position report asked for (DSR 6), the kitty keyboard protocol's flags (`CSI ? u`) and the
-/// device attributes (DA1) — answered in that order, so the attributes say that the answers are
-/// all in.
-pub(crate) const PROBE: &str = "\x1b[1;1H─\x1b[6n\x1b[?u\x1b[c";
+/// The start's one round trip (10 §4, §8, §10, TS-6): `─` at the screen's corner, then the cursor
+/// position report asked for (DSR 6), the kitty keyboard protocol's flags (`CSI ? u`), kitty's
+/// graphics query ([`pictures::QUERY`]), the cell's size in pixels (`CSI 16 t`) and the device
+/// attributes (DA1) — answered in that order, so the attributes say that the answers are all in.
+/// A terminal that knows none of the middle ones ignores them (an APC string, a window op).
+pub(crate) const PROBE: &str = concat!(
+    "\x1b[1;1H─\x1b[6n\x1b[?u",
+    pictures::query!(),
+    "\x1b[16t\x1b[c"
+);
 
 /// The longest the probe waits for the terminal's answers (crossterm's own kitty query waited as
 /// long).
@@ -330,13 +362,18 @@ pub(crate) struct Probed {
     pub kitty: bool,
     /// It drew `─` in two cells: an ambiguous-wide terminal (10 §10).
     pub ambiguous: bool,
+    /// It answered kitty's graphics query `OK` (10 §8; the pick is [`pictures::pick`]'s).
+    pub graphics: bool,
+    /// Its cell's size in pixels (width, height), as it answered `CSI 16 t`.
+    pub cell: Option<(u16, u16)>,
 }
 
 /// What the terminal behind `out` and `input` (in raw mode) is ([`Probed`]): [`PROBE`] written,
 /// then its answers read up to the device attributes' — the last cursor report before them (a key
 /// typed ahead can read as one: Shift+F3 is `CSI 1;2R`), whose column is 3 after a glyph that took
-/// two cells from the first, and whether the kitty flags came. No answer, or nothing within
-/// `wait`: one cell and no kitty protocol — the probe never holds the start for longer. A key
+/// two cells from the first, whether the kitty flags came, whether the graphics query was
+/// answered `OK`, and the cell's size. No answer, or nothing within `wait`: one cell, no kitty
+/// protocol, no graphics and no size — the probe never holds the start for longer. A key
 /// typed meanwhile is read with the answers and goes with them: input before the first screen is
 /// dropped (T28). A hung-up input is an error (`BrokenPipe`), as [`wait_input`]'s.
 pub(crate) fn probe(out: libc::c_int, input: libc::c_int, wait: Duration) -> io::Result<Probed> {
@@ -362,6 +399,8 @@ pub(crate) fn probe(out: libc::c_int, input: libc::c_int, wait: Duration) -> io:
             return Ok(Probed {
                 kitty: answered.kitty,
                 ambiguous: answered.report.is_some_and(|(_, column)| column >= 3),
+                graphics: answered.graphics,
+                cell: answered.cell,
             });
         }
         if wait_input(input, left)? == Input::Quiet {
@@ -395,6 +434,10 @@ struct Answered {
     report: Option<(u16, u16)>,
     /// The kitty flags came (`CSI ? flags u`).
     kitty: bool,
+    /// Kitty's graphics query was answered `OK` (`ESC _ G i=31;OK ESC \`).
+    graphics: bool,
+    /// The cell's size in pixels, width and height (`CSI 6 ; height ; width t`).
+    cell: Option<(u16, u16)>,
     /// The device attributes (`CSI ? … c`), the last answer asked for, came.
     all_in: bool,
 }
@@ -404,6 +447,17 @@ struct Answered {
 /// the reading.
 fn answers(got: &[u8]) -> Answered {
     let mut out = Answered::default();
+    // Kitty's graphics answers (an APC string): the query's `OK`, else an error it names.
+    let query = format!("\x1b_Gi={};", pictures::QUERY_ID);
+    let mut from = 0;
+    while let Some(start) = find(&got[from..], query.as_bytes()) {
+        let body = from + start + query.len();
+        let Some(end) = find(&got[body..], b"\x1b\\") else {
+            break;
+        };
+        out.graphics |= &got[body..body + end] == b"OK";
+        from = body + end + 2;
+    }
     let mut at = 0;
     while let Some(start) = (got[at..].windows(2)).position(|w| w == b"\x1b[") {
         let params = at + start + 2;
@@ -425,11 +479,22 @@ fn answers(got: &[u8]) -> Answered {
             }
             b'u' if body.starts_with('?') => out.kitty = true,
             b'c' if body.starts_with('?') => out.all_in = true,
+            b't' => {
+                let n: Vec<u16> = body.split(';').filter_map(|n| n.parse().ok()).collect();
+                if let [6, h, w] = n[..] {
+                    out.cell = Some((w, h));
+                }
+            }
             _ => {}
         }
         at = end + 1;
     }
     out
+}
+
+/// Where `needle` first stands in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The most of the standard error kept while the terminal is held ([`Stderr`]): the last bytes.
@@ -633,13 +698,25 @@ pub(crate) fn truecolor(colorterm: Option<&str>) -> bool {
 
 /// What the terminal shows: the grid as the layers lay it, the cursor's cell, the hand-off boxes
 /// and the cells the regions' stand-ins show in ([`region_stand_in`]) — a click on any of them is
-/// the switch.
+/// the switch — and the picture regions that carry their pixels, each whole or not (what a
+/// terminal that draws pictures draws over its stand-in: [`pictures::Kitty::frame`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Screen {
     pub buf: Buffer,
     pub caret: Option<Position>,
     pub hand_offs: Vec<Cells>,
     pub regions: Vec<Cells>,
+    pub pictures: Vec<pictures::Shown>,
+}
+
+impl Screen {
+    /// Every picture over cells `r` (a box laid after the layers: an egui dialog's, a line on the
+    /// status row) is no longer whole.
+    fn covered(&mut self, r: Cells) {
+        for p in self.pictures.iter_mut().filter(|p| p.at.intersects(r)) {
+            p.whole = false;
+        }
+    }
 }
 
 /// The cell under `p` (points) on a grid whose cell (0, 0) is at the screen's corner.
@@ -673,6 +750,7 @@ fn screen_of(
     if let Some(r) = stands.and_then(|rect| cells_over(rect, cols, rows)) {
         hand_off(&mut screen.buf, r, title_at(titles, r), wide);
         screen.hand_offs.push(r);
+        screen.covered(r);
         screen.caret = screen.caret.filter(|c| !r.contains(*c));
         // What is in cells above the dialog in egui's painting order — the key help, a later
         // area of its own order — stays over its box.
@@ -687,6 +765,7 @@ fn screen_of(
     }
     if let Some(line) = said.or(stands.map(|_| MODAL_LINE)) {
         say(&mut screen.buf, line, wide);
+        screen.covered(Cells::new(0, rows.saturating_sub(2), cols, 1));
     }
     screen
 }
@@ -699,8 +778,10 @@ fn screen_of(
 /// keeps what is under it (the window paints nothing there); no RGB foreground is the skin's text
 /// colour. A wide glyph takes its second cell too, and a glyph written over half of one erases
 /// the rest of it, as a terminal does. A layer above a region covers its stand-in as it covers
-/// cells; the cells the stand-in still shows in are the screen's `regions`. Cells nothing covers
-/// are hand-off boxes.
+/// cells; the cells the stand-in still shows in are the screen's `regions`, and a picture region
+/// that carries its pixels is one of the screen's `pictures`, whole when its stand-in shows in
+/// every one of its cells (none covered, none outside its clip or the screen). Cells nothing
+/// covers are hand-off boxes.
 pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, rows: u16) -> Screen {
     let p = chrome::PALETTE;
     let all = Cells::new(0, 0, cols, rows);
@@ -711,8 +792,10 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
     let mut covered = vec![false; n];
     let mut caret = None;
     let regions = cells::regions(ctx);
-    // Per region laid so far, the cells its stand-in still shows in; what a later layer laid.
+    // Per region laid so far, the cells its stand-in still shows in, and the region; what a later
+    // layer laid.
     let mut shows: Vec<Vec<bool>> = vec![];
+    let mut laid_regions: Vec<&Region> = vec![];
     let mut laid = vec![false; n];
     for item in painting_order_of(ctx, layers, &regions) {
         match item {
@@ -738,6 +821,7 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
                     *cell |= took;
                 }
                 shows.push(mine);
+                laid_regions.push(r);
             }
         }
     }
@@ -745,6 +829,26 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
     for &r in &hand_offs {
         hand_off(&mut buf, r, "", wide);
     }
+    // A picture region's cells on screen, all of which its stand-in must still show in.
+    let pictures = (laid_regions.iter().zip(&shows))
+        .filter_map(|(r, s)| {
+            let picture = r.picture.clone()?;
+            let (ox, oy) = cell_at(r.origin);
+            let (x, y) = (ox + i32::from(r.cells.x), oy + i32::from(r.cells.y));
+            let on = |v: i32, n: u16| u16::try_from(v).ok().filter(|&v| v < n);
+            let at = match (on(x, cols), on(y, rows)) {
+                (Some(x), Some(y)) => Cells::new(x, y, r.cells.width, r.cells.height),
+                _ => Cells::default(),
+            };
+            let inside = at.right() <= cols && at.bottom() <= rows && !at.is_empty();
+            let whole = inside
+                && (at.top()..at.bottom()).all(|y| {
+                    (at.left()..at.right())
+                        .all(|x| s[usize::from(y) * usize::from(cols) + usize::from(x)])
+                });
+            Some(pictures::Shown { picture, at, whole })
+        })
+        .collect();
     // As rectangles, from a mask of the cells each does not show in.
     let regions = (shows.iter())
         .flat_map(|s| uncovered(&s.iter().map(|&m| !m).collect::<Vec<_>>(), cols, rows))
@@ -754,6 +858,7 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
         caret,
         hand_offs,
         regions,
+        pictures,
     }
 }
 
@@ -951,12 +1056,13 @@ fn hand_off(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
     cells::put(buf, x, y, &shown, w.into(), Pen::new(p.text, p.back));
 }
 
-/// What region `r` is in the terminal until X7 draws pictures (10 §8, T17), laid out after the
-/// pass for the screen's own terminal (`wide`: an ambiguous-wide one): a layer of its own at the
-/// region's cells, origin, egui layer and clip, laid as the pass's layers are ([`compose`]). A
-/// page is §8's one-row hand-off — [`PAGE_HAND_OFF`] on its first row from its first cell, cut by
-/// the cells that terminal lays it in as the status row's line is ([`say`]), the rest blank; a
-/// picture or a video is a hand-off box titled with its kind ([`hand_off`]).
+/// What region `r` is in the terminal's cells (10 §8, T17) — a picture kitty draws is laid over
+/// it ([`pictures`]), and it shows where none is — laid out after the pass for the screen's own
+/// terminal (`wide`: an ambiguous-wide one): a layer of its own at the region's cells, origin,
+/// egui layer and clip, laid as the pass's layers are ([`compose`]). A page is §8's one-row
+/// hand-off — [`PAGE_HAND_OFF`] on its first row from its first cell, cut by the cells that
+/// terminal lays it in as the status row's line is ([`say`]), the rest blank; a picture or a
+/// video is a hand-off box titled with its kind ([`hand_off`]).
 fn region_stand_in(r: &Region, wide: bool) -> Layer {
     let p = chrome::PALETTE;
     let pen = Pen::new(p.text, p.back);
@@ -1642,6 +1748,8 @@ pub(crate) struct Term<O: Write> {
     columns: Vec<Vec<u16>>,
     /// Where the terminal's cursor is shown (`None`: hidden).
     cursor: Option<Position>,
+    /// Kitty's graphics protocol, where it is in force (10 §8): the pictures sent and placed.
+    pub pictures: Option<pictures::Kitty>,
 }
 
 impl<O: Write> Term<O> {
@@ -1653,6 +1761,7 @@ impl<O: Write> Term<O> {
             shown: None,
             columns: vec![],
             cursor: None,
+            pictures: None,
         }
     }
 
@@ -1703,7 +1812,9 @@ impl<O: Write> Term<O> {
     /// Prints `next`: the cells that differ from what is shown (all of them when that is not
     /// known), each run from where the cursor stands, a colour change only where the colours
     /// change; then the cursor at the caret, or hidden. In an ambiguous-wide terminal `next` as
-    /// [`for_ambiguous_wide`] lays it, and every row that changed whole.
+    /// [`for_ambiguous_wide`] lays it, and every row that changed whole. Where kitty's protocol is
+    /// in force its pictures go around the cells ([`pictures::Kitty::frame`]): what is deleted
+    /// before them — every picture before a whole reprint — and what is sent and placed after.
     pub fn draw(&mut self, next: &Screen) -> io::Result<()> {
         let laid;
         let next = if self.wide {
@@ -1716,6 +1827,18 @@ impl<O: Write> Term<O> {
             next
         };
         let mut bytes = String::new();
+        let reprint = !matches!(&self.shown, Some(shown) if shown.area == next.buf.area);
+        let after = match self.pictures.as_mut() {
+            Some(kitty) => {
+                if reprint {
+                    bytes.push_str(&kitty.delete_all());
+                }
+                let (before, after) = kitty.frame(&next.pictures);
+                bytes.push_str(&before);
+                after
+            }
+            None => String::new(),
+        };
         let whole;
         let updates = match &self.shown {
             // The terminal's cursor goes two cells for a glyph the grid has in one: a cell of a
@@ -1771,6 +1894,9 @@ impl<O: Write> Term<O> {
             let sure = !self.wide || w > 1 || symbol.is_ascii();
             at = sure.then_some((x + w.max(1), y));
         }
+        // A placement moves the cursor to its cell: the caret is put back after it.
+        let moved = moved || !after.is_empty();
+        bytes.push_str(&after);
         match next.caret {
             Some(c) if moved || self.cursor != Some(c) => {
                 bytes.push_str(&format!("\x1b[{};{}H", c.y + 1, c.x + 1));
@@ -1874,6 +2000,12 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     pub size: (u16, u16),
     /// What the terminal answered at start (asked once, [`probe`]).
     probed: Option<Probed>,
+    /// The owner's pictures (`SOPEN_PICTURES`, the config's `pictures`), read at start; and
+    /// whether `HC_TERMINAL_ID` is set (10 §8, T20).
+    pub pictures_set: Option<pictures::Pick>,
+    pub herdr: bool,
+    /// The pictures in force, picked once the probe has answered ([`pictures::pick`]).
+    pub pick: Option<pictures::Pick>,
     /// The kitty flag is pushed now.
     pushed: bool,
     /// The terminal is held (raw mode, the alternate screen, the modes).
@@ -1928,6 +2060,9 @@ impl<T: Tty, O: Write> Backend<T, O> {
             input: TermInput::new(cfg!(target_os = "macos")),
             size: (80, 24),
             probed: None,
+            pictures_set: None,
+            herdr: false,
+            pick: None,
             pushed: false,
             held: false,
             close_pending: false,
@@ -1952,10 +2087,12 @@ impl<T: Tty, O: Write> Backend<T, O> {
     }
 
     /// Takes the terminal (see the module's header): raw mode, the modes, the size; the first
-    /// time the start's one round trip ([`probe`]: the ambiguous width and the kitty keyboard
-    /// protocol, on the alternate screen, which the first print clears); the kitty flag where the
-    /// terminal answers; its unread input dropped. A terminal that hung up meanwhile is asked
-    /// nothing more. One that fails once raw mode is on is given back at once ([`Self::leave`]).
+    /// time the start's one round trip ([`probe`]: the ambiguous width, the kitty keyboard
+    /// protocol, kitty's graphics and the cell's size, on the alternate screen, which the first
+    /// print clears) and the pictures picked from it ([`pictures::pick`], the help told its line);
+    /// the kitty flag where the terminal answers; its unread input dropped. A terminal that hung
+    /// up meanwhile is asked nothing more. One that fails once raw mode is on is given back at
+    /// once ([`Self::leave`]).
     pub fn enter(&mut self) -> io::Result<()> {
         self.tty.raw(true)?;
         self.held = true;
@@ -1986,6 +2123,17 @@ impl<T: Tty, O: Write> Backend<T, O> {
         }
         self.term.wide = probed.ambiguous;
         cells::set_ambiguous_wide(&self.ctx, self.term.wide);
+        let pick = *self
+            .pick
+            .get_or_insert_with(|| pictures::pick(probed.graphics, self.herdr, self.pictures_set));
+        super::help::set_terminal_line(&self.ctx, Some(pick.line()));
+        if pick.pictures == crate::config::Pictures::Kitty {
+            let cell = pictures::cell_size(probed.cell, self.tty.pixels());
+            match self.term.pictures.as_mut() {
+                Some(kitty) => kitty.cell = cell,
+                None => self.term.pictures = Some(pictures::Kitty::new(cell)),
+            }
+        }
         if probed.kitty {
             self.term.out.write_all(KITTY_PUSH.as_bytes())?;
             self.pushed = true;
@@ -1996,12 +2144,16 @@ impl<T: Tty, O: Write> Backend<T, O> {
         Ok(())
     }
 
-    /// Gives the terminal back as it was (T19): once, every write's error ignored.
+    /// Gives the terminal back as it was (T19, TL-1): once, every write's error ignored — every
+    /// picture deleted first, where kitty's protocol is in force.
     pub fn leave(&mut self) {
         if !std::mem::take(&mut self.held) {
             return;
         }
         let mut bytes = String::new();
+        if let Some(kitty) = self.term.pictures.as_mut() {
+            bytes.push_str(&kitty.leave());
+        }
         if std::mem::take(&mut self.pushed) {
             bytes.push_str(KITTY_POP);
         }
@@ -2010,6 +2162,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
         let _ = self.term.out.flush();
         let _ = self.tty.raw(false);
         self.term.forget();
+        super::help::set_terminal_line(&self.ctx, None);
     }
 
     fn now(&self) -> f64 {
@@ -2125,6 +2278,12 @@ impl<T: Tty, O: Write> Backend<T, O> {
             CEvent::Resize(cols, rows) if *cols > 0 && *rows > 0 => {
                 self.size = (*cols, *rows);
                 self.term.forget();
+                // The cell's size again where the terminal did not answer it (a font changed
+                // size is a resize too).
+                let answered = self.probed.and_then(|p| p.cell);
+                if let Some(kitty) = self.term.pictures.as_mut() {
+                    kitty.cell = pictures::cell_size(answered, self.tty.pixels());
+                }
             }
             CEvent::Key(k) if k.kind != KeyEventKind::Release => self.said = None,
             CEvent::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)) => {
@@ -2547,8 +2706,11 @@ fn keep_panics() {
 /// `SOPEN_CELLS`, until its receipt is written ([`Receipt`]) — the switch to `to` (§7) on F12,
 /// Alt+G or a hand-off box; then waits for what is still writing, as the window's
 /// [`browser::open`] does — in every browser a switch to HOST made too. A signal that ended it
-/// is the error ([`Signalled`]).
+/// is the error ([`Signalled`]). The owner's pictures (`SOPEN_PICTURES`, else the config's
+/// `pictures`) are read first: a value of theirs sopen does not know is an error before anything
+/// is shown (a config wrong elsewhere is not: the switch says so, as before).
 pub fn open(start: browser::Start, hooks: &Hooks, to: Destination) -> Result<Outcome> {
+    let set = pictures_setting()?;
     let mut signal = None;
     let shot = hooks.screenshot.clone();
     let limit = Duration::from_secs(super::watchdog_secs());
@@ -2563,7 +2725,7 @@ pub fn open(start: browser::Start, hooks: &Hooks, to: Destination) -> Result<Out
         }),
     );
     let ran = browser::open_on(start, hooks, |title, browser| {
-        signal = here(title, browser, &to, &remote, shot, receipt, help)?;
+        signal = here(title, browser, &to, &remote, (shot, receipt, help), set)?;
         Ok(())
     });
     let outcome = finish_made(&remote, ran)?;
@@ -2571,6 +2733,21 @@ pub fn open(start: browser::Start, hooks: &Hooks, to: Destination) -> Result<Out
         Some(n) => Err(Signalled(n).into()),
         None => Ok(outcome),
     }
+}
+
+/// The owner's pictures (10 §8, T20): `SOPEN_PICTURES`, else the config's `pictures` (the file
+/// read only then, an error only where `pictures`' own value is wrong: [`crate::config::pictures_at`];
+/// no config path, none).
+fn pictures_setting() -> Result<Option<pictures::Pick>> {
+    let env = std::env::var("SOPEN_PICTURES").ok();
+    let config = match (
+        env.as_deref().filter(|v| !v.is_empty()),
+        crate::config::path(),
+    ) {
+        (Some(_), _) | (None, Err(_)) => None,
+        (None, Ok(path)) => crate::config::pictures_at(&path)?,
+    };
+    pictures::setting(env.as_deref(), config)
 }
 
 /// After the run (`ran`, the first browser's outcome): whatever its end, what the browsers a
@@ -2589,14 +2766,14 @@ fn finish_made(remote: &remote::Remote, ran: Result<Outcome>) -> Result<Outcome>
 /// (`SOPEN_CELLS`): the terminal's screen is written once it has settled, the run ends, and the
 /// receipt's line is printed once the terminal is back. `help` (`SOPEN_STATE`'s `help=1`): F1 is
 /// pressed once the screen is ready, as in the window. `remote`: the switch to a HOST (§7.3).
+/// `set`: the owner's pictures ([`pictures_setting`]).
 fn here(
     title: &str,
     browser: Browser,
     to: &Destination,
     remote: &remote::Remote,
-    shot: Option<std::path::PathBuf>,
-    receipt: Option<Receipt>,
-    help: bool,
+    (shot, receipt, help): (Option<std::path::PathBuf>, Option<Receipt>, bool),
+    set: Option<pictures::Pick>,
 ) -> Result<Option<i32>> {
     let ctx = egui::Context::default();
     chrome::install(&ctx);
@@ -2606,6 +2783,8 @@ fn here(
     let mut backend = Backend::new(Real::default(), out, ctx, truecolor);
     backend.receipt = receipt;
     backend.help_first = help;
+    backend.pictures_set = set;
+    backend.herdr = std::env::var_os("HC_TERMINAL_ID").is_some_and(|v| !v.is_empty());
     let due = shared.clone();
     backend.switch_due = Some(Box::new(move || due.borrow_mut().switch_due()));
     let mut switch = |b: &mut Backend<Real, _>| {

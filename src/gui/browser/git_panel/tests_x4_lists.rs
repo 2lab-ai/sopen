@@ -1498,6 +1498,7 @@ impl crate::gui::term::Tty for Bursts {
         crate::gui::term::Probed {
             kitty: false,
             ambiguous: false,
+            ..Default::default()
         }
     }
     fn drop_input(&mut self) {}
@@ -2128,6 +2129,7 @@ mod ts4 {
             Probed {
                 kitty: false,
                 ambiguous: false,
+                ..Default::default()
             }
         }
         fn drop_input(&mut self) {}

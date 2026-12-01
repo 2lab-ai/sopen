@@ -14,7 +14,7 @@
 //!   lands, Discard switches with the file as stored; and its HOST half's Cancel and Save (item 7
 //!   of 10 §17's X2-switch row: what a prompt's answer leaves on HOST).
 //! - TL-1's remote half: still raw and on the alternate screen, the screen printed whole and
-//!   dimmed, only Ctrl+C read.
+//!   dimmed, only Ctrl+C read; every picture the terminal drew deleted first (T28, TP-kitty).
 
 use super::super::tests::{backend, ctrl_q, fixture_with, key, plain, Bytes, Fx, Ink, Tape, Vt};
 use super::*;
@@ -1715,4 +1715,36 @@ fn a_state_too_long_is_dropped_and_said() {
     );
     assert_eq!(state_of(&fx), before);
     assert!(remote.made.borrow().is_empty(), "no browser made for it");
+}
+
+/// T28, TL-1's remote half (TP-kitty): the dimmed screen while the window is on HOST has no
+/// picture — each one the terminal drew through kitty's protocol is deleted before the screen is
+/// printed whole again — and nothing is sent or placed meanwhile; the terminal is not left.
+#[test]
+fn t28_the_dimmed_screen_deletes_every_picture_first() {
+    use super::super::tests::kitty::{kitty_backend, Pictured};
+    let (mut b, _tape, bytes) = kitty_backend();
+    let mut win = Pictured::new(Cells::new(5, 3, 20, 8));
+    b.enter().unwrap();
+    b.pass(&mut win, vec![]).unwrap();
+    b.draw().unwrap();
+    assert!(bytes.text().contains("a=p,"), "drawn first");
+    let from = bytes.0.borrow().len();
+    b.pass(&mut win, vec![]).unwrap();
+    b.term.forget();
+    let away = Away {
+        host: "box".to_string(),
+        err: None,
+        ending: false,
+    };
+    draw_away(&mut b, &away).unwrap();
+    let text = bytes.text()[from..].to_string();
+    let freed = text.find("\x1b_Ga=d,d=I,").expect("deleted");
+    let cleared = text.find("\x1b[2J").expect("printed whole");
+    assert!(freed < cleared, "deleted before the reprint: {text:?}");
+    assert!(
+        !text.contains("a=p,") && !text.contains("a=t,"),
+        "nothing drawn: {text:?}"
+    );
+    assert!(!text.contains(LEAVE), "the terminal is kept");
 }

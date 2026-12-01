@@ -719,6 +719,13 @@ pub trait Window {
         false
     }
 
+    /// [`Window::paints_cells`] in `ctx`'s backend: the image window paints its preview in cells
+    /// in a terminal only (TP-kitty), its window keeping egui's. As `paints_cells` by default.
+    fn paints_cells_in(&self, ctx: &egui::Context) -> bool {
+        let _ = ctx;
+        self.paints_cells()
+    }
+
     /// The window becomes a preview in the file browser's opposite side (`true`), or a viewer
     /// again (`false`: the hand-over), 02 §4.2 and §4.4. A preview draws as inactive and without
     /// its own bars, takes no input, plays nothing, does not follow a growing file and keeps to

@@ -64,6 +64,30 @@ impl Default for VtCell {
     }
 }
 
+/// One kitty graphics command the backend sent ([`Vt::graphic`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Graphic {
+    pub(super) keys: String,
+    pub(super) payload: String,
+    /// The cursor's cell (column, row) when it came.
+    pub(super) at: (u16, u16),
+}
+
+impl Graphic {
+    /// The value of key `k`.
+    pub(super) fn get(&self, k: &str) -> Option<&str> {
+        (self.keys.split(','))
+            .find_map(|kv| kv.split_once('=').filter(|(key, _)| *key == k))
+            .map(|(_, v)| v)
+    }
+
+    /// The action (`a`): a transmit's first chunk `t`, a place `p`, a delete `d`; a transmit's
+    /// later chunks have none (`""`).
+    pub(super) fn action(&self) -> &str {
+        self.get("a").unwrap_or("")
+    }
+}
+
 /// A terminal's screen as the bytes leave it: the alternate screen's cells (kept once it is
 /// left, to be read), the cursor and whether it shows, the private modes set, the kitty flags'
 /// stack, what OSC 52 copied, and what was printed on the main screen. A sequence it does not
@@ -83,6 +107,8 @@ pub(super) struct Vt {
     kitty: Vec<u16>,
     copied: Vec<String>,
     main: String,
+    /// Kitty's graphics commands (10 §8), each with the cursor's cell when it came.
+    pub(super) graphics: Vec<Graphic>,
     /// An "ambiguous = wide" terminal (10 §10, TS-6): a glyph of ambiguous width (Unicode's
     /// East Asian Width A — box lines, `…`, `é`) takes two cells.
     ambiguous: bool,
@@ -107,6 +133,7 @@ impl Vt {
             kitty: vec![],
             copied: vec![],
             main: String::new(),
+            graphics: vec![],
             ambiguous: false,
             letters_narrow: false,
         }
@@ -172,6 +199,10 @@ impl Vt {
                 let end = after.find('\x07').expect("an OSC ended by BEL");
                 self.osc(&after[..end]);
                 rest = &after[end + 1..];
+            } else if let Some(after) = rest.strip_prefix("\x1b_G") {
+                let end = after.find("\x1b\\").expect("an APC ended by ST");
+                self.graphic(&after[..end]);
+                rest = &after[end + 2..];
             } else if rest.starts_with('\x1b') {
                 let shown: String = rest.chars().take(8).collect();
                 panic!("an escape the backend does not send: {shown:?}");
@@ -262,6 +293,31 @@ impl Vt {
                 self.bg = ink;
             }
         }
+    }
+
+    /// A kitty graphics command (10 §8): its keys and payload, where the cursor stands. Only the
+    /// keys sopen sends, and a payload only with a transmit's.
+    fn graphic(&mut self, body: &str) {
+        let (keys, payload) = body.split_once(';').unwrap_or((body, ""));
+        let g = Graphic {
+            keys: keys.to_string(),
+            payload: payload.to_string(),
+            at: (self.x, self.y),
+        };
+        let known = [
+            "a", "f", "s", "v", "o", "i", "q", "m", "p", "c", "r", "C", "d",
+        ];
+        for kv in keys.split(',') {
+            let (k, _) = kv
+                .split_once('=')
+                .unwrap_or_else(|| panic!("a key: {kv:?}"));
+            assert!(known.contains(&k), "a key sopen does not send: {kv:?}");
+        }
+        assert!(
+            payload.is_empty() || g.get("a") == Some("t") || g.get("m").is_some(),
+            "a payload outside a transmit: {body:?}"
+        );
+        self.graphics.push(g);
     }
 
     fn osc(&mut self, body: &str) {
@@ -525,6 +581,11 @@ pub(super) struct Script {
     /// The probe's answer (TS-6): `─` took two cells; and how many times it was asked.
     ambiguous: bool,
     probes: usize,
+    /// The probe's graphics answer (10 §8): kitty's query answered `OK`, and the cell's size.
+    pub(super) graphics: bool,
+    pub(super) cell: Option<(u16, u16)>,
+    /// The window size's pixel fields (`TIOCGWINSZ`), when the system tells them.
+    pub(super) pixels: Option<[u16; 4]>,
     /// The terminal hangs up during the probe (its signal, `stop`, comes then).
     hang_up_at_probe: bool,
     /// Raw mode now, and every switch of it.
@@ -577,7 +638,13 @@ impl Tty for Tape {
         Probed {
             kitty: s.kitty,
             ambiguous: s.ambiguous,
+            graphics: s.graphics,
+            cell: s.cell,
         }
+    }
+
+    fn pixels(&mut self) -> Option<[u16; 4]> {
+        self.0.borrow().pixels
     }
 
     fn drop_input(&mut self) {
@@ -1177,6 +1244,7 @@ fn a_screen_printed_whole_hides_a_cursor_it_has_no_caret_for() {
         caret: Some(Position::new(1, 1)),
         hand_offs: vec![],
         regions: vec![],
+        pictures: vec![],
     };
     term.draw(&with).unwrap();
     let mut vt = Vt::new(4, 2);
@@ -1189,6 +1257,7 @@ fn a_screen_printed_whole_hides_a_cursor_it_has_no_caret_for() {
         caret: None,
         hand_offs: vec![],
         regions: vec![],
+        pictures: vec![],
     };
     term.draw(&without).unwrap();
     let mut vt = Vt::new(4, 2);
@@ -3340,6 +3409,7 @@ fn the_cells_receipt_keys_hold_any_number_of_colours() {
         caret: Some(Position::new(3, 1)),
         hand_offs: vec![],
         regions: vec![],
+        pictures: vec![],
     };
     let text = cells_text(&screen, None);
     let d = read_cells(&text);
@@ -3491,17 +3561,15 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
                 }
             }
             let text = String::from_utf8(got).unwrap();
-            assert!(
-                text.ends_with("\x1b[6n\x1b[?u\x1b[c"),
-                "the probe: {text:?}"
-            );
+            let asked = format!("\x1b[6n\x1b[?u{}\x1b[16t\x1b[c", pictures::QUERY);
+            assert!(text.ends_with(&asked), "the probe: {text:?}");
             let mut vt = if matches!(answer, Answer::Cursor { wide: true, .. }) {
                 Vt::wide(80, 24)
             } else {
                 Vt::new(80, 24)
             };
             vt.alt = true;
-            vt.feed(text.trim_end_matches("\x1b[6n\x1b[?u\x1b[c").as_bytes());
+            vt.feed(text.trim_end_matches(asked.as_str()).as_bytes());
             let reply = match answer {
                 Answer::Cursor { alone: true, .. } => format!("\x1b[{};{}R", vt.y + 1, vt.x + 1),
                 // A kitty terminal: its flags between the report and the attributes.
@@ -3958,6 +4026,7 @@ fn ts6_a_letter_laid_in_two_cells_leaves_no_stale_cell_in_either_table() {
             caret: None,
             hand_offs: vec![],
             regions: vec![],
+            pictures: vec![],
         }
     };
     let bytes = Bytes::default();
@@ -4144,6 +4213,7 @@ fn one_row(width: u16, parts: &[(&str, Pen)]) -> Screen {
         caret: None,
         hand_offs: vec![],
         regions: vec![],
+        pictures: vec![],
     }
 }
 
@@ -4634,6 +4704,7 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
     );
 }
 
+pub(super) mod kitty;
 mod questions;
 mod regions;
 mod save_lines;

@@ -627,7 +627,7 @@ pub enum Kind {
 
 /// What one [`region`] declared: where its grid's cell (0, 0) is, the egui layer and the clip it
 /// was declared under, its cells and its kind, and its place in the order of the calls — after
-/// the first `after` layers of the record.
+/// the first `after` layers of the record; a picture's pixels when it carries them ([`picture`]).
 #[derive(Debug, Clone)]
 pub struct Region {
     pub origin: Pos2,
@@ -636,6 +636,24 @@ pub struct Region {
     pub cells: Cells,
     pub kind: Kind,
     pub after: usize,
+    pub picture: Option<Picture>,
+}
+
+/// A picture's pixels as a region carries them to the terminal (10 §8, TP-kitty): shared, never
+/// copied per pass, and a key that is the same for the same pixels — the file and its generation
+/// — so the terminal sends a picture once and places it again on a scroll, a resize or a redraw
+/// without sending it again.
+#[derive(Clone)]
+pub struct Picture {
+    pub key: u64,
+    pub pixels: Arc<image::RgbaImage>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (w, h) = self.pixels.dimensions();
+        write!(f, "Picture({:#x}, {w}×{h})", self.key)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -681,6 +699,22 @@ pub fn layers(ctx: &egui::Context) -> Vec<Arc<Layer>> {
 /// above it in egui's order covers it, as it covers cells. A screen that paints cells under its
 /// region (a frame's fill) declares the region after that paint.
 pub fn region(painter: &egui::Painter, origin: Pos2, cells: Cells, kind: Kind) -> Rect {
+    declare(painter, origin, cells, kind, None)
+}
+
+/// [`region`] of a [`Kind::Picture`] that carries its pixels (TP-kitty): a terminal that draws
+/// pictures draws them there, at the region's cells.
+pub fn picture(painter: &egui::Painter, origin: Pos2, cells: Cells, picture: Picture) -> Rect {
+    declare(painter, origin, cells, Kind::Picture, Some(picture))
+}
+
+fn declare(
+    painter: &egui::Painter,
+    origin: Pos2,
+    cells: Cells,
+    kind: Kind,
+    picture: Option<Picture>,
+) -> Rect {
     painter.ctx().data_mut(|d| {
         let r = d.get_temp_mut_or_default::<Record>(record_id());
         if r.on {
@@ -691,6 +725,7 @@ pub fn region(painter: &egui::Painter, origin: Pos2, cells: Cells, kind: Kind) -
                 cells,
                 kind,
                 after: r.layers.len(),
+                picture,
             };
             r.regions.push(Arc::new(region));
         }

@@ -1570,6 +1570,7 @@ mod ts4 {
             Probed {
                 kitty: false,
                 ambiguous: false,
+                ..Probed::default()
             }
         }
         fn drop_input(&mut self) {}

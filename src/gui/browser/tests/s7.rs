@@ -1490,6 +1490,7 @@ impl crate::gui::term::Tty for Still {
         crate::gui::term::Probed {
             kitty: false,
             ambiguous: false,
+            ..Default::default()
         }
     }
     fn drop_input(&mut self) {}

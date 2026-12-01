@@ -3932,6 +3932,7 @@ dependencies = [
  "egui_system_font_provider",
  "encoding_rs",
  "fancy-regex",
+ "flate2",
  "futures-core",
  "gethostname",
  "icu_normalizer",

@@ -1521,6 +1521,7 @@ mod ts4 {
             Probed {
                 kitty: false,
                 ambiguous: false,
+                ..Default::default()
             }
         }
         fn drop_input(&mut self) {}
@@ -1700,6 +1701,7 @@ mod on_screen {
             term::Probed {
                 kitty: false,
                 ambiguous: false,
+                ..Default::default()
             }
         }
         fn drop_input(&mut self) {}
