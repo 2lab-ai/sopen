@@ -38,7 +38,7 @@ mod list_cells;
 pub(crate) mod ops;
 #[cfg(test)]
 pub(crate) use ops::shown_wrapped;
-mod panel;
+pub(crate) mod panel;
 mod prepare;
 mod preview;
 pub(crate) mod switch_state;
@@ -493,6 +493,9 @@ fn no_engine() -> ops::Run {
     Arc::new(|_: ops::Job, _: &ops::Link| Report::default())
 }
 
+/// ← / → where the active list does not show the image viewer's folder (08 §4a).
+const NO_STEP_HERE: &str = "← / → go through the folder the list shows: this image is not from it";
+
 /// One step of `SOPEN_KEYS`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Play {
@@ -501,6 +504,9 @@ pub(crate) enum Play {
     /// A key that types, as the keyboard sends it: the key with its physical key, then its typed
     /// text, in one pass (`typed:1`, 08 §12).
     Typed(Key, String),
+    /// A primary drag from the middle of the window by `DX/DY` points (`drag:-200/-100`), one
+    /// step a pass (`gui::queue_drag`).
+    Drag(egui::Vec2),
 }
 
 /// `SOPEN_KEYS`, read: steps separated by commas — a key by egui's name (`F5`, `Enter`, `Esc`,
@@ -514,6 +520,14 @@ pub(crate) fn parse_keys(text: &str) -> std::result::Result<Vec<Play>, String> {
     for step in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(typed) = step.strip_prefix("text:") {
             out.push(Play::Text(typed.to_string()));
+            continue;
+        }
+        if let Some(by) = step.strip_prefix("drag:") {
+            let delta = by
+                .split_once('/')
+                .and_then(|(x, y)| Some(egui::Vec2::new(x.parse().ok()?, y.parse().ok()?)));
+            let delta = delta.ok_or_else(|| format!("'{step}': drag: takes DX/DY in points"))?;
+            out.push(Play::Drag(delta));
             continue;
         }
         if let Some(typed) = step.strip_prefix("typed:") {
@@ -626,6 +640,16 @@ struct Viewer {
     /// Whether its text view wraps, as last seen on screen: what the switch's state carries of
     /// it while another view is on screen (10 §7.4).
     text_wrap: Option<bool>,
+}
+
+/// The folder's image a step of the image viewer goes to (08 §4a).
+struct StepTo {
+    /// Its row in the active list, its path and its name.
+    at: usize,
+    path: String,
+    name: String,
+    /// The view it keeps of the one before: full screen, contain / fill.
+    kept: super::Kept,
 }
 
 /// The directory tree on the side that had the keyboard when F10 was pressed (05; 02 §3.1
@@ -959,6 +983,11 @@ pub(crate) struct Browser {
     /// What an operation that ended under a viewer has to say, for when the list shows again.
     told_later: Option<Status>,
     viewer: Option<Viewer>,
+    /// ← / → in the image viewer (08 §4a): the image it goes to once the viewer has left (its
+    /// close prompt answered), and the view that image keeps.
+    step_after: Option<StepTo>,
+    /// The view an opening a folder step started keeps, given to the viewer it makes.
+    step_kept: Option<super::Kept>,
     exit: Exit,
     status: Status,
     /// The status row as the last pass drew it (nothing while the editor draws its own): what
@@ -1171,6 +1200,8 @@ impl Browser {
             bar_next: None,
             list_errors: [None, None],
             told_later: None,
+            step_after: None,
+            step_kept: None,
             viewer: None,
             exit: Exit::List,
             status: Status::default(),
@@ -1900,6 +1931,10 @@ impl Browser {
                 self.status = Status::error("opening stopped without a result")
             }
         }
+        // A folder step's view is the viewer's it opened, or nobody's.
+        if self.opening.is_none() {
+            self.step_kept = None;
+        }
     }
 
     /// The file came back ready: its viewer shows, in this window — read-only, titled and edited
@@ -1953,7 +1988,22 @@ impl Browser {
                 ..Default::default()
             },
         };
-        let made = view_set::embed(opened.prepared, &self.cache, title, &means.name, text, None);
+        // A folder step's image that does not decode says so in place, the arrows moving on
+        // (08 §4a), where Enter shows it as bytes (D10): its views as an image's.
+        let broken = (self.step_kept.zip(opened.undecodable.clone()))
+            .map(|(kept, why)| crate::gui::image::embed_broken(title.clone(), why, kept));
+        let opened_as = match broken.is_some() {
+            true => opened_as.decodes(),
+            false => opened_as,
+        };
+        let made = match broken {
+            Some(embedded) => Ok(view_set::Made {
+                embedded,
+                hold: None,
+                switch: None,
+            }),
+            None => view_set::embed(opened.prepared, &self.cache, title, &means.name, text, None),
+        };
         let made = match made {
             Ok(made) => made,
             Err(e) => {
@@ -2066,6 +2116,10 @@ impl Browser {
             embedded.window.set_read_only(true);
         }
         embedded.window.set_in_viewer(true);
+        // Opened by a folder step (08 §4a): the view of the image before.
+        if let Some(kept) = self.step_kept.take() {
+            embedded.window.keep(kept);
+        }
         // The list gave up the keyboard: the viewer's keys are its own now.
         ctx.memory_mut(|m| m.surrender_focus(list_id()));
         self.exit = Exit::List;
@@ -2081,6 +2135,53 @@ impl Browser {
             text_wrap: None,
         });
         self.moved_at = None;
+    }
+
+    /// ← / → in the image viewer (08 §4a): the folder's previous or next image in the list's
+    /// order, around the ends, the list's bar following it. The viewer leaves first, as Esc
+    /// leaves it — unsaved edits ask its close prompt, and the step goes on once that is
+    /// answered (Cancel drops it). Full screen and contain / fill carry over; the zoom and the
+    /// pan start again. Only where the active list shows the viewer's folder (not over the
+    /// tree, not a file opened from elsewhere).
+    fn step_viewer(&mut self, ctx: &egui::Context, delta: i8) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return;
+        };
+        let (folder, name) = crate::remote::split_parent(&viewer.abs);
+        let panel = &self.panels[self.active];
+        if panel.dir != folder || self.tree.is_some() || self.editing.is_some() {
+            self.status = Status::info(NO_STEP_HERE);
+            return;
+        }
+        let Some(at) = panel::image_step(&panel.entries, name, isize::from(delta)) else {
+            self.status = Status::info("no other image in this folder");
+            return;
+        };
+        let entry = &panel.entries[at];
+        // Back to the list's exit: a close of the window the viewer refused earlier (its prompt,
+        // then Cancel) left `Quit` here, which the step's leaving must not carry out.
+        self.exit = Exit::List;
+        self.step_after = Some(StepTo {
+            at,
+            path: panel.path_of(entry),
+            name: entry.name.clone(),
+            kept: viewer.embedded.window.kept(),
+        });
+        if viewer.embedded.window.close_requested() {
+            self.drop_viewer();
+            self.after_viewer(ctx);
+            self.step_on(ctx);
+        }
+    }
+
+    /// The viewer left for a folder step: the bar on its image, which opens, keeping the view.
+    fn step_on(&mut self, ctx: &egui::Context) {
+        let Some(to) = self.step_after.take() else {
+            return;
+        };
+        self.panels[self.active].put_bar(to.at);
+        self.step_kept = Some(to.kept);
+        self.start_open(ctx, to.path, to.name);
     }
 
     /// Leaves the viewer — for the list or for good — if it agrees; else it shows its own
@@ -2730,6 +2831,11 @@ impl Browser {
             modifiers,
         };
         let mut events = match step {
+            Play::Drag(delta) => {
+                super::queue_drag(ctx, delta);
+                self.script_gap = super::DRAG_STEPS + 2;
+                return;
+            }
             Play::Text(text) => vec![egui::Event::Text(text)],
             Play::Key(k, modifiers) => [true, false]
                 .map(|pressed| key(k, None, pressed, modifiers))
@@ -2907,6 +3013,14 @@ impl Browser {
                 self.ed.enc = None;
             }
         }
+        // So does a folder step (08 §4a) — but not while the prompt's Save runs: the step goes on
+        // once that has landed and the viewer has left.
+        if let Some(v) = self.viewer.as_mut().filter(|_| self.step_after.is_some()) {
+            let asking = v.embedded.window.view_state() == crate::view_keys::State::Question;
+            if !asking && v.embedded.window.hold() != crate::views::Hold::Saving {
+                self.step_after = None;
+            }
+        }
         // F8's list of encodings, over the view (08 §7.5).
         self.picker_ui(&ctx, ui.max_rect());
         let Some(viewer) = self.viewer.as_mut() else {
@@ -2956,8 +3070,18 @@ impl Browser {
                 if let Some((abs, name, place)) = self.ed.after.take() {
                     self.start_editor(&ctx, abs, name, editing::From::Viewer, place);
                 }
+                // ← / → asked for the folder's next image while it was up (08 §4a).
+                self.step_on(&ctx);
             }
             return;
+        }
+        // ← / → in the image viewer (08 §4a).
+        if let Some(step) = viewer.embedded.window.take_step() {
+            self.step_viewer(&ctx, step);
+            if self.viewer.is_none() {
+                self.views_after(&ctx);
+                return;
+            }
         }
         // A text field with the typing (the hex window's Go to) is the owner's: no key of the
         // table acts from there but Esc (04 §3 rule 4) — and not an Esc that was the field's.
@@ -2986,7 +3110,9 @@ impl Browser {
                 }
                 Command::Help => {
                     let own = viewer.embedded.window.keys();
-                    help::open(&ctx, help::for_context(Context::Viewer, self.mode, own));
+                    let page = help::for_context(Context::Viewer, self.mode, own);
+                    let lines = viewer.embedded.window.key_lines();
+                    help::open(&ctx, help::with_lines(page, lines));
                 }
                 Command::CloseViewer => self.leave(&ctx, Exit::List),
                 _ => {}
@@ -3784,11 +3910,23 @@ impl Window for Browser {
         // views on the title row (08 §8). While the editor is open its screen draws the title
         // and status rows itself, in one grid with its dialogs (12 §4).
         let strip = self.viewer.as_ref().map(|v| v.views.strip());
-        let own_rows = self.editing.is_none() || self.viewer.is_some();
+        // A picture full screen (08 §4a) — or the next one a folder step is opening in it —
+        // has the whole screen: none of the browser's rows.
+        let stepping_full = self.viewer.is_none()
+            && self.opening.is_some()
+            && self.step_kept.is_some_and(|k| k.full);
+        let full = stepping_full
+            || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen());
+        if stepping_full {
+            super::full_screen(&ctx, super::Display::Current);
+        }
+        let own_rows = (self.editing.is_none() || self.viewer.is_some()) && !full;
         if own_rows {
             chrome::title_panel_with(ui, "sopen-browser-title", &self.title, strip.as_ref());
         }
-        chrome::key_panel_cells(ui, "sopen-browser-keys", &keys);
+        if !full {
+            chrome::key_panel_cells(ui, "sopen-browser-keys", &keys);
+        }
         self.fkeys_line = super::fkeys_status(&ctx);
         let status = self.status_line();
         if own_rows {
@@ -3812,6 +3950,11 @@ impl Window for Browser {
                         ui.shrink_clip_rect(rect);
                         self.viewer_ui(ui, esc_was_a_fields);
                     });
+                } else if stepping_full {
+                    // Full screen between two images of a folder step: black, not the list.
+                    let rect = ui.max_rect();
+                    ui.painter()
+                        .rect_filled(rect, 0.0, chrome::PALETTE.picture_back);
                 } else if self.editing.is_some() {
                     self.editing_ui(ui);
                 } else {

@@ -28,6 +28,7 @@ mod s8;
 mod vm7;
 mod vm7b;
 mod vm8;
+mod vw_zoom;
 mod x1a;
 mod x1b;
 mod x2host;

@@ -31,6 +31,7 @@ pub mod term_input;
 pub(crate) mod testkit;
 pub mod text;
 pub mod web;
+pub mod zoom;
 
 pub use select::{fit, Map, Selection};
 
@@ -777,6 +778,37 @@ pub trait Window {
         crate::view_keys::State::Free
     }
 
+    /// Its own keys that are not F-keys, for its key help (F1, 08 §4a): `(keys, what they do)`.
+    /// None by default.
+    fn key_lines(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The picture is full screen (`F`, 08 §4a): a host draws none of its own rows around it —
+    /// the window shows the whole screen but its one status row. Never by default.
+    fn full_screen(&self) -> bool {
+        false
+    }
+
+    /// ← or → in the image viewer (08 §4a): the folder's previous (`-1`) or next (`1`) image is
+    /// asked for — taken once. Its host opens it, its close prompt answered first. `None` by
+    /// default.
+    fn take_step(&mut self) -> Option<i8> {
+        None
+    }
+
+    /// What the folder's next image keeps of this one's view: full screen and contain / fill
+    /// (08 §4a; the zoom and the pan start again).
+    fn kept(&self) -> Kept {
+        Kept::default()
+    }
+
+    /// The view kept from the image before ([`Window::kept`]), told before the first pass. The
+    /// default does nothing.
+    fn keep(&mut self, kept: Kept) {
+        let _ = kept;
+    }
+
     /// Its unsaved edits are dropped, as its close prompt's Discard drops them (07 §10): the
     /// journal kept for them (07 §3) goes — only that one, the journal this window recorded —
     /// and the window closes from now on without asking. The switch to another machine's
@@ -952,14 +984,32 @@ pub fn hosted(ctx: &egui::Context) -> bool {
 /// F3 are the host's, and so is its status row. Call it before the window's other bottom panels
 /// (the row is the window's last).
 pub fn own_keys(ui: &mut egui::Ui, keys: &[chrome::FKey]) {
+    own_keys_with(ui, keys, Vec::new, true);
+}
+
+/// [`own_keys`], its rows drawn only when `shown` (a picture full screen hides them, 08 §4a):
+/// F1 and F3 act either way.
+pub fn own_keys_shown(ui: &mut egui::Ui, keys: &[chrome::FKey], shown: bool) {
+    own_keys_with(ui, keys, Vec::new, shown);
+}
+
+/// [`own_keys_shown`], F1's page listing `lines` too ([`Window::key_lines`]).
+pub fn own_keys_with(
+    ui: &mut egui::Ui,
+    keys: &[chrome::FKey],
+    lines: impl FnOnce() -> Vec<(String, String)>,
+    shown: bool,
+) {
     let ctx = ui.ctx().clone();
     if hosted(&ctx) {
         return;
     }
     let row = chrome::merged(&[chrome::HELP_KEY, chrome::EXIT_KEY], keys);
-    chrome::key_panel_cells(ui, "sopen-own-keys", &row);
-    if let Some(line) = fkeys_status(&ctx) {
-        chrome::status_panel_cells(ui, "sopen-own-fkeys", &Status::error(line));
+    if shown {
+        chrome::key_panel_cells(ui, "sopen-own-keys", &row);
+        if let Some(line) = fkeys_status(&ctx) {
+            chrome::status_panel_cells(ui, "sopen-own-fkeys", &Status::error(line));
+        }
     }
     // Not while a text field has the keyboard (F-keys are not text, but the field is the
     // owner's).
@@ -974,7 +1024,7 @@ pub fn own_keys(ui: &mut egui::Ui, keys: &[chrome::FKey]) {
         )
     });
     if help {
-        help::open(&ctx, help::for_window(&row));
+        help::open(&ctx, help::with_lines(help::for_window(&row), lines()));
     }
     if exit {
         request_close(&ctx);
@@ -1070,6 +1120,9 @@ impl egui::Plugin for FKeyInput {
         // First: every hook and the window's pass after it lay dialogs out for this pass.
         cells::begin_pass(ui.ctx());
         help::begin_pass(ui.ctx());
+        // Full screen is asked for again by every pass that keeps it ([`full_screen`]).
+        ui.ctx()
+            .data_mut(|d| d.remove::<FullScreenAsked>(full_screen_id()));
     }
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
@@ -1361,6 +1414,130 @@ pub fn host_pass<R>(ctx: &egui::Context, pass: impl FnOnce() -> R) -> (R, bool) 
     (out, asked)
 }
 
+/// `SOPEN_KEYS`' `drag:DX/DY` (a receipt hook): a primary drag from the middle of the window by
+/// `delta` points, played into the raw input one step a pass ([`play_drag`]) — the pointer's
+/// state is egui's own only from raw input, so a drag cannot be pushed into a pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dragging {
+    delta: egui::Vec2,
+    step: u8,
+}
+
+/// A drag's passes: the press, eight moves, the release.
+pub(crate) const DRAG_STEPS: u8 = 10;
+
+fn dragging_id() -> egui::Id {
+    egui::Id::unique("sopen-script-drag")
+}
+
+/// Plays a `drag:` step of `SOPEN_KEYS` from the next pass on ([`Dragging`]); the player waits
+/// [`DRAG_STEPS`] passes and more before its next step.
+pub(crate) fn queue_drag(ctx: &egui::Context, delta: egui::Vec2) {
+    ctx.data_mut(|d| d.insert_temp(dragging_id(), Dragging { delta, step: 0 }));
+    ctx.request_repaint();
+}
+
+/// The shell's raw input: the next step of a queued drag, after a scripted run dropped the
+/// owner's input.
+pub(crate) fn play_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let Some(drag) = ctx.data(|d| d.get_temp::<Dragging>(dragging_id())) else {
+        return;
+    };
+    let screen = raw.screen_rect.unwrap_or(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::Vec2::new(800.0, 600.0),
+    ));
+    let from = screen.center();
+    let at = |k: u8| from + drag.delta * (f32::from(k) / 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    match drag.step {
+        0 => raw
+            .events
+            .extend([egui::Event::PointerMoved(from), button(from, true)]),
+        k @ 1..=8 => raw.events.push(egui::Event::PointerMoved(at(k))),
+        _ => raw.events.push(button(at(8), false)),
+    }
+    let next = drag.step + 1;
+    ctx.data_mut(|d| {
+        if next < DRAG_STEPS {
+            d.insert_temp(dragging_id(), Dragging { step: next, ..drag });
+        } else {
+            d.remove::<Dragging>(dragging_id());
+        }
+    });
+    ctx.request_repaint();
+}
+
+/// What the folder's next image keeps of the view of the one before (08 §4a).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// Full screen.
+    pub full: bool,
+    /// The fit fills the screen (`0`) instead of containing the picture.
+    pub fill: bool,
+}
+
+/// The display a full screen is on (xtools ssot item 10, 08 §4a). Today the one the window is
+/// on; the player's units add the next and previous display and the span (ssot item 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    /// The display the window is on now.
+    Current,
+}
+
+/// The pass asked for full screen on this display ([`full_screen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullScreenAsked(Display);
+
+fn full_screen_id() -> egui::Id {
+    egui::Id::unique("sopen-full-screen")
+}
+
+/// The picture full screen on `display` (`F` in the image and media windows, 08 §4a): asked
+/// for in every pass that keeps it — the ask is cleared as each pass begins — so a window that
+/// stops asking (`F` or Esc again, the viewer left by F3, another view shown, the window gone)
+/// leaves full screen in that pass, with no way out to forget. The shell applies it through
+/// winit ([`apply_full_screen`]); the test kit records it (`Driver::full_screen`). One function
+/// for every target display, so the player's units add the others here.
+pub fn full_screen(ctx: &egui::Context, display: Display) {
+    ctx.data_mut(|d| d.insert_temp(full_screen_id(), FullScreenAsked(display)));
+}
+
+/// What this pass asked for: full screen on a display, or none (the window as it is).
+pub fn asked_full_screen(ctx: &egui::Context) -> Option<Display> {
+    ctx.data(|d| d.get_temp::<FullScreenAsked>(full_screen_id()))
+        .map(|asked| asked.0)
+}
+
+/// The window full screen on `display`, or back (`None`): on macOS winit's simple full screen
+/// (no Space of its own — "how fullscreen used to work on macOS in versions before Lion", winit
+/// 0.30.13 `platform/macos.rs:99-106` — the menu bar and the Dock auto-hiding,
+/// `platform_impl/macos/window_delegate.rs:1766-1767`; a native full screen has a Space of its
+/// own); elsewhere borderless on the display's monitor. Never called in a scripted run (a receipt
+/// never takes the owner's screen).
+fn apply_full_screen(window: &winit::window::Window, display: Option<Display>) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS as _;
+        let _ = display;
+        window.set_simple_fullscreen(display.is_some());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use winit::window::Fullscreen;
+        let monitor = match display {
+            Some(Display::Current) => window.current_monitor(),
+            None => None,
+        };
+        window.set_fullscreen(display.map(|_| Fullscreen::Borderless(monitor)));
+    }
+}
+
 /// A window made to be hosted inside another one (the file browser's viewers), and how its
 /// writes end.
 pub struct Embedded {
@@ -1557,6 +1734,8 @@ struct Shell<W: Window> {
     /// The window's key for its page views (09 §2.1), given with the window's handle at the
     /// first pass ([`web::set_parent`]); its views are torn down before the window goes.
     web: Option<web::WindowKey>,
+    /// The full screen the shell last applied ([`full_screen`]).
+    full: Option<Display>,
 }
 
 /// The `help=1` receipt: F1 pressed once what the state asked for is on screen, then the
@@ -1732,12 +1911,13 @@ impl<W: Window> eframe::App for Shell<W> {
         }
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.scripted {
             // A scripted run renders the state it was given; keys typed into whatever window
             // the owner is using while a receipt window flashes up must not edit it.
             raw.events.clear();
         }
+        play_drag(ctx, raw);
         if self.press == Press::Now {
             self.press = Press::Done;
             for pressed in [true, false] {
@@ -1802,6 +1982,15 @@ impl<W: Window> eframe::App for Shell<W> {
             web::teardown(&ctx);
         }
         self.inner.ui(ui);
+        // Full screen as the pass asked for it (08 §4a); a scripted run shows its layout in the
+        // window as it is and never takes the screen.
+        let full = asked_full_screen(&ctx);
+        if full != self.full && !self.scripted {
+            if let Some(window) = frame.winit_window() {
+                apply_full_screen(window, full);
+            }
+        }
+        self.full = full;
         if self.press == Press::Waiting && self.inner.ready() {
             self.press = Press::Now;
             ctx.request_repaint();
@@ -2215,6 +2404,7 @@ pub fn run_window_sized<W: Window + 'static>(
         fkeys: this_runs_fkeys(),
         closed: closed.clone(),
         web: None,
+        full: None,
     };
     // The app moves into whichever renderer starts. A renderer that fails before creating the
     // app leaves it here for the next one.
@@ -3688,6 +3878,7 @@ mod tests {
             fkeys: Some(feed.clone()),
             closed: Arc::default(),
             web: None,
+            full: None,
         }
     }
 

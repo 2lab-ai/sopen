@@ -168,10 +168,13 @@ sopen myserver:/tmp/shot.png
 
 ![The xtools image window on a 1920×1080 PNG at 75 %: a 335×180 rectangle over the account names, pixelized in 16 px blocks; the toolbar holds Crop, Pixelize, the block-size slider at 16, Undo, Redo, Save and Save copy, then the Paste choice (Stretch, Fit, 1:1) and the Background and Text colours; the status row says the edit is unsaved and already kept on disk](screenshots/image-pixelize.png)
 
-Drag a rectangle, then `C` crops, `P` pixelizes, and `⌘X` / `⌘C` / `⌘V` cut, copy and paste a
-picture or text into it (Ctrl on Linux). `⌘S` backs the original up locally and saves over the
-remote file in the same format; `⇧⌘S` writes `<name>.edited.<ext>` next to it; `⌥⌘S` a new file on
-this machine. Details: [docs/images.md](docs/images.md).
+The picture opens as large as it fits; `F` shows it full screen, `0` fills the screen instead (the
+longer side cut), `A` is 100 %, `+` / `-`, the wheel and a pinch zoom, a right-drag moves it, and
+`←` / `→` go to the folder's previous / next image. Drag a rectangle, then `C` crops, `P`
+pixelizes, and `⌘X` / `⌘C` / `⌘V` cut, copy and paste a picture or text into it (Ctrl on Linux).
+`⌘S` backs the original up locally and saves over the remote file in the same format; `⇧⌘S` writes
+`<name>.edited.<ext>` next to it; `⌥⌘S` a new file on this machine. Details:
+[docs/images.md](docs/images.md).
 
 ## Video and audio: cut on the timeline, save back
 
@@ -182,8 +185,9 @@ sopen myserver:/tmp/a.mp3
 
 ![The xtools audio window on a 19-second mono 44100 Hz file: a green waveform with the stretch from In 0:06.35 to Out 0:10.94 (4.59 s) selected, and the buttons Play, In, Out, Undo, Redo, Mono → Stereo, Save, Save As… and Export](screenshots/audio-select.png)
 
-Drag on the timeline to select a stretch; `⌘X`, `⌘C` and `⌘V` cut, copy and paste it, and playback
-shows the edit at once. ffmpeg renders only when you Save — over the original, which is kept first
+A video loops (`⇧L` turns it off) and has the image's view keys: `F` full screen, `0` fill, `A`
+100 %, `+` / `-`, the wheel. Drag on the timeline to select a stretch; `⌘X`, `⌘C` and `⌘V` cut,
+copy and paste it, and playback shows the edit at once. ffmpeg renders only when you Save — over the original, which is kept first
 — or Export (`E`: `<stem>.cut-<in>-<out>.<ext>` next to it). `M` turns a mono sound into stereo; on
 video a rectangle crops what Export writes. A remote file plays without being downloaded. Details:
 [docs/video-audio.md](docs/video-audio.md).

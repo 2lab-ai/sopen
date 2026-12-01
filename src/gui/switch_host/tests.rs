@@ -670,6 +670,7 @@ fn shelled(w: Switched) -> Shelled {
         fkeys: None,
         closed: Arc::default(),
         web: None,
+        full: None,
     }
 }
 

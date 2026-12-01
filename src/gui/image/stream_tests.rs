@@ -1611,7 +1611,7 @@ fn autosave_through_a_stream_reads_applies_and_saves() {
         ..Default::default()
     };
     let cache = tmp.path().join("cache");
-    let out = open_stream(origin, source, &cache, &hooks, Vec::new(), None).unwrap();
+    let out = open_stream(origin, source, &cache, &hooks, Vec::new(), None, None).unwrap();
     assert!(out.saved && out.refused.is_none());
     let saved = Doc::decode(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.size(), (40, 30));

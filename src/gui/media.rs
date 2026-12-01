@@ -31,6 +31,7 @@
 use super::image::{AT_A_REVISION, CANNOT_REPLACE};
 use super::playback::{self, Piece, Player, Sink};
 use super::save_as::{self, SaveAs};
+use super::zoom;
 use super::{Hooks, Map, Origin, Outcome, Selection, Status};
 use crate::cut;
 use crate::ffmpeg::{
@@ -99,6 +100,31 @@ const READING: &str = "reading the file up to the place asked for";
 
 /// The window's title in its frame, in the manner of PC Shell's `File Edit`: a video, a sound.
 const VIDEO_TITLE: &str = "Video Edit";
+/// The media window's keys that are not F-keys, for its key help (F1, 08 §4a): a video's view
+/// keys first, then playback's. `one`: a window of its own (1 is 100 % there).
+fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
+    let mut lines = match video {
+        true => zoom::key_lines(one),
+        false => Vec::new(),
+    };
+    lines.extend(
+        [
+            ("Space", "Play, pause"),
+            ("Shift+L", "Loop on, off (a video loops by default)"),
+            ("← → · Shift · Alt", "Back, on 1 s · 5 s · a frame"),
+            ("I · O", "The selection starts, ends at the playhead"),
+            ("E", "Export In–Out (and the crop) into a new file"),
+        ]
+        .map(|(k, w)| (k.to_string(), w.to_string())),
+    );
+    lines
+}
+
+/// How long a new decode size waits for the view to rest (08 §4a): a wheel's or a drag's every
+/// step never restarts the decoders.
+const DECODE_REST: Duration = Duration::from_millis(300);
+/// How long full screen's transport stays after the pointer last moved (08 §4a).
+const TRANSPORT_SHOWN: Duration = Duration::from_secs(2);
 const AUDIO_TITLE: &str = "Audio Edit";
 /// Decoded frames a paused video keeps for its playhead (bytes), so the frame an edit brings
 /// under the playhead is usually on screen at once.
@@ -614,13 +640,26 @@ impl Scrubber {
 
     /// [`Scrubber::start_with`], a frame already kept (`seed`: its source frame and picture — a
     /// preview decoded it, 02 §4.4): asked for, it shows at once, with no decode.
+    #[cfg(test)]
     fn start_seeded(
         media: &Media,
         ctx: egui::Context,
         budget: Duration,
         seed: Option<(Tick, Arc<Vec<u8>>)>,
     ) -> Option<Self> {
-        let (w, h) = media.decode_size()?;
+        Self::start_sized(media, media.decode_size()?, ctx, budget, seed)
+    }
+
+    /// [`Scrubber::start_seeded`] decoding at `(w, h)` (08 §4a: the size the frame is shown at,
+    /// full screen or zoomed); `seed` must be a frame of that size.
+    fn start_sized(
+        media: &Media,
+        (w, h): (u32, u32),
+        ctx: egui::Context,
+        budget: Duration,
+        seed: Option<(Tick, Arc<Vec<u8>>)>,
+    ) -> Option<Self> {
+        media.video?;
         let req: Request = Arc::default();
         let running: Arc<Mutex<Option<Ask>>> = Arc::default();
         let result: Arc<Mutex<Reply>> = Arc::default();
@@ -1887,6 +1926,27 @@ struct MediaWindow {
     /// Tests: the Save As modal's chooser.
     #[cfg(test)]
     chooser: Option<Box<dyn Fn() -> Box<dyn super::binary::Chooser>>>,
+    /// The picture's view (08 §4a): contain or fill, zoom, pan — in its shape's units, its
+    /// rectangle in source pixels ([`zoom`]).
+    view: zoom::View,
+    /// Full screen (`F`, 08 §4a): the frame over the whole screen, one status row, the
+    /// transport while the pointer moves.
+    full: bool,
+    /// Playback starts again at the end (`Shift+L`, 08 §4a): on by default for a video.
+    looping: bool,
+    /// Where the playback running now started (timeline seconds): only one that went on from
+    /// there loops, so a file that ends at once is not started again and again.
+    played_from: f64,
+    /// The room the frame was last drawn in (points): what a key's zoom is about.
+    room: Option<Vec2>,
+    /// When the pointer last moved over the window: full screen's transport is shown until
+    /// [`TRANSPORT_SHOWN`] after it, and while the pointer is on it.
+    pointer_moved: Option<Instant>,
+    transport_rect: Option<Rect>,
+    /// The size frames are decoded at now (08 §4a: as shown, full screen or zoomed; else at most
+    /// 1280 wide), and the size the view asks for, since when ([`DECODE_REST`]).
+    decode: Option<(u32, u32)>,
+    decode_wish: Option<((u32, u32), Instant)>,
 }
 
 /// A generation written in the background: the revision it holds, and the journal it kept them in
@@ -1940,7 +2000,17 @@ impl MediaWindow {
             file.place(),
             file.journal_fs.clone(),
         );
+        let (looping, decode) = (media.video.is_some(), media.decode_size());
         Self {
+            view: zoom::View::default(),
+            full: false,
+            looping,
+            played_from: 0.0,
+            room: None,
+            pointer_moved: None,
+            transport_rect: None,
+            decode,
+            decode_wish: None,
             save_off,
             at_revision: false,
             write_soon: false,
@@ -2157,9 +2227,14 @@ impl MediaWindow {
     }
 
     fn show_frame(&mut self, ctx: &egui::Context, rgba: &[u8], t: f64, key: Option<Tick>) {
-        let Some((w, h)) = self.media.decode_size() else {
+        let Some((w, h)) = self.decode else {
             return;
         };
+        // A frame decoded at the size before the decoders were started again (08 §4a): the
+        // one on screen stays until one of this size comes.
+        if rgba.len() != (w * h * 4) as usize {
+            return;
+        }
         let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             [w as usize, h as usize],
             rgba,
@@ -2327,7 +2402,7 @@ impl MediaWindow {
         let src = playback::Source {
             input: media.input.clone(),
             duration: length,
-            video: media.decode_size().map(|size| (size, media.fps)),
+            video: self.decode.map(|size| (size, media.fps)),
             audio: media.has_audio,
             pieces,
             stereo: tl.stereo(),
@@ -2337,6 +2412,7 @@ impl MediaWindow {
         match Player::start(&media.tools, &src, t0, 1.0, self.sink, wake) {
             Ok(player) => {
                 self.player = Some(player);
+                self.played_from = t0;
                 self.status = Status::default();
                 if let Some(scrub) = &self.scrub {
                     scrub.supersede();
@@ -2395,6 +2471,15 @@ impl MediaWindow {
             self.unasked();
             self.player = None;
             self.marks.t = pump.position;
+            // Looping (08 §4a): from the start again — not after a failure, nor after a play
+            // that never went on from where it started.
+            let went_on = pump.position > self.played_from + 1e-3;
+            if self.looping && pump.error.is_none() && went_on {
+                self.marks.t = 0.0;
+                self.play(ctx);
+                ctx.request_repaint();
+                return;
+            }
             // The frame at the end on screen, asked for as a pause asks.
             self.seek(ctx, self.marks.t);
         } else {
@@ -4101,11 +4186,110 @@ impl MediaWindow {
         }
     }
 
+    /// Full screen on or off (08 §4a). Not while a row asks something: its answer is on the
+    /// rows full screen hides.
+    fn set_full(&mut self, on: bool) {
+        if on && !self.rows_free_of_questions() {
+            self.status = Status::info("answer the row above first");
+            return;
+        }
+        self.full = on;
+        self.pointer_moved = None;
+    }
+
+    /// No row asks anything: no earlier session's journal, no interrupted Save's file.
+    fn rows_free_of_questions(&self) -> bool {
+        self.rows.is_empty() && self.left.is_none()
+    }
+
+    /// 08 §4a: frames decoded at the size they are shown — full screen or zoomed, as wide as the
+    /// frame is drawn in device pixels, never wider than the source; else at most 1280 wide, as
+    /// ever. A new size waits for the view to rest ([`DECODE_REST`], no button down): the
+    /// decoders start again at it, the playhead where it is, the frame on screen until the new
+    /// one comes.
+    fn follow_decode(&mut self, ctx: &egui::Context) {
+        let (Some((w, h)), Some(map)) = (self.media.video, self.map) else {
+            return;
+        };
+        let wanted = match self.full || !self.view.fitted() {
+            true => playback::decode_shown(w, h, map.disp.width() * ctx.pixels_per_point()),
+            false => playback::decode_size(w, h),
+        };
+        if Some(wanted) == self.decode {
+            self.decode_wish = None;
+            return;
+        }
+        let now = Instant::now();
+        let since = match self.decode_wish {
+            Some((size, since)) if size == wanted => since,
+            _ => {
+                self.decode_wish = Some((wanted, now));
+                now
+            }
+        };
+        let rested = now.saturating_duration_since(since);
+        if rested < DECODE_REST || ctx.input(|i| i.pointer.any_down()) {
+            ctx.request_repaint_after(DECODE_REST.saturating_sub(rested));
+            return;
+        }
+        self.decode_wish = None;
+        self.redecode(ctx, wanted);
+    }
+
+    /// The decoders started again at `size` ([`MediaWindow::follow_decode`]).
+    fn redecode(&mut self, ctx: &egui::Context, size: (u32, u32)) {
+        crate::debug!(
+            "decode size {}×{} → {}×{}",
+            self.decode.unwrap_or_default().0,
+            self.decode.unwrap_or_default().1,
+            size.0,
+            size.1
+        );
+        self.decode = Some(size);
+        self.scrub = Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, None);
+        match self.player.take() {
+            Some(player) => {
+                self.marks.t = player.clock(Instant::now()).min(self.length());
+                self.play(ctx);
+            }
+            None => {
+                // The frame on screen is not the one asked for at this size: ready again once
+                // it is.
+                self.tex_at = None;
+                self.seek(ctx, self.marks.t);
+            }
+        }
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
         use super::{command_key, plain_key};
         // The Save As modal has the keys while it is up (its Esc, its Enter).
         if self.prompt || self.save_as.is_some() {
             return;
+        }
+        // `F` and Esc leave full screen before any other Esc meaning (08 §4a): an export or a
+        // Save goes on, the rectangle and the selection stay. Not in a terminal, where the video is
+        // a hand-off box (10 §8): full screen there would be that box alone.
+        let here = !self.audio_only() && !super::in_terminal(ctx);
+        if here && zoom::pressed_once(ctx, Key::F, egui::Modifiers::NONE) {
+            self.set_full(!self.full);
+        } else if self.full && plain_key(ctx, Key::Escape) {
+            self.set_full(false);
+        }
+        // Shift+L (mpv's loop-file key; `L` alone is a turn's, VW-orient) — before any plain L,
+        // which egui's own match would take it for.
+        if zoom::pressed_once(ctx, Key::L, egui::Modifiers::SHIFT) {
+            self.looping = !self.looping;
+            self.status = Status::info(match self.looping {
+                true => "loop on",
+                false => "loop off",
+            });
+        }
+        // `0` contain ↔ fill, `A` 100 % — and 1 in a window of its own (08 D12, D24) — `+` / `-`
+        // a step (08 §4a).
+        if let (Some(room), Some(shape)) = (self.room, self.media.shape()) {
+            let one = !super::hosted(ctx);
+            zoom::keys(ctx, &mut self.view, room, shape, one);
         }
         // Save As before Cmd/Ctrl+S: egui's shortcut check takes Alt+Cmd/Ctrl+S for that too.
         if save_as::pressed(ctx) {
@@ -4611,6 +4795,12 @@ impl MediaWindow {
     fn info(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.monospace(self.about());
+            // The zoom (08 §4a): device pixels per source pixel, and how it fits at the fit.
+            if let Some(map) = self.map.filter(|_| !self.audio_only()) {
+                ui.separator();
+                let zoom = map.scale() * ui.ctx().pixels_per_point();
+                ui.monospace(self.view.said(zoom));
+            }
             if let Some([x, y, w, h]) = self.crop() {
                 ui.separator();
                 let even = if w % 2 + h % 2 > 0 {
@@ -4662,10 +4852,14 @@ impl MediaWindow {
             return;
         };
         self.rehome(ui.ctx());
-        // The window's frame; the frame on black inside it.
+        // The window's frame; the frame on black inside it — full screen, on black over all of
+        // the room (08 §4a).
         let outer = ui.max_rect();
         let p = super::chrome::PALETTE;
-        let panel = super::chrome::frame(&ui.painter_at(outer), outer, VIDEO_TITLE, true);
+        let panel = match self.full {
+            true => outer,
+            false => super::chrome::frame(&ui.painter_at(outer), outer, VIDEO_TITLE, true),
+        };
         let painter = ui.painter_at(panel);
         painter.rect_filled(panel, 0.0, p.picture_back);
         if let Some(why) = &self.frame_failed {
@@ -4687,19 +4881,31 @@ impl MediaWindow {
             );
             return;
         };
-        let disp = super::fit(panel.shrink(4.0), self.media.shape().unwrap_or(src));
-        let map = Map { disp, src };
+        // The picture's room: inside the frame with a margin, or the whole screen.
+        let room = match self.full {
+            true => panel,
+            false => panel.shrink(4.0),
+        };
+        let shape = self.media.shape().unwrap_or(src);
         // Over the whole frame inside, as the image window's: a handle on the picture's edge is
         // painted half outside it, and a click reaches only the rect it falls in (F-click-slop).
         let resp = ui.allocate_rect(panel, Sense::click_and_drag());
+        // The image's wheel, pinch, scroll and drags (08 §4a); full screen has no rectangle, so
+        // a plain drag moves the picture there.
+        let tex_id = tex.id();
+        zoom::navigate(&mut self.view, ui, &resp, room, shape, self.full);
+        self.room = Some(room.size());
+        // Drawn at its shape, counted in source pixels: the rectangle lands on the source
+        // pixels under any zoom.
+        let map = self.view.map(room, shape, src);
         painter.image(
-            tex.id(),
-            disp,
+            tex_id,
+            map.disp,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
         // The rectangle is an edit (07 §2): drawn only while editing is possible (§10).
-        if self.editable() {
+        if self.editable() && !self.full {
             self.sel.handle(ui, &resp, map);
         }
         self.sel.draw(&painter, map);
@@ -4798,8 +5004,15 @@ impl MediaWindow {
     /// kept, not decoded again; its peaks stay, and the waveform's decode goes on from where
     /// they end.
     fn start_decoders(&mut self, ctx: &egui::Context) {
-        let kept = self.first.take().map(|rgba| (0, rgba));
-        self.scrub = Scrubber::start_seeded(&self.media, ctx.clone(), SCRUB_BUDGET, kept);
+        // A preview's frame is one of the size it decoded at: kept only at that size.
+        let at_preview_size = self.decode == self.media.decode_size();
+        let kept = (self.first.take())
+            .filter(|_| at_preview_size)
+            .map(|rgba| (0, rgba));
+        self.scrub = match self.decode {
+            Some(size) => Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, kept),
+            None => None,
+        };
         self.rewave = false;
         self.start_wave(ctx);
     }
@@ -5065,11 +5278,33 @@ impl super::Window for MediaWindow {
                 self.notices = next;
             }
         }
-        egui::Panel::top("info").show(ui, |ui| {
-            ui.add_space(3.0);
-            self.info(ui);
-            ui.add_space(1.0);
-        });
+        // A row that asks something came up (an interrupted Save's file, an earlier session's
+        // journal): full screen gives way to it, as `F` does not go full screen over one.
+        if self.full && !self.rows_free_of_questions() {
+            self.full = false;
+        }
+        // Full screen (08 §4a): asked for again in every pass that keeps it.
+        let full = self.full && !self.audio_only();
+        if full {
+            super::full_screen(&ctx, super::Display::Current);
+            if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
+                self.pointer_moved = Some(Instant::now());
+            }
+        }
+        if full {
+            // One status row: the info row, at the bottom.
+            egui::Panel::bottom("info-full").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.info(ui);
+                ui.add_space(2.0);
+            });
+        } else {
+            egui::Panel::top("info").show(ui, |ui| {
+                ui.add_space(3.0);
+                self.info(ui);
+                ui.add_space(1.0);
+            });
+        }
         let warn = ui.visuals().warn_fg_color;
         let error = ui.visuals().error_fg_color;
         let lines: Vec<(String, Color32)> = (!self.media.notes.is_empty())
@@ -5087,7 +5322,8 @@ impl super::Window for MediaWindow {
                     .map(|n| (n.clone(), error)),
             )
             .collect();
-        if !lines.is_empty() {
+        // Full screen: the rows that must be read whole wait for its end.
+        if !lines.is_empty() && !full {
             egui::Panel::top("disclosures").show(ui, |ui| {
                 super::disclosures(ui, &lines);
                 ui.add_space(2.0);
@@ -5102,17 +5338,40 @@ impl super::Window for MediaWindow {
         }
         let mut seek = None;
         let audio_only = self.audio_only();
-        // The F-key row, the window's last (on its own: the browser around it has the row).
-        super::own_keys(ui, super::chrome::MEDIA_KEYS);
-        egui::Panel::bottom("transport").show(ui, |ui| {
-            ui.add_space(4.0);
-            if !audio_only {
-                seek = self.timeline(ui, 34.0, false);
+        // The F-key row, the window's last (on its own: the browser around it has the row);
+        // full screen hides it, and its F1 and F3 still act.
+        let video = !audio_only;
+        super::own_keys_with(
+            ui,
+            super::chrome::MEDIA_KEYS,
+            || key_lines(video, true),
+            !full,
+        );
+        // Full screen: the transport while the pointer moves, and for TRANSPORT_SHOWN after;
+        // while the pointer is on it, it stays.
+        let on_it = ctx
+            .input(|i| i.pointer.hover_pos())
+            .zip(self.transport_rect)
+            .is_some_and(|(p, r)| r.contains(p));
+        let moved = self.pointer_moved.map(|at| at.elapsed());
+        let transport = !full || on_it || moved.is_some_and(|d| d < TRANSPORT_SHOWN);
+        if let (true, Some(d)) = (full && !on_it, moved.filter(|d| *d < TRANSPORT_SHOWN)) {
+            ctx.request_repaint_after(TRANSPORT_SHOWN - d);
+        }
+        if transport {
+            let shown = egui::Panel::bottom("transport").show(ui, |ui| {
                 ui.add_space(4.0);
-            }
-            self.transport(ui);
-            ui.add_space(4.0);
-        });
+                if !audio_only {
+                    seek = self.timeline(ui, 34.0, false);
+                    ui.add_space(4.0);
+                }
+                self.transport(ui);
+                ui.add_space(4.0);
+            });
+            self.transport_rect = Some(shown.response.rect);
+        } else {
+            self.transport_rect = None;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -5139,6 +5398,7 @@ impl super::Window for MediaWindow {
         if let Some((t, done)) = seek {
             self.scrub_to(&ctx, t, done);
         }
+        self.follow_decode(&ctx);
         self.tick_journal(&ctx);
         self.save_as_receipt(&ctx);
         self.close_prompt(&ctx);
@@ -5224,13 +5484,24 @@ impl super::Window for MediaWindow {
         }
     }
 
-    /// Its close prompt or Save As is the view keys' Question (08 §4).
+    /// Its close prompt or Save As is the view keys' Question (08 §4); full screen keeps its Esc
+    /// (08 §4a).
     fn view_state(&mut self) -> crate::view_keys::State {
         if self.prompt || self.save_as.is_some() {
             crate::view_keys::State::Question
+        } else if self.full {
+            crate::view_keys::State::FullScreen
         } else {
             crate::view_keys::State::Free
         }
+    }
+
+    fn full_screen(&self) -> bool {
+        self.full && !self.preview
+    }
+
+    fn key_lines(&self) -> Vec<(String, String)> {
+        key_lines(!self.audio_only(), false)
     }
 
     fn saves_landed(&self) -> u64 {

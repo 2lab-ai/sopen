@@ -66,6 +66,9 @@ pub struct Driver {
     /// The last pass's input method output (`PlatformOutput::ime`), as eframe hands it to
     /// egui-winit: the input method is allowed while it is set (12 E10).
     pub ime: Option<egui::output::IMEOutput>,
+    /// The full screen the last pass asked for ([`super::full_screen`]), as the shell applies it;
+    /// each change is recorded among the viewport commands as egui's `Fullscreen`.
+    pub full_screen: Option<super::Display>,
 }
 
 /// The last pass's cell layers as they reached the screen.
@@ -182,6 +185,7 @@ impl Driver {
             focused: true,
             layers: Vec::new(),
             ime: None,
+            full_screen: None,
         }
     }
 
@@ -252,6 +256,13 @@ impl Driver {
             self.close_pending |= sent.contains(&egui::ViewportCommand::Close);
         }
         self.viewport.extend(sent);
+        // What the shell would apply through winit (never a command egui-winit gets).
+        let full = super::asked_full_screen(&self.ctx);
+        if full != self.full_screen {
+            self.viewport
+                .push(egui::ViewportCommand::Fullscreen(full.is_some()));
+            self.full_screen = full;
+        }
         // No renderer: the texture uploads are dropped on purpose.
         out.textures_delta.clear();
     }

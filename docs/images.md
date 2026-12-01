@@ -4,10 +4,14 @@
 sopen myserver:/tmp/shot.png       # image → view, rectangle crop / pixelize, cut / copy / paste, save back
 ```
 
-The window shows the image fitted; the mouse wheel or a pinch zooms, a trackpad scroll or a
-right-drag pans (`F` fits again, `A` is 100 % — `1` too in a window of its own; in the browser's
-viewer `1` is view 1). Drag a rectangle (handles adjust it, dragging
-inside moves it), then:
+The window shows the whole image as large as it fits (a small one grows too); `0` fills the window
+instead — no black, the longer side cut — and back. The mouse wheel or a pinch zooms about the
+pointer, `+` / `-` (`⌘=` / `⌘-`) about the middle, a trackpad scroll or a right-drag moves the
+picture, and `A` is 100 % — `1` too in a window of its own; in the browser's viewer `1` is view 1.
+`F` shows the picture full screen with its status row (a plain drag moves it there); `F` or `Esc`
+leaves it. `←` / `→` open the folder's previous / next image in the file list's order, around the
+ends, keeping full screen and the fill (unsaved edits ask first). Drag a rectangle (handles adjust
+it, dragging inside moves it), then:
 
 | Key | |
 |---|---|

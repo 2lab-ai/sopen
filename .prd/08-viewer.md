@@ -94,6 +94,7 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 | State | When | A plain digit | F9 |
 |---|---|---|---|
 | Free | any view in no other state — a hex view while viewing among them | chooses the view | arms |
+| FullScreen | an image or a video full screen (`F`, §4a) | chooses the view | arms |
 | DigitsAreData | a hex view while editing (D35), also while a reload or a Save holds typing back (`hex.rs:3664-3671`); the Text view while editing, xtools's editor (12 §3) | is typed as a nibble or an ASCII byte (`hex.rs:1002-1025`), or in the editor as a character; held back, it says why — as today | ends editing and arms; in the editor arms, and the editor stays until a view is chosen (12 §6.4) |
 | Field | a status-row field has the typing: Go to (hex, text), the hex window's read-only path field | goes into the field (04 §3 rule 4) | closes the field, as Esc would, and arms (D29) |
 | Question | the close prompt, Save As, a confirmation, the encoding list | belongs to the question | does nothing |
@@ -115,6 +116,69 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
   disarms and is dropped, never typed. No timeout (D33).
 - **Leave wins**: a view key and Esc or F3 in the same input leave the viewer; no view is made (the race
   PR #61 fixed for the image's give-way: *trace* §1.3).
+- **FullScreen** is Free but for Esc, which is the view's own (`Pass`): it leaves full screen before any
+  other Esc meaning, and the rest of that input meets the viewer as it is then — not full screen, so a
+  second Esc leaves and a view key after it chooses. F3 is Leave: it leaves the viewer and full screen
+  together (§4a).
+
+## 4a. The picture's view: full screen, contain and fill, zoom, the folder's images
+
+Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
+with their readings — in the image window and the media window, each as a window of its own and as the
+browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line) are VW-orient's and stay
+unbound here; the displays and the player are PL-SPEC's (ssot item 12).
+
+- **Contain by default**: the whole picture, aspect kept, as large as its room allows — a small picture
+  grows too ("가장 많이 나오는걸로", "최대한 비율유지하고 최대로"). **`0`** flips to **fill** — no black: the
+  shorter side fills the room, the longer is cut and can be moved — and back (`src/gui/zoom.rs`,
+  `fit_scale`). The image window's fit moves from `F` to `0`.
+- **`A`** is 100 % (one picture pixel a device pixel), and **`1`** too in a window of its own (in the
+  viewer 1 is view 1, D12, D24). **`+`** / **`-`** and Cmd/Ctrl **`=`** / **`-`** step the zoom by 1.25
+  about the middle. The wheel and a pinch zoom about the pointer; a trackpad's scroll and the secondary or
+  middle button's drag move the picture — the image's `navigate()` rules, the video's too. A plain drag is
+  the crop rectangle, which lands on the source pixels under any zoom (`zoom::View::map`: drawn at the
+  picture's shape, counted in its source pixels). The status row says the zoom: `83% contain`, `120% fill`,
+  `250%`. Shift and Alt with these keys are other keys.
+- **`F` is full screen**: the picture over the whole screen on black — no frame, toolbar, F-key row,
+  disclosures, list or panels, the browser's title, F-key and status rows hidden — and one status row
+  kept; a video's transport shows while the pointer moves and goes 2 s after it stops (it stays while the
+  pointer is on it). There is no rectangle in full screen: **a plain drag moves the picture**, and a
+  rectangle drawn before stays as it was. **`F` or Esc leaves it** before any other Esc meaning (stopping a
+  Save, clearing the rectangle, leaving the viewer): the view state FullScreen (§4). F3 leaves the viewer
+  and full screen together; another view (2) shows no picture, so full screen ends with it and comes back
+  with 1. In a terminal the picture's region fills the terminal but its one status row (10 §8). Full
+  screen is one function that takes a display (`gui::full_screen`, `Display::Current` today): macOS's
+  simple full screen (winit 0.30's `set_simple_fullscreen`, "pre-Lion" full screen: no Space of its own,
+  so the player's units can move it to another display `[추정]`), Linux's borderless full screen on the
+  window's monitor. Its platform half has not run under a test or a receipt yet (both skip it). It is asked for in every pass
+  that keeps it, so a view that stops asking — left, hidden, gone — leaves it in that pass. A row that
+  asks something (an earlier session's journal, an interrupted Save's file) is not hidden: full screen
+  gives way to it. A scripted run (`SOPEN_SCREENSHOT`) draws the full-screen layout in its window and never
+  takes the screen.
+- **The zoom stays** through play and pause, a view switch (D1, VA-4) and F12 (10 §7.2): it is the
+  view's, as the rectangle is.
+- **Video is decoded at the size shown** full screen or zoomed — as wide as the frame is drawn in device
+  pixels, never wider than the source — and at most 1280 wide otherwise, as before; a new size waits for
+  the view to rest (300 ms, no button down) and the decoders start again at the playhead. Cost: a 4K
+  RGBA frame is 33 MB (33,177,600 bytes), so the player's queue of 6 frames and the one being read hold
+  about 230 MB at 4K against 26 MB at 1280×720. Measured 2026-12-02 on an Apple M5 Max (the player's own
+  ffmpeg filter chain, 100 frames of a 3840×2160 H.264 source to a pipe, two runs each): 0.19 s at
+  1280×720, 0.30 s at 1920×1080, 0.63–0.66 s at 3840×2160 — 6.5 ms a 4K frame against a 25 fps frame's
+  40 ms. Uploading each 33 MB frame to the GPU is not measured `[추정: about 0.8 GB/s at 25 fps]`.
+- **A video loops by default**: at its end it plays from the start again — not after a decoder failure,
+  nor after a play that never went on from where it started. **`Shift+L`** (mpv's loop-file key; `L`
+  turns) turns it off and on, said on the status row (`loop off`, `loop on`); off, playback stops at the
+  last frame. A sound alone does not loop until `Shift+L` (message 35 names video).
+- **← / → in the image viewer** are the folder's previous / next image, around the ends: the entries of
+  kind Image (by extension, as Enter routes them) in the order the file list shows the folder (its sort:
+  by name, `panel::sort`; there is no size sort yet, 04-file-keys.md:103). In the browser the list's bar
+  follows, and only where the active list shows the viewer's folder; a window of its own lists the folder
+  once, at its first step — on this machine, or over a connection of the file's host as the browser lists
+  it — keeps the listing, reads the next image on a worker and is titled after the image. Full screen and contain / fill carry over; the
+  zoom and the pan start again. Unsaved edits ask the image's close prompt first: Save or Discard goes
+  on, Cancel stays. An image that does not decode, reached so, says why in place on black, its view
+  keys and arrows still working. The arrows therefore do not move the picture. The video window keeps
+  ←/→ as seeks.
 
 ## 5. A switch: what it keeps
 
@@ -499,6 +563,9 @@ Every decision is reversible; the owner may change any of them.
 | D38 | UTF-16 resync looks at the preceding unit and moves only across a valid pair; a standalone low surrogate is one U+FFFD | a low surrogate pairs only with the high one right before it, so one unit of look-back equals whole-file decoding | skip every low surrogate (hides a standalone one) |
 | D39 | CP949 is the default's step 3, by (a)–(e), shown `(guessed)`, F8 overriding; routing unchanged. A Korean-first prior: bytes that are Korean in CP949 and something else in another encoding are guessed CP949 (Tensions) | the owner is Korean; over §7.2's corpus it picks every Korean CP949/EUC-KR sample up to 8 % hanja and nothing else; (e) alone stops hiragana-only Shift-JIS; real Chinese prose is stopped by (b) and (d) | never a default (F8 only); an ASCII-share criterion (tried and deleted 2026-11-25: GBK `你好\n` repeated passes it, a list of long Korean names fails it) |
 | D40 | HTML, HTM and styled XML: 1 Page · 2 Hex · 3 Text; other XML, RSS among it: 1 Text · 2 Hex · 3 Page (09 §5–§6); supersedes D7 for these | both engines show plain XML as run-on text (09 §5) | every XML a page (the draft's D9) |
+| D41 | A picture full screen is a view state of its own, FullScreen: Free but its Esc is the view's (§4, §4a) | full screen's Esc must come before leaving; as Leave the rest of its input would be dropped (a view key after it) and an Esc during a view's make would cancel the make instead | the view's own pass alone (it runs before the browser's lookup, so a lone Esc already stays) |
+| D42 | Full screen is asked for every pass by the view that has it; the shell applies the change through winit, never egui's `ViewportCommand::Fullscreen` | a view left by F3, hidden by 2 or gone leaves full screen with no way out to forget; egui-winit's command is macOS's native full screen (a Space of its own, an animation, no display chosen) | a flag the host clears on every way out |
+| D43 | An image a folder step reaches that does not decode says so in place, its arrows working, not D10's hex view | in the hex view ← / → move its cursor: the owner would be stuck there | skip it silently |
 
 ## 11. Acceptance
 
@@ -668,6 +735,13 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
   (§7.2's excerpt table). The way out is choosing the encoding by hand (F8, VM-7's list).
 - **SVG is text** (`kind.rs:62`) though it is a picture: its 1 is the highlighted source. 09 leaves
   `.svg` as 01 §3 makes it (09's scope), and the `image` crate's features in `Cargo.toml` decode no SVG.
+- **D10 and the folder step** (D43). Enter on an image that does not decode opens Hex with the reason
+  (D10); the same file reached by ← / → says the reason in place and keeps the arrows, its 2 still
+  the Hex view. One file, two first screens, by how it was reached.
+- **Full screen between two images.** In the browser a step closes the viewer and opens the next image;
+  while that opening runs, full screen shows black (no list), with no progress line (the status row is
+  hidden). A window of its own lists the folder (the first step) and reads the next image on a worker:
+  the image on screen stays until it has left, then black with `opening <path>…` on its status row.
 - **F9 and message 19.** A Mac's top row sends media keys unless fn is held; message 19's outcome decides
   whether F9 is reachable without fn, in the GUI and in a terminal.
 - **View 3 of a 24 GB local binary** reads the whole file before its first screen (D23), about 10 s at

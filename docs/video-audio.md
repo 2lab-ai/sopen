@@ -20,12 +20,15 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `I` / `O` | the selection starts / ends at the playhead (to the end / from the start without one) |
 | `←` / `→` | move the playhead 1 s (`⇧` 5 s; `⌥`/Alt one frame on video, 10 ms on audio) |
 | `Space` | play / pause the edited timeline |
+| `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame |
+| `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
+| `0` · `A` · `+` / `-` · wheel · right-drag | video: fill ↔ the whole frame, 100 %, zoom, move — as in the image window; a rectangle lands on the source's pixels at any zoom |
 | `⌘C` (Ctrl+C on Linux) | copy the selection (to this window only, not the system clipboard) |
 | `⌘X` | cut: the selection goes, the gap closes, and it can be pasted |
 | `Delete` / `Backspace` | remove the selection without keeping it |
 | `⌘V` | paste what was copied or cut at the playhead, or over the selection |
 | `M` | audio, mono file: Mono → Stereo — left and right are both the one channel (`M` again: mono) |
-| `Esc` | clear the crop rectangle, then the selection |
+| `Esc` | leave full screen, then clear the crop rectangle, then the selection |
 | `⌘Z` / `⇧⌘Z` | undo / redo |
 | `⌘S` or `F5` | Save: the edit is rendered (video: H.264 + AAC; audio: its own codec) and written over the original in the same format — refused, nothing rendered, if the file changed since it was opened. The original is kept first: a local file as a local backup (path printed); a remote one on its own server, as a hidden hard link beside it (`.<name>.sopen-backup-<time>`, named in the result — not a copy: a program that still has the original open can change it; delete it when you no longer need it). Then the window plays the saved file. `Esc` stops a Save before the original is replaced |
 | `⌥⌘S` or `F7` | Save As: render the edit into a new file on this machine (never over an existing one) |

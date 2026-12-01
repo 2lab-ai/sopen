@@ -29,11 +29,13 @@
 pub mod clip;
 mod file;
 pub mod probe;
+pub mod walk;
 
 pub(in crate::gui) use file::failed;
 pub use file::{ImageFile, Saved, CANNOT_REPLACE};
 
 use super::fonts::{self, Face};
+use super::zoom::{self, View};
 use super::{binary, save_as};
 use super::{Hooks, Map, Op, Origin, Outcome, Selection, Status};
 use crate::journal;
@@ -1577,24 +1579,28 @@ fn decoded_or_asking(
 ) -> Result<Start> {
     match decode_unless_asking(file.original(), budget, !hooks.autosave)? {
         Some(doc) => Ok(Start::Decoded(Box::new((file, doc, notices)))),
-        None => {
-            let ImageFile {
-                origin,
-                original,
-                cache_root,
-                ..
-            } = file;
-            let bytes = Arc::try_unwrap(original).unwrap_or_else(|shared| (*shared).clone());
-            let input = Input::Bytes(bytes);
-            // A local file's memory line offers Hex view too: the file, read in place.
-            let switch = origin
-                .is_local()
-                .then(|| HexSwitch::local(PathBuf::from(&origin.abs)));
-            let window = Streaming::new(input, origin, &cache_root, hooks, notices, budget)?
-                .switching(switch);
-            Ok(Start::Asking(Box::new(window)))
-        }
+        None => Ok(Start::Asking(Box::new(asking(
+            file, hooks, notices, budget,
+        )?))),
     }
+}
+
+/// The window that shows the memory line before any pixel buffer is asked for (06 §7.3), on a
+/// file whose bytes are here.
+fn asking(file: ImageFile, hooks: &Hooks, notices: Vec<String>, budget: u64) -> Result<Streaming> {
+    let ImageFile {
+        origin,
+        original,
+        cache_root,
+        ..
+    } = file;
+    let bytes = Arc::try_unwrap(original).unwrap_or_else(|shared| (*shared).clone());
+    let input = Input::Bytes(bytes);
+    // A local file's memory line offers Hex view too: the file, read in place.
+    let switch = origin
+        .is_local()
+        .then(|| HexSwitch::local(PathBuf::from(&origin.abs)));
+    Ok(Streaming::new(input, origin, &cache_root, hooks, notices, budget)?.switching(switch))
 }
 
 /// The decode of `bytes`, or `None` when it must be asked about first (06 §7.3: what it needs
@@ -1631,7 +1637,7 @@ fn keys_hook() -> Result<std::collections::VecDeque<super::browser::Play>> {
 pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outcome> {
     let (file, mut doc, notices) = match decoded_or_asking(file, hooks, notices, probe::BUDGET)? {
         Start::Decoded(parts) => *parts,
-        Start::Asking(window) => return run_streaming(*window, hooks),
+        Start::Asking(window) => return run_streaming(*window, hooks, None),
     };
     let mut sel = Selection::default();
     let mut block = DEFAULT_BLOCK;
@@ -1649,6 +1655,8 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
     if !file.can_replace() {
         eprintln!("sopen: {CANNOT_REPLACE}");
     }
+    // ← / → walk a local image's folder in this window (08 §4a).
+    let walk = (file.origin.is_local()).then(|| (file.origin.abs.clone(), file.cache_root.clone()));
     let mut window = ImageWindow::new(file, doc, sel, block, notices);
     window.ask_close = hooks.state.ask_close;
     window.restore_first = hooks.state.restore;
@@ -1662,6 +1670,17 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
         (w as f32 + 2.0 * super::chrome::CELL.x).clamp(640.0, 1400.0),
         (h as f32 + 121.0).clamp(420.0, 940.0),
     ];
+    if let Some((abs, cache_root)) = walk {
+        let first = Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait));
+        let walk = walk::Walk::local(cache_root, hooks.clone());
+        let (walking, settles) = walk::Walking::new(Box::new(window), abs, walk, first);
+        let run = super::run_window(&title, size, walking, hooks);
+        // Never exit with a write in flight without its outcome on the terminal, nor before
+        // Discard's end of a journal is on disk — of any image the window showed.
+        let outcome = walk::settle_all(&settles, true);
+        run?;
+        return Ok(outcome);
+    }
     let run = super::run_window(&title, size, window, hooks);
     // Never exit with a write in flight without its outcome on the terminal, nor before
     // Discard's end of the journal is on disk.
@@ -1846,14 +1865,6 @@ fn report(result: &Result<JobDone>, outcome: &mut Outcome) -> (Status, Vec<Strin
     }
 }
 
-/// `scale` = screen points per image pixel (`None` = fit); `center` = the image point at the
-/// centre of the view.
-#[derive(Debug, Clone, Copy, Default)]
-struct View {
-    scale: Option<f32>,
-    center: Option<Pos2>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Save {
@@ -2009,7 +2020,14 @@ struct ImageWindow {
     tex_rev: Option<u64>,
     sel: Selection,
     block: u32,
+    /// The picture's view (08 §4a): contain or fill, zoom, pan — image pixels are its units.
     view: View,
+    /// Full screen (`F`, 08 §4a): the picture over the whole screen, its status row kept.
+    full: bool,
+    /// ← or → asked for the folder's previous or next image ([`super::Window::take_step`]).
+    step: Option<i8>,
+    /// The room the picture was last drawn in (points): what a key's zoom is about.
+    room: Option<Vec2>,
     status: Status,
     job: Option<Job>,
     /// How many saves have ended — a result taken, a refusal, a stop: what a wait for a save's
@@ -2199,6 +2217,9 @@ impl ImageWindow {
             sel,
             block,
             view: View::default(),
+            full: false,
+            step: None,
+            room: None,
             status: Status::default(),
             job: None,
             saves_ended: 0,
@@ -2828,7 +2849,7 @@ impl ImageWindow {
         let done = self.doc.crop(rect);
         if done.is_ok() {
             self.sel.clear();
-            self.view = View::default();
+            self.view.refit();
         }
         self.report(done);
     }
@@ -3293,6 +3314,13 @@ impl ImageWindow {
         if self.prompt || self.saving_as.is_some() {
             return;
         }
+        // `F` and Esc leave full screen before any other Esc meaning (08 §4a): a running Save
+        // goes on, the rectangle stays, the viewer stays.
+        if zoom::pressed_once(ctx, Key::F, egui::Modifiers::NONE) {
+            self.set_full(!self.full);
+        } else if self.full && plain_key(ctx, Key::Escape) {
+            self.set_full(false);
+        }
         // Esc stops a Save before its rename (07 §10), in a window of its own and hosted in the
         // file browser alike — the viewer stays; a rectangle drawn waits. Leaving the viewer or
         // closing the window during a Save still waits for it: only Esc stops one.
@@ -3347,14 +3375,29 @@ impl ImageWindow {
         if self.sel.is_set() && plain_key(ctx, Key::Escape) {
             self.sel.clear();
         }
-        if plain_key(ctx, Key::F) {
-            self.view = View::default();
+        // `0` contain ↔ fill, `A` 100 % — and 1 in a window of its own, which has no views (08
+        // D12, D24) — `+` / `-` a step (08 §4a).
+        if let Some(room) = self.room {
+            let (one, shape) = (!super::hosted(ctx), self.bounds());
+            zoom::keys(ctx, &mut self.view, room, shape, one);
         }
-        // 100 %: A (actual pixels) — in the file browser's viewer 1 is view 1 (08 D12) — and
-        // 1 in a window of its own, which has no views (D24).
-        if plain_key(ctx, Key::A) || plain_key(ctx, Key::Num1) {
-            self.view.scale = Some(1.0 / ctx.pixels_per_point());
+        // ← / → the folder's previous / next image (08 §4a): its host opens it. Shift and Alt
+        // with them are other keys.
+        for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            if zoom::exactly(ctx, key, egui::Modifiers::NONE) {
+                self.step = Some(step);
+            }
         }
+    }
+
+    /// Full screen on or off (08 §4a). Not while a row asks something (an earlier session's
+    /// journal, an interrupted Save's file): its answer is on the rows full screen hides.
+    fn set_full(&mut self, on: bool) {
+        if on && (!self.rows.is_empty() || self.asking.is_some()) {
+            self.status = Status::info("answer the row below first");
+            return;
+        }
+        self.full = on;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -3522,7 +3565,13 @@ impl ImageWindow {
             return;
         };
         self.script_gap = 2;
+        if let super::browser::Play::Drag(delta) = step {
+            super::queue_drag(ctx, delta);
+            self.script_gap = super::DRAG_STEPS + 2;
+            return;
+        }
         ctx.input_mut(|i| match step {
+            super::browser::Play::Drag(_) => {}
             super::browser::Play::Text(text) => i.events.push(egui::Event::Text(text)),
             super::browser::Play::Key(key, modifiers) => {
                 for pressed in [true, false] {
@@ -3577,9 +3626,9 @@ impl ImageWindow {
         let (w, h) = self.doc.size();
         ui.horizontal(|ui| {
             ui.monospace(format!(
-                "{w}×{h} {} · {:.0}%",
+                "{w}×{h} {} · {}",
                 format_name(self.doc.format),
-                zoom * 100.0
+                self.view.said(zoom)
             ));
             if let Some([x, y, rw, rh]) = self.rect() {
                 ui.separator();
@@ -3658,56 +3707,6 @@ impl ImageWindow {
         self.tex.as_ref().expect("just set").id()
     }
 
-    /// Wheel (mouse) and pinch zoom about the pointer; trackpad scroll and secondary/middle
-    /// drag pan.
-    fn navigate(&mut self, ui: &egui::Ui, resp: &egui::Response, panel: Rect, fit_scale: f32) {
-        let src = self.bounds();
-        let mut scale = self.view.scale.unwrap_or(fit_scale);
-        let mut center = self.view.center.unwrap_or((src / 2.0).to_pos2());
-        let (mut zoom, mut pan) = (1.0f32, Vec2::ZERO);
-        if resp.hovered() {
-            ui.input(|i| {
-                zoom *= i.zoom_delta();
-                for event in &i.events {
-                    if let egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } = event
-                    {
-                        if modifiers.command || modifiers.ctrl {
-                            continue; // already in zoom_delta
-                        }
-                        match unit {
-                            egui::MouseWheelUnit::Point => pan += *delta,
-                            _ => zoom *= 1.15f32.powf(delta.y),
-                        }
-                    }
-                }
-            });
-        }
-        if resp.dragged_by(egui::PointerButton::Secondary)
-            || resp.dragged_by(egui::PointerButton::Middle)
-        {
-            pan += resp.drag_delta();
-        }
-        if zoom != 1.0 {
-            let next = (scale * zoom).clamp(fit_scale.min(0.05), 64.0);
-            if let Some(p) = resp.hover_pos() {
-                // Keep the image point under the pointer where it is.
-                let under = center + (p - panel.center()) / scale;
-                center = under - (p - panel.center()) / next;
-            }
-            scale = next;
-            self.view.scale = Some(scale);
-            self.view.center = Some(center);
-        }
-        if pan != Vec2::ZERO && self.view.scale.is_some() {
-            self.view.center = Some(center - pan / scale);
-        }
-    }
-
     /// The picture a terminal draws (10 §8, TP-kitty): the preview's [`fitted`] one, else the
     /// image — at most [`PREVIEW_SIDE`] on its longer side, as the preview's (the terminal scales
     /// it to its region's pixels) — made again only when the picture changes (an edit's revision,
@@ -3758,8 +3757,12 @@ impl ImageWindow {
         let grid = Grid::over(ui.max_rect());
         let all = grid.all();
         let mut buf = Buffer::empty(all);
-        // Single-lined in a preview: it does not have the keyboard.
-        let inner = cells::frame(&mut buf, all, TITLE, !self.preview);
+        // Full screen (08 §4a): the picture fills the terminal but its status row, no frame.
+        let inner = match self.full && !self.preview {
+            true => all,
+            // Single-lined in a preview: it does not have the keyboard.
+            false => cells::frame(&mut buf, all, TITLE, !self.preview),
+        };
         cells::fill(&mut buf, inner, Pen::new(p.text, p.picture_back));
         let painter = ui.painter_at(grid.rect(all));
         cells::paint(&painter, grid.origin, &buf, None);
@@ -3863,37 +3866,44 @@ impl ImageWindow {
 
     fn central(&mut self, ui: &mut egui::Ui) -> f32 {
         let ctx = ui.ctx().clone();
-        // The window's frame; the picture on black inside it.
+        // The window's frame; the picture on black inside it — full screen, on black over all of
+        // the room (08 §4a).
         let outer = ui.max_rect();
-        // Single-lined in a preview: it does not have the keyboard.
-        let panel = super::chrome::frame(&ui.painter_at(outer), outer, TITLE, !self.preview);
+        let panel = match self.full && !self.preview {
+            true => outer,
+            // Single-lined in a preview: it does not have the keyboard.
+            false => super::chrome::frame(&ui.painter_at(outer), outer, TITLE, !self.preview),
+        };
         let src = self.bounds();
-        let fit_scale = (panel.width() / src.x).min(panel.height() / src.y);
-        // A preview takes no click, drag or wheel: it is only looked at.
+        // A preview takes no click, drag or wheel and is always contained: it is only looked at.
         let sense = if self.preview {
             Sense::hover()
         } else {
             Sense::click_and_drag()
         };
         let resp = ui.allocate_rect(panel, sense);
-        if !self.preview {
-            self.navigate(ui, &resp, panel, fit_scale);
-        }
-        let scale = self.view.scale.unwrap_or(fit_scale);
-        let center = self.view.center.unwrap_or((src / 2.0).to_pos2());
-        let disp = Rect::from_min_size(panel.center() - center.to_vec2() * scale, src * scale);
-        let map = Map { disp, src };
+        let view = match self.preview {
+            true => View::default(),
+            false => {
+                // Full screen has no rectangle: a plain drag moves the picture there.
+                zoom::navigate(&mut self.view, ui, &resp, panel, src, self.full);
+                self.view
+            }
+        };
+        self.room = Some(panel.size());
+        let map = view.map(panel, src, src);
+        let scale = map.scale();
         let tex = self.texture(&ctx);
         let painter = ui.painter_at(panel);
         painter.rect_filled(panel, 0.0, super::chrome::PALETTE.picture_back);
         painter.image(
             tex,
-            disp,
+            map.disp,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
         let covered = self.prompt || self.saving_as.is_some();
-        if self.doc.read_only.is_none() && !covered && !self.preview {
+        if self.doc.read_only.is_none() && !covered && !self.preview && !self.full {
             self.sel.handle(ui, &resp, map);
         }
         self.sel.draw(&painter, map);
@@ -4008,7 +4018,19 @@ impl super::Window for ImageWindow {
         self.keys(&ctx);
         self.clipboard(&ctx);
         self.progress();
-        if terminal {
+        // A row that asks something came up (an interrupted Save's file): full screen gives way
+        // to it, as `F` does not go full screen over one.
+        if self.full && (!self.rows.is_empty() || self.asking.is_some()) {
+            self.full = false;
+        }
+        // Full screen (08 §4a): asked for again in every pass that keeps it.
+        if self.full {
+            super::full_screen(&ctx, super::Display::Current);
+        }
+        let full = self.full;
+        if full {
+            // The picture over the whole screen: no toolbar or F-key row, its one status row.
+        } else if terminal {
             Self::terminal_note(ui);
         } else {
             egui::Panel::top("tools").show(ui, |ui| {
@@ -4018,8 +4040,9 @@ impl super::Window for ImageWindow {
                 ui.add_space(1.0);
             });
         }
-        // The F-key row, the window's last (on its own: the browser around it has the row).
-        super::own_keys(ui, super::chrome::IMAGE_KEYS);
+        // The F-key row, the window's last (on its own: the browser around it has the row);
+        // full screen hides it, and its F1 and F3 still act.
+        super::own_keys_with(ui, super::chrome::IMAGE_KEYS, || key_lines(true), !full);
         // A report that lands while the button is down (a drag, or a press that may become one)
         // waits until it is let go: its row would move the image under the pointer.
         let held = self.sel.dragging() || ctx.input(|i| i.pointer.primary_down());
@@ -4052,7 +4075,9 @@ impl super::Window for ImageWindow {
                 .map(|n| (n.clone(), error)),
         )
         .collect();
-        if !lines.is_empty() && terminal {
+        if full {
+            // Full screen: the rows that must be read whole wait for its end.
+        } else if !lines.is_empty() && terminal {
             Self::disclosure_cells(ui, &lines);
         } else if !lines.is_empty() {
             egui::Panel::bottom("disclosures").show(ui, |ui| {
@@ -4097,13 +4122,43 @@ impl super::Window for ImageWindow {
         super::chrome::IMAGE_KEYS
     }
 
-    /// Its close prompt or Save As is the view keys' Question (08 §4).
+    /// Its close prompt or Save As is the view keys' Question (08 §4); full screen keeps its Esc
+    /// (08 §4a).
     fn view_state(&mut self) -> crate::view_keys::State {
         if self.prompt || self.saving_as.is_some() {
             crate::view_keys::State::Question
+        } else if self.full {
+            crate::view_keys::State::FullScreen
         } else {
             crate::view_keys::State::Free
         }
+    }
+
+    fn full_screen(&self) -> bool {
+        self.full && !self.preview
+    }
+
+    fn key_lines(&self) -> Vec<(String, String)> {
+        key_lines(false)
+    }
+
+    fn take_step(&mut self) -> Option<i8> {
+        self.step.take()
+    }
+
+    fn kept(&self) -> super::Kept {
+        super::Kept {
+            full: self.full,
+            fill: self.view.fill,
+        }
+    }
+
+    fn keep(&mut self, kept: super::Kept) {
+        self.full = kept.full;
+        self.view = View {
+            fill: kept.fill,
+            ..View::default()
+        };
     }
 
     fn saves_landed(&self) -> u64 {
@@ -4136,6 +4191,9 @@ impl super::Window for ImageWindow {
         if self.preview && !on {
             self.tex_rev = None;
             self.shown = None;
+        }
+        if on {
+            self.full = false;
         }
         self.preview = on;
     }
@@ -4214,6 +4272,135 @@ impl super::Window for ImageWindow {
         self.keep_now();
         self.prompt = true;
         false
+    }
+}
+
+/// The image window's keys that are not F-keys, for its key help (F1, 08 §4a): the view's,
+/// the folder's arrows, the rectangle's. `one`: a window of its own (1 is 100 % there).
+fn key_lines(one: bool) -> Vec<(String, String)> {
+    let mut lines = zoom::key_lines(one);
+    lines.extend(
+        [
+            ("← →", "The folder's previous, next image (around the ends)"),
+            (
+                "Drag",
+                "A rectangle (handles resize it, its inside moves it)",
+            ),
+            ("C · P", "Crop · pixelize the rectangle"),
+            ("Esc", "Leave full screen; else clear the rectangle"),
+        ]
+        .map(|(k, w)| (k.to_string(), w.to_string())),
+    );
+    lines
+}
+
+/// A folder's image that does not decode, reached by ← / → (08 §4a): its error in place, on
+/// black where the picture would be, and the arrows still moving on — where a file opened by
+/// Enter gives way to the hex view (08 D10), whose arrows move its cursor. `F` and Esc are full
+/// screen's as in the image window; nothing else is its own.
+pub struct Broken {
+    title: String,
+    why: String,
+    full: bool,
+    fill: bool,
+    step: Option<i8>,
+}
+
+impl Broken {
+    pub fn new(title: String, why: String) -> Self {
+        Self {
+            title,
+            why,
+            full: false,
+            fill: false,
+            step: None,
+        }
+    }
+}
+
+impl super::Window for Broken {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if zoom::pressed_once(&ctx, Key::F, egui::Modifiers::NONE) {
+            self.full = !self.full;
+        } else if self.full && super::plain_key(&ctx, Key::Escape) {
+            self.full = false;
+        }
+        for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            if zoom::exactly(&ctx, key, egui::Modifiers::NONE) {
+                self.step = Some(step);
+            }
+        }
+        if self.full {
+            super::full_screen(&ctx, super::Display::Current);
+        }
+        super::own_keys_shown(ui, &[], !self.full);
+        let status = Status::error(format!("{}: {}", self.title, self.why));
+        if super::in_terminal(&ctx) {
+            super::chrome::status_panel_cells(ui, "status", &status);
+        } else {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| status.show(ui));
+                ui.add_space(2.0);
+            });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let outer = ui.max_rect();
+                let panel = match self.full {
+                    true => outer,
+                    false => super::chrome::frame(&ui.painter_at(outer), outer, TITLE, true),
+                };
+                let painter = ui.painter_at(panel);
+                let p = super::chrome::PALETTE;
+                painter.rect_filled(panel, 0.0, p.picture_back);
+                let width = (panel.width() - 16.0).max(super::chrome::CELL.x);
+                let said = painter.layout(self.why.clone(), super::chrome::font(), p.error, width);
+                painter.galley(panel.center() - said.size() / 2.0, said, p.error);
+            });
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn view_state(&mut self) -> crate::view_keys::State {
+        match self.full {
+            true => crate::view_keys::State::FullScreen,
+            false => crate::view_keys::State::Free,
+        }
+    }
+
+    fn full_screen(&self) -> bool {
+        self.full
+    }
+
+    fn take_step(&mut self) -> Option<i8> {
+        self.step.take()
+    }
+
+    fn kept(&self) -> super::Kept {
+        super::Kept {
+            full: self.full,
+            fill: self.fill,
+        }
+    }
+
+    fn keep(&mut self, kept: super::Kept) {
+        self.full = kept.full;
+        self.fill = kept.fill;
+    }
+}
+
+/// [`Broken`] in the file browser's viewer, keeping `kept` (08 §4a).
+pub fn embed_broken(title: String, why: String, kept: super::Kept) -> super::Embedded {
+    let mut window = Broken::new(title, why);
+    super::Window::keep(&mut window, kept);
+    super::Embedded {
+        window: Box::new(window),
+        settle: Box::new(|_| Some(Outcome::default())),
     }
 }
 
@@ -4851,6 +5038,16 @@ struct Streaming {
     /// A local file's hex window being opened off the frame (Hex view, a file that does not
     /// decode): the window says so until it is there.
     hex_opening: Option<HexOpening>,
+    /// ← or → taken while it loads ([`super::Window::take_step`]).
+    step: Option<i8>,
+    /// The view the folder's image before this one had (08 §4a), for the image window it
+    /// becomes; told only to an image a folder step opened ([`super::Window::keep`]).
+    kept: super::Kept,
+    /// A folder step opened it: a file that does not decode says so in place and the arrows
+    /// move on ([`Broken`]), rather than giving way to the hex window, where they move a cursor.
+    stepped: bool,
+    /// That file, said in place.
+    broken: Option<Broken>,
 }
 
 /// A local file opened for the hex window on a thread of its own — a disk (a network mount
@@ -4918,6 +5115,10 @@ impl Streaming {
             script: Default::default(),
             switch: None,
             hex_opening: None,
+            step: None,
+            kept: super::Kept::default(),
+            stepped: false,
+            broken: None,
         })
     }
 
@@ -5072,6 +5273,16 @@ impl Streaming {
         let loaded = match done {
             Ok(loaded) => loaded,
             Err(e) if e.is::<Stopped>() => return,
+            // Reached by ← / →: said in place, the arrows moving on (08 §4a).
+            Err(e) if self.stepped => {
+                self.stop();
+                self.source = None;
+                self.switch = None;
+                let mut broken = Broken::new(self.title.clone(), format!("{e:#}"));
+                super::Window::keep(&mut broken, self.kept);
+                self.broken = Some(broken);
+                return;
+            }
             // A file that does not decode is shown as bytes, on the stream it was read through.
             Err(e) => return self.give_way(ctx, Some(format!("{e:#}"))),
         };
@@ -5111,6 +5322,9 @@ impl Streaming {
         window.preview = self.preview;
         window.shown = loaded.shown.filter(|_| self.preview);
         super::Window::set_read_only(&mut window, self.read_only);
+        if self.stepped {
+            super::Window::keep(&mut window, self.kept);
+        }
         self.tex = None;
         self.image = Some(Box::new(window));
     }
@@ -5192,12 +5406,26 @@ impl Streaming {
             if ask.is_some() && hex_view && super::plain_key(&ctx, Key::H) {
                 hex_view_pressed = true;
             }
-            if super::plain_key(&ctx, Key::Escape) {
+            // Full screen kept from the image before (08 §4a): `F` or Esc leaves it first.
+            let leave = zoom::pressed_once(&ctx, Key::F, egui::Modifiers::NONE)
+                || (self.kept.full && super::plain_key(&ctx, Key::Escape));
+            if leave {
+                self.kept.full = !self.kept.full;
+            } else if super::plain_key(&ctx, Key::Escape) {
                 // Esc stops the read and keeps nothing (06 §8).
                 self.stop();
                 super::request_close(&ctx);
             }
-            super::own_keys(ui, &[]);
+            if self.kept.full {
+                super::full_screen(&ctx, super::Display::Current);
+            }
+            // ← / →: on to the folder's next image without waiting for this one (08 §4a).
+            for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+                if zoom::exactly(&ctx, key, egui::Modifiers::NONE) {
+                    self.step = Some(step);
+                }
+            }
+            super::own_keys_shown(ui, &[], !self.kept.full);
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| Status::info(line.clone()).show(ui));
@@ -5211,12 +5439,17 @@ impl Streaming {
                 });
             }
         }
+        let full = self.kept.full && !self.preview;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let outer = ui.max_rect();
-                let panel =
-                    super::chrome::frame(&ui.painter_at(outer), outer, TITLE, !self.preview);
+                let panel = match full {
+                    true => outer,
+                    false => {
+                        super::chrome::frame(&ui.painter_at(outer), outer, TITLE, !self.preview)
+                    }
+                };
                 ui.allocate_rect(panel, Sense::hover());
                 let painter = ui.painter_at(panel);
                 painter.rect_filled(panel, 0.0, super::chrome::PALETTE.picture_back);
@@ -5278,6 +5511,9 @@ impl Streaming {
 
 impl super::Window for Streaming {
     fn ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(broken) = &mut self.broken {
+            return broken.ui(ui);
+        }
         if self.image.is_none() {
             let ctx = ui.ctx().clone();
             let mut slot = self.load.ctx.lock().unwrap_or_else(|p| p.into_inner());
@@ -5301,6 +5537,9 @@ impl super::Window for Streaming {
     fn ready(&self) -> bool {
         if let Some(image) = &self.image {
             return image.ready();
+        }
+        if self.broken.is_some() {
+            return true;
         }
         if self.asked {
             return true;
@@ -5355,9 +5594,54 @@ impl super::Window for Streaming {
     }
 
     fn view_state(&mut self) -> crate::view_keys::State {
-        match &mut self.image {
-            Some(image) => image.view_state(),
-            None => crate::view_keys::State::Free,
+        match (&mut self.image, &mut self.broken) {
+            (Some(image), _) => image.view_state(),
+            (None, Some(broken)) => broken.view_state(),
+            (None, None) if self.kept.full && !self.preview => crate::view_keys::State::FullScreen,
+            (None, None) => crate::view_keys::State::Free,
+        }
+    }
+
+    fn key_lines(&self) -> Vec<(String, String)> {
+        match &self.image {
+            Some(image) => image.key_lines(),
+            None => Vec::new(),
+        }
+    }
+
+    fn full_screen(&self) -> bool {
+        match (&self.image, &self.broken) {
+            (Some(image), _) => image.full_screen(),
+            (None, Some(broken)) => broken.full_screen(),
+            (None, None) => self.kept.full && !self.preview,
+        }
+    }
+
+    /// The loading window passes ← / → on too, to the image once it is there; before that, the
+    /// arrows it took ([`Streaming::loading`]).
+    fn take_step(&mut self) -> Option<i8> {
+        match (&mut self.image, &mut self.broken) {
+            (Some(image), _) => image.take_step(),
+            (None, Some(broken)) => broken.take_step(),
+            (None, None) => self.step.take(),
+        }
+    }
+
+    fn kept(&self) -> super::Kept {
+        match (&self.image, &self.broken) {
+            (Some(image), _) => image.kept(),
+            (None, Some(broken)) => broken.kept(),
+            (None, None) => self.kept,
+        }
+    }
+
+    /// Told to an image a folder step opens (08 §4a): it keeps the view and, should it not
+    /// decode, says so in place.
+    fn keep(&mut self, kept: super::Kept) {
+        self.kept = kept;
+        self.stepped = true;
+        if let Some(image) = &mut self.image {
+            super::Window::keep(image.as_mut(), kept);
         }
     }
 
@@ -5413,6 +5697,7 @@ pub fn open_stream(
     hooks: &Hooks,
     notices: Vec<String>,
     switch: Option<HexSwitch>,
+    walk: Option<walk::Walk>,
 ) -> Result<Outcome> {
     if hooks.autosave {
         // No window, and nobody to ask: the run was told to save.
@@ -5426,15 +5711,20 @@ pub fn open_stream(
     let input = Input::Stream(source);
     let window =
         Streaming::new(input, origin, cache_root, hooks, notices, probe::BUDGET)?.switching(switch);
-    run_streaming(window, hooks)
+    run_streaming(window, hooks, walk)
 }
 
 /// The loading window in a window of its own, as [`open`] runs the image window — and, where
 /// it gives way, the hex window in the same window ([`Switching`]).
-fn run_streaming(mut window: Streaming, hooks: &Hooks) -> Result<Outcome> {
+fn run_streaming(
+    mut window: Streaming,
+    hooks: &Hooks,
+    walk: Option<walk::Walk>,
+) -> Result<Outcome> {
     window.standalone = true;
     window.script = keys_hook()?;
     let title = window.title.clone();
+    let abs = window.parts.as_ref().map(|(origin, ..)| origin.abs.clone());
     let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
     let journal_end = window.journal_end.clone();
     let failed = window.failed.clone();
@@ -5448,10 +5738,24 @@ fn run_streaming(mut window: Streaming, hooks: &Hooks) -> Result<Outcome> {
         failed: failed.clone(),
     };
     let (hex_outcome, hex_leftover) = (host.hex_outcome.clone(), host.hex_leftover.clone());
-    let run = super::run_window(&title, LOADING_SIZE, host, hooks);
+    // ← / → walk the folder in this window (08 §4a), over the connection `walk` makes.
+    let (run, mut outcome) = match walk.zip(abs) {
+        Some((walk, abs)) => {
+            let first = Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait));
+            let (walking, settles) = walk::Walking::new(Box::new(host), abs, walk, first);
+            let run = super::run_window(&title, LOADING_SIZE, walking, hooks);
+            (run, walk::settle_all(&settles, true))
+        }
+        None => {
+            let run = super::run_window(&title, LOADING_SIZE, host, hooks);
+            (
+                run,
+                settle(&leftover, &journal_end, &outcome, true).unwrap_or_default(),
+            )
+        }
+    };
     // Never exit with a write in flight without its outcome on the terminal, nor before
     // Discard's end of the journal is on disk.
-    let mut outcome = settle(&leftover, &journal_end, &outcome, true).unwrap_or_default();
     super::hex::finish(&hex_leftover, &hex_outcome);
     outcome.merge(
         hex_outcome
@@ -5575,6 +5879,48 @@ impl super::Window for Switching {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    fn key_lines(&self) -> Vec<(String, String)> {
+        match (&self.hex, &self.image) {
+            (None, Some(image)) => image.key_lines(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The image's (08 §4a); the hex window it gave way to has none of them.
+    fn full_screen(&self) -> bool {
+        self.hex.is_none() && self.image.as_ref().is_some_and(|i| i.full_screen())
+    }
+
+    fn take_step(&mut self) -> Option<i8> {
+        match (&self.hex, &mut self.image) {
+            (None, Some(image)) => image.take_step(),
+            _ => None,
+        }
+    }
+
+    fn kept(&self) -> super::Kept {
+        match (&self.hex, &self.image) {
+            (None, Some(image)) => image.kept(),
+            _ => super::Kept::default(),
+        }
+    }
+
+    fn hold(&mut self) -> crate::views::Hold {
+        match (&mut self.hex, &mut self.image) {
+            (Some(hex), _) => hex.hold(),
+            (None, Some(image)) => image.hold(),
+            (None, None) => crate::views::Hold::Clean,
+        }
+    }
+
+    fn view_state(&mut self) -> crate::view_keys::State {
+        match (&mut self.hex, &mut self.image) {
+            (Some(hex), _) => hex.view_state(),
+            (None, Some(image)) => image.view_state(),
+            (None, None) => crate::view_keys::State::Free,
+        }
     }
 }
 

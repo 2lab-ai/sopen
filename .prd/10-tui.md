@@ -450,6 +450,10 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   their source slot, 3, with view 1 a one-row hand-off (`the page is drawn in the window — F12`);
   plain XML and RSS open on 1, which is already their source (09 §5). No snapshot: the engine runs
   inside a window (WKWebView needs one; WebKitGTK's offscreen path a display [추정]) (T21).
+- **Full screen in a terminal** (08 §4a, VW-zoom): `F` on an image's view 1 makes its picture's
+  region the whole terminal but its one status row — no frame, no `crop and pixelize` row, no F-key,
+  title or browser status row — and `F` or Esc gives them back. The terminal itself is not asked for
+  anything: it already is the screen. A video, a hand-off box here, has no full screen in a terminal.
 
 ## 9. Keys in a terminal (T7, T9, T25, T26, T33)
 
