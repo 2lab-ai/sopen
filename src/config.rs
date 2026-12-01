@@ -1,9 +1,11 @@
 //! The config file (spec §4a): `$SOPEN_CONFIG`, else `$XDG_CONFIG_HOME/sopen/config.toml`, else
-//! `~/.config/sopen/config.toml` — the same rule on macOS and Linux. TOML with two keys:
+//! `~/.config/sopen/config.toml` — the same rule on macOS and Linux. TOML with three keys:
 //! `target = "<host>"`, the machine `sopen SOURCE` opens on when neither `--here`, `--target` nor
-//! `SOPEN_TARGET` says; and `fkeys = "function" | "system"`, whether the Mac's top row sends
+//! `SOPEN_TARGET` says; `fkeys = "function" | "system"`, whether the Mac's top row sends
 //! F1…F12 without fn while sopen is in front (`"function"`, the default when the key is absent)
-//! or sopen never touches that setting (`"system"`; `.prd/04-file-keys.md` §6.2, [`crate::fnkeys`]).
+//! or sopen never touches that setting (`"system"`; `.prd/04-file-keys.md` §6.2, [`crate::fnkeys`]);
+//! and `pictures = "kitty" | "none"`, which protocol `sopen --tui` draws pictures with in place of
+//! its pick at start (`.prd/10-tui.md` §8, T20; `SOPEN_PICTURES` overrides it in turn).
 //! A key sopen does not know, a value it cannot use or a file that is not TOML is an error naming
 //! the file — never ignored.
 
@@ -23,6 +25,29 @@ pub struct Config {
     /// that never set it reads as it did before the key existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fkeys: Option<Fkeys>,
+    /// The terminal's pictures (10 §8, T20): absent = the pick at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<Pictures>,
+}
+
+/// `pictures` (10 §8): the protocol `sopen --tui` draws a picture with — kitty's graphics
+/// protocol, or none (each picture its hand-off box). iTerm2's, sixel and half blocks are later
+/// units' (10 §17's X7-draw row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pictures {
+    Kitty,
+    None,
+}
+
+impl Pictures {
+    /// The word in the file, in `SOPEN_PICTURES` and in the help.
+    pub fn word(self) -> &'static str {
+        match self {
+            Pictures::Kitty => "kitty",
+            Pictures::None => "none",
+        }
+    }
 }
 
 /// `fkeys` (04 §6.2): what the Mac's top row sends while a sopen window is in front.
@@ -108,6 +133,27 @@ pub fn parse(text: &str) -> std::result::Result<Config, String> {
         crate::forward::check_host(host).map_err(|problem| format!("target: {problem}"))?;
     }
     Ok(config)
+}
+
+/// `pictures` as `sopen --tui` reads it at start (10 §8): the file's own; an error only where it
+/// is `pictures`' value that is wrong. A file wrong elsewhere — another key, its TOML — keeps the
+/// start going as before `pictures` existed (the error is the switch's to say, when F12 reads
+/// the target): its `pictures`, if that key reads, else none; so does a file that cannot be read.
+pub fn pictures_at(path: &Path) -> Result<Option<Pictures>> {
+    let err = match load(path) {
+        Ok(config) => return Ok(config.pictures),
+        Err(e) => e,
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let Some(value) = (text.parse::<toml::Table>().ok()).and_then(|t| t.get("pictures").cloned())
+    else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some("kitty") => Ok(Some(Pictures::Kitty)),
+        Some("none") => Ok(Some(Pictures::None)),
+        _ => Err(err),
+    }
 }
 
 /// Sets `target = host`. A file sopen cannot read is refused rather than replaced.
@@ -336,6 +382,63 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "colour = \"red\"\n"
         );
+    }
+
+    /// TP-1's config half (10 §8, T20): `pictures = "kitty" | "none"`; absent until set; any other
+    /// value is an error naming its line, as every key's.
+    #[test]
+    fn tp1_pictures_is_kitty_or_none() {
+        assert_eq!(parse("").unwrap().pictures, None);
+        assert_eq!(
+            parse("pictures = \"kitty\"\n").unwrap().pictures,
+            Some(Pictures::Kitty)
+        );
+        assert_eq!(
+            parse("target = \"box\"\npictures = \"none\"\n")
+                .unwrap()
+                .pictures,
+            Some(Pictures::None)
+        );
+        for bad in [
+            "pictures = \"sixel\"\n",
+            "pictures = 1\n",
+            "pictures = \"Kitty\"\n",
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.starts_with("line 1: "), "{bad}: {e}");
+        }
+        assert_eq!(Pictures::Kitty.word(), "kitty");
+        assert_eq!(Pictures::None.word(), "none");
+    }
+
+    /// At `sopen --tui`'s start (10 §8): `pictures`' wrong value is the file's error; a file wrong
+    /// elsewhere starts as it did before the key, its readable `pictures` kept; no file, none.
+    #[test]
+    fn tp1_pictures_at_start_errs_only_on_its_own_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        assert_eq!(pictures_at(&file).unwrap(), None, "no file");
+        let cases = [
+            ("pictures = \"kitty\"\n", Some(Pictures::Kitty)),
+            ("colour = \"red\"\n", None),
+            (
+                "colour = \"red\"\npictures = \"none\"\n",
+                Some(Pictures::None),
+            ),
+            ("target = \n", None),
+        ];
+        for (text, want) in cases {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(pictures_at(&file).unwrap(), want, "{text:?}");
+        }
+        for bad in ["pictures = \"sixel\"\n", "colour = \"red\"\npictures = 2\n"] {
+            std::fs::write(&file, bad).unwrap();
+            let e = format!("{:#}", pictures_at(&file).unwrap_err());
+            assert!(
+                e.starts_with(&format!("{}: line ", file.display())),
+                "{bad:?}: {e}"
+            );
+        }
     }
 
     #[test]

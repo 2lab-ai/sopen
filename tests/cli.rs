@@ -6172,3 +6172,174 @@ fn ed_new_a_state_naming_its_own_entry_keeps_the_error() {
         assert!(!file.exists(), "{state}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// TP-kitty (`.prd/10-tui.md` §8, §17's TP-kitty row): a picture drawn in the terminal through
+// kitty's graphics protocol, in-band. The pty has no terminal behind it — nothing answers the
+// probe — so `SOPEN_PICTURES=kitty` picks the protocol; the stream sopen writes is read back.
+
+/// One kitty graphics command sopen wrote (`ESC _ G <keys> [; <payload>] ESC \`): its keys and
+/// the cell the cursor was last moved to before it (1-based, as `CSI row ; col H` names it).
+#[derive(Debug, Clone)]
+struct Graphic {
+    keys: String,
+    at: (u16, u16),
+    /// Where in the stream it starts.
+    offset: usize,
+}
+
+impl Graphic {
+    /// The value of key `k` (`a`, `i`, `c`, …).
+    fn get(&self, k: &str) -> Option<&str> {
+        (self.keys.split(','))
+            .find_map(|kv| kv.split_once('=').filter(|(key, _)| *key == k))
+            .map(|(_, v)| v)
+    }
+}
+
+/// The kitty graphics commands in `stream`, in order, each with the cursor's cell before it.
+fn graphics(stream: &str) -> Vec<Graphic> {
+    let mut out = vec![];
+    let mut at = (1, 1);
+    let mut i = 0;
+    let b = stream.as_bytes();
+    while i < b.len() {
+        if b[i] == 0x1b && b.get(i + 1) == Some(&b'[') {
+            let end = (i + 2..b.len()).find(|&k| (0x40..=0x7e).contains(&b[k]));
+            let Some(end) = end else { break };
+            if b[end] == b'H' {
+                let params = &stream[i + 2..end];
+                if let Some((r, c)) = params.split_once(';') {
+                    if let (Ok(r), Ok(c)) = (r.parse(), c.parse()) {
+                        at = (r, c);
+                    }
+                }
+            }
+            i = end + 1;
+        } else if b[i] == 0x1b && b.get(i + 1) == Some(&b'_') {
+            let end = stream[i..].find("\x1b\\").map(|k| i + k);
+            let Some(end) = end else { break };
+            let body = &stream[i + 2..end];
+            if let Some(keys) = body.strip_prefix('G') {
+                let keys = keys.split(';').next().unwrap_or("").to_string();
+                out.push(Graphic {
+                    keys,
+                    at,
+                    offset: i,
+                });
+            }
+            i = end + 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A folder holding `photo.png` (48×32) and `photo.jpg` (40×30).
+fn tp_pictures(home: &Path) -> PathBuf {
+    let dir = home.join("pictures");
+    std::fs::create_dir(&dir).unwrap();
+    let png = image::RgbImage::from_fn(48, 32, |x, y| {
+        image::Rgb([(x * 5) as u8, (y * 7) as u8, 90])
+    });
+    png.save(dir.join("photo.png")).unwrap();
+    let jpg = image::RgbImage::from_fn(40, 30, |x, y| {
+        image::Rgb([200, (x * 6) as u8, (y * 8) as u8])
+    });
+    jpg.save(dir.join("photo.jpg")).unwrap();
+    dir
+}
+
+/// `sopen --tui --here <pictures>` on a pty with `SOPEN_PICTURES=kitty`, the bar on the PNG,
+/// `keys` played, ending at its `SOPEN_CELLS` receipt: the exit status and the stream.
+fn tp_run(home: &Path, dir: &Path, keys: Option<&str>) -> (std::process::ExitStatus, String) {
+    let config = home.join("empty-config.toml");
+    std::fs::write(&config, "").unwrap();
+    let cells = home.join("cells.txt");
+    let _ = std::fs::remove_file(&cells);
+    let mut cmd = sopen_command(home);
+    cmd.args(["--tui", "--here"])
+        .arg(dir)
+        .env("SOPEN_CONFIG", &config)
+        .env("SOPEN_PICTURES", "kitty")
+        .env_remove("HC_TERMINAL_ID")
+        .env("SOPEN_STATE", "bar=photo.png")
+        .env("SOPEN_CELLS", &cells);
+    if let Some(keys) = keys {
+        cmd.env("SOPEN_KEYS", keys);
+    }
+    on_a_terminal(cmd, true, &format!("sopen --tui on pictures ({keys:?})"))
+}
+
+/// TP-kitty under a pty: the bar on a PNG — one transmit (`a=t`, RGBA zlib-compressed) and one
+/// place (`a=p`) inside the preview's cells, the right half below the title row; Enter — a place
+/// filling the view (from its left column, nearly all of its width); Esc — that picture deleted;
+/// the end — every picture deleted before the alternate screen is left.
+#[test]
+fn tp_kitty_a_png_is_drawn_in_the_preview_and_the_view_and_deleted_on_leaving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tp_pictures(tmp.path());
+    // The preview.
+    let (status, shown) = tp_run(tmp.path(), &dir, None);
+    assert!(status.success(), "{shown:?}");
+    let g = graphics(&shown);
+    let sent: Vec<&Graphic> = g.iter().filter(|g| g.get("a") == Some("t")).collect();
+    let placed: Vec<&Graphic> = g.iter().filter(|g| g.get("a") == Some("p")).collect();
+    assert_eq!(sent.len(), 1, "one transmit: {g:?}");
+    assert_eq!(placed.len(), 1, "one place: {g:?}");
+    let (t, p) = (sent[0], placed[0]);
+    assert_eq!(
+        (t.get("f"), t.get("o"), t.get("q")),
+        (Some("32"), Some("z"), Some("2")),
+        "RGBA, zlib, no replies: {t:?}"
+    );
+    assert_eq!(t.get("i"), p.get("i"), "the place is of the image sent");
+    assert!(t.offset < p.offset, "sent before it is placed");
+    let (row, col) = p.at;
+    assert!(
+        col > 51 && row > 2 && row < 29,
+        "inside the preview's cells (the right half of 100 columns): {p:?}"
+    );
+    let leave = shown.rfind("\x1b[?1049l").expect("the terminal left");
+    let all = (g.iter()).filter(|g| g.get("a") == Some("d") && g.get("d") == Some("A"));
+    let all: Vec<_> = all.collect();
+    assert!(
+        all.last().is_some_and(|d| d.offset < leave),
+        "every picture deleted before the terminal is left: {g:?}"
+    );
+    // Enter: the view.
+    let (status, shown) = tp_run(tmp.path(), &dir, Some("Enter"));
+    assert!(status.success(), "{shown:?}");
+    let g = graphics(&shown);
+    let view = (g.iter().rev())
+        .find(|g| g.get("a") == Some("p"))
+        .expect("placed");
+    let cols: u16 = view
+        .get("c")
+        .and_then(|c| c.parse().ok())
+        .expect("its columns");
+    assert!(
+        view.at.1 <= 3 && cols >= 90,
+        "the picture fills the view, from its left: {view:?}"
+    );
+    // Esc: back to the list — the view's picture deleted before the preview's is placed again,
+    // not only at the end.
+    let (status, shown) = tp_run(tmp.path(), &dir, Some("Enter,Esc"));
+    assert!(status.success(), "{shown:?}");
+    let g = graphics(&shown);
+    let view = (g.iter())
+        .position(|g| {
+            g.get("a") == Some("p") && g.get("c").and_then(|c| c.parse::<u16>().ok()) >= Some(90)
+        })
+        .expect("the view's place");
+    let id = g[view].get("i");
+    let again = (g.iter().enumerate().skip(view + 1))
+        .find(|(_, p)| p.get("a") == Some("p") && p.get("i") != id)
+        .map(|(k, _)| k)
+        .expect("the preview placed again after Esc");
+    assert!(
+        (g[view + 1..again].iter()).any(|d| d.get("a") == Some("d") && d.get("i") == id),
+        "the view's picture deleted before the preview's is placed: {g:?}"
+    );
+}

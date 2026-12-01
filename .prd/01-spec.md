@@ -765,8 +765,9 @@ travel to HOST; settings that name local paths (`SOPEN_CODE`, `SOPEN_ZED`, `SOPE
 `SOPEN_STATE_DIR`, `SOPEN_CONFIG`) do not.
 
 The config file is `$SOPEN_CONFIG` if set, else `$XDG_CONFIG_HOME/sopen/config.toml`, else
-`~/.config/sopen/config.toml`, on macOS as on Linux. It is TOML with two keys, `target = "<host>"` and
-`fkeys = "function" | "system"`. A key sopen does
+`~/.config/sopen/config.toml`, on macOS as on Linux. It is TOML with three keys, `target = "<host>"`,
+`fkeys = "function" | "system"` and `pictures = "kitty" | "none"` (how `sopen --tui` draws a picture, in
+place of its pick at start; `SOPEN_PICTURES` overrides it: [10](10-tui.md) §8). A key sopen does
 not know, a value it cannot use or text that is not TOML is an error naming the file and the line. `sopen config`
 prints the file's path and its target (or `target is not set`), and `fkeys = <function|system>` when the file sets it.
 `sopen config target HOST` checks HOST, creates the

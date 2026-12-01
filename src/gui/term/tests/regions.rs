@@ -173,7 +173,7 @@ fn shown<W: Window>(win: &mut W) -> (Screen, Vec<String>) {
     (screen, rows)
 }
 
-/// A picture's or a video's region in the terminal (until X7) is a hand-off box titled with its
+/// A picture's or a video's region in the terminal's cells is a hand-off box titled with its
 /// kind, over the cells its screen filled under it — one box: the region's cells are not
 /// "uncovered", so no second box is laid over them — and a click on it is the switch. A dialog
 /// in cells over it covers it as it covers cells: its cells are the dialog's, and none of them

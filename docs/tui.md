@@ -55,6 +55,7 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   - the hex editor (`2` in a viewer: its rows, cursor, Go to field, buttons and status row);
   - xtools's text editor (F4 on a text file: the column with its Dir and Git tabs, the edit window, its title row's menus, status row, F-key row, menus, Find, Go to, prompts and the recovery row of a journal an earlier session left);
   - the preview of a text or hex file beside the list (its frame titled with the file, its rows, its `reading … %`, `…` and failure lines; a page file's as its source);
+  - a picture's preview beside the list and its viewer (Enter: its frame, the row `crop and pixelize: F12 in the window`, its status row and the lines to read whole), the picture itself drawn where the terminal draws kitty's graphics protocol — answering its query, or told so by `SOPEN_PICTURES=kitty` or `pictures = "kitty"` in the config (`none` draws none) — and otherwise a box inside the frame; F1's help says which and why on its last line;
   - the directory tree (F10: its rows, sizes, info line, bar and scroll bar; clicks and the wheel act on it);
   - the git panel's graph (its frame, heads, rows, lanes, labels, bar, scroll bar, rule and paging line; clicks, the right click and the wheel act on it);
   - the git panel's details pane and its banner (a click on a step's button is the step's key);
@@ -70,8 +71,8 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   panel's frame for its parts; a click on it is F12) — but a page, whose view 1 (`1` in a page
   file's viewer; it opens on its source, 3) is one row in its frame, `the page is drawn in the
   window — F12`, the rest of it blank (a click on it is F12 too):
-  - the preview of a picture, a video or a sound, and the info card;
-  - the other viewers (a picture's and a video's are boxes);
+  - the preview of a video or a sound, and the info card;
+  - the other viewers (a video's is a box), and a picture's toolbar — crop, pixelize and the clipboard are the window's — and its loading screen while it streams in or asks about memory;
   - the viewers' dialogs.
 - **Keys**: where the terminal offers the kitty keyboard protocol sopen turns it on and every key
   arrives as in the window. Elsewhere Ctrl+digits and some Ctrl+Shift chords cannot arrive, so

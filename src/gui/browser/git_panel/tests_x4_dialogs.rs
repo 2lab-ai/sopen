@@ -949,6 +949,7 @@ impl term::Tty for Bursts {
         term::Probed {
             kitty: false,
             ambiguous: false,
+            ..Default::default()
         }
     }
     fn drop_input(&mut self) {}
@@ -1451,6 +1452,7 @@ impl term::Tty for Script {
         term::Probed {
             kitty: false,
             ambiguous: false,
+            ..Default::default()
         }
     }
     fn drop_input(&mut self) {}

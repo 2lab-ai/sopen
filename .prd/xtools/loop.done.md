@@ -775,3 +775,21 @@ One PR, the third of the editor units in the order a review of the editor the ow
 | ID | Status | What | Who |
 |---|---|---|---|
 | ED-new | ✅ done 2026-12-01 | E47 cut to a local path: `sopen new.txt` opens xtools's editor on an empty buffer with a new file's session (journal from the first edit); the first Save creates the file with the no-replace rename, a file that appeared meanwhile is E22's conflict, never written over; Esc untyped leaves nothing, exit 0; every other missing path is the error it was. Its PR is the one this ledger rides in | coder |
+
+## R1 (part 20) — pictures in kitty, 2026-12-01
+
+One PR, put first by the owner's correction of 2026-12-01 ("kitty 터미널에서 왜 이미지 표시안됨? tui 모드에서 그래픽 모드 지원해달라고 했잖아"): message 23's terminal pictures had never been built — the TUI drew every Picture region as a hand-off box and no screen declared one. It carries part 19 of this ledger: ED-new's PR is #219 · 17c7da656b0b · preview-2026-12-01-0317-17c7da656b0b, installed on both hosts; on the installed build `sopen --tui --here notes.txt` opened the editor with `notes.txt is new — created at its first Save`, and typing, Save and Esc gave exit 0 and the file. Between them the owner's message 29 was answered by specs only: #220 · 2192c3580859 (13, 14, 15, 12 §4.1, the drive order).
+
+- **TP-kitty** (this ledger's PR): a cut of 10 §17's X6-preview, X6-image, X7-pick and X7-draw.
+  - The start's one round trip asks kitty's graphics query and the cell size in pixels; `SOPEN_PICTURES` / `pictures` (kitty or none) overrides; F1's help names what is in force.
+  - A Picture region carries its pixels; in the terminal the image window declares one for an image's preview (inside its frame in cells) and for its view 1 (status row and `crop and pixelize: F12 in the window` in cells).
+  - kitty's protocol in-band (works over ssh): sent once per picture and size — a picture smaller than its region magnified by its whole factor with nearest neighbour, as the window magnifies it, on a canvas of the region's shape with even margins (centred to a screen pixel) — zlib, `q=2` on every chunk; placed when new or moved; taken off under a dialog or the help and put back without a re-send; freed when gone; deleted before a whole reprint and before the terminal is restored. Any other terminal keeps the hand-off box and gets no image transmission after the start's query (unless `SOPEN_PICTURES=kitty` says otherwise).
+  - Receipts in kitty 0.51.1 on this Mac: kitty answered the query OK and the cell size; `--dump-commands` parsed every command; placements at the preview's and the view's cells; the transmitted payloads decode to the right picture; exit deletes before the main screen comes back. Not taken: a screenshot of kitty's own screen (this session cannot record the screen).
+  - Review round 1 (two engines): a preview side of 4 cells or less panicked (`clamp(1, 0)`) — fixed and pinned at five tiny grids; a file read again with other pixels could reuse the old image; the cell size now follows the window size on resize; `q=2` on every chunk. Round 2: sending a small picture at its own size off-centred it by up to half a source pixel magnified and let kitty smooth it — now the whole-factor nearest canvas above; the view's transmit is 205 KB (223 KB before round 1).
+- **Seen on the way:** `tree::tests::ts4::a_cells_run_whose_tree_never_settles_ends_at_its_watchdog` again in the full Linux run (its second sighting; alone 5/5); `web::mac::tests::wv_a_ats_and_plain_http` once on macOS (`NSURLErrorDomain -1005`; alone 5/5). F-timing's row records both.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| TP-kitty | ✅ done 2026-12-01 | Pictures in kitty in the TUI: the graphics query and cell size at start (`SOPEN_PICTURES` / `pictures` override), an image's preview and its view 1 as Picture regions drawn in-band with kitty's protocol, sent once, placed when moved, off under cells, deleted on leaving; the hand-off box elsewhere. iTerm2, sixel, half blocks and video are X7-draw's and X7-video's rest. Its PR is the one this ledger rides in | coder |

@@ -215,7 +215,10 @@ sopen --tui notes.txt              # its folder, the editor open on it; leaving 
 
 The same xtools in the terminal you typed it in, drawn in the same cells with the same keys and the
 mouse: the file browser, the text viewer and editor, the hex editor, the directory tree and the
-whole git panel. Pictures, video, sound and pages are drawn in the window: `F12` (or `Alt+G`, or a
+whole git panel. In kitty (or another terminal that answers kitty's graphics query and draws what
+it is sent) a picture's preview and its view are drawn in the terminal itself, locally or over ssh;
+`SOPEN_PICTURES=none` turns it off where an answer is not a drawing (herdr). Elsewhere pictures, and
+video, sound and pages everywhere, are drawn in the window: `F12` (or `Alt+G`, or a
 click on `[GUI]`) moves xtools into a window and back with everything as it was — on this machine,
 or [with a target](#on-another-machines-screen---target) on that one's screen. Details:
 [docs/tui.md](docs/tui.md).

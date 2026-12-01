@@ -9763,6 +9763,7 @@ mod x3 {
             Probed {
                 kitty: false,
                 ambiguous: self.1,
+                ..Probed::default()
             }
         }
         fn drop_input(&mut self) {}
