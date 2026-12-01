@@ -39,12 +39,12 @@ Code / Zed, as `Shift+F4` does from the browser.
 | `Tab` / `Shift+Tab` | a tab (or spaces to the next stop); with lines selected, indent / unindent them |
 | `Insert` | Insert ↔ Overwrite |
 | `Enter` | a new line, indented as the one above while Indent is on |
-| `Cmd+C` `Cmd+X` `Cmd+V` (`Ctrl+Insert` `Shift+Del` `Shift+Insert`) | copy, cut, paste |
+| `Cmd+C` `Cmd+X` `Cmd+V` (`Ctrl+Insert` `Shift+Del` `Shift+Insert`) | copy, cut, paste — in a terminal, paste with the terminal's own paste (`⌘V`, `Ctrl+Shift+V`); Edit's Paste is the window's |
 | `Cmd+Del` | delete the selection or block |
 | `Cmd+Y` / `Cmd+T` / `Cmd+N` | delete the line / the word right / insert a line |
 | `Cmd+K` then `B` `K` `L` `T` | mark a block: begin, end, a line, a word — a marked block stays while you type and move |
 | `Cmd+K` then `C` `V` `Y` `H` `I` `U` | copy the block to the caret, move it there, delete, hide, indent, unindent |
-| `Cmd+Z` / `Cmd+Shift+Z` (`Alt+Backspace` / `Shift+Alt+Backspace`) | undo / redo |
+| `Cmd+Z` / `Cmd+Shift+Z` (`Alt+Backspace` / `Shift+Alt+Backspace`) | undo / redo — a legacy terminal sends `Ctrl+Shift+Z` as `Ctrl+Z`, so redo there with `F10` `E` `R` |
 | `Cmd+F` | find; `Tab` there switches to Replace; options U W B N G (case, whole words, backwards, no prompt, global) |
 | `Cmd+L` | find again |
 | `Cmd+G` | go to a line |
