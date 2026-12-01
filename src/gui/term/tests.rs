@@ -88,10 +88,35 @@ impl Graphic {
     }
 }
 
+/// A picture written into cells (10 §8, X7-draw2): sixel (`DCS … q … ST`) or iTerm2's inline
+/// image (`OSC 1337 ; File = … BEL`), where it was drawn and its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Image {
+    pub(super) sixel: bool,
+    /// The cells it covers: from the cursor's cell, a sixel's pixels over the cell's size, an
+    /// iTerm2 image's `width` × `height`.
+    pub(super) cells: Cells,
+    /// The DCS's body (a sixel), or the OSC's keys and its base64 (iTerm2's).
+    pub(super) body: String,
+}
+
+impl Image {
+    /// An iTerm2 image's key `k`.
+    pub(super) fn key(&self, k: &str) -> Option<&str> {
+        let keys = self.body.strip_prefix("1337;File=")?.split(':').next()?;
+        (keys.split(';'))
+            .find_map(|kv| kv.split_once('=').filter(|(key, _)| *key == k))
+            .map(|(_, v)| v)
+    }
+}
+
 /// A terminal's screen as the bytes leave it: the alternate screen's cells (kept once it is
 /// left, to be read), the cursor and whether it shows, the private modes set, the kitty flags'
 /// stack, what OSC 52 copied, and what was printed on the main screen. A sequence it does not
-/// know fails the test: the backend sends nothing else.
+/// know fails the test: the backend sends nothing else. A sixel or an iTerm2 image is written
+/// into the cells it covers, which hold it (`marks`) until a glyph is printed there, the screen
+/// is erased or the alternate screen is left — the model of a terminal that writes pictures
+/// into cells [추정: no screen seen].
 #[derive(Debug, Clone)]
 pub(super) struct Vt {
     cols: u16,
@@ -109,6 +134,11 @@ pub(super) struct Vt {
     main: String,
     /// Kitty's graphics commands (10 §8), each with the cursor's cell when it came.
     pub(super) graphics: Vec<Graphic>,
+    /// The sixels and iTerm2 images written (10 §8), in order; the cell's size in pixels a
+    /// sixel's cells are counted in; which image each cell holds now.
+    pub(super) images: Vec<Image>,
+    pub(super) cell_px: (u16, u16),
+    marks: Vec<Option<usize>>,
     /// An "ambiguous = wide" terminal (10 §10, TS-6): a glyph of ambiguous width (Unicode's
     /// East Asian Width A — box lines, `…`, `é`) takes two cells.
     ambiguous: bool,
@@ -134,6 +164,9 @@ impl Vt {
             copied: vec![],
             main: String::new(),
             graphics: vec![],
+            images: vec![],
+            cell_px: (8, 16),
+            marks: vec![None; usize::from(cols) * usize::from(rows)],
             ambiguous: false,
             letters_narrow: false,
         }
@@ -156,6 +189,72 @@ impl Vt {
 
     fn clear(&mut self) {
         self.cells = vec![VtCell::default(); usize::from(self.cols) * usize::from(self.rows)];
+        self.marks = vec![None; self.cells.len()];
+    }
+
+    /// The image cell (`x`, `y`) holds, if a picture written into cells is there.
+    pub(super) fn image_at(&self, x: u16, y: u16) -> Option<&Image> {
+        let k = self.marks[usize::from(y) * usize::from(self.cols) + usize::from(x)]?;
+        self.images.get(k)
+    }
+
+    /// The cells holding a picture now.
+    pub(super) fn held(&self) -> Vec<(u16, u16)> {
+        (0..self.rows)
+            .flat_map(|y| (0..self.cols).map(move |x| (x, y)))
+            .filter(|&(x, y)| self.image_at(x, y).is_some())
+            .collect()
+    }
+
+    /// `image` written at the cursor: its cells hold it; the cursor to the row below it (one row
+    /// stricter than WezTerm, which leaves it on the last [M]) unless `doNotMoveCursor`, else
+    /// where it was — so that row must be on the screen: a picture never reaches the last row.
+    fn image(&mut self, image: Image, keep_cursor: bool) {
+        assert!(self.alt, "a picture on the main screen: {image:?}");
+        let c = image.cells;
+        assert!(
+            c.width > 0 && c.right() <= self.cols && c.bottom() < self.rows,
+            "a picture inside the screen, above its last row: {c:?} on {}×{}",
+            self.cols,
+            self.rows
+        );
+        self.images.push(image);
+        let k = self.images.len() - 1;
+        for y in c.top()..c.bottom() {
+            for x in c.left()..c.right() {
+                self.marks[usize::from(y) * usize::from(self.cols) + usize::from(x)] = Some(k);
+            }
+        }
+        if !keep_cursor {
+            (self.x, self.y) = (c.x, c.bottom());
+        }
+    }
+
+    /// A DCS string: a sixel (`P1 ; P2 ; P3 q " 1 ; 1 ; w ; h …`), its cells its pixels over
+    /// the cell's size.
+    fn dcs(&mut self, body: &str) {
+        let (params, sixels) = body
+            .split_once('q')
+            .unwrap_or_else(|| panic!("a DCS the backend does not send: {body:?}"));
+        assert_eq!(params, "0;1;0", "sixel's parameters: {body:?}");
+        let raster = sixels.strip_prefix('"').expect("raster attributes first");
+        let n: Vec<u32> = raster
+            .split(|c: char| !c.is_ascii_digit() && c != ';')
+            .next()
+            .unwrap()
+            .split(';')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert_eq!(n[..2], [1, 1], "square pixels: {body:?}");
+        let (w, h) = (n[2], n[3]);
+        let (cw, ch) = (u32::from(self.cell_px.0), u32::from(self.cell_px.1));
+        let cells = Cells::new(self.x, self.y, w.div_ceil(cw) as u16, h.div_ceil(ch) as u16);
+        let image = Image {
+            sixel: true,
+            cells,
+            body: body.to_string(),
+        };
+        self.image(image, false);
     }
 
     pub(super) fn cell(&self, x: u16, y: u16) -> &VtCell {
@@ -203,6 +302,10 @@ impl Vt {
                 let end = after.find("\x1b\\").expect("an APC ended by ST");
                 self.graphic(&after[..end]);
                 rest = &after[end + 2..];
+            } else if let Some(after) = rest.strip_prefix("\x1bP") {
+                let end = after.find("\x1b\\").expect("a DCS ended by ST");
+                self.dcs(&after[..end]);
+                rest = &after[end + 2..];
             } else if rest.starts_with('\x1b') {
                 let shown: String = rest.chars().take(8).collect();
                 panic!("an escape the backend does not send: {shown:?}");
@@ -236,6 +339,8 @@ impl Vt {
                             if on {
                                 self.clear();
                             }
+                            // The alternate screen's pictures go with it.
+                            self.marks.fill(None);
                         }
                         1000 | 1002 | 1003 | 1004 | 1006 | 1015 | 2004 => {}
                         other => panic!("a private mode the backend does not use: {other}"),
@@ -321,6 +426,23 @@ impl Vt {
     }
 
     fn osc(&mut self, body: &str) {
+        if body.starts_with("1337;File=") {
+            let mut image = Image {
+                sixel: false,
+                cells: Cells::default(),
+                body: body.to_string(),
+            };
+            let n = |k: &str| -> u16 {
+                let v = image.key(k).unwrap_or_else(|| panic!("no {k}: {body:?}"));
+                v.parse().unwrap_or_else(|_| panic!("{k}={v} in cells"))
+            };
+            image.cells = Cells::new(self.x, self.y, n("width"), n("height"));
+            assert_eq!(image.key("inline"), Some("1"), "{body:?}");
+            assert_eq!(image.key("preserveAspectRatio"), Some("0"), "{body:?}");
+            let keep = image.key("doNotMoveCursor") == Some("1");
+            self.image(image, keep);
+            return;
+        }
         let encoded = body
             .strip_prefix("52;c;")
             .unwrap_or_else(|| panic!("an OSC the backend does not send: {body:?}"));
@@ -358,7 +480,10 @@ impl Vt {
                 fg: self.fg,
                 bg: self.bg,
             };
+            // A glyph printed over a picture written into the cells erases it there.
+            self.marks[i] = None;
             if w == 2 {
+                self.marks[i + 1] = None;
                 self.cells[i + 1] = VtCell {
                     symbol: String::new(),
                     fg: self.fg,
@@ -581,9 +706,11 @@ pub(super) struct Script {
     /// The probe's answer (TS-6): `─` took two cells; and how many times it was asked.
     ambiguous: bool,
     probes: usize,
-    /// The probe's graphics answer (10 §8): kitty's query answered `OK`, and the cell's size.
+    /// The probe's graphics answer (10 §8): kitty's query answered `OK`, and the cell's size;
+    /// the rest it said of pictures (DA1's `4`, XTVERSION, `ReportCellSize`).
     pub(super) graphics: bool,
     pub(super) cell: Option<(u16, u16)>,
+    pub(super) answers: pictures::Answers,
     /// The window size's pixel fields (`TIOCGWINSZ`), when the system tells them.
     pub(super) pixels: Option<[u16; 4]>,
     /// The terminal hangs up during the probe (its signal, `stop`, comes then).
@@ -638,8 +765,11 @@ impl Tty for Tape {
         Probed {
             kitty: s.kitty,
             ambiguous: s.ambiguous,
-            graphics: s.graphics,
-            cell: s.cell,
+            pictures: pictures::Answers {
+                kitty: s.graphics || s.answers.kitty,
+                cell: s.cell.or(s.answers.cell),
+                ..s.answers
+            },
         }
     }
 
@@ -3561,7 +3691,8 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
                 }
             }
             let text = String::from_utf8(got).unwrap();
-            let asked = format!("\x1b[6n\x1b[?u{}\x1b[16t\x1b[c", pictures::QUERY);
+            // Everything the probe asks after `─` (X7-draw2 added XTVERSION and `ReportCellSize`).
+            let asked = &PROBE[PROBE.find("\x1b[6n").unwrap()..];
             assert!(text.ends_with(&asked), "the probe: {text:?}");
             let mut vt = if matches!(answer, Answer::Cursor { wide: true, .. }) {
                 Vt::wide(80, 24)
@@ -3569,7 +3700,7 @@ fn ts6_the_probe_reads_where_the_cursor_stands_after_a_box_line() {
                 Vt::new(80, 24)
             };
             vt.alt = true;
-            vt.feed(text.trim_end_matches(asked.as_str()).as_bytes());
+            vt.feed(text.trim_end_matches(asked).as_bytes());
             let reply = match answer {
                 Answer::Cursor { alone: true, .. } => format!("\x1b[{};{}R", vt.y + 1, vt.x + 1),
                 // A kitty terminal: its flags between the report and the attributes.
@@ -4704,6 +4835,7 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
     );
 }
 
+pub(super) mod draw2;
 pub(super) mod kitty;
 mod questions;
 mod regions;

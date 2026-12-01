@@ -310,13 +310,14 @@ fn a_hex_save_with_the_terminal_held_prints_nothing_on_its_screen() {
 }
 
 /// An image Save with the terminal held (F-backup-stdout): nothing printed on the screen, whose
-/// picture is a hand-off box.
+/// picture is half blocks — its terminal answers nothing of pictures (X7-draw2; a hand-off box
+/// before it).
 #[test]
 fn an_image_save_with_the_terminal_held_prints_nothing_on_its_screen() {
     let text = nothing_printed_on_the_screen("image_save_child", "photo.png");
     assert!(
-        text.contains(HAND_OFF),
-        "the picture's hand-off box:\n{text}"
+        text.contains(pictures::blocks::UPPER),
+        "the picture in half blocks:\n{text}"
     );
 }
 

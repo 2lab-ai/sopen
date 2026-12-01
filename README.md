@@ -215,11 +215,16 @@ sopen --tui notes.txt              # its folder, the editor open on it; leaving 
 
 The same xtools in the terminal you typed it in, drawn in the same cells with the same keys and the
 mouse: the file browser, the text viewer and editor, the hex editor, the directory tree and the
-whole git panel. In kitty (or another terminal that answers kitty's graphics query and draws what
-it is sent) a picture's preview and its view are drawn in the terminal itself, locally or over ssh;
-`SOPEN_PICTURES=none` turns it off where an answer is not a drawing (herdr). Elsewhere pictures, and
-video, sound and pages everywhere, are drawn in the window: `F12` (or `Alt+G`, or a
-click on `[GUI]`) moves xtools into a window and back with everything as it was — on this machine,
+whole git panel. A picture's preview and its view are drawn in the terminal itself, locally or over
+ssh, in every terminal, by what it answers at start: kitty's graphics protocol where it answers
+kitty's graphics query (kitty; WezTerm does), iTerm2's inline images where it answers iTerm2's
+cell-size query or names itself iTerm2 or WezTerm, sixel where it says it draws sixel, and half
+blocks, two pixels a cell, everywhere else — a multiplexer such as tmux, a terminal that answers
+none of them; `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` chooses for it where an answer is not
+a drawing (herdr parses kitty's frames whether or not it draws them: `blocks` there), and F1's
+help says which and why. Video, sound and pages are drawn in the window:
+`F12` (or `Alt+G`, or a click on `[GUI]`) moves xtools into a window and back with everything as it
+was — on this machine,
 or [with a target](#on-another-machines-screen---target) on that one's screen. Details:
 [docs/tui.md](docs/tui.md).
 

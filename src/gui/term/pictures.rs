@@ -1,19 +1,26 @@
-//! Pictures in the terminal (10 §8; TP-kitty, a cut of X7-pick and X7-draw): which protocol draws
-//! a picture region ([`pick`]), and kitty's graphics protocol, in-band ([`Kitty`]).
+//! Pictures in the terminal (10 §8; TP-kitty and X7-draw2, X7-pick's and X7-draw's cuts): which
+//! protocol draws a picture region ([`pick`]); kitty's graphics protocol, in-band ([`Kitty`]);
+//! iTerm2's inline images and sixel ([`inline`]); half blocks, in cells ([`blocks`]).
 //!
-//! - **The pick** at start ([`pick`]): kitty's graphics query (`a=q`) is in the start's one round
-//!   trip (`term::PROBE`, before the device attributes, whose answer ends it); its `OK` is kitty,
-//!   no `OK` none. `SOPEN_PICTURES` (the environment) or else `pictures` (the config), `kitty` or
-//!   `none`, overrides the pick ([`setting`]); any other value is an error before the terminal is
-//!   taken. An answer is not proof of drawing (10 §8, T20): herdr (`HC_TERMINAL_ID` in its panes)
-//!   parses kitty's frames whether or not it draws them, and its `TERM_PROGRAM` says ghostty — no
-//!   environment picks kitty here, only that `OK`, and the help says when the variable was seen.
-//!   With none every picture region is its hand-off box, as before. iTerm2's protocol, sixel, half
-//!   blocks and the temp-file fast path are later units (10 §17's X7-pick and X7-draw rows).
+//! - **The pick** at start ([`pick`]): the start's one round trip (`term::PROBE`, the device
+//!   attributes last, whose answer ends it) asks kitty's graphics query (`a=q`), the cell's size
+//!   (`CSI 16 t`), XTVERSION and iTerm2's `ReportCellSize` ([`answers_of`]); kitty's `OK` is
+//!   kitty, then iTerm2's answers iTerm2's protocol, a multiplexer half blocks, DA1's `4` sixel,
+//!   then `TERM_PROGRAM` / `TERM` ([`Env`]), else half blocks — the help names what was picked
+//!   and why ([`Pick::line`]). `SOPEN_PICTURES` (the environment) or else `pictures` (the
+//!   config), `kitty`, `iterm2`, `sixel`, `blocks` or `none`, overrides the pick ([`setting`]);
+//!   any other value is an error before the terminal is taken. An answer is not proof of
+//!   drawing (10 §8, T20): herdr (`HC_TERMINAL_ID` in its panes) parses kitty's frames whether or
+//!   not it draws them, and its `TERM_PROGRAM` says ghostty — there the environment is not read,
+//!   only the answers, and the help says when the variable was seen. With none every picture
+//!   region is its hand-off box, as before. The temp-file fast path is a later unit (10 §17's
+//!   X7-video).
 //! - **The cell's size** in pixels ([`cell_size`]): at start the terminal's answer to `CSI 16 t`,
 //!   else the window size's pixel fields over its cells (`TIOCGWINSZ`) when they are not zero,
 //!   else 8×16; after a resize the window size's first ([`resized_cell_size`]: a font size
-//!   changed is a resize), else the start's answer, else 8×16.
+//!   changed is a resize), else the start's answer, else 8×16. iTerm2's and half blocks' take
+//!   `ReportCellSize`'s where `CSI 16 t` is not answered; sixel's is the smallest of all that
+//!   were said ([`Answers::sixel_cell`]).
 //! - **Drawing** ([`Kitty::frame`]): a picture is sent once per picture and size — fitted to its
 //!   region's pixels (its cells × the cell's size), its aspect kept, centred on the picture's black
 //!   as the window paints it ([`fitted`]): scaled down into them, or a smaller one magnified by
@@ -28,7 +35,9 @@
 //!   are; a region gone frees its picture ([`free`]). Before a whole reprint (`CSI 2 J`, which in
 //!   kitty frees every picture on screen [M: kitty 0.51.1]) every picture is deleted and sent
 //!   again after it ([`Kitty::delete_all`]); leaving the terminal deletes them all
-//!   ([`Kitty::leave`]): a switch, the end, a panic or a signal.
+//!   ([`Kitty::leave`]): a switch, the end, a panic or a signal. iTerm2's and sixel's lifecycle is
+//!   the same, their delete the cells printed over them ([`inline`]'s header); half blocks are
+//!   cells and need none.
 
 use crate::config::Pictures;
 use crate::gui::cells::{Cells, Picture};
@@ -37,6 +46,9 @@ use anyhow::{bail, Result};
 use image::imageops::FilterType;
 use image::RgbaImage;
 use std::io::Write;
+
+pub(crate) mod blocks;
+pub(crate) mod inline;
 
 /// The image id of the start's query (any number: `a=q` stores nothing): [`query!`]'s `i`.
 pub(crate) const QUERY_ID: u32 = 31;
@@ -61,12 +73,212 @@ pub(crate) const CELL_PX: (u16, u16) = (8, 16);
 /// The most base64 a chunk of a transmit carries (kitty's own bound).
 pub(crate) const CHUNK: usize = 4096;
 
+/// What the start's round trip answered of pictures (`term::PROBE`, [`answers_of`]), and the
+/// cell the window size gives ([`of_winsize`], put in by the backend).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Answers {
+    /// Kitty's graphics query was answered `OK` (`ESC _ G i=31;OK ESC \`).
+    pub kitty: bool,
+    /// The device attributes (DA1, `CSI ? class ; attributes c`) hold `4`: sixel.
+    pub sixel: bool,
+    /// iTerm2's `ReportCellSize` was answered: only its protocol's terminals know it.
+    pub cell_report: bool,
+    /// The terminal XTVERSION (`CSI > q`) named, where sopen knows the name.
+    pub version: Option<Version>,
+    /// The cell's size in pixels (width, height), as `CSI 16 t` answered it.
+    pub cell: Option<(u16, u16)>,
+    /// …as `ReportCellSize` answered it: its points times its scale.
+    pub reported: Option<(u16, u16)>,
+    /// …as the window size gives it (`TIOCGWINSZ`'s pixels over its cells).
+    pub window: Option<(u16, u16)>,
+}
+
+impl Answers {
+    /// Whether anything said the cell's size.
+    fn sized(&self) -> bool {
+        self.sixel_cell().is_some()
+    }
+
+    /// The cell's size a sixel is drawn at (10 §8): the smallest, each way, of what the terminal
+    /// and the window size said — a sixel is drawn pixel for pixel, so a cell taken too large
+    /// would spill it over the cells around its region (a window just opened answered `CSI 16 t`
+    /// with its 1× cell, 8 × 16, while its window size already had the 2× one, 17 × 37
+    /// [M: WezTerm 20240203, 2026-12-01]); too small leaves black under it, never a spill.
+    pub fn sixel_cell(&self) -> Option<(u16, u16)> {
+        [self.cell, self.reported, self.window]
+            .into_iter()
+            .flatten()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    }
+}
+
+/// A terminal XTVERSION names that the pick knows (its answer's first word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    Iterm2,
+    WezTerm,
+    /// tmux answers for itself: what it says of the screen is its own (DA1's `4`).
+    Tmux,
+}
+
+impl Version {
+    /// The terminal XTVERSION's answer `text` names: `WezTerm 20240203-…`, `tmux 3.7b`,
+    /// `iTerm2 3.5.0`.
+    fn of(text: &str) -> Option<Version> {
+        match text.split([' ', '(']).next() {
+            Some("iTerm2") => Some(Version::Iterm2),
+            Some("WezTerm") => Some(Version::WezTerm),
+            Some("tmux") => Some(Version::Tmux),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Version::Iterm2 => "iTerm2",
+            Version::WezTerm => "WezTerm",
+            Version::Tmux => "tmux",
+        }
+    }
+}
+
+/// What the answers to `term::PROBE` in `got` say of pictures (keys typed meanwhile among them):
+/// kitty's `OK` (an error it names is no `OK`); DA1's attributes, after its first number (the
+/// class: a VT132's `4;6` is no sixel); XTVERSION's name (`DCS > | text ST`); `ReportCellSize`
+/// (`OSC 1337 ; ReportCellSize = height ; width [; scale] ST` or BEL, in points); `CSI 6 ;
+/// height ; width t`.
+pub(crate) fn answers_of(got: &[u8]) -> Answers {
+    let mut out = Answers::default();
+    let query = format!("\x1b_Gi={QUERY_ID};");
+    for body in bodies(got, query.as_bytes(), &[b"\x1b\\"]) {
+        out.kitty |= body == b"OK";
+    }
+    for body in bodies(got, b"\x1bP>|", &[b"\x1b\\"]) {
+        out.version = out.version.or(Version::of(&String::from_utf8_lossy(body)));
+    }
+    for body in bodies(got, b"\x1b]1337;ReportCellSize=", &[b"\x1b\\", b"\x07"]) {
+        out.cell_report = true;
+        let n: Vec<f64> = (String::from_utf8_lossy(body).split(';'))
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        let scale = n.get(2).copied().unwrap_or(1.0);
+        if let [h, w, ..] = n[..] {
+            let px = |v: f64| (v * scale).round();
+            if px(w) >= 1.0 && px(h) >= 1.0 && px(w) < 4096.0 && px(h) < 4096.0 {
+                out.reported = Some((px(w) as u16, px(h) as u16));
+            }
+        }
+    }
+    for (params, last) in csis(got) {
+        match last {
+            b'c' if params.starts_with('?') => {
+                out.sixel |= params[1..].split(';').skip(1).any(|a| a == "4");
+            }
+            b't' => {
+                let n: Vec<u16> = params.split(';').filter_map(|n| n.parse().ok()).collect();
+                if let [6, h, w] = n[..] {
+                    out.cell = Some((w, h));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The bodies of the strings in `got` that start with `start` and end with one of `ends`, in
+/// order; an unended one is still coming.
+fn bodies<'a>(got: &'a [u8], start: &[u8], ends: &[&[u8]]) -> Vec<&'a [u8]> {
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(at) = super::find(&got[from..], start) {
+        let body = from + at + start.len();
+        let end = (ends.iter())
+            .filter_map(|e| super::find(&got[body..], e).map(|k| (k, e.len())))
+            .min();
+        let Some((k, len)) = end else {
+            break;
+        };
+        out.push(&got[body..body + k]);
+        from = body + k + len;
+    }
+    out
+}
+
+/// The control sequences (`CSI params final`) in `got`, each its parameter and intermediate
+/// bytes and its final byte; an unended one is still coming.
+pub(crate) fn csis(got: &[u8]) -> Vec<(String, u8)> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(start) = super::find(&got[at..], b"\x1b[") {
+        let params = at + start + 2;
+        let Some(end) = (params..got.len()).find(|&i| !(0x20..=0x3f).contains(&got[i])) else {
+            break;
+        };
+        if (0x40..=0x7e).contains(&got[end]) {
+            let body = String::from_utf8_lossy(&got[params..end]).into_owned();
+            out.push((body, got[end]));
+            at = end + 1;
+        } else {
+            at = params;
+        }
+    }
+    out
+}
+
+/// What the pick reads of the environment (10 §8): `TERM`, `TERM_PROGRAM`, whether `TMUX` and
+/// `HC_TERMINAL_ID` are set — read once, by the run ([`Env::of_process`]); a test's backend has
+/// none, so where a test runs does not change what it picks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Env {
+    pub term: Option<String>,
+    pub term_program: Option<String>,
+    pub tmux: bool,
+    /// herdr's panes have `HC_TERMINAL_ID` (T20).
+    pub herdr: bool,
+}
+
+impl Env {
+    /// This process's.
+    pub fn of_process() -> Env {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        Env {
+            term: std::env::var("TERM").ok(),
+            term_program: std::env::var("TERM_PROGRAM").ok(),
+            tmux: set("TMUX"),
+            herdr: set("HC_TERMINAL_ID"),
+        }
+    }
+}
+
+/// Why the pick took what it did, when the owner did not say (the help's words, [`Pick::line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Kitty's query answered `OK`.
+    Kitty,
+    /// `ReportCellSize` answered.
+    CellReport,
+    /// XTVERSION named a terminal of iTerm2's protocol.
+    Version(Version),
+    /// A multiplexer between sopen and the screen, and how it was seen.
+    Multiplexer(&'static str),
+    /// DA1 says `4`.
+    Sixel,
+    /// DA1 says `4`, but nothing said the cell's size.
+    Unsized,
+    /// The environment variable that said it, with its value.
+    Environment(&'static str),
+    /// None of the above.
+    Nothing,
+}
+
 /// Where the protocol in force came from (the help says it, [`Pick::line`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum From {
-    /// The start's query: whether it was answered `OK`, and whether `HC_TERMINAL_ID` was set
-    /// (herdr, T20), where only that answer counts.
-    Answer { ok: bool, herdr: bool },
+    /// The start's answers or the environment ([`Why`]), and whether `HC_TERMINAL_ID` was set
+    /// (herdr, T20), where only the answers count.
+    Answer { why: Why, herdr: bool },
     /// `SOPEN_PICTURES`.
     Variable,
     /// The config's `pictures`.
@@ -81,11 +293,26 @@ pub(crate) struct Pick {
 }
 
 impl Pick {
-    /// The help's line (F1 in the terminal): `pictures: kitty (answered)`.
+    /// The help's line (F1 in the terminal): `pictures: kitty (answered)`, `pictures: sixel
+    /// (DA1 says 4)`, `pictures: blocks (no answer; HC_TERMINAL_ID is set)`.
     pub fn line(&self) -> String {
         let from = match self.from {
-            From::Answer { ok: true, herdr } => with_herdr("answered", herdr),
-            From::Answer { ok: false, herdr } => with_herdr("no answer", herdr),
+            From::Answer { why, herdr } => {
+                let said = match why {
+                    Why::Kitty => "answered".to_string(),
+                    Why::CellReport => "ReportCellSize answered".to_string(),
+                    Why::Version(v) => format!("XTVERSION says {}", v.name()),
+                    Why::Multiplexer(seen) => format!("a multiplexer: {seen}"),
+                    Why::Sixel => "DA1 says 4".to_string(),
+                    Why::Unsized => "DA1 says 4, the cell's size unknown".to_string(),
+                    Why::Environment(said) => said.to_string(),
+                    Why::Nothing => "no answer".to_string(),
+                };
+                match herdr {
+                    true => format!("{said}; HC_TERMINAL_ID is set"),
+                    false => said,
+                }
+            }
             From::Variable => "SOPEN_PICTURES".to_string(),
             From::Config => "the config's pictures".to_string(),
         };
@@ -93,21 +320,17 @@ impl Pick {
     }
 }
 
-fn with_herdr(said: &str, herdr: bool) -> String {
-    match herdr {
-        true => format!("{said}; HC_TERMINAL_ID is set"),
-        false => said.to_string(),
-    }
-}
-
 /// The owner's setting, if any: `SOPEN_PICTURES` (`env`; empty is unset), else the config's
-/// `pictures`. A value of `SOPEN_PICTURES` other than `kitty` and `none` is an error (the
+/// `pictures`. A value of `SOPEN_PICTURES` that is not one of `pictures`' words is an error (the
 /// config's own is one when the file is read).
 pub(crate) fn setting(env: Option<&str>, config: Option<Pictures>) -> Result<Option<Pick>> {
     let pictures = match env.filter(|v| !v.is_empty()) {
-        Some("kitty") => Pictures::Kitty,
-        Some("none") => Pictures::None,
-        Some(other) => bail!("SOPEN_PICTURES must be kitty or none (got '{other}')"),
+        Some(word) => match Pictures::of_word(word) {
+            Some(pictures) => pictures,
+            None => {
+                bail!("SOPEN_PICTURES must be kitty, iterm2, sixel, blocks or none (got '{word}')")
+            }
+        },
         None => {
             return Ok(config.map(|pictures| Pick {
                 pictures,
@@ -121,22 +344,72 @@ pub(crate) fn setting(env: Option<&str>, config: Option<Pictures>) -> Result<Opt
     }))
 }
 
-/// The pick (10 §8, T20): the owner's `setting` when there is one; else kitty when the start's
-/// query was answered `OK` (`ok`), none otherwise. `herdr` (`HC_TERMINAL_ID` is set) picks
-/// nothing on its own — herdr's `OK` proves it parses kitty's frames, not that it draws them, and
-/// it is taken as any terminal's — and is said with the source.
-pub(crate) fn pick(ok: bool, herdr: bool, setting: Option<Pick>) -> Pick {
+/// The pick (10 §8, T20): the owner's `setting` when there is one; else the start's answers —
+/// kitty's `OK`; then `ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm (iTerm2's
+/// protocol: whole colours, scaled by the terminal); then a multiplexer seen (XTVERSION's `tmux`,
+/// `TMUX`, a `TERM` of `tmux…` or `screen…`) is half blocks — it answers DA1 for itself, `4`
+/// though nothing may draw a sixel past it [M: tmux 3.7b, no terminal attached], and passes on
+/// the `TERM_PROGRAM` it was started with; then DA1's `4`, sixel where the cell's size is known
+/// ([`Answers::sixel_cell`]), else half blocks; then the environment, unless `HC_TERMINAL_ID` is
+/// set (herdr's says ghostty: herdr is half blocks until its answers say more) — `TERM_PROGRAM`
+/// `iTerm.app` or `WezTerm` iTerm2's, `TERM` `xterm-kitty` kitty's; else half blocks. An answer
+/// is taken as any terminal's: herdr's `OK` proves it parses kitty's frames, not that it draws
+/// them.
+pub(crate) fn pick(answers: Answers, env: &Env, setting: Option<Pick>) -> Pick {
     if let Some(set) = setting {
         return set;
     }
-    let pictures = match ok {
-        true => Pictures::Kitty,
-        false => Pictures::None,
-    };
+    let (pictures, why) = picked(answers, env);
     Pick {
         pictures,
-        from: From::Answer { ok, herdr },
+        from: From::Answer {
+            why,
+            herdr: env.herdr,
+        },
     }
+}
+
+/// [`pick`] without the owner's setting.
+fn picked(a: Answers, env: &Env) -> (Pictures, Why) {
+    if a.kitty {
+        return (Pictures::Kitty, Why::Kitty);
+    }
+    if a.cell_report {
+        return (Pictures::Iterm2, Why::CellReport);
+    }
+    if let Some(v @ (Version::Iterm2 | Version::WezTerm)) = a.version {
+        return (Pictures::Iterm2, Why::Version(v));
+    }
+    let term = env.term.as_deref().unwrap_or("");
+    let multiplexer = match () {
+        _ if a.version == Some(Version::Tmux) => Some("XTVERSION says tmux"),
+        _ if env.tmux => Some("TMUX is set"),
+        _ if term.starts_with("tmux") => Some("TERM=tmux*"),
+        _ if term.starts_with("screen") => Some("TERM=screen*"),
+        _ => None,
+    };
+    if let Some(seen) = multiplexer {
+        return (Pictures::Blocks, Why::Multiplexer(seen));
+    }
+    if a.sixel {
+        return match a.sized() {
+            true => (Pictures::Sixel, Why::Sixel),
+            false => (Pictures::Blocks, Why::Unsized),
+        };
+    }
+    if !env.herdr {
+        match (env.term_program.as_deref(), term) {
+            (Some("iTerm.app"), _) => {
+                return (Pictures::Iterm2, Why::Environment("TERM_PROGRAM=iTerm.app"))
+            }
+            (Some("WezTerm"), _) => {
+                return (Pictures::Iterm2, Why::Environment("TERM_PROGRAM=WezTerm"))
+            }
+            (_, "xterm-kitty") => return (Pictures::Kitty, Why::Environment("TERM=xterm-kitty")),
+            _ => {}
+        }
+    }
+    (Pictures::Blocks, Why::Nothing)
 }
 
 /// The cell's size in pixels (width, height) at start: the terminal's answer to `CSI 16 t`
@@ -159,7 +432,7 @@ pub(crate) fn resized_cell_size(
 }
 
 /// The cell's size the window size's fields give, when none of them is zero.
-fn of_winsize(winsize: Option<[u16; 4]>) -> Option<(u16, u16)> {
+pub(crate) fn of_winsize(winsize: Option<[u16; 4]>) -> Option<(u16, u16)> {
     match winsize {
         Some([cols, rows, x, y]) if cols > 0 && rows > 0 && x >= cols && y >= rows => {
             Some((x / cols, y / rows))
@@ -435,6 +708,48 @@ impl Kitty {
         let mut out = self.delete_all();
         out.push_str(DELETE_ALL);
         out
+    }
+}
+
+/// The protocol drawing a terminal's pictures over its cells: kitty's, or one that writes them
+/// into the cells (iTerm2's, sixel). Half blocks are cells ([`blocks`]) and none is drawn at all.
+#[derive(Debug)]
+pub(crate) enum Drawer {
+    Kitty(Kitty),
+    Inline(inline::Inline),
+}
+
+impl Drawer {
+    /// The drawer of `pictures` with cells of `cell` pixels; none where nothing is drawn over the
+    /// cells.
+    pub fn of(pictures: Pictures, cell: (u16, u16)) -> Option<Drawer> {
+        match pictures {
+            Pictures::Kitty => Some(Drawer::Kitty(Kitty::new(cell))),
+            Pictures::Iterm2 => Some(Drawer::Inline(inline::Inline::new(
+                inline::Protocol::Iterm2,
+                cell,
+            ))),
+            Pictures::Sixel => Some(Drawer::Inline(inline::Inline::new(
+                inline::Protocol::Sixel,
+                cell,
+            ))),
+            Pictures::Blocks | Pictures::None => None,
+        }
+    }
+
+    pub fn set_cell(&mut self, cell: (u16, u16)) {
+        match self {
+            Drawer::Kitty(k) => k.cell = cell,
+            Drawer::Inline(i) => i.set_cell(cell),
+        }
+    }
+
+    /// Leaving the terminal: every picture deleted ([`Kitty::leave`], [`inline::Inline::leave`]).
+    pub fn leave(&mut self) -> String {
+        match self {
+            Drawer::Kitty(k) => k.leave(),
+            Drawer::Inline(i) => i.leave(),
+        }
     }
 }
 
