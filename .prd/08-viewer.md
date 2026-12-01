@@ -142,7 +142,9 @@ unbound here; the displays and the player are PL-SPEC's (ssot item 12).
 - **`F` is full screen**: the picture over the whole screen on black — no frame, toolbar, F-key row,
   disclosures, list or panels, the browser's title, F-key and status rows hidden — and one status row
   kept; a video's transport shows while the pointer moves and goes 2 s after it stops (it stays while the
-  pointer is on it). There is no rectangle in full screen: **a plain drag moves the picture**, and a
+  pointer is on it), drawn over the picture's foot, so it never changes the picture's room (nor its decode
+  size). A video has no full screen in a terminal (a hand-off box, 10 §8): one carried there by F12
+  leaves it. `F` and `0` pressed while an image still loads are the image's once it is whole. There is no rectangle in full screen: **a plain drag moves the picture**, and a
   rectangle drawn before stays as it was. **`F` or Esc leaves it** before any other Esc meaning (stopping a
   Save, clearing the rectangle, leaving the viewer): the view state FullScreen (§4). F3 leaves the viewer
   and full screen together; another view (2) shows no picture, so full screen ends with it and comes back
@@ -476,7 +478,7 @@ window's.
 - **Fields are `text_edit_focused`**; DigitsAreData is declared by the hex window while editing — never
   `egui_wants_keyboard_input`, true whenever the hex grid has focus (*trace* §2.4). The key table's viewer
   rows (`keys.rs:500-503`) gain 1, 2, 3 and F9, so F1 lists them (04 §3 rule 4: one table).
-- **The image's 100 % key becomes `A`** (`F` fits, `A` actual pixels); on its own the image window keeps
+- **The image's 100 % key becomes `A`** (`0` contain ↔ fill, `A` actual pixels, `F` full screen: §4a); on its own the image window keeps
   `1` too, having no views (D12, D24). **The memory line** reads `Continue (Enter) · Hex view (2) · Close
   (Esc)`, `H` its alias.
 - **Hidden** = not drawn and `set_shown(false)`; a stream's one visibility flag (`source.rs:1411-1415`)

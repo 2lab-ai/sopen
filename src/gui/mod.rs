@@ -809,6 +809,13 @@ pub trait Window {
         let _ = kept;
     }
 
+    /// A line its host has for the owner about the window (why ← / → went nowhere, 08 §4a), for
+    /// the window's own status row — shown full screen too, where the host's rows are not. The
+    /// default does nothing.
+    fn tell(&mut self, line: Status) {
+        let _ = line;
+    }
+
     /// Its unsaved edits are dropped, as its close prompt's Discard drops them (07 §10): the
     /// journal kept for them (07 §3) goes — only that one, the journal this window recorded —
     /// and the window closes from now on without asking. The switch to another machine's
@@ -1514,6 +1521,13 @@ pub fn asked_full_screen(ctx: &egui::Context) -> Option<Display> {
         .map(|asked| asked.0)
 }
 
+/// The full screen a pass ends with, as the shell applies it and the test kit records it: what
+/// it asked for — or none in the pass a close went through (`closing`), so a window that closes
+/// full screen leaves it first.
+pub(crate) fn full_screen_after(ctx: &egui::Context, closing_now: bool) -> Option<Display> {
+    asked_full_screen(ctx).filter(|_| !closing_now)
+}
+
 /// The window full screen on `display`, or back (`None`): on macOS winit's simple full screen
 /// (no Space of its own — "how fullscreen used to work on macOS in versions before Lion", winit
 /// 0.30.13 `platform/macos.rs:99-106` — the menu bar and the Dock auto-hiding,
@@ -1574,6 +1588,13 @@ fn frames(window: &winit::window::Window) -> String {
         "outer {}x{}@{at} monitor {monitor}",
         size.width, size.height
     )
+}
+
+/// Whether a change of full screen can be applied to a window `visible` as winit says: leaving
+/// always; entering not while the window is known to be off screen (no screen to fill yet), and
+/// where the platform does not say (`None`).
+fn may_apply(entering: bool, visible: Option<bool>) -> bool {
+    !entering || visible != Some(false)
 }
 
 /// NSApplication's presentation options, as bits (`0x0` the default; the Dock and the menu bar
@@ -2058,17 +2079,29 @@ impl<W: Window> eframe::App for Shell<W> {
         // Full screen as the pass asked for it (08 §4a), left as the window closes; a scripted
         // run shows its layout in the window as it is and never takes the screen — but for
         // `SOPEN_FULLSCREEN_LOG`, the receipt of the platform's call, which it logs.
-        let full = asked_full_screen(&ctx).filter(|_| !closing_now);
+        let full = full_screen_after(&ctx, closing_now);
         let log = full_screen_log();
+        let mut applied = true;
         if full != self.full && (!self.scripted || log.is_some()) {
             if let Some(window) = frame.winit_window() {
-                let said = apply_full_screen(window, full);
-                if let Some(log) = log {
-                    log_full_screen(&log, &said);
+                // A window not on screen yet (eframe shows it after its first painted frame) has
+                // no screen to fill — winit's simple full screen `expect`s one
+                // (`window_delegate.rs:1775`): a window that comes up full screen (F12 back to a
+                // picture left full screen) goes so once it is shown.
+                applied = may_apply(full.is_some(), window.is_visible());
+                if applied {
+                    let said = apply_full_screen(window, full);
+                    if let Some(log) = log {
+                        log_full_screen(&log, &said);
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(16));
                 }
             }
         }
-        self.full = full;
+        if applied {
+            self.full = full;
+        }
         if self.press == Press::Waiting && self.inner.ready() {
             self.press = Press::Now;
             ctx.request_repaint();
@@ -3084,6 +3117,16 @@ pub fn command_key(ctx: &egui::Context, key: egui::Key, shift: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that comes up full screen enters it once it is shown (winit's simple full screen
+    /// `expect`s a screen); leaving needs none; a platform that does not say lets it through.
+    #[test]
+    fn full_screen_waits_for_the_window_to_be_shown() {
+        assert!(!may_apply(true, Some(false)));
+        assert!(may_apply(true, Some(true)));
+        assert!(may_apply(true, None));
+        assert!(may_apply(false, Some(false)));
+    }
 
     #[test]
     fn state_parses() {

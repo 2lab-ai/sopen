@@ -1565,6 +1565,10 @@ fn a_is_100_percent_and_plus_and_minus_step() {
         "- and Cmd+-: {}",
         scale(&fx)
     );
+    // Alt with them is another key.
+    fx.key(Key::Plus, Modifiers::ALT);
+    fx.key(Key::Minus, Modifiers::ALT);
+    assert!((scale(&fx) - 1.0).abs() < 1e-4, "Alt: {}", scale(&fx));
     fx.settle();
     let status = fx.drv.text_starting_with("240×160").unwrap();
     assert!(
@@ -1721,4 +1725,32 @@ fn a_held_toggle_flips_once() {
         "+ held steps: {}",
         scale(&fx)
     );
+}
+
+/// 08 §4a: Cmd/Ctrl+W on a window of its own full screen leaves full screen as the window closes
+/// (the closing pass applies none, `gui::full_screen_after`), as the shell runs it.
+#[test]
+fn closing_a_full_screen_window_leaves_full_screen() {
+    let mut fx = open();
+    fx.drv.as_shell();
+    fx.key(Key::F, Modifiers::NONE);
+    assert!(fx.drv.full_screen.is_some());
+    fx.drv.take_viewport_commands();
+    // The press asks to close; the next pass carries the close, and is the window's last.
+    let w = |pressed| egui::Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: command(false),
+    };
+    fx.drv.frame(&mut fx.win, vec![w(true)], command(false));
+    assert!(!fx.drv.window_closed);
+    fx.drv.frame(&mut fx.win, vec![w(false)], Modifiers::NONE);
+    assert!(fx.drv.window_closed, "Cmd+W closed it");
+    assert_eq!(fx.drv.full_screen, None, "left in the closing pass");
+    assert!(fx
+        .drv
+        .take_viewport_commands()
+        .contains(&egui::ViewportCommand::Fullscreen(false)));
 }

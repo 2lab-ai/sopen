@@ -801,6 +801,11 @@ fn the_zoom_is_kept_across_play_pause_a_view_switch_and_f12() {
 fn loop_is_on_by_default_shift_l_toggles_and_loop_off_stops_at_the_end() {
     let Some(mut fx) = fixture() else { return };
     assert!(fx.win.looping, "on by default");
+    let info = fx.drv.text_starting_with("320×240").unwrap_or_default();
+    assert!(
+        fx.drv.find_text("loop on").is_some(),
+        "always said on the info row: {info}"
+    );
     let d = fx.win.length();
     let ctx = fx.drv.ctx.clone();
     fx.win.seek(&ctx, d - 0.3);
@@ -882,4 +887,57 @@ fn f_in_a_terminal_is_no_full_screen_for_a_video() {
     fx.drv.idle(&mut fx.win, 2);
     fx.key(Key::F);
     assert!(!fx.win.full && fx.drv.full_screen.is_none());
+}
+
+/// 10 §8, 08 §4a: a video full screen in the window, then F12 to the terminal — the same window
+/// drawn in the terminal's context (10 §7.2) — is full screen no more: no full screen is asked
+/// for there and `F` does nothing; back in a window it is as F left it there (not full screen).
+#[test]
+fn a_full_screen_video_switched_to_the_terminal_leaves_full_screen() {
+    let Some(mut fx) = fixture() else { return };
+    fx.key(Key::F);
+    assert!(fx.win.full && fx.drv.full_screen.is_some());
+    // F12: the terminal's context from now on.
+    fx.drv = Driver::new(800.0, 480.0);
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(!fx.win.full, "not full screen in a terminal");
+    assert!(!crate::gui::Window::full_screen(&fx.win));
+    assert_eq!(fx.drv.full_screen, None);
+    fx.key(Key::F);
+    assert!(!fx.win.full, "F does nothing there");
+}
+
+/// 08 §4a: in full screen the transport is drawn over the picture, never beside it — a pointer
+/// move that shows it does not change the picture's room, so the decode size stays and the
+/// decoders are not started again (each start a gap in the sound while it plays).
+#[test]
+fn the_full_screen_transport_never_moves_the_picture() {
+    let Some(tools) = tools_or_skip() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wide.mp4");
+    wide_clip(&tools, &path);
+    // Wide and low: the height decides the fit, the frame shown narrower than its source.
+    let mut fx = open_sized(path, tmp, 900.0, 400.0);
+    fx.key(Key::F);
+    fx.drv.until(&mut fx.win, 20, |w| {
+        w.decode_wish.is_none() && w.frame_ready()
+    });
+    let (decode, map, plays) = (fx.win.decode, fx.win.map, fx.win.plays);
+    assert!(decode.is_some_and(|(w, _)| w < 1280), "{decode:?}");
+    assert!(fx.win.transport_rect.is_none(), "the transport hidden");
+    // A move shows the transport; the view rests past DECODE_REST.
+    let centre = fx.at(960.0, 540.0);
+    fx.drv.move_to(&mut fx.win, centre);
+    fx.drv.move_to(&mut fx.win, centre + Vec2::new(7.0, 3.0));
+    assert!(fx.win.transport_rect.is_some(), "the transport on a move");
+    let began = Instant::now();
+    while began.elapsed() < DECODE_REST * 2 {
+        fx.drv.idle(&mut fx.win, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fx.win.map, map, "the picture stayed where it was");
+    assert_eq!(fx.win.decode, decode, "no new decode size");
+    assert!(fx.win.decode_wish.is_none());
+    assert_eq!(fx.win.plays, plays);
 }

@@ -493,6 +493,9 @@ fn no_engine() -> ops::Run {
     Arc::new(|_: ops::Job, _: &ops::Link| Report::default())
 }
 
+/// ← / → in a folder with no other image (08 §4a).
+pub(crate) const NO_OTHER_IMAGE: &str = "no other image in this folder";
+
 /// ← / → where the active list does not show the image viewer's folder (08 §4a).
 const NO_STEP_HERE: &str = "← / → go through the folder the list shows: this image is not from it";
 
@@ -2149,12 +2152,13 @@ impl Browser {
         };
         let (folder, name) = crate::remote::split_parent(&viewer.abs);
         let panel = &self.panels[self.active];
+        // Why not, on the viewer's own status row: the browser's is hidden in full screen.
         if panel.dir != folder || self.tree.is_some() || self.editing.is_some() {
-            self.status = Status::info(NO_STEP_HERE);
+            viewer.embedded.window.tell(Status::info(NO_STEP_HERE));
             return;
         }
         let Some(at) = panel::image_step(&panel.entries, name, isize::from(delta)) else {
-            self.status = Status::info("no other image in this folder");
+            viewer.embedded.window.tell(Status::info(NO_OTHER_IMAGE));
             return;
         };
         let entry = &panel.entries[at];
@@ -3915,8 +3919,11 @@ impl Window for Browser {
         let stepping_full = self.viewer.is_none()
             && self.opening.is_some()
             && self.step_kept.is_some_and(|k| k.full);
+        // A view the terminal shows as a hand-off box (a video, 10 §8) is never full screen.
+        let boxed =
+            |v: &Viewer| super::in_terminal(&ctx) && !v.embedded.window.paints_cells_in(&ctx);
         let full = stepping_full
-            || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen());
+            || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen() && !boxed(v));
         if stepping_full {
             super::full_screen(&ctx, super::Display::Current);
         }

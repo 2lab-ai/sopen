@@ -105,7 +105,9 @@ impl View {
         let fit = fit_scale(room, shape, self.fill);
         let scale = self.scale_in(room, shape);
         let center = self.center.unwrap_or((shape / 2.0).to_pos2());
-        let next = (scale * factor).clamp(fit.min(LEAST), MOST);
+        // The limits never turn a step around: a picture already past one (a small one
+        // contained in a big room is past the closest) stays where it is going that way.
+        let next = (scale * factor).clamp(fit.min(LEAST).min(scale), MOST.max(scale));
         let center = match about {
             Some(off) => {
                 let under = center + off / scale;
@@ -202,14 +204,12 @@ pub fn keys(ctx: &egui::Context, view: &mut View, room: Vec2, shape: Vec2, one: 
     }
     let before = *view;
     let only = |key: egui::Key| exactly(ctx, key, egui::Modifiers::NONE);
-    // `+` is Shift+= on most layouts: egui names it Plus, Shift with it or not.
-    let plus = ctx.input_mut(|i| {
-        i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
-            | i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
-            | i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
-    });
-    let minus = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus))
-        || only(egui::Key::Minus);
+    // `+` is Shift+= on most layouts: egui names it Plus, Shift with it or not; Alt with any of
+    // them is another key.
+    let plus = step_key(ctx, egui::Key::Plus, false)
+        | step_key(ctx, egui::Key::Equals, true)
+        | step_key(ctx, egui::Key::Plus, true);
+    let minus = step_key(ctx, egui::Key::Minus, true) | step_key(ctx, egui::Key::Minus, false);
     // A toggle: a key held down flips it once, its auto-repeat is not another press.
     if pressed_once(ctx, egui::Key::Num0, egui::Modifiers::NONE) {
         view.flip_fill();
@@ -254,6 +254,19 @@ pub fn key_lines(one: bool) -> Vec<(String, String)> {
             "Move the picture (a trackpad's scroll too; full screen: any drag)".to_string(),
         ),
     ]
+}
+
+/// A zoom step's key, every press of it (a held one steps on): with Cmd/Ctrl or not as
+/// `command` says, Shift either way (`+` is Shift+= on most layouts), never with Alt.
+fn step_key(ctx: &egui::Context, key: egui::Key, command: bool) -> bool {
+    ctx.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| {
+            !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
+                if *k == key && !m.alt && (m.command || m.ctrl || m.mac_cmd) == command)
+        });
+        i.events.len() != before
+    })
 }
 
 /// [`exactly`] for a toggle (`F`, `0`, `Shift+L`): its auto-repeat while it is held is not a
@@ -394,6 +407,24 @@ mod tests {
             (s.x - 240.0).abs() < 0.01 && (s.y - 192.0).abs() < 0.01,
             "{s:?}"
         );
+    }
+
+    /// A small picture contained in a big room is already past the closest zoom (64): `+` from
+    /// there never makes it smaller, `-` still steps it down.
+    #[test]
+    fn a_step_never_goes_the_wrong_way_past_the_limits() {
+        let shape = Vec2::new(4.0, 3.0);
+        let fit = fit_scale(ROOM, shape, false);
+        assert!(fit > MOST, "{fit}");
+        let mut view = View::default();
+        view.step(ROOM, shape, 1);
+        assert!(
+            view.scale.unwrap() >= fit,
+            "+ shrank it: {fit} → {:?}",
+            view.scale
+        );
+        view.step(ROOM, shape, -1);
+        assert!(view.scale.unwrap() < fit, "- steps down: {:?}", view.scale);
     }
 
     #[test]

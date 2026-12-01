@@ -259,7 +259,8 @@ impl Walking {
         let (dir, name) = crate::remote::split_parent(&self.abs);
         let entries = self.listed.as_deref().unwrap_or_default();
         let Some(at) = panel::image_step(entries, name, isize::from(delta)) else {
-            return;
+            let line = Status::info(super::super::browser::NO_OTHER_IMAGE);
+            return self.current.tell(line);
         };
         let abs = crate::remote::join(dir, &entries[at].name);
         if self.current.close_requested() {
@@ -293,7 +294,10 @@ impl Walking {
                     self.listed = Some(entries);
                     self.go(ctx, delta);
                 }
-                Ok(Err(e)) => eprintln!("sopen: cannot list {}: {e:#}", self.dir()),
+                Ok(Err(e)) => {
+                    let line = format!("cannot list {}: {e:#}", self.dir());
+                    self.current.tell(Status::error(line));
+                }
                 Err(mpsc::TryRecvError::Empty) => self.pending = Some(Pending::Listing(delta, rx)),
                 Err(mpsc::TryRecvError::Disconnected) => {}
             },
@@ -444,6 +448,10 @@ impl super::super::Window for Walking {
 
     fn key_lines(&self) -> Vec<(String, String)> {
         self.current.key_lines()
+    }
+
+    fn tell(&mut self, line: Status) {
+        self.current.tell(line);
     }
 
     fn hold(&mut self) -> crate::views::Hold {
@@ -601,6 +609,50 @@ mod tests {
         assert!(saved.width() < 40, "1.png saved cropped: {}", saved.width());
         drop(w);
         let _ = settle_all(&settles, true);
+    }
+
+    /// A local image whose decode is asked about first (06 §7.3: the memory line) walks its
+    /// folder too, as `open` runs it: Continue, then → is the next image.
+    #[test]
+    fn continue_on_the_memory_question_then_an_arrow_steps() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let abs = format!("{dir}/1.png");
+        let bytes = std::fs::read(&abs).unwrap();
+        let mut fs = LocalFs::new();
+        let at = fs.stat(&abs).unwrap();
+        let origin = Origin::new(Box::new(fs), None, None, abs, at);
+        let file = ImageFile::new(origin, bytes, &cache);
+        // A budget of one byte: the 40×40 picture's decode is asked about first.
+        let window = asking(file, &Hooks::default(), Vec::new(), 1).unwrap();
+        let OwnHost { window, .. } = own_host(window, &Hooks::default(), None);
+        let Own::Walking(w) = window else {
+            panic!("a local file's window of its own walks its folder");
+        };
+        let mut w = *w;
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.until(&mut w, 20, |w| w.ready());
+        assert!(
+            drv.text_starting_with("Continue (Enter)").is_some() || {
+                let texts: Vec<String> = drv.texts().into_iter().map(|(_, _, t)| t).collect();
+                texts.iter().any(|t| t.contains("Continue (Enter)"))
+            }
+        );
+        drv.key(&mut w, Key::Enter, Modifiers::NONE);
+        // Continued: the picture decodes, its status row comes.
+        let began = std::time::Instant::now();
+        while drv.text_starting_with("40×40").is_none() {
+            assert!(began.elapsed() < crate::gui::testkit::HANG, "never decoded");
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drv.until(&mut w, 20, |w| w.ready());
+        step(&mut drv, &mut w, Key::ArrowRight);
+        assert_eq!(name(&w), "2.png");
+        assert!(
+            drv.text_starting_with("24×24").is_some(),
+            "the next image on screen"
+        );
     }
 
     /// Over SFTP (this machine's `sftp-server`): the folder is listed over a connection of its

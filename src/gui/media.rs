@@ -2476,7 +2476,12 @@ impl MediaWindow {
             let went_on = pump.position > self.played_from + 1e-3;
             if self.looping && pump.error.is_none() && went_on {
                 self.marks.t = 0.0;
+                // What the row says (a Save's or an Export's result) stays across the restart.
+                let said = std::mem::take(&mut self.status);
                 self.play(ctx);
+                if self.status.text.is_empty() {
+                    self.status = said;
+                }
                 ctx.request_repaint();
                 return;
             }
@@ -4801,6 +4806,12 @@ impl MediaWindow {
                 let zoom = map.scale() * ui.ctx().pixels_per_point();
                 ui.monospace(self.view.said(zoom));
             }
+            // The loop, always said (`Shift+L`): a status line goes with the next play.
+            ui.separator();
+            ui.monospace(match self.looping {
+                true => "loop on",
+                false => "loop off",
+            });
             if let Some([x, y, w, h]) = self.crop() {
                 ui.separator();
                 let even = if w % 2 + h % 2 > 0 {
@@ -5279,8 +5290,10 @@ impl super::Window for MediaWindow {
             }
         }
         // A row that asks something came up (an interrupted Save's file, an earlier session's
-        // journal): full screen gives way to it, as `F` does not go full screen over one.
-        if self.full && !self.rows_free_of_questions() {
+        // journal): full screen gives way to it, as `F` does not go full screen over one. Nor is
+        // there a full screen in a terminal (a switch, 10 §7.2), where the video is a hand-off
+        // box (10 §8).
+        if self.full && (!self.rows_free_of_questions() || super::in_terminal(&ctx)) {
             self.full = false;
         }
         // Full screen (08 §4a): asked for again in every pass that keeps it.
@@ -5358,7 +5371,9 @@ impl super::Window for MediaWindow {
         if let (true, Some(d)) = (full && !on_it, moved.filter(|d| *d < TRANSPORT_SHOWN)) {
             ctx.request_repaint_after(TRANSPORT_SHOWN - d);
         }
-        if transport {
+        // Beside the picture as a bottom row; full screen, over it (below), so showing it never
+        // changes the picture's room — nor its decode size.
+        if transport && !full {
             let shown = egui::Panel::bottom("transport").show(ui, |ui| {
                 ui.add_space(4.0);
                 if !audio_only {
@@ -5369,10 +5384,10 @@ impl super::Window for MediaWindow {
                 ui.add_space(4.0);
             });
             self.transport_rect = Some(shown.response.rect);
-        } else {
+        } else if !transport {
             self.transport_rect = None;
         }
-        egui::CentralPanel::default()
+        let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 if audio_only {
@@ -5395,6 +5410,26 @@ impl super::Window for MediaWindow {
                     self.picture(ui);
                 }
             });
+        if transport && full {
+            // Over the picture's foot, in a layer above it, as wide as the screen.
+            let room = central.response.rect;
+            let shown = egui::Area::new(egui::Id::unique("sopen-transport-over"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(room.left_bottom())
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(ui.visuals().panel_fill)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(room.width() - 16.0);
+                            seek = self.timeline(ui, 34.0, false);
+                            ui.add_space(4.0);
+                            self.transport(ui);
+                        });
+                });
+            self.transport_rect = Some(shown.response.rect);
+        }
         if let Some((t, done)) = seek {
             self.scrub_to(&ctx, t, done);
         }

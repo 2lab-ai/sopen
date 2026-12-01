@@ -4161,6 +4161,10 @@ impl super::Window for ImageWindow {
         };
     }
 
+    fn tell(&mut self, line: Status) {
+        self.status = line;
+    }
+
     fn saves_landed(&self) -> u64 {
         self.saves_landed
     }
@@ -5322,9 +5326,8 @@ impl Streaming {
         window.preview = self.preview;
         window.shown = loaded.shown.filter(|_| self.preview);
         super::Window::set_read_only(&mut window, self.read_only);
-        if self.stepped {
-            super::Window::keep(&mut window, self.kept);
-        }
+        // The view as it is now — a folder step's, or `F` / `0` pressed while it loaded.
+        super::Window::keep(&mut window, self.kept);
         self.tex = None;
         self.image = Some(Box::new(window));
     }
@@ -5409,6 +5412,10 @@ impl Streaming {
             // Full screen kept from the image before (08 §4a): `F` or Esc leaves it first.
             let leave = zoom::pressed_once(&ctx, Key::F, egui::Modifiers::NONE)
                 || (self.kept.full && super::plain_key(&ctx, Key::Escape));
+            // `0` while it loads: the image comes contained or filling as it says.
+            if zoom::pressed_once(&ctx, Key::Num0, egui::Modifiers::NONE) {
+                self.kept.fill = !self.kept.fill;
+            }
             if leave {
                 self.kept.full = !self.kept.full;
             } else if super::plain_key(&ctx, Key::Escape) {
@@ -5645,6 +5652,12 @@ impl super::Window for Streaming {
         }
     }
 
+    fn tell(&mut self, line: Status) {
+        if let Some(image) = &mut self.image {
+            image.tell(line);
+        }
+    }
+
     fn hold(&mut self) -> crate::views::Hold {
         match &mut self.image {
             Some(image) => image.hold(),
@@ -5721,44 +5734,20 @@ fn run_streaming(
     hooks: &Hooks,
     walk: Option<walk::Walk>,
 ) -> Result<Outcome> {
-    window.standalone = true;
     window.script = keys_hook()?;
     let title = window.title.clone();
-    let abs = window.parts.as_ref().map(|(origin, ..)| origin.abs.clone());
-    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
-    let journal_end = window.journal_end.clone();
     let failed = window.failed.clone();
-    let host = Switching {
-        switch: window.switch.clone(),
-        image: Some(window),
-        hex: None,
-        hooks: hooks.clone(),
-        hex_outcome: Arc::default(),
-        hex_leftover: Arc::default(),
-        failed: failed.clone(),
-    };
-    let (hex_outcome, hex_leftover) = (host.hex_outcome.clone(), host.hex_leftover.clone());
-    // ← / → walk the folder in this window (08 §4a), over the connection `walk` makes.
-    let (run, mut outcome) = match walk.zip(abs) {
-        Some((walk, abs)) => {
-            let first = Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait));
-            let (walking, settles) = walk::Walking::new(Box::new(host), abs, walk, first);
-            let run = super::run_window(&title, LOADING_SIZE, walking, hooks);
-            (run, walk::settle_all(&settles, true))
-        }
-        None => {
-            let run = super::run_window(&title, LOADING_SIZE, host, hooks);
-            (
-                run,
-                settle(&leftover, &journal_end, &outcome, true).unwrap_or_default(),
-            )
-        }
+    let own = own_host(window, hooks, walk);
+    let run = match own.window {
+        Own::Walking(w) => super::run_window(&title, LOADING_SIZE, *w, hooks),
+        Own::Alone(w) => super::run_window(&title, LOADING_SIZE, *w, hooks),
     };
     // Never exit with a write in flight without its outcome on the terminal, nor before
-    // Discard's end of the journal is on disk.
-    super::hex::finish(&hex_leftover, &hex_outcome);
+    // Discard's end of a journal is on disk — of any image the window showed.
+    let mut outcome = walk::settle_all(&own.settles, true);
+    super::hex::finish(&own.hex_leftover, &own.hex_outcome);
     outcome.merge(
-        hex_outcome
+        own.hex_outcome
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone(),
@@ -5768,6 +5757,65 @@ fn run_streaming(
         bail!(why);
     }
     Ok(outcome)
+}
+
+/// The window [`run_streaming`] runs: walking its folder, or alone (a remote file without a
+/// walk given).
+enum Own {
+    Walking(Box<walk::Walking>),
+    Alone(Box<Switching>),
+}
+
+/// The window [`run_streaming`] runs, and how what it wrote ends.
+struct OwnHost {
+    window: Own,
+    settles: walk::Settles,
+    hex_outcome: Arc<Mutex<Outcome>>,
+    hex_leftover: Arc<Mutex<Option<super::hex::Job>>>,
+}
+
+/// The loading window in a window of its own: in a [`Switching`] (where it gives way to the hex
+/// window), walking its folder with ← / → (08 §4a) — over `walk` for a remote file, a local
+/// file's own folder else (the memory question's route too) — and every image's writes.
+fn own_host(mut window: Streaming, hooks: &Hooks, walk: Option<walk::Walk>) -> OwnHost {
+    window.standalone = true;
+    let abs = window.parts.as_ref().map(|(origin, ..)| origin.abs.clone());
+    let walk = walk.or_else(|| match &window.parts {
+        Some((origin, cache_root, _)) if origin.is_local() => {
+            Some(walk::Walk::local(cache_root.clone(), hooks.clone()))
+        }
+        _ => None,
+    });
+    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
+    let host = Switching {
+        switch: window.switch.clone(),
+        failed: window.failed.clone(),
+        image: Some(window),
+        hex: None,
+        hooks: hooks.clone(),
+        hex_outcome: Arc::default(),
+        hex_leftover: Arc::default(),
+    };
+    let (hex_outcome, hex_leftover) = (host.hex_outcome.clone(), host.hex_leftover.clone());
+    let first: Box<dyn FnMut(bool) -> Option<Outcome>> =
+        Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait));
+    let (window, settles) = match walk.zip(abs) {
+        Some((walk, abs)) => {
+            let (walking, settles) = walk::Walking::new(Box::new(host), abs, walk, first);
+            (Own::Walking(Box::new(walking)), settles)
+        }
+        None => {
+            let settles = std::rc::Rc::new(std::cell::RefCell::new(vec![first]));
+            (Own::Alone(Box::new(host)), settles)
+        }
+    };
+    OwnHost {
+        window,
+        settles,
+        hex_outcome,
+        hex_leftover,
+    }
 }
 
 /// [`open_stream`]'s window: the loading window (then the image window), or — once it gave
@@ -5904,6 +5952,12 @@ impl super::Window for Switching {
         match (&self.hex, &self.image) {
             (None, Some(image)) => image.kept(),
             _ => super::Kept::default(),
+        }
+    }
+
+    fn tell(&mut self, line: Status) {
+        if let (None, Some(image)) = (&self.hex, &mut self.image) {
+            image.tell(line);
         }
     }
 

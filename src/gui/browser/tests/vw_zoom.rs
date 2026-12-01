@@ -360,3 +360,20 @@ fn vz7_a_step_after_a_refused_close_does_not_quit() {
     assert!(!fx.drv.window_closed, "the window stays");
     assert_eq!(shown(&fx), "2.png");
 }
+
+/// 08 §4a: why ← / → went nowhere is said on the viewer's own status row, which full screen
+/// keeps (the browser's is hidden there): a folder with one image.
+#[test]
+fn vz8_no_other_image_is_said_full_screen() {
+    let mut fx = fixture();
+    fx.open("photo.png");
+    fx.key(Key::F);
+    fx.key(Key::ArrowRight);
+    fx.drv.idle(&mut fx.b, 2);
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+    let all: Vec<String> = fx.drv.texts().into_iter().map(|(_, _, t)| t).collect();
+    assert!(
+        all.iter().any(|t| t.contains(NO_OTHER_IMAGE)),
+        "said on the viewer's row: {all:?}"
+    );
+}
