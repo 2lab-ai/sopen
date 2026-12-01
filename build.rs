@@ -61,6 +61,8 @@ const LIBS: [&str; 13] = [
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Before the `stems` return: every build needs the table `src/remote_clients.rs` includes.
+    remote_clients();
     println!("cargo:rerun-if-env-changed=SHERPA_ONNX_LIB_DIR");
     if std::env::var_os("CARGO_FEATURE_STEMS").is_none() {
         return;
@@ -98,6 +100,64 @@ fn main() {
         }
         _ => {}
     }
+}
+
+/// The clients `sopen B` puts on B (`.prd/16-sopen-ssh.md` §5), `(os, arch)`: each the file
+/// `client-<os>-<arch>` in `SOPEN_REMOTE_CLIENTS_DIR`, as `.github/workflows/clients.yml` names
+/// them.
+const REMOTE_CLIENTS: [(&str, &str); 4] = [
+    ("linux", "x86_64"),
+    ("linux", "aarch64"),
+    ("macos", "aarch64"),
+    ("macos", "x86_64"),
+];
+
+/// `OUT_DIR/remote_clients.rs`, the table `src/remote_clients.rs` includes: with
+/// `SOPEN_REMOTE_CLIENTS_DIR`, every client copied into `OUT_DIR` (`include_bytes!` from there)
+/// with its SHA-256 — all four, or the build fails, so a publish never ships without one; without
+/// it, an empty table.
+fn remote_clients() {
+    println!("cargo:rerun-if-env-changed=SOPEN_REMOTE_CLIENTS_DIR");
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let copies = out.join("remote-clients");
+    match std::fs::remove_dir_all(&copies) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            panic!("cannot remove {}: {e}", copies.display())
+        }
+        _ => {}
+    }
+    let mut table = String::from("static CLIENTS: &[(&str, &str, &[u8], [u8; 32])] = &[\n");
+    let dir = std::env::var_os("SOPEN_REMOTE_CLIENTS_DIR").filter(|d| !d.is_empty());
+    if let Some(dir) = dir.map(PathBuf::from) {
+        let all = REMOTE_CLIENTS.map(|(os, arch)| format!("client-{os}-{arch}"));
+        std::fs::create_dir_all(&copies).unwrap_or_else(|e| panic!("{}: {e}", copies.display()));
+        for (os, arch) in REMOTE_CLIENTS {
+            let name = format!("client-{os}-{arch}");
+            let from = dir.join(&name);
+            println!("cargo:rerun-if-changed={}", from.display());
+            let bytes = std::fs::read(&from).unwrap_or_else(|e| {
+                let all = all.join(", ");
+                panic!("SOPEN_REMOTE_CLIENTS_DIR: {}: {e} (a build with the clients has all four: {all})", from.display())
+            });
+            if bytes.is_empty() {
+                panic!("SOPEN_REMOTE_CLIENTS_DIR: {} is empty", from.display());
+            }
+            std::fs::write(copies.join(&name), &bytes)
+                .unwrap_or_else(|e| panic!("{}: {e}", copies.join(&name).display()));
+            let sha256: Vec<String> = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:#04x}"))
+                .collect();
+            table.push_str(&format!(
+                "    ({os:?}, {arch:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \
+                 \"/remote-clients/{name}\")), [{}]),\n",
+                sha256.join(", ")
+            ));
+        }
+    }
+    table.push_str("];\n");
+    std::fs::write(out.join("remote_clients.rs"), table)
+        .unwrap_or_else(|e| panic!("{}: {e}", out.join("remote_clients.rs").display()));
 }
 
 fn fail(why: &str) -> ! {

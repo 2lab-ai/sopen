@@ -23,6 +23,14 @@ jobs:
   gate:
     uses: ./.github/workflows/ci.yml
 
+  # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5), built for this publish; the build
+  # jobs embed it. `clients-*`, never `sopen-*`: the publish and tap-bump steps take their assets
+  # by that name. It does not wait for the gate.
+  clients:
+    uses: ./.github/workflows/clients.yml
+    with:
+      artifact-prefix: clients
+
   preflight:
     runs-on: ubuntu-latest
     permissions:
@@ -52,7 +60,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    needs: preflight
+    needs: [preflight, clients]
     permissions:
       contents: read
     strategy:
@@ -107,7 +115,17 @@ jobs:
         with:
           key: preview-${{ matrix.target }}
 
+      # The four clients `clients` built, one folder for build.rs (all four or the build fails).
+      - name: Download the remote clients
+        uses: actions/download-artifact@v4
+        with:
+          pattern: clients-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/remote-clients
+
       - name: Build
+        env:
+          SOPEN_REMOTE_CLIENTS_DIR: ${{ runner.temp }}/remote-clients
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package artifact

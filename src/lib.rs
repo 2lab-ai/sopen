@@ -16,8 +16,10 @@
 //! own (`.prd/05-directory-tree.md`), [`scheme`] is the contract between a page view's web
 //! engine and the page server behind its `sopen-page` scheme (`.prd/09-web-view.md` §3.1),
 //! [`channel`] reports and switches the release channel and updates sopen through Homebrew
-//! (`.prd/01-spec.md` §4b), and [`spawn`] starts a child in a session of its own — git's commands,
-//! ssh's masters, the remote switch, the F-key watchdog — without a fork of sopen on macOS.
+//! (`.prd/01-spec.md` §4b), [`spawn`] starts a child in a session of its own — git's commands,
+//! ssh's masters, the remote switch, the F-key watchdog — without a fork of sopen on macOS, and
+//! [`remote_clients`] holds the B-side clients a build carries for `sopen B`
+//! (`.prd/16-sopen-ssh.md` §5).
 
 // Under `sopen --tui` the standard output is the screen: a print there draws over it
 // (F-backup-stdout). The standard error is held while the terminal is, so it stays allowed; a
@@ -41,6 +43,7 @@ pub mod journal;
 pub mod kind;
 pub mod raise;
 pub mod remote;
+pub mod remote_clients;
 pub mod scheme;
 pub mod spawn;
 pub mod stems;

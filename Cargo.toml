@@ -8,6 +8,14 @@ license = "MIT"
 description = "Open a file or folder on another machine as if it were local (scp syntax, system ssh, SFTP)"
 repository = "https://github.com/2lab-ai/sopen"
 
+# `sopen B` (`.prd/16-sopen-ssh.md` §5): the client sopen puts on B and the protocol both sides
+# speak are crates of their own, std only. `default-members` keeps every plain `cargo` command —
+# and this package's build.rs, which links sherpa-onnx — on the app alone; the crates are built
+# and tested with `-p` (`.github/workflows/clients.yml`, `just check`).
+[workspace]
+members = [".", "crates/origin-proto", "crates/sopen-remote"]
+default-members = ["."]
+
 [features]
 default = ["stems"]
 # `sopen stems` (spec §7a): voice / music separation in this process through sherpa-onnx's C API,

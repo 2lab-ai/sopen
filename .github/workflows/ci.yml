@@ -176,3 +176,54 @@ jobs:
             -e SOPEN_APT_QUIET=1 "$image" \
             bash -c 'bash /usr/local/bin/apt-install.sh libasound2t64 > /dev/null \
               && ldd /usr/local/bin/sopen && sopen --version'
+
+  # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5): built, linted and tested for B's four
+  # platforms. `gate-clients-*`: preview.yml and release.yml run this gate and their own `clients`
+  # job in one run, and artifact names are unique in a run.
+  clients:
+    uses: ./.github/workflows/clients.yml
+    with:
+      artifact-prefix: gate-clients
+
+  # The app built with those clients embedded (SOPEN_REMOTE_CLIENTS_DIR, as preview.yml and
+  # release.yml build it), so the embedding compiles on every PR and its test holds the embedded
+  # bytes and SHA-256 to the files. A lane of its own: the check lanes do not wait for the
+  # clients, and a client that does not build does not hide their results.
+  embed:
+    name: check (embedded clients)
+    needs: clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install ALSA headers
+        run: |
+          # Through a list of Ubuntu mirrors, with retries and a timeout (the script says why).
+          bash .github/scripts/apt-install.sh libasound2-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-embed
+
+      - name: Download the remote clients
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gate-clients-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/remote-clients
+
+      - name: Build and test with the clients embedded
+        env:
+          SOPEN_REMOTE_CLIENTS_DIR: ${{ runner.temp }}/remote-clients
+        run: |
+          ls -l "$SOPEN_REMOTE_CLIENTS_DIR"
+          cargo build --locked
+          cargo test --locked --lib remote_clients

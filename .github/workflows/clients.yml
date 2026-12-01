@@ -1,0 +1,100 @@
+name: Remote clients
+
+# The sopen client a `sopen B` session puts on B (.prd/16-sopen-ssh.md §5): std only, built for
+# B's four platforms, linted and tested on each that runs here. ci.yml, preview.yml and release.yml
+# call it; the caller names the artifacts, `<artifact-prefix>-<os>-<arch>`, each holding one file,
+# `client-<os>-<arch>`, which the app's build.rs embeds from SOPEN_REMOTE_CLIENTS_DIR. A prefix
+# never starts with `sopen-`: the publish and tap-bump jobs take their assets by that name.
+
+on:
+  workflow_call:
+    inputs:
+      artifact-prefix:
+        description: "The artifacts are named <artifact-prefix>-<os>-<arch> (never sopen-*)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    name: client (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static (musl), so it runs on any Linux B whatever its glibc.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            name: linux-x86_64
+            test: true
+          # The native arm64 runner, as preview.yml's Linux aarch64 build.
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-22.04-arm
+            name: linux-aarch64
+            test: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            name: macos-aarch64
+            test: true
+          # Built on the arm64 runner, as preview.yml's x86_64 macOS app: built, not run.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            name: macos-x86_64
+            test: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # A smaller file to upload to B.
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # Through a list of Ubuntu mirrors, with retries and a timeout (the script says why).
+          bash .github/scripts/apt-install.sh musl-tools
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      # ci.yml's `cargo fmt --check` covers these crates (the workspace's members); its clippy and
+      # tests cover the app alone (`default-members`), so the crates' are here.
+      - name: cargo clippy
+        if: matrix.test
+        run: cargo clippy --locked -p origin-proto -p sopen-remote --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: cargo test
+        if: matrix.test
+        run: cargo test --locked -p origin-proto -p sopen-remote --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p sopen-remote --target ${{ matrix.target }}
+
+      - name: Check and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/sopen-remote"
+          file "$bin"
+          # Linux: static, nothing for B's loader to find.
+          if [ "${{ runner.os }}" = Linux ] && readelf -d "$bin" | grep -q NEEDED; then
+            readelf -d "$bin"
+            echo "::error::the Linux client links a shared library"
+            exit 1
+          fi
+          cp "$bin" "client-${{ matrix.name }}"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.name }}
+          path: client-${{ matrix.name }}
+          if-no-files-found: error
