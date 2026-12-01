@@ -39,8 +39,9 @@ const EDITING_SAVING: State = State::Hex(Hex {
 const EDITOR: State = State::Editing(Editing { arming: false });
 const EDITOR_ARMING: State = State::Editing(Editing { arming: true });
 
-const STATES: [State; 10] = [
+const STATES: [State; 11] = [
     State::Free,
+    State::FullScreen,
     VIEWING,
     READ_ONLY,
     VIEWING_SAVING,
@@ -171,6 +172,7 @@ fn each_state_is_one_of_the_four_rows() {
             Row::Free,
             Row::Free,
             Row::Free,
+            Row::Free,
             Row::DigitsAreData,
             Row::DigitsAreData,
             Row::DigitsAreData,
@@ -183,8 +185,10 @@ fn each_state_is_one_of_the_four_rows() {
 
 /// §4's table, unarmed: each state × `PRESSES` (1, 2, 3, F9, Esc, F3, Enter, Insert, any other).
 #[rustfmt::skip]
-const UNARMED: [(State, [Command; 9]); 10] = [
+const UNARMED: [(State, [Command; 9]); 11] = [
     (State::Free,     [Choose(1), Choose(2), Choose(3), Arm(Ending::Nothing), Leave,      Leave, Pass,         Pass,         Pass]),
+    // A picture full screen: its Esc leaves full screen first; F3 leaves the viewer and it together.
+    (State::FullScreen, [Choose(1), Choose(2), Choose(3), Arm(Ending::Nothing), Pass,     Leave, Pass,         Pass,         Pass]),
     (VIEWING,         [Choose(1), Choose(2), Choose(3), Arm(Ending::Nothing), Leave,      Leave, StartEditing, StartEditing, Pass]),
     (READ_ONLY,       [Choose(1), Choose(2), Choose(3), Arm(Ending::Nothing), Leave,      Leave, ReadOnly,     ReadOnly,     Pass]),
     // Esc stops the running Save first (D35).
@@ -952,4 +956,25 @@ fn disarm_ends_an_armed_f9() {
     assert!(!keys.armed());
     assert_eq!(keys.route(VIEWING, &tap(Key::X, Some("x"))), [Pass, Pass]);
     assert_eq!(keys.route(VIEWING, &digit(3)), [Choose(3), DropText]);
+}
+
+/// A picture full screen (08 §4a): its Esc is its own — it leaves full screen, never the viewer
+/// — and the rest of that input meets the viewer as it is then, in no full screen: a second Esc
+/// leaves. F3 leaves the viewer, and full screen with it.
+#[test]
+fn full_screen_keeps_esc_and_f3_leaves() {
+    let mut keys = gui();
+    let esc = tap(Key::Escape, None);
+    assert_eq!(keys.route(State::FullScreen, &esc), [Pass]);
+    let mut keys = gui();
+    let twice = cat(&[&esc, &[up(Key::Escape)], &esc]);
+    assert_eq!(keys.route(State::FullScreen, &twice), [Pass, Pass, Leave]);
+    let mut keys = gui();
+    assert_eq!(keys.route(State::FullScreen, &tap(Key::F3, None)), [Leave]);
+    // A view key still chooses (the hex view shows no picture, so full screen ends there).
+    let mut keys = gui();
+    assert_eq!(
+        keys.route(State::FullScreen, &digit(2)),
+        [Choose(2), DropText]
+    );
 }

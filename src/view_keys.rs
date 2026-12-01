@@ -24,6 +24,9 @@ pub enum State {
     /// A view in no other state that is not a hex view: image, video, audio, text, raw, the
     /// image's memory line (06 §7.3), whose Enter and Esc stay its own.
     Free,
+    /// An image or a video full screen (`F`, 08 §4a): Free, but its Esc is its own — it leaves
+    /// full screen before any other Esc meaning; F3 leaves the viewer and full screen together.
+    FullScreen,
     /// The hex view in the browser's viewer (D35): Free while viewing, DigitsAreData while editing.
     Hex(Hex),
     /// The Text view in its editing state, xtools's editor (12 §3, ED-ops): DigitsAreData.
@@ -85,7 +88,7 @@ impl State {
     /// The row of §4's table this state is.
     pub fn row(self) -> Row {
         match self {
-            State::Free => Row::Free,
+            State::Free | State::FullScreen => Row::Free,
             State::Hex(hex) if hex.editing => Row::DigitsAreData,
             State::Hex(_) => Row::Free,
             State::Editing(_) => Row::DigitsAreData,
@@ -322,8 +325,14 @@ pub fn decide(state: State, armed: bool, press: Press) -> (Command, bool) {
             Row::Field => Ending::Field,
             _ => Ending::Nothing,
         }),
-        // A field's own Esc closes it; a running Save's stops it first (D35).
-        Press::Esc if state == State::Field || hex.is_some_and(|h| h.saving) => Command::Pass,
+        // A field's own Esc closes it; a running Save's stops it first (D35); a picture full
+        // screen leaves it first (08 §4a).
+        Press::Esc
+            if matches!(state, State::Field | State::FullScreen)
+                || hex.is_some_and(|h| h.saving) =>
+        {
+            Command::Pass
+        }
         Press::Esc if state.row() == Row::DigitsAreData => Command::EndEditing,
         Press::Esc => Command::Leave,
         // A field withholds every key but Esc from the viewer's rows (`browser.rs:2352-2363`).
@@ -563,6 +572,10 @@ impl ViewKeys {
             (Command::Choose(_) | Command::Arm(Ending::Field), ..) => Now::Unknown,
             // A field's own Esc closes it, as F9 does.
             (Command::Pass, _, State::Field) if press == Press::Esc => Now::Unknown,
+            // Full screen's Esc leaves it: the rest of the input meets the view as it is then.
+            (Command::Pass, Now::Known(_), State::FullScreen) if press == Press::Esc => {
+                Now::Known(State::Free)
+            }
             // The editor's Esc and F3 may leave it (12 §6.4), or ask first.
             (Command::Pass, _, State::Editing(Editing { arming: false }))
                 if matches!(press, Press::Esc | Press::F3) =>

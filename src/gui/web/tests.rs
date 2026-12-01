@@ -977,6 +977,7 @@ fn the_shells_close_tears_every_view_down_in_its_pass() {
         fkeys: None,
         closed: Arc::default(),
         web: None,
+        full: None,
     };
     let pass = |shell: &mut Shell<Hosting>, close: bool| {
         let mut raw = egui::RawInput {
@@ -1017,6 +1018,7 @@ fn the_shells_close_tears_every_view_down_in_its_pass() {
         fkeys: None,
         closed: Arc::default(),
         web: None,
+        full: None,
     };
     pass(&mut shell2, false);
     assert!(!fake.calls(1).contains(&Did::Close));
@@ -1620,6 +1622,7 @@ fn r8_on_exit_closes_the_views_and_no_view_is_no_work() {
         fkeys: None,
         closed: Arc::default(),
         web: None,
+        full: None,
     };
     let pass = |ctx: &egui::Context, shell: &mut Shell<Hosting>| {
         let raw = egui::RawInput {

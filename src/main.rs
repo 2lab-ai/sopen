@@ -1670,13 +1670,23 @@ fn open_streamed(
             Ok(Box::new(fs) as Box<dyn RemoteFs + Send>)
         })
     };
-    let opened = gui::streamed::standalone(conn, &spec.label(), abs, kind, sniff, dial)?;
+    let opened = gui::streamed::standalone(conn, &spec.label(), abs, kind, sniff, dial.clone())?;
     let outcome = match opened {
         gui::streamed::Standalone::Image {
             origin,
             source,
             switch,
-        } => gui::image::open_stream(origin, source, &dirs.cache, hooks, Vec::new(), Some(switch))?,
+        } => {
+            // ← / → walk the folder over connections of the file's own host (08 §4a).
+            let walk = gui::image::walk::Walk::remote(
+                dial.clone(),
+                spec.label(),
+                dirs.cache.clone(),
+                hooks.clone(),
+            );
+            let (switch, walk) = (Some(switch), Some(walk));
+            gui::image::open_stream(origin, source, &dirs.cache, hooks, Vec::new(), switch, walk)?
+        }
         gui::streamed::Standalone::Media { origin, source } => {
             gui::media::open_stream(origin, source, &dirs.cache, hooks, Vec::new())?
         }

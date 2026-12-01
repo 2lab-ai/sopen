@@ -66,6 +66,10 @@ pub struct Driver {
     /// The last pass's input method output (`PlatformOutput::ime`), as eframe hands it to
     /// egui-winit: the input method is allowed while it is set (12 E10).
     pub ime: Option<egui::output::IMEOutput>,
+    /// The full screen the last pass ended with ([`super::full_screen_after`]: what it asked for,
+    /// none in a pass a close went through — in shell mode, [`Driver::as_shell`]), as the shell
+    /// applies it; each change is recorded among the viewport commands as egui's `Fullscreen`.
+    pub full_screen: Option<super::Display>,
 }
 
 /// The last pass's cell layers as they reached the screen.
@@ -182,6 +186,7 @@ impl Driver {
             focused: true,
             layers: Vec::new(),
             ime: None,
+            full_screen: None,
         }
     }
 
@@ -224,13 +229,14 @@ impl Driver {
                 .events
                 .push(egui::ViewportEvent::Close);
         }
-        let shell = self.shell;
+        let (shell, gone) = (self.shell, self.window_closed);
+        let mut closed_now = false;
         let mut out = self.ctx.run_ui(raw, |ui| {
             // Only the cells of the pass whose shapes come out: egui runs this again after a
             // pass it discards.
             cells::clear(ui.ctx());
             if shell {
-                super::closing(ui.ctx(), win, false);
+                closed_now = super::closing(ui.ctx(), win, false);
             }
             win.ui(ui)
         });
@@ -252,6 +258,16 @@ impl Driver {
             self.close_pending |= sent.contains(&egui::ViewportCommand::Close);
         }
         self.viewport.extend(sent);
+        // What the shell would apply through winit (never a command egui-winit gets), by the
+        // shell's own rule.
+        // A window gone before this pass asks nothing of the platform any more (the kit runs
+        // passes after it, the shell does not).
+        let full = super::full_screen_after(&self.ctx, closed_now).filter(|_| !gone);
+        if full != self.full_screen {
+            self.viewport
+                .push(egui::ViewportCommand::Fullscreen(full.is_some()));
+            self.full_screen = full;
+        }
         // No renderer: the texture uploads are dropped on purpose.
         out.textures_delta.clear();
     }

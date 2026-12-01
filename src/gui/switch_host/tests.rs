@@ -670,6 +670,7 @@ fn shelled(w: Switched) -> Shelled {
         fkeys: None,
         closed: Arc::default(),
         web: None,
+        full: None,
     }
 }
 
@@ -1084,4 +1085,47 @@ fn a_hook_driven_run_hands_back_its_last_pass() {
     let back = said.handed();
     assert_eq!(back.panels[0].bar.as_deref(), Some("data.bin"), "{back:?}");
     assert!(!said.gone.get());
+}
+
+/// 08 §4a: a window that closes full screen leaves it first, as the shell runs it — here F12's
+/// return from a switched window, whose closing pass asks no full screen twice over: the browser
+/// drops its viewer as it agrees to close, and the pass's close drops what is asked
+/// (`gui::full_screen_after`); Cmd+W in a window of its own is `image::input_tests`'.
+#[test]
+fn f12_from_a_full_screen_image_leaves_full_screen() {
+    let (_tmp, root) = root();
+    image::RgbImage::from_pixel(32, 24, image::Rgb([9, 9, 9]))
+        .save(format!("{root}/photo.png"))
+        .unwrap();
+    let state = at(&root, "photo.png");
+    let said = Said::default();
+    let ran = host(&root, None, &state, &Input::default(), &said, |drv, w| {
+        settle(drv, w);
+        key(drv, w, Key::Enter);
+        settle(drv, w);
+        key(drv, w, Key::F);
+        assert!(drv.full_screen.is_some(), "F: full screen");
+        drv.take_viewport_commands();
+        // F12's pass asks to close; the next carries the close and is the window's last: what
+        // it ends with is what the shell applies (the kit records nothing for a window gone).
+        let f12 = |pressed| egui::Event::Key {
+            key: Key::F12,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        drv.frame(w, vec![f12(true)], Modifiers::NONE);
+        assert!(
+            !drv.window_closed && drv.full_screen.is_some(),
+            "still open"
+        );
+        drv.frame(w, vec![f12(false)], Modifiers::NONE);
+        assert!(drv.window_closed, "F12 returns");
+        assert_eq!(drv.full_screen, None, "left in the closing pass");
+        assert!(drv
+            .take_viewport_commands()
+            .contains(&egui::ViewportCommand::Fullscreen(false)));
+    });
+    ran.unwrap();
 }

@@ -1611,7 +1611,7 @@ fn autosave_through_a_stream_reads_applies_and_saves() {
         ..Default::default()
     };
     let cache = tmp.path().join("cache");
-    let out = open_stream(origin, source, &cache, &hooks, Vec::new(), None).unwrap();
+    let out = open_stream(origin, source, &cache, &hooks, Vec::new(), None, None).unwrap();
     assert!(out.saved && out.refused.is_none());
     let saved = Doc::decode(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.size(), (40, 30));
@@ -2122,4 +2122,27 @@ fn only_a_decode_that_asks_lifts_the_crates_limit() {
     // Within the limit nothing changes either way.
     assert!(Doc::decode_from(&tiff, &free, None, 2 * need).is_ok());
     assert!(Doc::decode(&tiff).is_ok() && Doc::decode_checked(&tiff, &free).is_ok());
+}
+
+/// 08 §4a: `F` (and `0`) pressed while a remote image is still loading — its stream held, no byte
+/// served — is the image window's once the image is whole: full screen and fill carry over to
+/// the window it becomes, the first image too (not only one a folder step opened).
+#[test]
+fn f_and_0_pressed_while_loading_carry_into_the_image() {
+    let mut fx = fx(png(64, 48, false));
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(fx.win.image.is_none(), "still loading: nothing served");
+    fx.drv.key(&mut fx.win, Key::F, Modifiers::NONE);
+    fx.drv.key(&mut fx.win, Key::Num0, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    fx.until("the image whole", |fx| fx.win.image.is_some());
+    fx.drv.idle(&mut fx.win, 2);
+    let image = fx.win.image.as_ref().unwrap();
+    assert!(
+        image.full && image.view.fill,
+        "full {} fill {}",
+        image.full,
+        image.view.fill
+    );
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
 }

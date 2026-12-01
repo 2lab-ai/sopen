@@ -53,13 +53,14 @@ fn previewed() -> Fx {
 /// What input could change in the image window.
 fn state(win: &ImageWindow) -> String {
     format!(
-        "rev={} dirty={} rect={:?} scale={:?} centre={:?} saving={} prompt={} status={:?} \
-         fit={:?} transparent={}",
+        "rev={} dirty={} rect={:?} view={:?} full={} step={:?} saving={} prompt={} \
+         status={:?} fit={:?} transparent={}",
         win.doc.rev(),
         win.doc.dirty(),
         win.rect(),
-        win.view.scale,
-        win.view.center,
+        win.view,
+        win.full,
+        win.step,
         win.saving_or_queued(),
         win.prompt,
         win.status.text,
@@ -89,6 +90,12 @@ fn a_previewed_image_takes_no_input() {
         (Key::C, Modifiers::NONE),
         (Key::P, Modifiers::NONE),
         (Key::F, Modifiers::NONE),
+        (Key::Num0, Modifiers::NONE),
+        (Key::A, Modifiers::NONE),
+        (Key::Plus, Modifiers::NONE),
+        (Key::Minus, Modifiers::NONE),
+        (Key::ArrowLeft, Modifiers::NONE),
+        (Key::ArrowRight, Modifiers::NONE),
         (Key::Num1, Modifiers::NONE),
         (Key::F5, Modifiers::NONE),
         (Key::Escape, Modifiers::NONE),

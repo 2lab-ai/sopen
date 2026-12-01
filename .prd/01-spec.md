@@ -996,10 +996,20 @@ prereleases) and, from the first `v*` release on, `sopen` (stable); both link `b
   the machine's (`… — Continue (Enter) · Hex view (H) · Close (Esc)`), and nothing more is read until the owner
   continues; this applies to local images too. Hex view, and a file that does not decode, open the hex window
   in place, on the same stream for a remote file, the reason first in its rows.
-- Fit-to-window view, zoom (wheel / pinch), pan; status bar shows image size, rectangle `x,y w×h`.
-- Drag = rectangle in image pixels (handles to adjust). `C` Crop, `P` Pixelize (block size, default 16 px), Undo/Redo
-  (Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z), Cmd/Ctrl+S (F5) Save, Shift+Cmd/Ctrl+S Save copy, Alt+Cmd/Ctrl+S (F7) Save
-  As (§5), Esc clears the rectangle.
+- The view ([08](08-viewer.md) §4a): contained by default — the whole picture, aspect kept, as large as the
+  frame allows (a small one grown too); `0` flips to filling it (no black, the longer side cut and movable) and
+  back; `A` (and `1` in a window of its own) 100 %; `+` / `-` and Cmd/Ctrl+`=` / `-` step the zoom about the
+  middle; the wheel and a pinch zoom about the pointer; a trackpad's scroll and the secondary or middle button's
+  drag move the picture. `F` is full screen — the picture over the whole screen, the status row kept, a plain
+  drag moving the picture (no rectangle there) — and `F` or Esc leaves it before any other Esc meaning.
+  ← / → open the folder's previous / next image in the file list's order, around the ends (an image with
+  unsaved edits asks its close prompt first; full screen and contain / fill carry over; one that does not
+  decode says so in place). The status bar shows the image's size, the zoom (`83% contain`, `120% fill`,
+  `250%`) and the rectangle `x,y w×h`.
+- Drag = rectangle in image pixels (handles to adjust), on the right pixels under any zoom. `C` Crop, `P`
+  Pixelize (block size, default 16 px), Undo/Redo (Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z), Cmd/Ctrl+S (F5) Save,
+  Shift+Cmd/Ctrl+S Save copy, Alt+Cmd/Ctrl+S (F7) Save As (§5); Esc leaves full screen, else clears the
+  rectangle.
 - Edits are kept in the journal (§5) as operations on the file as last saved — `crop`, `pixelize`, `cut`,
   `paste` with its picture kept by its hash, `text` — and Restore replays them on the decoded original once its
   SHA-256 equals the journal's. An Undo back past a Save leaves a picture the journal cannot replay: the status
@@ -1218,7 +1228,13 @@ once the primary button is up, and take rows off the grid's bottom.
   changed on the remote, say) is failed whatever ffmpeg's exit status — ffmpeg can exit 0 on a short input — and
   publishes and uploads nothing.
 - Video: playback in the window with sound (ffmpeg subprocess decode → frames; audio → `cpal`; audio clock master),
-  timeline scrub, drag = crop rectangle in source pixels, Space play/pause, Export.
+  timeline scrub, drag = crop rectangle in source pixels, Space play/pause, Export. The image window's view
+  ([08](08-viewer.md) §4a): contain, `0` fill, `A` (and `1` in a window of its own) 100 %, `+` / `-`, the wheel,
+  a pinch and the drags — the crop rectangle on the source pixels under any zoom — and `F` full screen, where
+  the transport shows on a pointer move and goes 2 s after it and a plain drag moves the picture. Frames are
+  decoded at most 1280 wide, and full screen or zoomed as wide as they are shown (never wider than the source).
+  A video loops by default; `Shift+L` turns it off and on (`loop off` / `loop on` on the status row), and with
+  it off playback stops at the last frame. ← / → stay seeks.
 - Audio: waveform — min/max peaks per channel from one decode at 8 kHz, at most 100 per second and 2^19 per lane (an
   hour of stereo is a few MB; the PCM is never held), handed over as they fill; a stereo file shows two lanes, L and
   R (more channels are mixed down to two); same transport, Export. A remote sound's decode reads its `bulk` URL,
@@ -1432,7 +1448,8 @@ naming the same missing edit 3 times → that one edit, nothing more.
   libraries to link. Renderer: wgpu by default, glow (OpenGL) compiled in as the fallback — chosen with
   `SOPEN_RENDERER`, and used automatically when wgpu does not start. Both rendered the same frames on macOS.
 - **Playback in the window:** two ffmpeg subprocesses from the play position — video as RGBA frames
-  (decoded ≤ 1280 wide, forced to a constant frame rate so a frame's time is its index over the rate),
+  (decoded ≤ 1280 wide — full screen or zoomed, as wide as shown: [08](08-viewer.md) §4a — forced to a
+  constant frame rate so a frame's time is its index over the rate),
   audio as f32 PCM at the output device's rate — feeding `cpal` 0.18 through an `rtrb` ring. Audio is the
   master clock (frames the device consumed, minus its output latency); video frames are shown when due
   and dropped when late. 720p30 for 5 s: 152 frames shown, 0 dropped. No audio device → the clock falls

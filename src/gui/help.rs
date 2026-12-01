@@ -189,6 +189,15 @@ pub(crate) fn for_window(row: &[FKey]) -> Page {
     }
 }
 
+/// `page` with a window's own keys that are not F-keys (`Window::key_lines`: the image and
+/// media windows' view keys, 08 §4a), before the aliases — its last three lines.
+pub(crate) fn with_lines(mut page: Page, lines: Vec<(String, String)>) -> Page {
+    let at = page.lines.len().saturating_sub(aliases().len());
+    let lines = lines.into_iter().map(|(keys, what)| Line { keys, what });
+    page.lines.splice(at..at, lines);
+    page
+}
+
 /// The line of a window's own F-key.
 fn own_line(key: FKey) -> Line {
     Line {

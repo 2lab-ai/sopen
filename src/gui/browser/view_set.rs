@@ -354,6 +354,15 @@ pub(super) struct OpenedShared {
     shared: Shared,
 }
 
+impl OpenedShared {
+    /// As it is, but taken for a file that decodes: its views are an image's, view 1 on screen
+    /// (a folder step's image that does not decode, said in place: 08 §4a).
+    pub fn decodes(mut self) -> OpenedShared {
+        self.opened.undecodable = None;
+        self
+    }
+}
+
 impl Opens for OpenedShared {
     fn opened_as(&self) -> &OpenedAs {
         &self.opened

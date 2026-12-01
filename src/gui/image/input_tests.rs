@@ -1439,3 +1439,346 @@ fn f5_saves_only_without_modifiers() {
     );
     fx.drv.until(&mut fx.win, 20, |w| !w.saving_or_queued());
 }
+
+/// The picture's place for the view's keys: the scale is the map's (screen points per image
+/// pixel, at 1 pixel per point in the test kit).
+fn scale(fx: &Fixture) -> f32 {
+    fx.win.map.expect("drawn").scale()
+}
+
+/// 08 §4a: `F` is full screen — the platform asked (the test kit records it as egui's
+/// `Fullscreen`), the toolbar, the paste row and the F-key row hidden, the one status row kept,
+/// no frame around the picture — and Esc leaves it before any other Esc meaning: the rectangle
+/// stays, then a second Esc clears it. `F` again leaves it too. (Mutation: the full-screen Esc
+/// below the rectangle's clears the rectangle first — this test fails.)
+#[test]
+fn f_is_full_screen_and_esc_leaves_it_first() {
+    let mut fx = open();
+    assert!(fx.drv.find_text("Crop  C").is_some(), "the toolbar, before");
+    assert!(fx.drv.find_text("Exit").is_some(), "the F-key row, before");
+    fx.select((40.0, 30.0), (100.0, 80.0));
+    fx.drv.take_viewport_commands();
+    fx.key(Key::F, Modifiers::NONE);
+    fx.settle();
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    assert!(fx
+        .drv
+        .take_viewport_commands()
+        .contains(&egui::ViewportCommand::Fullscreen(true)));
+    assert!(fx.drv.find_text("Crop  C").is_none(), "no toolbar");
+    assert!(fx.drv.find_text("Paste").is_none(), "no paste row");
+    assert!(fx.drv.find_text("Exit").is_none(), "no F-key row");
+    let status = fx
+        .drv
+        .text_starting_with("240×160")
+        .expect("the status row");
+    assert!(status.contains('%'), "{status}");
+    // The picture's room is the window's but its status row: wider than the frame's inside.
+    let room = fx.win.room.unwrap();
+    assert!(room.x >= 1000.0 - 0.5, "{room:?}");
+    // Esc: full screen first.
+    fx.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None, "Esc left full screen");
+    assert_eq!(fx.rect(), Some([40, 30, 60, 50]), "the rectangle stays");
+    assert!(fx
+        .drv
+        .take_viewport_commands()
+        .contains(&egui::ViewportCommand::Fullscreen(false)));
+    fx.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(fx.rect(), None, "a second Esc clears the rectangle");
+    // F, then F again.
+    fx.key(Key::F, Modifiers::NONE);
+    assert!(fx.drv.full_screen.is_some());
+    fx.key(Key::F, Modifiers::NONE);
+    assert!(fx.drv.full_screen.is_none());
+    // Shift+F is another key (the player's span, ssot item 12).
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert!(fx.drv.full_screen.is_none());
+}
+
+/// 08 §4a: contain by default (the whole picture, aspect kept, as large as the room allows —
+/// the smaller of the two ratios); `0` flips to fill (the larger: no black, the longer side cut)
+/// and back. A 4:3 picture full screen on a 16:9 window. (Mutation: fill as the smaller ratio —
+/// this test fails.)
+#[test]
+fn zero_flips_contain_and_fill() {
+    let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(400, 300, Rgb([9, 9, 9])));
+    let bytes = encode(&img, ImageFormat::Png, None, None).unwrap().bytes;
+    let mut fx = open_bytes("four-three.png", bytes, 1600.0, 900.0);
+    fx.key(Key::F, Modifiers::NONE);
+    fx.settle();
+    let room = fx.win.room.unwrap();
+    let (x, y) = (room.x / 400.0, room.y / 300.0);
+    assert!(x > y, "the room is wider than the picture: {room:?}");
+    assert!(
+        (scale(&fx) - x.min(y)).abs() < 1e-3,
+        "contain: {}",
+        scale(&fx)
+    );
+    let status = fx.drv.text_starting_with("400×300").unwrap();
+    assert!(status.contains("contain"), "{status}");
+    fx.key(Key::Num0, Modifiers::NONE);
+    assert!((scale(&fx) - x.max(y)).abs() < 1e-3, "fill: {}", scale(&fx));
+    let disp = fx.win.map.unwrap().disp;
+    let panel = Rect::from_center_size(disp.center(), room);
+    assert!(
+        disp.left() <= panel.left() + 0.5 && disp.right() >= panel.right() - 0.5,
+        "no black at the sides: {disp:?} in {panel:?}"
+    );
+    assert!(disp.height() > room.y, "the top and bottom are cut");
+    fx.settle();
+    assert!(fx
+        .drv
+        .text_starting_with("400×300")
+        .unwrap()
+        .contains("fill"));
+    fx.key(Key::Num0, Modifiers::NONE);
+    assert!((scale(&fx) - x.min(y)).abs() < 1e-3, "contain again");
+}
+
+/// 08 §4a: `A` (and `1`, in a window of its own) is 100 %; `+` / `-` (and Cmd/Ctrl `=` / `-`)
+/// step the zoom about the centre, which stays where it is.
+#[test]
+fn a_is_100_percent_and_plus_and_minus_step() {
+    let mut fx = open();
+    let fit = scale(&fx);
+    fx.key(Key::A, Modifiers::NONE);
+    assert!((scale(&fx) - 1.0).abs() < 1e-4, "A: {}", scale(&fx));
+    fx.key(Key::Num0, Modifiers::NONE);
+    fx.key(Key::Num0, Modifiers::NONE);
+    assert!((scale(&fx) - fit).abs() < 1e-4, "0 twice: the fit again");
+    fx.key(Key::Num1, Modifiers::NONE);
+    assert!((scale(&fx) - 1.0).abs() < 1e-4, "1: {}", scale(&fx));
+    let centre = fx.win.map.unwrap().disp.center();
+    fx.key(Key::Plus, Modifiers::SHIFT);
+    assert!((scale(&fx) - crate::gui::zoom::STEP).abs() < 1e-4, "+");
+    assert!((fx.win.map.unwrap().disp.center() - centre).length() < 0.01);
+    fx.key(Key::Equals, command(false));
+    assert!(
+        (scale(&fx) - crate::gui::zoom::STEP.powi(2)).abs() < 1e-4,
+        "Cmd+="
+    );
+    fx.key(Key::Minus, Modifiers::NONE);
+    fx.key(Key::Minus, command(false));
+    assert!(
+        (scale(&fx) - 1.0).abs() < 1e-4,
+        "- and Cmd+-: {}",
+        scale(&fx)
+    );
+    // Alt with them is another key, and so is Shift with `-` (08 §4a; `+` takes the Shift its
+    // layout needs).
+    fx.key(Key::Plus, Modifiers::ALT);
+    fx.key(Key::Minus, Modifiers::ALT);
+    fx.key(Key::Minus, Modifiers::SHIFT);
+    assert!(
+        (scale(&fx) - 1.0).abs() < 1e-4,
+        "Alt, Shift: {}",
+        scale(&fx)
+    );
+    fx.settle();
+    let status = fx.drv.text_starting_with("240×160").unwrap();
+    assert!(
+        status.contains("100%") && !status.contains("contain"),
+        "{status}"
+    );
+}
+
+/// 08 §4a: in full screen a plain drag moves the picture — there is no rectangle — and the
+/// rectangle drawn before stays as it was; out of full screen the drag draws the rectangle again,
+/// on the right pixels under the zoom. ← / → ask for the folder's previous / next image (a
+/// window of its own and the browser carry them out); Shift with them is another key.
+#[test]
+fn full_screen_drag_pans_and_arrows_ask_for_a_step() {
+    let mut fx = open();
+    fx.select((40.0, 30.0), (100.0, 80.0));
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::Num0, Modifiers::NONE);
+    fx.key(Key::Plus, Modifiers::NONE);
+    fx.settle();
+    let before = fx.at(120.0, 80.0);
+    fx.drv.drag(
+        &mut fx.win,
+        PointerButton::Primary,
+        before,
+        before + Vec2::new(-120.0, -60.0),
+    );
+    let after = fx.at(120.0, 80.0);
+    assert!(
+        (after - before - Vec2::new(-120.0, -60.0)).length() < 2.0,
+        "{before:?} → {after:?}"
+    );
+    assert_eq!(fx.rect(), Some([40, 30, 60, 50]), "the rectangle untouched");
+    fx.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(crate::gui::Window::take_step(&mut fx.win), Some(1));
+    fx.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(crate::gui::Window::take_step(&mut fx.win), Some(-1));
+    assert_eq!(
+        crate::gui::Window::take_step(&mut fx.win),
+        None,
+        "taken once"
+    );
+    fx.key(Key::ArrowRight, Modifiers::SHIFT);
+    assert_eq!(crate::gui::Window::take_step(&mut fx.win), None);
+    let kept = crate::gui::Window::kept(&fx.win);
+    assert_eq!(
+        kept,
+        crate::gui::Kept {
+            full: true,
+            fill: true
+        }
+    );
+    // Out of full screen: a drag is the rectangle again.
+    fx.key(Key::Escape, Modifiers::NONE);
+    fx.key(Key::Num0, Modifiers::NONE);
+    fx.select((130.0, 90.0), (150.0, 104.0));
+    assert_eq!(fx.rect(), Some([130, 90, 20, 14]));
+}
+
+/// 08 §4a, 10 §8: in the terminal `F` makes the picture fill the terminal — its region all of
+/// the grid but the one status row, no frame, no toolbar row, no F-key row — and `F` again
+/// gives the frame back.
+#[test]
+fn f_in_a_terminal_makes_the_picture_fill_the_grid_but_its_status_row() {
+    use crate::gui::cells;
+    // 100 × 30 cells of 8 × 16 points.
+    let mut fx = open_sized(800.0, 480.0);
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.idle(&mut fx.win, 3);
+    let region = |fx: &Fixture| {
+        let regions = cells::regions(&fx.drv.ctx);
+        let r = regions
+            .iter()
+            .find(|r| r.picture.is_some())
+            .expect("the picture's region");
+        (r.origin, r.cells)
+    };
+    let (_, framed) = region(&fx);
+    assert!(
+        framed.width < 100 && framed.height < 29,
+        "inside its frame: {framed:?}"
+    );
+    fx.key(Key::F, Modifiers::NONE);
+    fx.drv.idle(&mut fx.win, 2);
+    let (origin, full) = region(&fx);
+    assert_eq!(origin, Pos2::ZERO, "from the grid's first cell");
+    assert_eq!(
+        (full.x, full.y, full.width, full.height),
+        (0, 0, 100, 29),
+        "all of the grid but the status row"
+    );
+    assert!(
+        fx.drv.text_starting_with("240×160").is_some(),
+        "the status row"
+    );
+    fx.key(Key::F, Modifiers::NONE);
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(region(&fx).1, framed, "the frame again");
+}
+
+/// 08 §4a: F1's page in a window of its own lists the view's keys — full screen, contain ↔
+/// fill, 100 % with A and 1, the zoom — and the folder's arrows.
+#[test]
+fn f1_lists_the_view_keys() {
+    let mut fx = open();
+    fx.key(Key::F1, Modifiers::NONE);
+    fx.drv.idle(&mut fx.win, 2);
+    let texts: Vec<String> = fx.drv.texts().into_iter().map(|(_, _, t)| t).collect();
+    let all = texts.join("\n");
+    for said in [
+        "Full screen",
+        "Contain ↔ fill",
+        "A · 1",
+        "folder's previous",
+    ] {
+        assert!(all.contains(said), "{said:?} in:\n{all}");
+    }
+}
+
+/// 08 §4a: a toggle held down flips once — its auto-repeat (egui marks a press of a key already
+/// down `repeat`, `input_state/mod.rs:411` in egui 0.37) is not another press: `F` held stays full
+/// screen, `0` held stays fill; `+` held keeps stepping.
+#[test]
+fn a_held_toggle_flips_once() {
+    let mut fx = open();
+    let down = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // Two presses with no release between: the second is the key's auto-repeat.
+    for key in [Key::F, Key::Num0] {
+        for _ in 0..2 {
+            fx.drv.frame(&mut fx.win, vec![down(key)], Modifiers::NONE);
+        }
+        fx.drv
+            .frame(&mut fx.win, vec![key_up(key)], Modifiers::NONE);
+    }
+    assert!(fx.drv.full_screen.is_some(), "F held: full screen, once");
+    assert!(fx.win.view.fill, "0 held: fill, once");
+    let before = scale(&fx);
+    for _ in 0..3 {
+        fx.drv
+            .frame(&mut fx.win, vec![down(Key::Plus)], Modifiers::NONE);
+    }
+    fx.drv
+        .frame(&mut fx.win, vec![key_up(Key::Plus)], Modifiers::NONE);
+    fx.drv.idle(&mut fx.win, 1);
+    let want = before * crate::gui::zoom::STEP.powi(3);
+    assert!(
+        (scale(&fx) - want).abs() < 1e-3,
+        "+ held steps: {}",
+        scale(&fx)
+    );
+}
+
+/// 08 §4a: Cmd/Ctrl+W on a window of its own full screen leaves full screen as the window closes
+/// (the closing pass applies none, `gui::full_screen_after`), as the shell runs it.
+#[test]
+fn closing_a_full_screen_window_leaves_full_screen() {
+    let mut fx = open();
+    fx.drv.as_shell();
+    fx.key(Key::F, Modifiers::NONE);
+    assert!(fx.drv.full_screen.is_some());
+    fx.drv.take_viewport_commands();
+    // The press asks to close; the next pass carries the close, and is the window's last.
+    let w = |pressed| egui::Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: command(false),
+    };
+    fx.drv.frame(&mut fx.win, vec![w(true)], command(false));
+    assert!(!fx.drv.window_closed);
+    fx.drv.frame(&mut fx.win, vec![w(false)], Modifiers::NONE);
+    assert!(fx.drv.window_closed, "Cmd+W closed it");
+    assert_eq!(fx.drv.full_screen, None, "left in the closing pass");
+    assert!(fx
+        .drv
+        .take_viewport_commands()
+        .contains(&egui::ViewportCommand::Fullscreen(false)));
+}
+
+/// 08 §4a: what the host tells an image that does not decode (why ← / → went nowhere) is on its
+/// own status row, after the reason — full screen keeps that row.
+#[test]
+fn a_broken_image_shows_what_it_is_told() {
+    let mut win = Broken::new("host:/b.png".into(), "not a picture".into());
+    let mut drv = Driver::new(800.0, 500.0);
+    crate::gui::Window::keep(
+        &mut win,
+        crate::gui::Kept {
+            full: true,
+            fill: false,
+        },
+    );
+    crate::gui::Window::tell(&mut win, Status::info("no other image in this folder"));
+    drv.idle(&mut win, 2);
+    let row = drv.text_starting_with("host:/b.png").unwrap_or_default();
+    assert!(
+        row.contains("not a picture") && row.contains("no other image"),
+        "{row}"
+    );
+}

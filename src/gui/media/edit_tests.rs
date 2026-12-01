@@ -790,6 +790,8 @@ fn playback_over_a_decode(during: bool) {
     let start = fx.win.frame_at(3.0);
     fx.win.seek(&ctx, 3.0);
     wait_runs(&runs, 1);
+    // Played to its end: loop off (`Shift+L`; a video loops by default, 08 §4a).
+    fx.win.looping = false;
     // As Space does. No pass until the decode is dealt with: playback cannot end before.
     fx.win.play(&ctx);
     assert!(fx.win.player.is_some(), "playing");

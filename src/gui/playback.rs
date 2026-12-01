@@ -1,5 +1,6 @@
 //! In-window playback (spec §7, §11). Two ffmpeg subprocesses decode from the play position —
-//! video to RGBA frames (≤ 1280 wide, forced to a constant frame rate so a frame's time is its
+//! video to RGBA frames (≤ 1280 wide — full screen or zoomed as wide as shown, `.prd/08-viewer.md`
+//! §4a — forced to a constant frame rate so a frame's time is its
 //! index over the rate), audio to f32 PCM at the output device's rate and channel count — and
 //! the audio output is the master clock. An edited timeline plays as its pieces of the source in
 //! order: each piece is decoded by an ffmpeg of its own, started as soon as the one before it
@@ -28,7 +29,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Widest decode for display; the crop rectangle still addresses source pixels.
+/// Widest decode for display at the window's fit (full screen or zoomed, [`decode_shown`]); the
+/// crop rectangle still addresses source pixels.
 pub const MAX_DECODE_WIDTH: u32 = 1280;
 /// No device callback for this long while playing = the device is gone; switch to wall clock.
 pub const STALL: Duration = Duration::from_millis(500);
@@ -41,9 +43,21 @@ const MAX_INTERPOLATE_S: f64 = 0.05;
 
 /// Display decode size: at most [`MAX_DECODE_WIDTH`] wide, aspect kept, both sides even.
 pub fn decode_size(w: u32, h: u32) -> (u32, u32) {
-    let dw = (w.min(MAX_DECODE_WIDTH) & !1).max(2);
+    decode_within(w, h, MAX_DECODE_WIDTH)
+}
+
+/// A `w`×`h` picture decoded at most `widest` wide (and never wider than it is), aspect kept,
+/// both sides even.
+pub fn decode_within(w: u32, h: u32, widest: u32) -> (u32, u32) {
+    let dw = (w.min(widest) & !1).max(2);
     let dh = ((f64::from(h) * f64::from(dw) / f64::from(w.max(1))).round() as u32 & !1).max(2);
     (dw, dh)
+}
+
+/// The decode for a picture `w`×`h` shown `shown_px` device pixels wide (08 §4a: full screen or
+/// zoomed): as wide as it is shown, never wider than the source.
+pub fn decode_shown(w: u32, h: u32, shown_px: f32) -> (u32, u32) {
+    decode_within(w, h, shown_px.ceil().clamp(2.0, u32::MAX as f32) as u32)
 }
 
 fn ffmpeg_cmd(tools: &Tools) -> Command {
@@ -1539,6 +1553,10 @@ mod tests {
 
     #[test]
     fn decode_sizes() {
+        // Shown full screen or zoomed (08 §4a): as wide as shown, at most the source.
+        assert_eq!(decode_shown(3840, 2160, 2560.0), (2560, 1440));
+        assert_eq!(decode_shown(3840, 2160, 9000.0), (3840, 2160));
+        assert_eq!(decode_shown(1920, 1080, 1439.5), (1440, 810));
         assert_eq!(decode_size(1920, 1080), (1280, 720));
         assert_eq!(decode_size(640, 360), (640, 360));
         assert_eq!(decode_size(641, 361), (640, 360));

@@ -102,6 +102,12 @@ impl Panel {
         self.moved = true;
     }
 
+    /// The bar on the entry at `at` (a folder step of the image viewer, 08 §4a).
+    pub fn put_bar(&mut self, at: usize) {
+        self.highlight = at.min(self.entries.len().saturating_sub(1));
+        self.moved = true;
+    }
+
     pub fn end(&mut self) {
         self.highlight = self.entries.len().saturating_sub(1);
         self.moved = true;
@@ -309,6 +315,28 @@ pub fn sort(entries: &mut [Entry]) {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+/// The folder's image `delta` places from the one named `current`, in `entries`' order (the
+/// list's), around the ends (08 §4a): the entries an image viewer shows — files whose name is an
+/// image's (`kind::by_extension`, as Enter routes them), named in UTF-8. Its index in `entries`;
+/// `None` when there is no other image (or `current` is not one of them).
+pub fn image_step(entries: &[Entry], current: &str, delta: isize) -> Option<usize> {
+    let images: Vec<usize> = (entries.iter().enumerate())
+        .filter(|(_, e)| {
+            matches!(e.kind, EntryKind::File | EntryKind::Unknown)
+                && !e.lossy
+                && crate::kind::by_extension(&e.name) == Some(crate::kind::Kind::Image)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let here = images.iter().position(|&i| entries[i].name == current)?;
+    if images.len() < 2 {
+        return None;
+    }
+    let n = images.len() as isize;
+    let next = (here as isize + delta).rem_euclid(n) as usize;
+    Some(images[next])
 }
 
 /// A hidden (dot) file or folder.
@@ -750,5 +778,31 @@ mod tests {
         ] {
             assert_eq!(matches(pattern, name), want, "{pattern:?} vs {name:?}");
         }
+    }
+
+    /// 08 §4a: three images and a text file, in the list's order — → visits 1, 2, 3 and back
+    /// to 1 (the text skipped), ← from 1 is 3; one image alone has nowhere to go.
+    #[test]
+    fn image_steps_go_through_the_images_in_order_and_wrap() {
+        let mut entries = vec![
+            entry("b.png", EntryKind::File, 30),
+            entry("notes.txt", EntryKind::File, 1),
+            entry("a.JPG", EntryKind::File, 10),
+            entry("pics", EntryKind::Dir, 0),
+            entry("c.webp", EntryKind::File, 20),
+        ];
+        sort(&mut entries);
+        let names = |i: usize| entries[i].name.clone();
+        let mut at = "a.JPG".to_string();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            at = names(image_step(&entries, &at, 1).unwrap());
+            seen.push(at.clone());
+        }
+        assert_eq!(seen, ["b.png", "c.webp", "a.JPG"]);
+        assert_eq!(names(image_step(&entries, "a.JPG", -1).unwrap()), "c.webp");
+        assert_eq!(image_step(&entries, "notes.txt", 1), None, "not an image");
+        let alone = vec![entry("x.png", EntryKind::File, 1)];
+        assert_eq!(image_step(&alone, "x.png", 1), None);
     }
 }
