@@ -427,8 +427,9 @@ The terminal backend (10) keeps §3's slots, so a key means the same view in bot
 state's `view` means the same after F12 (10 §8); only the view a file opens on differs, where a
 terminal cannot draw it:
 - **An image and a video open on 1**, as in the window: a terminal picture, half blocks at worst
-  (10 §8) — the window's hand-off box until 10's X7 draws it (X7-draw, X7-video). D10 is as in
-  the window.
+  (10 §8) — an image's drawn since 10's TP-kitty and X7-draw2 (the hand-off box only with
+  `SOPEN_PICTURES=none`); a video's the window's hand-off box until 10's X7-video draws it. D10 is
+  as in the window.
 - **HTML, HTM and styled XML open on their source, 3**, view 1 the page's one-row hand-off (`the
   page is drawn in the window — F12`, 10 §8; the page's `Web` region, 10 X6-regions); **plain XML
   and RSS on 1**, already their source (09 §5). No snapshot: the engine runs inside a window
