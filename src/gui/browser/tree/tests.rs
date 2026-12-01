@@ -2243,14 +2243,24 @@ mod ts4 {
     }
 
     /// X4-tree, AGENTS.md: a `SOPEN_CELLS` run whose tree never settles — a scan that never
-    /// ends — ends at its watchdog: an error, nothing written, never a hang.
+    /// ends — ends at its watchdog: an error, nothing written, never a hang. The scan is under
+    /// way before the run's watchdog starts — the browser driven on the terminal's grid until it
+    /// is, as the switch hands one browser between a window and the terminal — so the watchdog
+    /// times the scan, not the listing, F10 and the tree's open before it: with those in its 1.5 s
+    /// it failed here three times in loaded full Linux runs (2026-11-30, 2026-12-01 twice), as it
+    /// does with the tree's connect or its home held 2 s. A terminal run that opens the tree from
+    /// its start is TS-4's own.
     #[test]
     fn a_cells_run_whose_tree_never_settles_ends_at_its_watchdog() {
         let h = home();
         let disk = HoldDisk::new(&h.root, &[], true);
         let (mut b, _p) = browser(&h, disk.clone(), "x4-tree-stall", true, "F10");
+        let (cols, rows) = (100, 30);
+        // The same grid: a row off screen for more than `tree::scan::LEAVE` stops its scan.
+        let mut drv = Driver::new(f32::from(cols) * CELL.x, f32::from(rows) * CELL.y);
+        drv.until(&mut b, 30, |b| b.tree.is_some() && scanning(b));
         let at = Instant::now();
-        let (ran, _) = terminal_run(&mut b, 100, 30, 1_000.0, Duration::from_millis(1500));
+        let (ran, _) = terminal_run(&mut b, cols, rows, 1_000.0, Duration::from_millis(1500));
         let e = ran.expect_err("the run ends at its watchdog");
         assert!(e.to_string().contains("stalled"), "{e}");
         assert!(at.elapsed() < Duration::from_secs(20), "{:?}", at.elapsed());
