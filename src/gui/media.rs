@@ -5237,6 +5237,10 @@ impl super::Window for MediaWindow {
         self.saves_landed
     }
 
+    fn journal_end(&self) -> Option<super::JournalEnd> {
+        Some(self.journal_end.clone())
+    }
+
     /// What a switch of views asks or waits for (08 §5): a Save, an Export or a Save As
     /// running is waited for as a Save is (it writes through the views' save session).
     fn discard(&mut self) {

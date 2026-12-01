@@ -660,6 +660,7 @@ impl Views {
     ) {
         for kept in self.hidden {
             closing.push(Closing {
+                ending: kept.embedded.window.journal_end(),
                 settle: kept.embedded.settle,
                 hold: kept.hold,
                 file: file.to_string(),
@@ -1104,6 +1105,7 @@ impl Browser {
                     if let Some((embedded, hold)) = closed {
                         let file = super::show(self.label.as_deref(), &viewer.abs);
                         self.leftover.borrow_mut().closing.push(Closing {
+                            ending: embedded.window.journal_end(),
                             settle: embedded.settle,
                             hold,
                             file,

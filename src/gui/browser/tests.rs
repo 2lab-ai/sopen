@@ -457,6 +457,93 @@ fn an_edited_image_is_asked_before_it_goes() {
         .until(&mut fx.b, 60, |b| b.leftover.borrow().closing.is_empty());
 }
 
+/// The journal folders of `abs` (a file on this machine) under `cache`, but those being removed.
+fn local_journals(cache: &Path, abs: &str) -> Vec<PathBuf> {
+    let home = crate::cache::edits_path(cache, crate::cache::LOCAL_HOST, abs);
+    let (dir, name) = (home.parent().unwrap(), home.file_name().unwrap());
+    let prefix = format!("{}.journal-", name.to_string_lossy());
+    std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                    n.starts_with(&prefix) && !n.ends_with(".gone")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 07 §3 through the file browser: an image viewer Discarded while its journal's first
+/// generation is still being written — held between the journal's folder and its lock, as a slow
+/// disk holds it. The viewer goes at once; what it left (its claim on the cached copy with it)
+/// stays in the browser's leftovers until the journal is ended, and the browser's end
+/// (`Leftover::finish`, what `open_on` runs once the window is gone) waits for that end: the
+/// journal is gone when it returns, and the copy free. A supervisor lets the write go after 60 s
+/// should Discard wait for it, and the test fails instead of hanging.
+#[test]
+fn a_discarded_viewers_journal_ends_before_the_browser_does() {
+    let mut fx = fixture();
+    let gap = Arc::new(crate::journal::gap::arm(&fx.cache));
+    fx.open("photo.png");
+    let abs = format!("{}/photo.png", fx.root);
+    edit_image(&mut fx);
+    // Esc asks — and closing writes the edits at once: that write is held at the gap.
+    fx.key(Key::Escape);
+    gap.reached();
+    let (done, finished) = mpsc::channel::<()>();
+    let hung = Arc::new(AtomicBool::new(false));
+    let supervisor = {
+        let (gap, hung) = (gap.clone(), hung.clone());
+        std::thread::spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                hung.store(true, Ordering::SeqCst);
+                gap.release();
+            }
+        })
+    };
+    fx.drv.click_text(&mut fx.b, "Discard");
+    let _ = done.send(());
+    supervisor.join().unwrap();
+    assert!(!hung.load(Ordering::SeqCst), "Discard waited for the write");
+    assert!(fx.b.viewer.is_none(), "Discard drops it");
+    fx.drv.idle(&mut fx.b, 5);
+    assert_eq!(
+        fx.b.leftover.borrow().closing.len(),
+        1,
+        "what the viewer left went before its journal was ended"
+    );
+    let other = crate::cache::claim(&fx.cache, crate::cache::LOCAL_HOST, &abs).unwrap();
+    assert!(
+        other.note.is_some(),
+        "the copy was let go before the journal was ended"
+    );
+    drop(other);
+    // The write goes on a little later, from another thread; the browser's end waits for it.
+    let later = {
+        let gap = gap.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            gap.release();
+        })
+    };
+    let _ = fx.b.leftover.borrow_mut().finish();
+    let left = local_journals(&fx.cache, &abs);
+    assert!(
+        left.is_empty(),
+        "the browser ended before the discarded journal: {left:?}"
+    );
+    later.join().unwrap();
+    assert!(fx.b.leftover.borrow().closing.is_empty());
+    let again = crate::cache::claim(&fx.cache, crate::cache::LOCAL_HOST, &abs).unwrap();
+    assert!(
+        again.note.is_none(),
+        "the copy is still claimed: {:?}",
+        again.note
+    );
+}
+
 /// Typing in the hex viewer (Tab, letters, arrows) is the viewer's: the list's bar and panel
 /// stay where they were.
 #[test]

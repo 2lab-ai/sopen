@@ -4110,6 +4110,10 @@ impl super::Window for ImageWindow {
         self.saves_landed
     }
 
+    fn journal_end(&self) -> Option<super::JournalEnd> {
+        Some(self.journal_end.clone())
+    }
+
     /// What a switch of views asks or waits for (08 §5): a Save in its queue is one under way.
     fn discard(&mut self) {
         self.discard_edits();
@@ -4198,11 +4202,11 @@ impl super::Window for ImageWindow {
         if !self.doc.unsaved() {
             // The edits are in the file, a copy or a Save As: the journal goes (07 §3) — unless
             // a Save's outcome is unknown, whose record the next open reconciles: it stays,
-            // without the edits ([`file::Keeper::remove`]).
-            if self.keeper.pending_save().is_some() {
-                if let Err(e) = self.keeper.discard() {
-                    eprintln!("sopen: {e:#}");
-                }
+            // without the edits ([`file::Keeper::remove`]). Whatever holds it now: a generation
+            // being written is let finish first, off the window, and the window's opener waits
+            // for that end ([`file::Keeper::remove_when_written`]).
+            if let Err(e) = self.keeper.discard() {
+                eprintln!("sopen: {e:#}");
             }
             return true;
         }
@@ -5372,6 +5376,10 @@ impl super::Window for Streaming {
 
     fn saves_landed(&self) -> u64 {
         self.image.as_ref().map_or(0, |image| image.saves_landed())
+    }
+
+    fn journal_end(&self) -> Option<super::JournalEnd> {
+        Some(self.journal_end.clone())
     }
 
     fn close_requested(&mut self) -> bool {

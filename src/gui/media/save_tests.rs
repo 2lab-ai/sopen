@@ -2128,12 +2128,31 @@ fn the_opener_waits_for_discards_end_of_the_journal() {
             ed.win.write_soon = true;
             ed.drv.idle(&mut ed.win, 1);
             assert!(ed.win.writing.is_some(), "{case}: a generation on its way");
+            // The window must go without waiting for that generation: a supervisor lets it go
+            // after 60 s should it wait, and the test fails instead of hanging.
+            let (done, finished) = mpsc::channel::<()>();
+            let hung = Arc::new(AtomicBool::new(false));
+            let supervisor = {
+                let (gate, hung) = (gate.clone(), hung.clone());
+                std::thread::spawn(move || {
+                    if finished.recv_timeout(Duration::from_secs(60)).is_err() {
+                        hung.store(true, SeqCst);
+                        gate.store(false, SeqCst);
+                    }
+                })
+            };
             crate::gui::Window::discard(&mut ed.win);
             let mut settle = ed.win.settle_after();
             let Ed {
                 win, cache, remote, ..
             } = ed;
             drop(win);
+            let _ = done.send(());
+            supervisor.join().unwrap();
+            assert!(
+                !hung.load(SeqCst),
+                "{case}: the window waited for the write"
+            );
             assert!(
                 settle(false).is_none(),
                 "{case}: the window's opener was told nothing is left running while the \
