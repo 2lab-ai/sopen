@@ -1519,22 +1519,94 @@ pub fn asked_full_screen(ctx: &egui::Context) -> Option<Display> {
 /// 0.30.13 `platform/macos.rs:99-106` — the menu bar and the Dock auto-hiding,
 /// `platform_impl/macos/window_delegate.rs:1766-1767`; a native full screen has a Space of its
 /// own); elsewhere borderless on the display's monitor. Never called in a scripted run (a receipt
-/// never takes the owner's screen).
-fn apply_full_screen(window: &winit::window::Window, display: Option<Display>) {
+/// never takes the owner's screen) but under `SOPEN_FULLSCREEN_LOG`. Says what it did in one line
+/// ([`log_full_screen`]): the platform's state before and after, the window's outer frame and its
+/// monitor's, in physical pixels.
+fn apply_full_screen(window: &winit::window::Window, display: Option<Display>) -> String {
+    let word = match display {
+        Some(_) => "entered",
+        None => "left",
+    };
     #[cfg(target_os = "macos")]
-    {
+    let state = {
         use winit::platform::macos::WindowExtMacOS as _;
-        let _ = display;
-        window.set_simple_fullscreen(display.is_some());
-    }
+        let (before, shown) = (window.simple_fullscreen(), presentation_options());
+        let done = match window.set_simple_fullscreen(display.is_some()) {
+            true => "ok",
+            false => "refused",
+        };
+        format!(
+            "simple_fullscreen {before} -> {} (call {done}) presentation_options {shown} -> {}",
+            window.simple_fullscreen(),
+            presentation_options()
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    {
+    let state = {
         use winit::window::Fullscreen;
+        let before = window.fullscreen().is_some();
         let monitor = match display {
             Some(Display::Current) => window.current_monitor(),
             None => None,
         };
         window.set_fullscreen(display.map(|_| Fullscreen::Borderless(monitor)));
+        format!("fullscreen {before} -> {}", window.fullscreen().is_some())
+    };
+    format!("{word} {state} {}", frames(window))
+}
+
+/// The window's outer frame and its monitor's, in physical pixels: `outer WxH@X,Y monitor
+/// WxH@X,Y` (`?` where the platform does not say).
+fn frames(window: &winit::window::Window) -> String {
+    let size = window.outer_size();
+    let at = match window.outer_position() {
+        Ok(p) => format!("{},{}", p.x, p.y),
+        Err(_) => "?".to_string(),
+    };
+    let monitor = match window.current_monitor() {
+        Some(m) => {
+            let (size, at) = (m.size(), m.position());
+            format!("{}x{}@{},{}", size.width, size.height, at.x, at.y)
+        }
+        None => "?".to_string(),
+    };
+    format!(
+        "outer {}x{}@{at} monitor {monitor}",
+        size.width, size.height
+    )
+}
+
+/// NSApplication's presentation options, as bits (`0x0` the default; the Dock and the menu bar
+/// auto-hiding, `NSApplicationPresentationAutoHideDock | AutoHideMenuBar`, `0x5`).
+#[cfg(target_os = "macos")]
+fn presentation_options() -> String {
+    match objc2::MainThreadMarker::new() {
+        Some(mtm) => {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            format!("{:#x}", app.presentationOptions().0)
+        }
+        None => "?".to_string(),
+    }
+}
+
+/// `SOPEN_FULLSCREEN_LOG=<file>` (a receipt hook): the platform's full-screen call runs in a
+/// scripted run too, and each change is appended to the file as one line ([`apply_full_screen`]).
+fn full_screen_log() -> Option<PathBuf> {
+    std::env::var_os("SOPEN_FULLSCREEN_LOG")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Appends `line` to `log`; a log that cannot be written is said on the standard error.
+fn log_full_screen(log: &Path, line: &str) {
+    use std::io::Write as _;
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = written {
+        eprintln!("sopen: cannot write {}: {e}", log.display());
     }
 }
 
@@ -1975,19 +2047,25 @@ impl<W: Window> eframe::App for Shell<W> {
             // Focus and input arrive as window events, which repaint by themselves.
             Raise::Floating | Raise::Done => {}
         }
-        if closing(&ctx, &mut self.inner, self.scripted) {
+        let closing_now = closing(&ctx, &mut self.inner, self.scripted);
+        if closing_now {
             self.closed.store(true, Ordering::SeqCst);
             // Before the window goes: every page view in it (09 §2.1). The window's pass below
             // may still draw them; they do nothing more.
             web::teardown(&ctx);
         }
         self.inner.ui(ui);
-        // Full screen as the pass asked for it (08 §4a); a scripted run shows its layout in the
-        // window as it is and never takes the screen.
-        let full = asked_full_screen(&ctx);
-        if full != self.full && !self.scripted {
+        // Full screen as the pass asked for it (08 §4a), left as the window closes; a scripted
+        // run shows its layout in the window as it is and never takes the screen — but for
+        // `SOPEN_FULLSCREEN_LOG`, the receipt of the platform's call, which it logs.
+        let full = asked_full_screen(&ctx).filter(|_| !closing_now);
+        let log = full_screen_log();
+        if full != self.full && (!self.scripted || log.is_some()) {
             if let Some(window) = frame.winit_window() {
-                apply_full_screen(window, full);
+                let said = apply_full_screen(window, full);
+                if let Some(log) = log {
+                    log_full_screen(&log, &said);
+                }
             }
         }
         self.full = full;
