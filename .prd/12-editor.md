@@ -10,7 +10,7 @@ Status: building (2026-12-01; planned 2026-11-25, review round 1 applied the sam
 (§16): ED-0 and ED-buf (#122), ED-enc (#127), ED-ops (#133), ED-save (#136), ED-screen (#153),
 ED-dialogs (#155), ED-layout — X5, F4 edits in place (#196) — ED-stream (#198), ED-recover (#200),
 ED-progress (#203), ED-sel (#215), ED-route (`sopen file.txt` opens the editor) and ED-new
-(`sopen new.txt` edits a new file). Planned: ED-git.
+(`sopen new.txt` edits a new file). Planned: VE-look (§4.1); ED-git has moved to 14's SC-gutter.
 
 Answers item 3 of [`xtools/ssot.md`](xtools/ssot.md) (owner message 21), written in cells on 10's
 architecture ([`10-tui.md`](10-tui.md): one grid, two backends; the editor is its step X5, 10 §16). The
@@ -75,7 +75,7 @@ What it amends in 01, 02, 03, 04, 07, 08, 10, the README and AGENTS.md, by which
   (§10); routing (§11).
 - **Not in**:
   - a full IDE: projects, build, debugger, language servers (ssot "Not in scope");
-  - blame, an inline diff gutter, a merge editor (*editor* §6);
+  - blame, an inline diff gutter, a merge editor (*editor* §6) — 14 adds them (planned);
   - files above 256 MiB. Editing through the stream needs a content check of its own, designed
     only if asked (*editor* §3.5);
   - a new file (Save As writes one; there is no New), and saving in another encoding;
@@ -128,6 +128,46 @@ the Git tab, the File menu, and 160×40.
   - **Block**: Begin · End · Copy · Move · Delete · Hide · Indent · Unindent · Mark line · Mark word.
   - **Git**: Stage this file · Unstage · Commit… · Diff against the index · Show in Git (§10).
   - **Options**: Insert / Overwrite · Autoindent · Column (hides or shows the column, as `[↕]` does).
+
+### 4.1 The viewer and the editor told apart (VE-look, planned)
+
+Owner message 29, item 2 (`xtools/ssot.md`): "텍스트 뷰어랑 에디터랑 지금 구분이 안감. 뭔가 ui적으로
+뷰어와 에디터를 구분해줘야함". Nothing here is built; the rows above stand until VE-look lands and
+rewrites them (§16).
+
+- **Today** (captures of the installed preview da21a4993d05 on 2026-12-01, the window and the TUI,
+  `open=` and `edit=` on one Rust file; not kept in the repo): the same blue text area, the same
+  double frame, syntax colours, font and gutter. They differ in small parts only: the frame's title
+  (`Text Viewer`, `text.rs:3908`, against the file's name between `[■]` and `[↕]`, `edit.rs:1493`),
+  the column, the title row's menu names, the caret, the status row's words and the F-key row's
+  labels. With the column hidden, a title word, the status row and the F-keys are all that differ.
+- **Why blue alone is no cue**: every window body is the palette's `back`, BLUE (`chrome.rs:397`),
+  which `cells::frame_in` fills under every frame (`cells.rs:1019`) — the list, the column, the git
+  panel, the viewer and the editor alike. So the rule is: **the editor's text area is blue and framed
+  double with EDIT; the viewer's is black with VIEW.** Each cue is a skin token in `chrome.rs`, so
+  the owner changes it in one place.
+
+| Cue | The viewer (Enter, F3; read-only) | The editor (F4) |
+|---|---|---|
+| Text area | the skin's new `view_paper`: black, the text light grey, the syntax colours kept — none of `syntax_theme`'s rules is black or blue (`chrome.rs:711-748`), so each reads on black; the theme's own background stays the palette's blue (`chrome.rs:754`), the editor's | Turbo C++'s blue (`back`), as today |
+| Frame | single line, light grey, with the keyboard or not | double while it has the keyboard, single while the column has it, as today |
+| Badge | ` VIEW ` black on light grey at the top border's left; `read-only` after the title | ` EDIT ` black on yellow right after `[■]` (`═[■]═ EDIT ═`), the name centred in the room left; ` EDIT* ` while unsaved |
+| Status row's first field | ` VIEW `, then `lines a–b of n` | ` EDIT `, then `Insert Indent …` as today |
+| Caret | none | the terminal's cursor in the TUI, as today; in the window today's two scan lines at the cell's foot (`cells.rs:568-575`), or a whole cell in Overwrite, drawn bright yellow, steady [추정 choice: a blinking caret would repaint the window twice a second] |
+
+- **The preview pane is a viewer**: a text preview takes `view_paper` too, so every text preview is
+  repainted black — the one change to the browser's own look this brings. [reading, reversible: a
+  blue preview is one token]
+- Hex views (07) and the image and media windows keep their look.
+- F1's help and §4's table name the four cues.
+- **Acceptance** (VE-look's):
+  - VE-1 The same file in the viewer and in the editor, in the window and the TUI, captured side by
+    side: the paper, the frame, the badge and the status field differ in every pair; a `SOPEN_CELLS`
+    capture holds `VIEW` / `EDIT` in the top border and in the first status field.
+  - VE-2 F4 from the viewer flips the four cues in one frame; Esc back flips them back. EL-5 still
+    holds: every text cell's foreground is the same before and after F4; only the paper changes.
+  - VE-3 An unsaved edit shows ` EDIT* `; a Save that lands shows ` EDIT ` again.
+  - VE-4 The tests that pin the old frame and colours are updated, none deleted.
 
 ## 5. Keys
 
@@ -505,6 +545,8 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
 
 ### 7.3 Undo (E17)
 
+- **13 replaces this section** (13's UH units, planned): a tree that keeps every step. Until each UH
+  unit lands, the rows below stand (13 §10 names the rows each one rewrites).
 - **One stack of edits.** Each records the offset and the removed and inserted bytes, held as pieces
   of the two buffers, so even a large delete copies nothing.
 - **Grouped** as Turbo C++'s Group Undo (*editor* §3.4): a run of typing, a Backspace run, one
@@ -1008,6 +1050,8 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
     `git/actions.rs:111-113`), run by the window's git host as the panel runs them.
 - **The status letter** in the bottom border — `M`, `A`, `?`, or `S` when staged — comes from the
   uncommitted row. A Save's `FilesChanged` refreshes it (03 §5's soft refresh).
+- **ED-git moves to 14's SC-gutter** (14 §4.4, planned): that unit switches the Git menu on and takes
+  EG-1 and the border's status letter; the rows above stand until it lands.
 
 ## 11. Routing and VS Code / Zed (E3, E29, E33)
 
@@ -1119,7 +1163,7 @@ Every decision is reversible; the owner may change any of them.
 | E14 | A remote whole read is a `Bulk` reader on the opening's `Source`: the preview's or the Enter viewer's stream, lent; with none, one opened for the read as an opening opens one, closed with it. The editor keeps no stream. Save, Save copy and Reload use its `Origin`, connected at its first use and closed when the editor closes (ED-stream) | 06 §6's count holds: beside the listing, the preview's and the editor's channels never pass 2 — the stream during the read, then the window's preview session and the `Origin` from the first Save; a Bulk reader goes to the cache's cold end (`cache.rs:122-123`) and the view set already keeps one stream (08 D13); a stream kept after the read would serve nothing (an exit to a view opens anew) and hold its 64 MiB cache and its polls |
 | E15 | F4 lends the preview's stream to the whole read, so its cached blocks serve it; the preview stays as it is until the editor opens, and nothing new is prepared while the read is on its way (ED-stream) | `Host::take` (`preview.rs:457`) would empty the side, and `sync` would prepare the same file again on a new session while the display still shows it (rule 1a keys on the open editor, not the read); a taken preview has no way back for a read that fails (§6.2's last row); `serve` reads cached blocks (`source.rs:831-842`); receipt ES-6 |
 | E16 | No word wrap while editing; one row per line | Turbo C had none (TC2-UG p. 91); a caret over wrapped rows needs wrap's layout in the edit model; Options can add it later |
-| E17 | Undo steps hold pieces; groups as Turbo C++'s; at most 100,000 steps. The buffers keep their identity for the session: a Save does not rebase the piece list, so undo crosses a Save with no copy; a re-read clears the stack | a 200 MB delete costs nothing; 07 §11's bound; the memory held is the original plus the session's typing, and nothing more after a Save |
+| E17 | Undo steps hold pieces; groups as Turbo C++'s; at most 100,000 steps. The buffers keep their identity for the session: a Save does not rebase the piece list, so undo crosses a Save with no copy; a re-read clears the stack. 13 replaces it (UH units, planned) | a 200 MB delete costs nothing; 07 §11's bound; the memory held is the original plus the session's typing, and nothing more after a Save |
 | E18 | syntect, the viewer's (orchestrator) | one colour mapping, so F4 changes no colour; 0 bytes added; 3–13 ms a keystroke on a worker [M *editor* §4] |
 | E19 | Kept highlight states every 64 lines within `HIGHLIGHT_MAX`; EH-3 asserts at most 32 MiB, else the spacing is 256 | at most about 5 ms a keystroke; memory bounded by the 16 MiB highlighted; [추정] until EH-3 |
 | E20 | Hangul preedit: in the TUI the terminal draws the composition at the cursor, which the editor puts at the caret; in the window the editor draws the preedit over the cells at the caret, as a terminal does, and sets the IME rect there. The preedit's rect is masked in the 1:1 check | 10 §4 puts the cursor at the caret for this; an overlay keeps the two backends alike; whether each terminal draws it there is [owner, EO-2] |
@@ -1450,7 +1494,7 @@ sends (10 §15).
   in the test → at most 32 MiB at 64-line spacing (E19), and the measure recorded in the PR.
 
 **Git**
-- EG-1 [ED-layout, ED-git] The Git tab at 24 cells → the graph's lanes and subjects, no row
+- EG-1 [ED-layout, ED-git — now 14's SC-gutter, planned] The Git tab at 24 cells → the graph's lanes and subjects, no row
   overflowing the column. Space on the edited file's row → staged, and the border letter `S`. F7 →
   the Commit dialog. The Git menu's five entries → 03's actions on the edited file.
 
@@ -1554,12 +1598,14 @@ they wait on.
 | ED-stream | E14/E15 and ES-6: F4 reads a remote file on the opening's stream — the preview's on screen, or the Enter viewer's F4 was pressed in, lent and never taken, while it reads the file as it is — so the whole read fetches only what that stream has not cached, a file that changes under it is refused, and a remote file over 256 MiB is refused with nothing read; with none, a stream opened as an opening opens one, closed with the read. The editor's Saves go over an `Origin` that connects at its first use and closes with the editor. Text: §7.4 only | `src/gui/browser/editing.rs`'s read functions (`read_whole`, `read_streamed`, `open_stream`, `Bulk`, `Remote`, `read_remote`, `read_again`), `start_editor_on` and the editor's `Origin` (its Saves, Save copy and Reload); `src/gui/browser/preview.rs` and `src/gui/browser/view_set.rs` (the stream lent), `src/gui/browser/prepare.rs` (`Host::stream`), `src/gui/browser.rs` (no preview prepared while the read is on its way); their tests in `s7.rs`. `editing.rs` is shared with ED-recover by function — its opening path and listing are ED-recover's — and whichever merges second rebases (10 §17's rule) | ≈300 (#198) | ED-layout; beside ED-recover | F4 on a previewed remote file reads only what the preview did not |
 | ED-recover | §9.5's recovery row at F4: the file's text journals listed on the read's worker after the read (the session's key; a gone file by its folder's real path), a text journal's lock tried again for 500 ms and another kind's never, a cancelled read offered nothing; the row in cells under §9.6's focus rule with Later as its Cancel; Restore · Later · Discard, several journals in turn, a refused journal shown and kept, a journal at its saved state offered; a failed read's row over an editor on nothing; `restore`'s refusals before any change. ES-3's rows that need the screen. Texts: §9.5, §9.6's E6 list, ES-3's refused note, this table, Tensions; AGENTS.md's editor row; `docs/tui.md`'s editor line | `src/gui/browser/editing/recover.rs`, `src/gui/browser/editing/recover/tests.rs` (new); `src/gui/browser/editing.rs` (the opening path: `start_editor`'s worker, `poll_reading`, `open_editor`, and `Chosen::Recover` in `editing_after`); `src/gui/edit/dialogs.rs` (`Up::Recover`, `Kept`, `Recover`, a box's first focus) and `src/gui/edit.rs` (their re-export); `src/edit/file.rs` (`restore`'s checks first and its Recovery handed back, its record's end, `discard`) and `src/edit/file/tests.rs` (their rows, `cut_off_save` for the screen's tests); `src/journal.rs` (`kind_of`, `Orphan::check_text`, `Fs::sha256`); `src/gui/browser/git_host.rs` (`git_stop_on_esc` yielding to the editor's dialogs); `src/cache.rs` (`host_key`) and its callers `src/gui/mod.rs` (`Origin::host`), `src/gui/binary.rs` (`host`), `src/main.rs` (`host_label`); `src/gui/browser/tests/s8.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈700 (measured) | ED-layout, ED-dialogs, ED-save; beside ED-stream | a crash's or a kill's edits come back at the file's next F4 |
 | ED-progress | §9.1's progress and Cancel: Save, Overwrite, Save copy, Reload and the reads again (§9.4's re-read, Ctrl/⌘+R now in place) on the editor's worker with progress and Esc, so no request holds the window's pass; Restore and Discard — their hash and the reconcile they run on a cut-off Save — with them, the recovery row up and inert meanwhile, Esc stopping them before their first change (`file::Stop`, the Recovery handed back). A job that writes is a running Save for the window: the switch and every exit wait for it, and a played key too. A Save that did not land is a typed `file::NotSaved`, the temp it left named. Texts: §6.4, §9.1's "While it runs", §9.4's re-read lines, §9.5's note; AGENTS.md's editor row | `src/gui/browser/editing/job.rs` and `job/tests.rs` (new); `src/gui/browser/editing.rs` (the Save and the reads moved to `job`, `editor_go`, `editor_hold`, `editor_writing`, `Editing::quiet`); `src/gui/browser/editing/recover.rs` (Restore's and Discard's jobs); `src/gui/edit/dialogs.rs` (`set_running`, `take_waiting`, `while_saving`, the inert row, `Recover::Stop`); `src/gui/browser.rs` (`settled`, `viewer_hold`, `writing_here`: a line each); `src/edit/file.rs` (`Stop`, `Restoring::Stopped`, `Discarding`, `NotSaved` and `Tracked`, `Look`'s stop, the stop of `save_with`, `overwrite_with` and `save_copy`, Overwrite's baseline after the landing, `save_interrupted`) and `src/edit/file/tests.rs` (the new signatures, `cut_off_remote_save`); `src/journal.rs` (`Fs::sha256`'s and `Orphan::check_text`'s stop); their tests in `s7.rs` and `s8.rs`, and the waits for a Save in `term_input/tests.rs` and `term/tests.rs` | ≈1,850 product lines net, `job.rs` 1,179 of them; ≈1,680 of tests (measured) | ED-stream and ED-recover (it moves calls both of them touch) | a remote Save shows its progress and Esc stops it; the window never waits on the network |
-| ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
+| ED-git | **Moved to 14's SC-gutter** (14 §10, planned), which takes EG-1 and the border's status letter; this row stays until it lands. §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
 | ED-sel | E41 and E42 (§5.1, §7.3, §12): one range of a kind — a selection, which typing, Enter, a commit and a paste replace and Del, Backspace, a plain move, a click and Esc end, or a marked block, which they leave; Shift extending a selection only; Find's match and Ctrl/⌘+A a selection; Ctrl+K B K L T a marked block; Copy, Cut and Ctrl+K C V Y H I U on either; Undo and Redo giving back the kind; a Shift that does not move leaving the range; Tab and Shift+Tab over a range's lines and a whole line, Tab over part of a line; Esc ending a selection before the binding sees a Leave; the switch's v5 `range` with its kind; the editor's F1 rows; the viewer's F4 hint (E3). EB-9, EB-3's Tab items. Texts: §1, E3, §4's Block row, §5.1's rows, §6.4's Esc, §7.3, §9.6, §12 E41–E42, §13's rows, EB-3, EB-6, EB-9, EW-1, EW-2, this row, Tensions; 08 §4's editor Esc, 01 §3a's, `docs/file-browser.md`'s F4 row; 10 §7.4's bump list | `src/edit/ops.rs` (`Kind`, `Block::kind`, `selection`, `go`, `end_selection`, `set_sel`, typing, Enter, Tab, Del, Backspace, paste, the block commands, `find`) and `src/edit/ops/tests.rs`; `src/edit/arm.rs` (its doc lines only); `src/gui/edit.rs` (`EditView::press`'s Esc); `src/gui/edit/dialogs.rs` (`restore`) and `src/gui/edit/dialogs/tests.rs` (`fc_a_typed_y_before_ctrl_l_does_not_answer_the_replace`'s expectation); `src/gui/browser/editing.rs` (`editor_part`'s range, the given range put back); `src/gui/browser/switch_state.rs` (`VERSION` 5, `EditorState::range`, `RangeState`, `RangeKind`, `EditorState::block`) and `src/gui/browser/switch_state/tests.rs`, with the version lines in `src/gui/switch_host/tests.rs`, `src/gui/term/remote/tests.rs`, `src/gui/browser/tests/x4state.rs`, `tests/cli.rs` and the `EditorState` literals in `s7.rs` and `f_tree_viewer_esc.rs`; `src/gui/browser/keys.rs` (the editor's help rows); `src/gui/browser.rs` (`VIEWER_HINT`, `VIEWER_HINT_TREE`) and `src/gui/browser/tests/f_tree_viewer_esc.rs` (the text it pins); `src/gui/browser/tests/ed_sel.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈180 product lines net (309 added), ≈650 of tests net (measured) | ED-layout, ED-progress and F-ime-rest (merged); before ED-route, which takes `editing.rs` after it | select-then-type replaces, a marked block stays, Tab indents a range's lines |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`): one pure function of the terminals, the display, the size and the hooks (`text_run`); with a display the window, without one the TUI here; `--tui <text file>` the editor; above 256 MiB the viewer and §6.2's line; `exit=editor` bound to the read the start began, so only that editor ends xtools, from a window the switch opened too; an `edit=` start whose folder cannot be listed, or whose listing lacks the entry, opened by its path; the terminal-editor fallback refused where it would loop — a `$VISUAL` / `$EDITOR` that is sopen, a sopen that would run the same editor on the same file under another's terminal editor, and one four such editors deep (`SOPEN_IN_TERMINAL_EDITOR`: the depth, that editor and that file); an `edit=` start's Git tab looked up again when the folder's detection answers after the editor opened (EG-1 without waiting); `unsaved — keeping…` after an edit until the journal, told of it, says kept (07 §3, E25) — the journal told after every change (the view's version), a second Backspace of a run among them. ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5, T39 for text and its Status; the README's `sopen file.txt` and `EDITOR=sopen` lines; `docs/tui.md`, `docs/requirements.md`; AGENTS.md's text sentence, its `--tui` and `SOPEN_CODE` rows; this document's Status, §1, §11, E29, E33, ER-1, §13's rows, this table's shipped rows and order, Tensions | `src/main.rs` (`Route::Text`, `TextRun`, `text_run`, `edits`, `open_text`, `browse`, `run_open`'s destination, `run_tui` and `tui_on`, `file_start`, the long help and `--tui`'s); `src/zed.rs` (`names_sopen`, `IN_TERMINAL_EDITOR`, `MAX_DEPTH`, `terminal_editor_marker`, `read_marker`, `depth_of`, `again`, `refuse_sopen`, the marker in `run_terminal_editor`); `src/gui/browser.rs` (the `edit=` start, and its path when the listing fails or lacks it); `src/gui/browser/editing.rs` (`edit_start`, `Reading::exit`, `Around::ending`, `editor_repo`, `editor_repo_again`, the journal's change key); `src/gui/browser/git_host.rs` (a line after a detection); `src/gui/edit.rs` (`kept_at`, `version`, the `kept` label); their tests: `src/main.rs`'s, `src/zed.rs`'s, `s7.rs`'s ED-route section, `term/tests.rs` (the switch), `src/gui/browser/tests.rs` (`scripted_again`), `tests/cli.rs` (a pty of its own, `on_a_terminal`; a chain of nested sopens bounded and killed as a group, `er_bounded`) | ≈340 product lines added, ≈275 net, doc comments included; ≈700 of tests (measured) | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there), ED-sel; before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor; `EDITOR=sopen` waits for it |
 | ED-new | A local new file (the editor review's E47, 2026-11-30): `sopen <path>` where the path does not exist and its parent folder does, on this machine, opens an empty buffer (UTF-8, LF) in xtools's editor, started and ending as ED-route's start; its first Save creates the file exclusively — a file that appeared meanwhile goes to E22's conflict, never overwritten; Esc on it, never typed in, closes without a file and ends with 0. No menu entry, no Ctrl+K N, no remote create. §9.4's look finds nothing there the same, a kill's journal comes back as a new file's, and the switch to another machine waits for the first Save (§9.6). Texts: §11's missing-path line, ER-1's, §9.6, this document's Status and this row, 01 §3, 10 §7.4, the README's `sopen file.txt` line, `docs/tui.md`, `docs/requirements.md`, `--help`'s long text | `src/main.rs` (`new_text`, `new_text_run`, `new_text_starts`, `TextStart`, `FileStart`, `open_text`, the missing path where `run_open`'s and `run_tui`'s `realpath` find nothing, `file_start`'s mark, the long help); `src/gui/mod.rs` (`State::edit_new`); `src/gui/browser.rs` (`scripted`, `before_switch`'s refusal); `src/gui/browser/editing.rs` (`Got`, `not_there`, `edit_start`, `poll_reading`, `open_editor` on a new file's session, §9.4's look, `editor_refuses_switch`); `src/edit/file.rs` (`Baseline::absent`, `Session::new_file`, `create` and `made_new`, `conflict_kept`, `local`, Restore of a new file's journal); their tests: `src/main.rs`'s, `src/edit/file/tests.rs`, `src/gui/browser/tests/ed_new.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line), `tests/cli.rs` | 549 product lines added (121 of them comments), 487 net; 942 of tests (measured) | ED-route | `sopen new.txt` edits a new file — shipped |
+| VE-look | §4.1 (owner message 29, item 2; planned): the viewer's text area on the skin's `view_paper` (black), its frame single, its ` VIEW ` badge and status field; the editor's ` EDIT ` / ` EDIT* ` badge after `[■]` and status field; the window's caret bright yellow; a text preview on the viewer's paper; F1's lines on the cues. VE-1–VE-4. Texts it rewrites when it lands: §1's "on the same file, place and colours" (:41) and "F4 changes no colour" (:56); §4's Edit window, Text, Caret and Status rows (:106, :107, :110, :111); E1 ("the text keeps the viewer's colours"); E18 (F4 changes the paper, never a syntax colour: EL-5 holds); §4.1 itself, which becomes the rule; 08 has no look row today (no colour or frame line in it), so VE-look adds one to 08 §8 | `src/gui/chrome.rs` (the `view_paper` token beside `PALETTE`, `:379-397`); `src/gui/cells.rs` (`frame_in`'s fill and lines on a given paper, `:1017-1028`); `src/gui/text.rs` (the viewer's frame, badge and status field; its frame call at `:5946`); `src/gui/edit.rs` (the badge after `[■]`, `frame_cells`, `:1477-1509`, and the status field); the tests that pin the old frame and colours; the texts above | ≈150 [추정] | ED-new (closed, #219) | the viewer reads on black with VIEW, the editor on blue with EDIT |
 
-- **Order** (1–4 and 6–10 have shipped in it; ED-git is left):
+- **Order** (1–4 and 6–10 have shipped in it; ED-git has moved to 14's SC-gutter; VE-look is planned,
+  after ED-new):
   1. With no screen: ED-0, then ED-buf and ED-enc (its UTF and one-byte parts) side by side, then
      ED-ops and ED-save side by side. ED-enc's CP949 part came after VM-4.
   2. ED-screen after X3-text (#145), XW-list and ED-ops.
@@ -1567,7 +1613,7 @@ they wait on.
   4. ED-layout after the units its row names and ED-dialogs. It shipped X5 with every text that
      describes F4 and an editable text view, so F4 never shipped without its prompts and 07 §1
      never said the text viewer is read-only once it was not.
-  5. ED-git after ED-layout.
+  5. ED-git after ED-layout — now 14's SC-gutter (planned).
   6. ED-route after ED-layout, XW-term, X2's units and ED-sel, before XF.
   7. ED-stream and ED-recover after ED-layout, side by side: `editing.rs`'s read functions are
      ED-stream's and its opening path ED-recover's; whichever merged second rebased.
