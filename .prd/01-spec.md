@@ -143,6 +143,19 @@ Owner message 25 (2026-11-27) adds llmux's channel commands; it adds no edit:
 | audio | `mp3 wav flac m4a aac ogg opus` | media window |
 | other | everything else | the binary dialog: hex window (default) or Save to… (A6, §6a) |
 
+- A path on this machine that names nothing — not even a link — in a folder that is one, under a
+  name an empty file would be text by (`new.txt`, `Makefile`), with neither `--app` nor `--hex`,
+  is a new text file ([12](12-editor.md) §11, ED-new): with input and output terminals xtools's
+  editor on an empty buffer, as an empty file of that name would open, whose first Save creates
+  the file without replacing anything that appeared there meanwhile; Esc with nothing typed makes
+  no file. `HOST:path` forwarded to HOST itself (`--target HOST`, `SOPEN_TARGET` or the config's)
+  is HOST's own path there (§4a): HOST's sopen, run with `--here`, takes it as such a path of
+  its own, and its Save creates the file on HOST — HOST cannot tell a forwarded run apart. Any
+  other path that names nothing is an error, exit 1, as before: one opened over SFTP (no remote
+  create), a link to nothing, a missing folder, another kind's name, a run with no terminal, a
+  `SOPEN_STATE` naming its own `open=` or `edit=`, or a local path forwarded to a target, which
+  is named to HOST by its real path first (`--here` or `--tui` opens it here).
+
 - A remote file that opens in one of sopen's windows is read as a stream ([06](06-streaming.md)
   §13): nothing is fetched before the window shows, whatever the file's size. The connection
   that resolved the path, stat'ed it and sniffed its kind becomes the stream's transport, and

@@ -331,6 +331,10 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 - **Every running job that writes** — a Save, a file operation, a git fetch, push or rebase, an
   export, `stems` — makes the switch wait (`waiting for <it>…`), as a running Save makes 08's view
   switch wait. Reads are dropped and started again on the other side.
+- **An editor on a new file not created yet** (12 §11, ED-new) refuses the switch, with one line
+  and nothing held for later — `not switched to HOST: <name> is not created yet — Save it first;
+  the switch carries saved files` (12 §9.6) — since the state carries the editor's path and the
+  other side reads the file. Its first Save lets the next F12 go.
 - **Unsaved edits across machines**: 07's journal is per machine (07 §3) and does not cross in the
   first cut. The switch first asks `Save the changes to host:/abs before switching to HOST?` →
   **Save** or **Save As…** (switch once it lands) · **Discard** (switch with the file as stored) ·

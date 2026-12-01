@@ -31,6 +31,11 @@
 //!   their end.
 //! - **A Save that did not land** is a typed [`NotSaved`]: its line, and the temp a stopped or
 //!   failed replace could not remove beside the file.
+//! - **A new file** ([`Session::new_file`], ED-new): a file here that is not there yet, its
+//!   baseline [`Baseline::absent`]. Its first Save creates it (`Session::create`): a temp made
+//!   exclusively beside it and moved to its name by [`RemoteFs::move_new`], never over anything —
+//!   a name taken meanwhile is the conflict — and no backup, ever, for there is no original. A
+//!   new file's journal restores as a new file's session.
 
 use super::buffer::{Buffer, Original, Span};
 use super::ops::{Doubt, Editor};
@@ -67,6 +72,17 @@ pub struct Baseline {
 }
 
 impl Baseline {
+    /// A file that is not there yet (ED-new): no bytes, the epoch for its time and no device and
+    /// inode — what a new file's journal is against until its first Save makes it.
+    pub fn absent() -> Baseline {
+        Baseline {
+            size: 0,
+            mtime: std::time::UNIX_EPOCH,
+            sha256: journal::sha256(&[]),
+            id: None,
+        }
+    }
+
     fn of(stat: &Stat, sha256: Sha, id: Option<FileId>) -> Baseline {
         Baseline {
             size: stat.size,
@@ -270,6 +286,12 @@ impl Saved {
     }
 }
 
+/// The line of an editor on a file that is not there yet (ED-new, 12 §11): said as it opens, and
+/// by Restore of its journal while the file is still not there.
+pub fn new_line(name: &str) -> String {
+    format!("{name} is new — created at its first Save")
+}
+
 /// The guard's lines already said, by filesystem or server: each is said once (§9.1).
 static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -324,6 +346,83 @@ fn drop_staged(staged: &Path) -> Option<&Path> {
         Err(e) => {
             crate::debug!("{}: {e}", staged.display());
             Some(staged)
+        }
+    }
+}
+
+/// What a new file's create ([`made_new`]) came to.
+enum Made {
+    /// The file is there, made by this Save: its stat and, here, its device and inode.
+    Moved(Stat, Option<FileId>),
+    /// Something took the name first: nothing was written over it, the temp is removed. What is
+    /// there now.
+    Taken(Option<Stat>),
+}
+
+/// The name a move refused because something is there (`EEXIST`, from the exclusive rename or
+/// its hard link).
+fn name_taken(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+    }) || remote::ops::is_taken(e)
+}
+
+/// [`Session::create`]'s writes (ED-new): `staged` into `temp`, created exclusively beside
+/// `target` with no file to take its mode from (0666 minus the umask), its upload checked against
+/// what was staged (`up`), then moved to `target` without replacing anything. `observe` hears the
+/// temp's name and, once it is whole, the step before the move (where Esc decides, as before a
+/// replace); `stop` cuts the upload short. Any failure, and a name taken, removes the temp.
+fn made_new(
+    fs: &mut Tracked<'_>,
+    staged: &Path,
+    (temp, target): (&str, &str),
+    up: &remote::Uploaded,
+    observe: &mut dyn FnMut(&Guard<'_>, Option<&journal::SaveIntent>) -> Result<()>,
+    stop: &AtomicBool,
+) -> Result<Made> {
+    observe(&Guard::Step(Step::Named { temp }), None)?;
+    let stopped = || stop.load(Ordering::Relaxed);
+    let uploaded = match fs.create_from_stoppable(staged, temp, None, &stopped) {
+        Ok(uploaded) => uploaded,
+        Err(e) => {
+            if e.created != remote::Created::No {
+                let _ = fs.remove(temp);
+            }
+            return Err(e.error);
+        }
+    };
+    let whole = (|| -> Result<(Stat, Option<FileId>)> {
+        if uploaded.sha256 != up.sha256 {
+            bail!("the file written is not the bytes staged; nothing was created");
+        }
+        let stat = (fs.lstat_opt(temp)?).with_context(|| format!("{temp} went before its move"))?;
+        let id = fs.file_id(temp)?.map(|(id, _)| id);
+        observe(
+            &Guard::Step(Step::Staged {
+                temp,
+                stat: &stat,
+                uploaded: &uploaded,
+            }),
+            None,
+        )?;
+        Ok((stat, id))
+    })();
+    let (stat, id) = match whole {
+        Ok(whole) => whole,
+        Err(e) => {
+            let _ = fs.remove(temp);
+            return Err(e);
+        }
+    };
+    match fs.move_new(temp, target) {
+        Ok(()) => Ok(Made::Moved(stat, id)),
+        Err(e) => {
+            let _ = fs.remove(temp);
+            match name_taken(&e) {
+                true => Ok(Made::Taken(fs.lstat_opt(target).ok().flatten())),
+                false => Err(e),
+            }
         }
     }
 }
@@ -763,6 +862,13 @@ pub struct Session {
     /// The staged copy of a Save or Save copy on its way, until it returns: one a panic cut off
     /// is removed by [`Session::save_interrupted`] (ED-progress).
     staging: Option<PathBuf>,
+    /// The file is not there yet (ED-new): the next Save creates it, never over anything
+    /// ([`Session::create`]). Cleared once a Save lands, or a read again takes the file there.
+    absent: bool,
+    /// The session began on a file that was not there (ED-new): it is on this machine though its
+    /// baseline has no device and inode until the file is made ([`Session::local`]), and there
+    /// is no original to back up. Cleared once a read again takes the file there.
+    new: bool,
 }
 
 impl Session {
@@ -787,11 +893,46 @@ impl Session {
             not_kept: None,
             kept_add: 0,
             staging: None,
+            absent: false,
+            new: false,
+        }
+    }
+
+    /// The session of a file on this machine that is not there yet (ED-new, 12 §11): `target`
+    /// the path it is to have, its baseline [`Baseline::absent`]. Its journal is any session's,
+    /// made at the first edit; its first Save creates the file (`Session::create`).
+    pub fn new_file(target: &str, cache: &Path, journal_fs: Arc<dyn journal::Fs>) -> Session {
+        Session {
+            label: None,
+            host: crate::cache::host_key(None),
+            target: target.to_string(),
+            baseline: Baseline::absent(),
+            cache: cache.to_path_buf(),
+            journal_fs,
+            backup: None,
+            journal: None,
+            keeping: None,
+            not_kept: None,
+            kept_add: 0,
+            staging: None,
+            absent: true,
+            new: true,
         }
     }
 
     pub fn baseline(&self) -> &Baseline {
         &self.baseline
+    }
+
+    /// The file is not there yet (ED-new): the next Save creates it.
+    pub fn absent(&self) -> bool {
+        self.absent
+    }
+
+    /// The file is on this machine: its baseline has a device and inode, or the session began
+    /// on a new file, which has none until it is made (ED-new).
+    fn local(&self) -> bool {
+        self.new || self.baseline.id.is_some()
     }
 
     pub fn target(&self) -> &str {
@@ -1046,7 +1187,9 @@ impl Session {
     /// recorded first. `observe` hears every step after it was recorded, with the record (the
     /// tests' hooks); an error from it stops the Save there, as a failure would. `stop` (Esc,
     /// ED-progress) is looked at before the backup and the staging, and a Save that fails with it
-    /// set removes its staged copy: the edits are in the editor and the journal.
+    /// set removes its staged copy: the edits are in the editor and the journal. A file not there
+    /// yet is created instead (`Session::create`, ED-new); a new file's later Saves back nothing
+    /// up — what they replace is this session's own.
     pub fn save_with(
         &mut self,
         editor: &mut Editor,
@@ -1067,12 +1210,90 @@ impl Session {
         if stop.load(Ordering::Relaxed) {
             bail!(remote::Cancelled);
         }
-        let made = self.backup.is_none();
-        let backup = self.ensure_backup(editor)?;
+        if self.absent {
+            let saved = self.create(editor, fs, observe, stop);
+            self.staging = None;
+            return saved;
+        }
+        let backup = match self.new {
+            true => None,
+            false => {
+                let made = self.backup.is_none();
+                let backup = self.ensure_backup(editor)?;
+                made.then_some(backup)
+            }
+        };
         let base = self.baseline;
-        let saved = self.replace(editor, fs, observe, (made.then_some(backup), base), stop);
+        let saved = self.replace(editor, fs, observe, (backup, base), stop);
         self.staging = None;
         saved
+    }
+
+    /// The first Save of a file that is not there yet (ED-new, 12 §11): the document staged
+    /// (§9.1 step 4) and kept first, as any Save's; then written into a temp beside the file,
+    /// created exclusively — 0666 minus the umask, as `cp` makes a new file — and moved to the
+    /// file's name by a move that never replaces anything ([`RemoteFs::move_new`]); Esc is looked
+    /// at up to that move. No backup: there is no original. A name taken since the editor opened
+    /// is E22's conflict — the temp removed, nothing written over that file, the staged copy kept.
+    /// Landed, the file made is the baseline and the session that of any file.
+    fn create(
+        &mut self,
+        editor: &mut Editor,
+        fs: &mut dyn RemoteFs,
+        observe: &mut dyn FnMut(&Guard<'_>, Option<&journal::SaveIntent>) -> Result<()>,
+        stop: &AtomicBool,
+    ) -> Result<Saved> {
+        let (staged, up) = self.stage(editor)?;
+        self.staging = Some(staged.clone());
+        // The edits as they are, kept first, as before any Save (07 §3).
+        let _ = self.keep(editor);
+        if self.keeping.is_some() {
+            let _ = self.original_answer(true);
+            let _ = self.keep(editor);
+        }
+        let target = self.target.clone();
+        let (dir, name) = remote::split_parent(&target);
+        let temp = remote::join(dir, &format!(".{name}.sopen-{}", remote::random_hex()));
+        let mut tracked = Tracked::new(fs);
+        let made = made_new(&mut tracked, &staged, (&temp, &target), &up, observe, stop);
+        let left = std::mem::take(&mut tracked.left);
+        drop(tracked);
+        let (stat, id) = match made {
+            Ok(Made::Moved(stat, id)) => (stat, id),
+            Ok(Made::Taken(now)) => {
+                let line = format!(
+                    "{name} appeared on disk since the editor opened: nothing was written over it"
+                );
+                let notes = left
+                    .iter()
+                    .map(|path| format!("{} could not be removed", self.show(path)))
+                    .collect();
+                return self.conflict_kept(staged, now, line, notes);
+            }
+            Err(e) if stop.load(Ordering::Relaxed) && !remote::is_outcome_unknown(&e) => {
+                return Err(failed(&e, drop_staged(&staged), left));
+            }
+            Err(e) => return Err(failed(&e, Some(&staged), left)),
+        };
+        // The new name made durable in its folder; the file is there whatever this says.
+        let mut notes = Vec::new();
+        if let Err(e) = fs.sync_dir(dir) {
+            notes.push(format!("{e:#}"));
+        }
+        self.baseline = Baseline::of(&stat, up.sha256, id);
+        self.absent = false;
+        editor.mark_saved();
+        self.landed(editor, &Told::default());
+        let _ = std::fs::remove_file(&staged);
+        Ok(Saved::Written {
+            file: self.show(&target),
+            bytes: up.size,
+            encoding: editor.buffer().encoding(),
+            backup: None,
+            kept: None,
+            unguarded: None,
+            notes,
+        })
     }
 
     /// A Save of this session cut off with an unknown outcome (07 §3.1): reconciled from fresh
@@ -1098,8 +1319,8 @@ impl Session {
                 if let (Some((base, _)), Some(now)) = (r.next, fs.lstat_opt(&intent.target)?) {
                     let id = fs.file_id(&intent.target)?.map(|(id, _)| id);
                     let sha = base.sha256.context("a text save's baseline has its hash")?;
-                    self.baseline =
-                        Baseline::of(&now, sha, id.filter(|_| self.baseline.id.is_some()));
+                    self.baseline = Baseline::of(&now, sha, id.filter(|_| self.local()));
+                    self.absent = false;
                     if document_sha(editor) == sha {
                         editor.mark_saved();
                     }
@@ -1211,6 +1432,7 @@ impl Session {
             None => None,
         };
         self.baseline = Baseline::of(&now, up.sha256, id);
+        self.absent = false;
         editor.mark_saved();
         // The link check never finished (still `committed`), or the version it found was not
         // moved (still `kept` at the link): the record stays, and the next Save runs it first.
@@ -1300,6 +1522,19 @@ impl Session {
         reason: String,
         notes: Vec<String>,
     ) -> Result<Saved> {
+        let line = format!("{} changed since it was read ({reason})", self.name());
+        self.conflict_kept(staged, now, line, notes)
+    }
+
+    /// E22's conflict said by `line` (`now`: the file as it is): the staged copy kept under
+    /// `.edits`, Overwrite offered where the file is a regular file.
+    fn conflict_kept(
+        &mut self,
+        staged: PathBuf,
+        now: Option<Stat>,
+        line: String,
+        notes: Vec<String>,
+    ) -> Result<Saved> {
         let edits = crate::cache::edits_path(&self.cache, &self.host, &self.target);
         let (kept, _) = crate::gui::create_keep(&edits, "conflict")?;
         if let Err(e) = std::fs::rename(&staged, &kept) {
@@ -1308,7 +1543,6 @@ impl Session {
                 .with_context(|| format!("cannot keep the edited copy at {}", kept.display()));
         }
         let overwrite = now.is_some_and(|s| s.is_file && !s.is_symlink);
-        let line = format!("{} changed since it was read ({reason})", self.name());
         Ok(Saved::Conflict {
             line,
             overwrite,
@@ -1358,7 +1592,7 @@ impl Session {
                 self.name()
             ),
         }
-        let local = self.baseline.id.is_some();
+        let local = self.local();
         let id = |fs: &mut dyn RemoteFs| -> Result<Option<FileId>> {
             Ok(match local {
                 true => fs.file_id(&target)?.map(|(id, _)| id),
@@ -1436,15 +1670,17 @@ impl Session {
         self.not_kept = None;
         self.target = read.path;
         self.baseline = read.baseline;
+        (self.absent, self.new) = (false, false);
         editor.reread(read.original, doubt);
     }
 
     /// E30's re-read of a clean editor (§9.4): the file as it is now is the new original,
     /// generation `k` + 1 (§9.5). The journal, if any, writes it as its `original` before any
-    /// generation names it.
+    /// generation names it. A new file's session (ED-new) is that file's from then on.
     pub fn reread(&mut self, editor: &mut Editor, read: Read, doubt: Doubt) {
         self.target = read.path;
         self.baseline = read.baseline;
+        (self.absent, self.new) = (false, false);
         editor.reread(read.original.clone(), doubt);
         self.keep_original(read.original, editor.buffer().generation());
     }
@@ -1817,12 +2053,26 @@ pub fn restore(
             journal::restore_check(&gen, Kind::Text, &mut Look(fs, stop))
         }
     };
+    // A new file's journal (ED-new): a session here whose baseline has no device and inode — a
+    // file read here always has them — and is [`Baseline::absent`]. Its Session is a new file's
+    // again: its first Save creates the file, and one there by then is E22's conflict.
+    let base_was = Baseline {
+        size: base.size,
+        mtime: base.mtime,
+        sha256: sha,
+        id: edits.id,
+    };
+    let new = label.is_none() && base_was == Baseline::absent();
+    let absent = new && landed.is_none();
+    let still_absent = absent && matches!(fs.lstat_opt(&gen.head.path), Ok(None));
     // Nothing changed yet (no Save was cut off): Esc during the hash, or now, hands it back.
     if !cut_off && !esc.settles() {
         let rec = Recovery { orphan, size, date };
         return Ok(Restoring::Stopped(Box::new(rec)));
     }
     match check {
+        // Not there yet, as when the edits were made: no `changed since` line, the new one's.
+        journal::Restore::Apply { .. } if still_absent => lines.push(new_line(&name)),
         journal::Restore::Apply { notes } => {
             lines.extend(notes.iter().map(|n| format!("{name} {n}")));
         }
@@ -1843,13 +2093,10 @@ pub fn restore(
         host: gen.head.host.clone(),
         target: gen.head.path.clone(),
         baseline: match landed {
-            Some((now, sha, id)) => Baseline::of(&now, sha, id.filter(|_| edits.id.is_some())),
-            None => Baseline {
-                size: base.size,
-                mtime: base.mtime,
-                sha256: sha,
-                id: edits.id,
-            },
+            Some((now, sha, id)) => {
+                Baseline::of(&now, sha, id.filter(|_| edits.id.is_some() || new))
+            }
+            None => base_was,
         },
         cache: cache.to_path_buf(),
         journal_fs,
@@ -1859,6 +2106,8 @@ pub fn restore(
         not_kept: None,
         kept_add: edits.add,
         staging: None,
+        absent,
+        new,
     };
     Ok(Restoring::Restored(Box::new(Restored {
         editor,

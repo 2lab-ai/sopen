@@ -130,8 +130,10 @@ machine, and after a crash the next `F4` offers them back (Restore · Later · D
 
 `sopen file.txt` typed in a terminal opens the same editor — in a window, or in the terminal where
 there is no display — and returns when you leave it (`Esc`, asking first about unsaved edits), so
-`EDITOR=sopen` works. With its input or output not a terminal (a pipe, a launcher), text goes to VS
-Code / Zed, as `Shift+F4` does. Details: [docs/editor.md](docs/editor.md) and
+`EDITOR=sopen` works. `sopen new.txt`, a name not there yet in a folder that exists on the machine the
+editor runs on, opens it empty, and its first Save creates it — never over a file that appeared
+meanwhile. With its input or output not a terminal (a pipe, a launcher), text goes to VS Code / Zed,
+as `Shift+F4` does. Details: [docs/editor.md](docs/editor.md) and
 [the text viewer](docs/file-browser.md#the-text-viewer).
 
 ![The xtools text viewer on /srv/data/app.log (401,001 lines, 181.6 MB, plain text, UTF-8) at line 400001 of 401001: one log line, "2026-11-25T10:00:00.000Z WARN payload" and then x after x, wrapped over every row of the window; the title row offers 1 Text · 2 Hex · 3 Raw](screenshots/text-giant-line.png)

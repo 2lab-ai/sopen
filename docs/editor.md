@@ -14,8 +14,11 @@ instead. The keys follow Turbo C's editor; `Cmd` below is `Ctrl` on Linux and in
 `sopen file.txt` typed in a terminal (its input and output both that terminal) opens the same
 editor — in a window where there is a display, in the terminal where there is none (Linux over ssh)
 — and sopen ends when you leave it (`Esc` or `F3`, asking first when there are unsaved edits), so
-`EDITOR=sopen` works. With its input or output not a terminal (a pipe, a launcher) text goes to VS
-Code / Zed, as `Shift+F4` does from the browser.
+`EDITOR=sopen` works. A name that is not there yet (`sopen new.txt`, in a folder that exists on the
+machine the editor runs on — with `--target <host>`, `<host>:/path/new.txt` is that host's own path)
+opens the editor empty, and its first Save creates the file, never over one that appeared meanwhile;
+`Esc` with nothing typed leaves no file. With its input or output not a terminal (a pipe, a launcher)
+text goes to VS Code / Zed, as `Shift+F4` does from the browser.
 
 ## The screen
 

@@ -9,8 +9,8 @@ tags: [sopen, spec, xtools, editor]
 Status: building (2026-12-01; planned 2026-11-25, review round 1 applied the same day). Shipped
 (§16): ED-0 and ED-buf (#122), ED-enc (#127), ED-ops (#133), ED-save (#136), ED-screen (#153),
 ED-dialogs (#155), ED-layout — X5, F4 edits in place (#196) — ED-stream (#198), ED-recover (#200),
-ED-progress (#203), ED-sel (#215) and ED-route (`sopen file.txt` opens the editor). Planned: ED-git
-and ED-new.
+ED-progress (#203), ED-sel (#215), ED-route (`sopen file.txt` opens the editor) and ED-new
+(`sopen new.txt` edits a new file). Planned: ED-git.
 
 Answers item 3 of [`xtools/ssot.md`](xtools/ssot.md) (owner message 21), written in cells on 10's
 architecture ([`10-tui.md`](10-tui.md): one grid, two backends; the editor is its step X5, 10 §16). The
@@ -978,6 +978,12 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
   a marked block (E41), wherever the caret is, and is put back as it was — a marked block's
   markers in the order Ctrl+K B and K set them, a selection's ends in order; a v4 line's `anchor`
   still reads, a selection from it to the caret.
+  - The state carries the editor's file by its path, never its text, and the other side reads it
+    again. So an editor on a new file not created yet (ED-new, §11) refuses the switch to another
+    machine, with one line on the status row and nothing held for later: `not switched to HOST:
+    <name> is not created yet — Save it first; the switch carries saved files`. Its first Save
+    lets the next F12 go. The switch within one process carries the editor itself and is not
+    refused.
 
 ## 10. Git from the editor (E27)
 
@@ -1039,7 +1045,35 @@ beside `write_atomic_with` (ED-save). The hex and image windows keep theirs.
     the route (`run_open`).
   - Above 256 MiB the command line opens the viewer (view 1), and says §6.2's line on the standard
     error first: the size, the limit and Shift+F4.
-  - A path that does not exist is the error it always was; a new file is ED-new's (§16).
+  - **A new file** (ED-new, the editor review's E47): a path on this machine at which nothing is —
+    not even a link — in a folder that is one, not ending in `/`, under a name an empty file would
+    be text by (`new.txt`, `Makefile`; not `new.png`), with neither `--app` nor `--hex`, opens as an
+    empty text file of that name would: with input and output terminals xtools's editor on an empty
+    buffer (UTF-8, LF), started and ending as below, its status row saying `<name> is new — created
+    at its first Save`; `sopen --tui <new file>` likewise. Its first Save creates the file
+    exclusively — a temp beside it, 0666 minus the umask as `cp` makes a new file, moved to the name
+    by a rename that never replaces anything (`RENAME_EXCL` / `RENAME_NOREPLACE`, else a hard link)
+    — and backs nothing up (there is no original). A file that appeared at the name meanwhile is
+    §9.2's conflict, `<name> appeared on disk since the editor opened: nothing was written over it`,
+    never overwritten; its Overwrite reads that file into the backup folder first (E23). Esc with
+    nothing typed closes the editor with no file and no journal, status 0. §9.4's look finds nothing
+    there the same; a file that appears says `<name> appeared on disk — Save will ask` over unsaved
+    edits, and is read into a clean editor, whose session is then that file's. Its journal is any
+    file's (§9.5): a kill's edits come back at the next start on the same path, and Restore's Save
+    creates the file. The switch to another machine is refused until the first Save: `not switched
+    to HOST: <name> is not created yet — Save it first; the switch carries saved files` (§9.6); the
+    switch within one process carries the editor as it is.
+  - `HOST:path` forwarded to HOST itself (`--target HOST`, `SOPEN_TARGET` or the config's) is
+    HOST's own path there (01 §4a: `forward::source_for` gives HOST `path`, its sopen runs with
+    `--here`): HOST takes a path that names nothing as a new file of its own, and its Save creates
+    the file on HOST. HOST cannot tell a forwarded run apart, so this is the rule above, run there.
+  - Any other path that does not exist is the error it always was: a link that names nothing, a
+    path ending in `/`, a folder missing or a file, another kind's name, `host:path` opened over
+    SFTP (no remote create), `--app` or `--hex`, a run with input or output not a terminal (01 A2's
+    route never took a path that names nothing), a `SOPEN_STATE` that names its own entry
+    (`open=` or `edit=`: the start is not the new file's), and a local path forwarded to a target
+    (`--target`, `SOPEN_TARGET` or the config's, without `--here`), which names the file to HOST by
+    its real path first. No menu entry and no Ctrl+K N make a new file.
 - **Started as the editor, it ends with the editor** (E33). When `sopen <text file>` or `sopen --tui
   <text file>` opened xtools with the editor, Esc or F3 out of the editor — after its prompt — ends
   xtools with status 0, so `EDITOR=sopen` works. This is `SOPEN_STATE`'s `edit=NAME` and
@@ -1435,10 +1469,19 @@ sends (10 §15).
   group killed past it; a marker for another file, another editor, or none that reads → run;
   a wrapper `$EDITOR` alternating two files → four runs, the fourth's sopen refused four deep;
   `mysopen-ed` → run. A readable text in a folder that cannot be listed →
-  the editor on it, Esc → 0 with the file saved. The route is one pure function of the
-  terminals, the display, the size and the hooks (`main.rs` `text_run`), tested row by row; the
-  window's start through the browser kit (`SOPEN_STATE` `edit=` / `exit=editor`), never a window
-  from a test.
+  the editor on it, Esc → 0 with the file saved. A new file (ED-new): `sopen --tui new.txt` where
+  nothing is → the editor on an empty buffer saying it is new; Esc → 0, no file and no journal;
+  typed, F2, Esc → 0, the file holding it, 0666 minus the umask; F2 untouched → an empty file; a
+  file made there before the Save → the conflict, that file untouched, and Overwrite backs it up;
+  a kill's journal, or the window gone with its edits kept → its row at the next start, Restore,
+  then Save creates the file; an empty file dated the Unix epoch made there → that file, read or
+  said; the switch to another machine refused until it is saved; a missing folder, a folder that
+  is a file, `.png`, a path ending in `/`, a link to nothing, a `SOPEN_STATE` naming its own
+  `open=` or `edit=`, and a run from a pipe → their errors as before. Which path is a new file is
+  `main.rs`'s `new_text` and `new_text_starts`, tested row by row. The route is one pure function
+  of the terminals, the display, the size and the hooks (`main.rs` `text_run`), tested row by
+  row; the window's start through the browser kit (`SOPEN_STATE` `edit=` / `exit=editor`), never a
+  window from a test.
 
 **Owner receipts** [owner]
 - EO-1 The look at 80×25 and 160×40, in kitty, a herdr pane and the window: screenshots someone
@@ -1514,9 +1557,9 @@ they wait on.
 | ED-git | §10: the editor's Git menu and the border's status letter. EG-1 | `src/gui/edit/git.rs` (new); `src/gui/edit.rs` (its `mod git;` line and the letter, after ED-dialogs); `src/gui/browser/git_host.rs` (the editor's entry to the git host only) | ≈150 | ED-layout | the Git menu works |
 | ED-sel | E41 and E42 (§5.1, §7.3, §12): one range of a kind — a selection, which typing, Enter, a commit and a paste replace and Del, Backspace, a plain move, a click and Esc end, or a marked block, which they leave; Shift extending a selection only; Find's match and Ctrl/⌘+A a selection; Ctrl+K B K L T a marked block; Copy, Cut and Ctrl+K C V Y H I U on either; Undo and Redo giving back the kind; a Shift that does not move leaving the range; Tab and Shift+Tab over a range's lines and a whole line, Tab over part of a line; Esc ending a selection before the binding sees a Leave; the switch's v5 `range` with its kind; the editor's F1 rows; the viewer's F4 hint (E3). EB-9, EB-3's Tab items. Texts: §1, E3, §4's Block row, §5.1's rows, §6.4's Esc, §7.3, §9.6, §12 E41–E42, §13's rows, EB-3, EB-6, EB-9, EW-1, EW-2, this row, Tensions; 08 §4's editor Esc, 01 §3a's, `docs/file-browser.md`'s F4 row; 10 §7.4's bump list | `src/edit/ops.rs` (`Kind`, `Block::kind`, `selection`, `go`, `end_selection`, `set_sel`, typing, Enter, Tab, Del, Backspace, paste, the block commands, `find`) and `src/edit/ops/tests.rs`; `src/edit/arm.rs` (its doc lines only); `src/gui/edit.rs` (`EditView::press`'s Esc); `src/gui/edit/dialogs.rs` (`restore`) and `src/gui/edit/dialogs/tests.rs` (`fc_a_typed_y_before_ctrl_l_does_not_answer_the_replace`'s expectation); `src/gui/browser/editing.rs` (`editor_part`'s range, the given range put back); `src/gui/browser/switch_state.rs` (`VERSION` 5, `EditorState::range`, `RangeState`, `RangeKind`, `EditorState::block`) and `src/gui/browser/switch_state/tests.rs`, with the version lines in `src/gui/switch_host/tests.rs`, `src/gui/term/remote/tests.rs`, `src/gui/browser/tests/x4state.rs`, `tests/cli.rs` and the `EditorState` literals in `s7.rs` and `f_tree_viewer_esc.rs`; `src/gui/browser/keys.rs` (the editor's help rows); `src/gui/browser.rs` (`VIEWER_HINT`, `VIEWER_HINT_TREE`) and `src/gui/browser/tests/f_tree_viewer_esc.rs` (the text it pins); `src/gui/browser/tests/ed_sel.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line); the texts above | ≈180 product lines net (309 added), ≈650 of tests net (measured) | ED-layout, ED-progress and F-ime-rest (merged); before ED-route, which takes `editing.rs` after it | select-then-type replaces, a marked block stays, Tab indents a range's lines |
 | ED-route | §11: the CLI's text route, started as the editor and ending with it (through ED-layout's `edit=` and `exit=editor`): one pure function of the terminals, the display, the size and the hooks (`text_run`); with a display the window, without one the TUI here; `--tui <text file>` the editor; above 256 MiB the viewer and §6.2's line; `exit=editor` bound to the read the start began, so only that editor ends xtools, from a window the switch opened too; an `edit=` start whose folder cannot be listed, or whose listing lacks the entry, opened by its path; the terminal-editor fallback refused where it would loop — a `$VISUAL` / `$EDITOR` that is sopen, a sopen that would run the same editor on the same file under another's terminal editor, and one four such editors deep (`SOPEN_IN_TERMINAL_EDITOR`: the depth, that editor and that file); an `edit=` start's Git tab looked up again when the folder's detection answers after the editor opened (EG-1 without waiting); `unsaved — keeping…` after an edit until the journal, told of it, says kept (07 §3, E25) — the journal told after every change (the view's version), a second Backspace of a run among them. ER-1. Texts: 01 §3 and A2's CLI part; 10 §11 row 5, T39 for text and its Status; the README's `sopen file.txt` and `EDITOR=sopen` lines; `docs/tui.md`, `docs/requirements.md`; AGENTS.md's text sentence, its `--tui` and `SOPEN_CODE` rows; this document's Status, §1, §11, E29, E33, ER-1, §13's rows, this table's shipped rows and order, Tensions | `src/main.rs` (`Route::Text`, `TextRun`, `text_run`, `edits`, `open_text`, `browse`, `run_open`'s destination, `run_tui` and `tui_on`, `file_start`, the long help and `--tui`'s); `src/zed.rs` (`names_sopen`, `IN_TERMINAL_EDITOR`, `MAX_DEPTH`, `terminal_editor_marker`, `read_marker`, `depth_of`, `again`, `refuse_sopen`, the marker in `run_terminal_editor`); `src/gui/browser.rs` (the `edit=` start, and its path when the listing fails or lacks it); `src/gui/browser/editing.rs` (`edit_start`, `Reading::exit`, `Around::ending`, `editor_repo`, `editor_repo_again`, the journal's change key); `src/gui/browser/git_host.rs` (a line after a detection); `src/gui/edit.rs` (`kept_at`, `version`, the `kept` label); their tests: `src/main.rs`'s, `src/zed.rs`'s, `s7.rs`'s ED-route section, `term/tests.rs` (the switch), `src/gui/browser/tests.rs` (`scripted_again`), `tests/cli.rs` (a pty of its own, `on_a_terminal`; a chain of nested sopens bounded and killed as a group, `er_bounded`) | ≈340 product lines added, ≈275 net, doc comments included; ≈700 of tests (measured) | ED-layout, XW-term (which adds `--tui` to `main.rs`), X2's units (which add the switch's flags there), ED-sel; before XF, which rebases `main.rs`, 10 §11 and the README onto it | `sopen file.txt` opens xtools's editor; `EDITOR=sopen` waits for it |
-| ED-new | A local new file (the editor review's E47, 2026-11-30): `sopen <path>` where the path does not exist and its parent folder does, on this machine, opens an empty buffer (UTF-8, LF) in xtools's editor, started and ending as ED-route's start; its first Save creates the file exclusively — a file that appeared meanwhile goes to E22's conflict, never overwritten; Esc on it, never typed in, closes without a file and ends with 0. No menu entry, no Ctrl+K N, no remote create. Texts: §11's missing-path line, ER-1's, 01 §3 | `src/main.rs` (the route of a missing path before `realpath`'s error); `src/gui/browser/editing.rs` (an editor on nothing read, its first Save); `src/edit/file.rs` (the exclusive create) and their tests | ≈150 [추정] | ED-route | planned — `sopen new.txt` edits a new file |
+| ED-new | A local new file (the editor review's E47, 2026-11-30): `sopen <path>` where the path does not exist and its parent folder does, on this machine, opens an empty buffer (UTF-8, LF) in xtools's editor, started and ending as ED-route's start; its first Save creates the file exclusively — a file that appeared meanwhile goes to E22's conflict, never overwritten; Esc on it, never typed in, closes without a file and ends with 0. No menu entry, no Ctrl+K N, no remote create. §9.4's look finds nothing there the same, a kill's journal comes back as a new file's, and the switch to another machine waits for the first Save (§9.6). Texts: §11's missing-path line, ER-1's, §9.6, this document's Status and this row, 01 §3, 10 §7.4, the README's `sopen file.txt` line, `docs/tui.md`, `docs/requirements.md`, `--help`'s long text | `src/main.rs` (`new_text`, `new_text_run`, `new_text_starts`, `TextStart`, `FileStart`, `open_text`, the missing path where `run_open`'s and `run_tui`'s `realpath` find nothing, `file_start`'s mark, the long help); `src/gui/mod.rs` (`State::edit_new`); `src/gui/browser.rs` (`scripted`, `before_switch`'s refusal); `src/gui/browser/editing.rs` (`Got`, `not_there`, `edit_start`, `poll_reading`, `open_editor` on a new file's session, §9.4's look, `editor_refuses_switch`); `src/edit/file.rs` (`Baseline::absent`, `Session::new_file`, `create` and `made_new`, `conflict_kept`, `local`, Restore of a new file's journal); their tests: `src/main.rs`'s, `src/edit/file/tests.rs`, `src/gui/browser/tests/ed_new.rs` (new) and `src/gui/browser/tests.rs` (its `mod` line), `tests/cli.rs` | 549 product lines added (121 of them comments), 487 net; 942 of tests (measured) | ED-route | `sopen new.txt` edits a new file — shipped |
 
-- **Order** (1–4 and 6–9 have shipped in it; ED-git and ED-new are left):
+- **Order** (1–4 and 6–10 have shipped in it; ED-git is left):
   1. With no screen: ED-0, then ED-buf and ED-enc (its UTF and one-byte parts) side by side, then
      ED-ops and ED-save side by side. ED-enc's CP949 part came after VM-4.
   2. ED-screen after X3-text (#145), XW-list and ED-ops.
@@ -1532,7 +1575,7 @@ they wait on.
   9. ED-sel after them and F-ime-rest, before ED-route (the order of a review of the editor the
      owner asked for, 2026-11-30).
   10. ED-new after ED-route: `main.rs`'s route of a path that does not exist is ED-route's
-      `open_text` and the error before it.
+      `open_text`, taken where `run_open`'s and `run_tui`'s `realpath` find nothing.
 - **Not a unit**: editing above 256 MiB through `copy-data` (*editor* §3.5). It needs its own content
   check, and is designed only if the owner asks.
 
