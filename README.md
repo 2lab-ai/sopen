@@ -72,7 +72,8 @@ sopen --target laptop http://127.0.0.1:8000/    # a page served here, in xtools 
 From `sopen --tui` with a target, `F12` opens the window on that screen at the same folders, bars,
 selections, open dialog and viewer, and `F12` there — or closing the window — brings the terminal
 back with what was done in it. Unsaved edits are asked about first, a running copy or save is
-waited for, and `Ctrl+C` in the waiting terminal ends the window there. The target reaches this
+waited for, and `Ctrl+C` in the waiting terminal ends the window there — or leaves it open if it
+has unsaved edits. The target reaches this
 machine's files by its own ssh, by this machine's short host name. Details:
 [docs/target.md](docs/target.md) and [docs/tui.md](docs/tui.md).
 
@@ -116,7 +117,7 @@ EDITOR=sopen git commit          # so sopen works as $EDITOR
 
 ![xtools's editor on /srv/app/src/notes.rs: the title row's menus File, Edit, Search, Block, Git and Options; the list narrowed to a column at the left with its Dir and Git tabs; the Rust source highlighted, with a line added at the end and the last lines selected; the status row reads Insert Indent, Rust, UTF-8, LF and "unsaved — kept"](screenshots/editor.png)
 
-`Enter` on a text file opens the viewer, which reads a chunk at a time: a 180 MB log with a 150 MB
+`Enter` on a text file opens the viewer, which reads a chunk at a time: a 182 MB log with a 150 MB
 line opens at once, wrapped, anywhere in it, and an old encoding such as CP949 reads as sopen
 guesses it (`F8` picks another).
 
