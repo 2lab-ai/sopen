@@ -1,0 +1,250 @@
+---
+title: sopen ssh — log in to B and have B's sopen open on A
+type: spec
+tags: [sopen, ssh, origin, target]
+---
+
+# 16 — `sopen B` / `sopen ssh B`: B's sopen opens on the machine you came from
+
+Status: planned (2026-12-01). Nothing here is built. It replaces 11 (origin by `ForwardAgent`, planned,
+never built) as the way B reaches A; 11 §7's child rules ("What A runs", "The end") are kept and move
+here. The owner's words (message 32, 2026-12-01, verbatim in `origin/ssot.md`): "ssh b 대신에 sopen b 하면 b에 ssh
+된거랑 똑같은데 단시 b안에서의 sopen이 강제로 --target에 a로 하게 해줘 … b에서 sopen을 설치 하지 않아도
+자동으로 ssh 하고 나서 필요한 것을 b에 설치". Research: `research/sopen-ssh.md` (prior art, OpenSSH
+source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS → B = Linux).
+
+## 1. What the owner gets
+
+- **`sopen B` instead of `ssh B`** — the same login (the owner's ssh config, keys, jump hosts, a pty, a
+  login shell), but inside it `sopen <file>` opens **on A**, the machine `sopen B` was typed on, as
+  `sopen --target A` would: it waits while A's window is open and exits with A's code. B never learns
+  how to reach A and never connects to it.
+- **Nothing to install on B by hand.** The first session puts a small `sopen` client on B (one static
+  file under the owner's home, checked by its hash); later sessions reuse it.
+- **A reads B's file over its own ssh**, exactly as `sopen B:/path` does today.
+
+## 2. The command
+
+- **`sopen B`** is this login when all hold: one argument, no `:` and no `/` in it, nothing at `./B`
+  (not even a link), and `B` is a literal `Host` name in `~/.ssh/config` (or a file it `Include`s).
+  Otherwise `sopen B` keeps today's meaning: an existing path, or a new text file (12 §11, ED-new,
+  `main.rs` `new_text`). `./B` always means the file.
+- **`sopen ssh B [command…]`** is this login whatever B is. `ssh` joins `channel` and `update` as a
+  word sopen reads first; the `long_about` list of command-like names (`main.rs:57`) gains `ssh`.
+- **B** is a destination as `--target` takes one: `forward::check_host` (`forward.rs:82-100`). Ports,
+  users, jump hosts and other options live in `~/.ssh/config` under the alias (as 01 §4a requires for
+  HOST); `sopen ssh -p …` is refused with that sentence. So every ssh in §3 — and A's later reads of
+  B's files — resolve the same endpoint from the same config.
+- **A command** (`sopen ssh B ls -l`) runs as `ssh B ls -l` does: through B's shell (`$SHELL -c`), no
+  pty unless `RequestTTY` says so, its exit status returned. Without one, the owner's configured
+  `RemoteCommand` runs the same way; without either, B's login shell.
+- Differences from plain `ssh B`, said in the README: sopen's keepalive (`ServerAliveInterval=10`, 3
+  misses: a link down for ~30 s ends the session); motd is printed from `/etc/motd` (unless
+  `~/.hushlogin`), PAM's messages and "Last login" are not; the owner's own ControlMaster for B is not
+  reused (sopen keeps its own, one extra login when theirs is already up).
+
+## 3. What happens (A = this machine, B = the destination)
+
+1. **One login.** All of it runs on sopen's ControlMaster for B (`sftp.rs:688-722`, `connection_args`):
+   `ssh -G B` (for `remotecommand`, `requesttty`), the probe, the install, the forward, the session.
+2. **Probe**: `uname -s`, `uname -m`, `$HOME`, `$XDG_RUNTIME_DIR`, `id -u`, whether B has a **real
+   sopen**, and the login shell's PATH (`$SHELL -l -c 'printenv PATH'` — no shell syntax, fish's PATH
+   is a list), one ssh call, words quoted by `forward::quote`. The answers sit between two marker lines,
+   so a login banner (measured: fastfetch on the laptop) is never read as one. **A real sopen** is an
+   executable `sopen` found the way `--target` finds one today (`command -v sopen`, then the Homebrew
+   and cargo candidate folders of `forward.rs:53-54`'s remote script) that is not one of this
+   feature's own files: not under `~/.local/share/sopen/remote/`, and not a launcher (every launcher
+   carries the marker line `# sopen-remote launcher`). The launchers and the client use the same rule.
+3. **Run dir on B**: the first of `$XDG_RUNTIME_DIR/sopen`, `~/.sopen/run`, `/tmp/sopen-<uid>` in which
+   `<dir>/<16 hex>.sock` fits 100 bytes; made 0700 over SFTP, then lstat-checked (a directory, not a
+   link, owned by the uid, `mode & 077 == 0`), else the next. SFTP `Stat` gains the file type
+   (`sftp.rs:744-757` keeps only `mode & 0o7777` today) so sockets and directories can be told apart.
+4. **Install** (when `~/.local/share/sopen/remote/<sha12>/sopen` is missing or its hash differs): the
+   client for B's OS and arch, carried inside A's sopen (§5), is written to `…/remote/.tmp-<random>`
+   (exclusive create; the folder chain made 0700 first), read back and hashed on A, made 0755 by
+   handle, then moved to `<sha12>/sopen` — `link_new` when nothing is there (two sessions at once: the
+   second finds the winner and checks its hash; without the server's `hardlink@`, a plain rename, which
+   OpenSSH refuses onto an existing name, `Cargo.toml:37-42`), and when what is there has the wrong hash,
+   it is removed first (a damaged install is replaced, never trusted). The launcher `~/.local/share/sopen/remote/bin/sopen` execs it. **When B has no real sopen
+   (step 2) and `~/.local/bin` is on the login PATH**, `~/.local/bin/sopen` is created as the same
+   launcher (never replacing anything there), so a shell started before the session — a tmux pane
+   whose PATH has `~/.local/bin` — finds `sopen` too. Otherwise the session's first line says how to
+   put the launcher's folder on PATH. An OS or arch with no client: one line, then a plain session.
+5. **Listener and forward.** A listens on `<state>/rev-<id>.sock` (A's 0700 state dir, path < 104
+   bytes; dead `rev-*.sock` there — lstat a socket, connect refused — are removed first). Then
+   `ssh -S <ctl> -O forward -R <run>/<id>.sock:<state>/rev-<id>.sock B` — on the master, never `-R` on
+   the interactive ssh (a failed `-R` through a mux client drops multiplexing and logs in again,
+   measured). Exit 255 (B refuses stream-local forwarding, or the path is taken): one warning line, a
+   plain session.
+6. **Session**: `ssh <master args> <-t|-T> -o RemoteCommand=none B -- exec sh -c '<BOOT>' sopen-ssh
+   <sock> <label> <client dir> <command or "">`, every word through `forward::quote` — that quoting,
+   not the login shell's choice, is what keeps fish (which expands `$` in double quotes, measured) from
+   touching BOOT. BOOT (POSIX sh): export `SOPEN_ORIGIN_SOCK` and `SOPEN_ORIGIN` (= label), put the
+   client's dir first on PATH; with a command, `exec "${SHELL:-/bin/sh}" -c "$cmd"`; else print
+   `/etc/motd` unless `~/.hushlogin` and `exec "${SHELL:-/bin/sh}" -l`. `-tt` when `requesttty` is
+   `force`; `-t` when it is `yes`, or `auto` with no command and A's stdin a terminal; else `-T`.
+7. **End** — on the session's exit, SIGHUP, SIGTERM or SIGINT (the recorder of `forward.rs:1660-1710`,
+   whose `SIGNALS` (`:1663`) gains SIGHUP for this command):
+   only if `ssh -S <ctl> -O check B` answers, `-O cancel -R <spec>` and B's socket removed over that
+   SFTP session when lstat shows a socket at the recorded path (sshd never removes it, measured); each
+   step capped at 5 s and never starting a new login. A's listener unlinked. Exit with the session's
+   status. A killed `sopen` leaves the forward until the master's last channel ends and it idles out,
+   and a dead socket that the next session or B's client removes. Its messages there ignore write
+   errors (after SIGHUP the terminal is gone; `main.rs:767-769` does the same).
+
+## 4. B's side: `sopen` inside the session
+
+- **Inside the session the client answers every plain open itself**, whatever sopen B has (none, an old
+  one without this feature, a new one): BOOT puts its folder first on PATH. It resolves each path on B
+  (`realpath`), sends one `open`, stays connected until A's `ended`, prints `opened on <label>` (or the
+  fixed sentence for the code) and exits with A's code (0, 1, 3; 2 usage; signal → 1). Ctrl+C or a
+  dropped session closes the connection only: A's window stays (11 §7 "The end"). `host:path` or a
+  URL: `this sopen opens only this machine's files (on <label>)`, exit 2. What it does not do
+  (`--here`, another `--target`, subcommands) it hands to B's real sopen (§3.2's rule), else says it
+  only opens.
+- **`--target origin` the client always answers itself**, in a session or not (env, else the scan),
+  never handing it to a real sopen. So the session's first line can print one complete command for a
+  shell started before it, whatever sopen B has: `from a shell started before this session:
+  <client path> --target origin FILE`.
+- **Outside a session** (no `SOPEN_ORIGIN_SOCK`) a launcher or the client hands everything to B's real
+  sopen when there is one — B's own behaviour, untouched — and scans for a session only when there is
+  none. §3.2's rule already keeps a launcher and the client from taking each other for a real sopen;
+  as a second guard, a launcher's exec of the client sets `SOPEN_REMOTE_HOP=1` and a client started
+  with it never execs a launcher, and the variable is removed before any real sopen is exec'd (so it
+  never leaks into B's sopen or what that starts).
+- **Finding the session (the client, and `--target origin`)**: `$SOPEN_ORIGIN_SOCK` when it answers
+  `hello`; else (a tmux pane started before) the run dirs are scanned for `^[0-9a-f]{16}\.sock$` (a socket, the uid's, in a 0700
+  dir), 200 ms per `hello`. Only **connect refused** marks a socket dead (then removed on an exact
+  name/type/owner match); a timeout or a missing `hello` never removes one. One live → used; several
+  with one label → the newest `started`; several labels → refused with the list (`SOPEN_ORIGIN=<label>`
+  picks); none → `no sopen ssh session reaches this host`, exit 1. Once per shell: the tmux hint
+  (`set -ga update-environment SOPEN_ORIGIN_SOCK`).
+- **A real sopen on B** (installed by brew) follows `SOPEN_ORIGIN_SOCK` for a plain open and never scans
+  for one — so a sopen on B's own desktop is never pulled to A. Order (01 §4a, `forward::choose`
+  `forward.rs:106-124`): `--here` > `--target` > **the session** > `SOPEN_TARGET` > config `target`. So
+  inside the session every plain open goes to A; `--here` keeps it on B; an explicit `--target` is the
+  owner's own word. What the protocol cannot carry is refused as the client refuses it, with
+  `--here` named as the way to do it on B: an address (URL), `host:path`, `--app`; `--tui`'s F12
+  switch to the GUI skips the session and otherwise works as today (01 §4a's order, then the display,
+  10 T11).
+- **`origin` as a target** (owner message 24's own words) means the session wherever a target is taken
+  — `--target origin`, `SOPEN_TARGET=origin`, config `target = origin` (never a source: `origin:path`
+  is deferred, §7): env, else the scan above. It is the
+  explicit way from a pane started before the session when B has a real sopen that has this feature (a
+  build with SS-real); with an older one, the first line's command (the client's path with
+  `--target origin`) does it. `origin` is reserved for this; a host really named `origin` is reached as `user@origin` or
+  through another alias.
+
+## 5. The client binary
+
+- `crates/origin-proto` (std only: protocol, path rules, limits — one copy, used by both sides) and
+  `crates/sopen-remote` (std only: path resolution, the socket, discovery). The root becomes a workspace
+  with `default-members = ["."]`, so today's `cargo` commands and `build.rs` (which links sherpa-onnx
+  and `stdc++` for the root package, `build.rs:62-100`) are unchanged for the app.
+- CI: a reusable workflow `clients.yml` builds `x86_64`/`aarch64-unknown-linux-musl` (musl-tools; the
+  arm runner) and macOS arm64/x86_64 and tests both crates; an input names its artifacts. ci.yml calls
+  it (artifacts `gate-clients-*`), and one gate lane builds the app with `SOPEN_REMOTE_CLIENTS_DIR` set
+  from them, so the embedding compiles on every PR. preview.yml and release.yml also call it as their
+  own job `clients` (artifacts `clients-*`), beside their `gate` (`preview.yml:23-24`), and their build
+  jobs gain `needs: clients` (preview `[preflight, clients]`, `preview.yml:54-55`; release had none,
+  `release.yml:22-23`) and download them into `SOPEN_REMOTE_CLIENTS_DIR`. Cost: one more short job per
+  publish (std-only binaries); the builds do not wait for the 8–21 min gate (`ci.yml:27`). The root `build.rs` embeds them with their SHA-256 (`include_bytes!` through `OUT_DIR`). A build without them
+  says `this build carries no remote client` and runs a plain session.
+- AGENTS.md's rule "The remote needs only sshd. Never install, upload or run a helper" (`AGENTS.md:83`)
+  gains one exception, quoting the owner: `sopen B`/`sopen ssh B` installs this client, only under
+  `~/.local/share/sopen/remote/` (and `~/.local/bin/sopen` when B has none); nothing else installs.
+
+## 6. The protocol (one JSON line each way; a request ≤ 8 KiB, which wins over §7's counts)
+
+- `{"v":1,"op":"hello"}` → `{"label":"<A's short host name>","started":<unix>}` (the label only names
+  the session in messages and picks among sessions).
+- `{"v":1,"op":"open","paths":["/abs",…],"flags":["hex"|"gui"]}` → `{"started":true}` or
+  `{"ok":false,"msg":"…"}`; later `{"ended":<code>}`. Messages to B are fixed sentences per case
+  (`no such file on <B>`, `A's sopen ended with status N`, the limits'); the child's own output stays in
+  A's log, never sent to B (it can name A's paths).
+- A stats each path over SFTP first ("no such file" at once), then runs **11 §7's child, brought up to
+  date**: `<sopen> --here --from-origin <B> [--hex|--gui] -- B:/abs` — new session (`setsid`), stdin
+  `/dev/null`, cwd A's home, stdout and stderr to a 0600 file of its own in A's state dir,
+  `origin-<unix ms>-<random>.log`, opened with exclusive create (never a pipe: the window outlives the
+  `sopen ssh` process, and a write to a closed pipe would end it mid-save); at each child's start, logs
+  beyond the newest 20 that no live child holds open are removed.
+  `--from-origin` (hidden):
+  - **text opens as `sopen x.txt` from a terminal does today** — xtools's editor in a window (12 §11,
+    ED-route: `main.rs:930-968`, `:1008-1017`; F4 is xtools's own editor), and the child ends when the
+    editor closes, so `EDITOR=sopen` on B (a `git commit`) waits for the edit; over 256 MiB, its viewer;
+  - **no hand-off off sopen**: no Shift+F4 (VS Code/Zed), no `--app`, no `open`/`xdg-open`, no browser
+    for an address; no git panel and no git; no F-key switch;
+  - the title starts `[from <B>] ` (B's destination, as 11 named it), and bidi and C0/C1 controls in
+    B's part become U+FFFD. B is the destination as a `Target::Remote`, never
+  parsed from B's string. **Master-only**: `--from-origin` hands the child the session's control path,
+  and every ssh it runs for B's file goes through that master and nothing else (`-S <ctl> -o
+  ControlMaster=no -o ProxyCommand=false -o BatchMode=yes`: a missing master makes ssh try a direct
+  connection, which the `false` proxy refuses [가설 — SS-4 proves it]); it never starts a master —
+  `ensure_master`'s start of a new one when `-O check` fails (`master.rs:124-141`) is skipped for it,
+  and the SFTP channel the openssh crate starts (`Session::resume`, `sftp.rs:320-323`) takes the same
+  options (SS-wrap checks that the crate passes them, else runs that ssh itself). So a read or a Save
+  made for B uses the connection the owner opened, or fails as `the session to <B> has ended` with the
+  edits kept (a failed Save keeps them as any failed Save does: the editor's buffer and its journal,
+  12 §9; the hex, image and media windows' journals, 07). The window's own SFTP channel keeps that master up after the
+  owner logs out of B, so a Save then still lands while the link holds.
+
+## 7. Limits (threat model: root or the same uid on B can use the socket)
+
+- What B can make A do: open B's own files on A's screen, in sopen's own windows (where the owner may
+  edit them and save them back to B, as with `sopen B:/path`) — nothing else. Ops
+  `hello`, `open`; flags `hex`, `gui`; never `--app`, a URL, `--browser`, `--target`, `--here`, env,
+  cwd or a host.
+- Paths: absolute, UTF-8, ≤ 4096 bytes, no NUL, no C0/C1 or bidi/format controls (11 §7's list), no
+  `/../`; ≤ 16 per request (and the 8 KiB cap).
+- Rate: ≤ 4 children alive, ≤ 30 opens a minute; 2 s to read a request; errors never show A's paths or
+  environment.
+- The socket: 0600 in a 0700 dir on B; A's listener in A's 0700 state dir; a compromised B cannot point
+  the forward elsewhere (OpenSSH connects only the registered target).
+- Not in this spec: opening **A's** files from B (11's `origin:`, the owner's message-24 example
+  `sopen --target origin origin:~/A.mp3`) — it would let B choose A's paths. Deferred, not dropped.
+
+## 8. Acceptance
+
+- SS-1 A stand-in `ssh` (a script recording argv; a fake master answering `-O`) → each step's exact
+  argv; `-p` refused; a command routed as §2; a failed `-O forward` → one warning, a plain session;
+  end (exit, SIGHUP, SIGTERM) → `-O check`, `-O cancel`, the socket removed, the listener gone; a dead
+  master → no new login at the end.
+- SS-2 `sopen B` routing: a Host alias with no `./B` → login; `./B` present → the file; not an alias →
+  a new text file as today.
+- SS-3 The client and real-sopen discovery: env, scan (client and `origin` only), refused vs timeout,
+  two labels; a plain open on a real sopen never scans; the precedence order; outside a session a
+  launcher hands off to a real sopen and inside one the client keeps plain opens; the "real sopen" rule
+  (a launcher at `~/.local/bin/sopen` or anything under `…/remote/` is never one) and
+  `SOPEN_REMOTE_HOP` (no loop: launcher → client → launcher ends after one hand-off); a plain open in an
+  old pane with a real sopen stays on B (by a recording stand-in, not a window).
+- SS-4 The A handler: whitelist, path rules, limits, the child's argv and environment; `ended` relayed
+  with fixed sentences only; B's Ctrl+C leaves A's window; text from B opens in xtools's editor and B's
+  command returns when it closes; **log out with a window from B still open, then Save there** → the
+  save lands and the window lives (its output goes to the file); **master-only**: with the master
+  removed and key authentication still available, the child's read and Save fail (edits kept, the
+  failure said) and no new connection or authentication is attempted (sshd's log / a stand-in counting
+  connections); with the master alive, an alias that uses `ProxyJump` still reads through it.
+- SS-5 Install: exclusive create, a corrupted upload refused, a damaged installed client replaced, two
+  installers at once, reuse; the `~/.local/bin/sopen` rule (created only when B has no real sopen —
+  a brew sopen outside the `sh -c` PATH counts — and `~/.local/bin` is on the login PATH; never
+  replacing); `RequestTTY force` with A's stdin not a terminal → `-tt`.
+- SS-6 **Live receipt** (A = the owner's Mac, B = their Linux laptop; windows open only on the Mac): in
+  tmux on A `sopen <B>`; in it `sopen ~/x.png` → a window on A titled `[from …]` on `<B>:/home/…/x.png`
+  (screenshot), B waits, closing the window ends B's command with 0 — **with B's sopen the current
+  release, older than this feature** (new A, old B: the client answers in the session); a second session
+  at once; a tmux pane on B started before (no origin variables), B's sopen still the old release → the
+  first line's command `<client path> --target origin ~/x.png` opens on A and the old sopen is never
+  run (a wrapper counting its runs); once B's sopen has SS-real, `sopen --target origin ~/x.png` does
+  the same; logout → no socket on B (`ls`), no listener on A. No window ever opens on the laptop (the B-local branch is SS-3's).
+- SS-7 A clean B: a host (or container) with no sopen and `~/.local/bin` on the login PATH → the first
+  session installs, and a shell started before it (its PATH already holding `~/.local/bin`) finds
+  `~/.local/bin/sopen` and opens on A; B refusing stream-local forwarding → one warning, a plain session.
+
+## 9. Work units
+
+| ID | Scope | Depends |
+|---|---|---|
+| SS-client | §5 crates and CI (`clients` job, embedding), §4 client side, §6 protocol in `origin-proto` | — |
+| SS-wrap | §2 command, §3 steps, §6 A handler incl. `--from-origin`, §7 limits | SS-client |
+| SS-real | §4 real sopen on B: `SOPEN_ORIGIN_SOCK` in `forward::choose`, 01 §4a | SS-wrap |
+| SS-docs | README (§2 differences), 01 §4a, AGENTS.md exception, 11's sections that 16 kept brought in and 11 retired | SS-real |

@@ -57,3 +57,24 @@ changes. Rows here are snapshots, frozen when they moved.
 | ID | Status | What | Who |
 |---|---|---|---|
 | OR-SPEC | ✅ done 2026-11-25 | The numbered document for route a2 (sopen's own agent behind `ForwardAgent <path>` in the owner's plain `ssh B`), with the orchestrator's decisions below, reviewed by two engines before any code; work units. | orchestrator |
+
+## R1 part 1 — closed (2026-12-01)
+
+Message 32 chose the wrapper (`sopen B` in place of `ssh B`) over 11's route a2; 11's spike and units
+for a2 are superseded, nothing of them was built.
+
+- **The wrapper's spike** ran 2026-12-01 between the owner's Mac (A) and Linux laptop (B):
+  [`../research/origin-wrapper-spike.md`](../research/origin-wrapper-spike.md) — a per-session `-R`
+  Unix socket works (0600, never removed by sshd, a reused path fails), the env reaches B's fish login
+  shell, one login covers probe, forward and session on a ControlMaster, 30 MiB ships in ~8 s.
+- **The prior-art and OpenSSH-source research**: [`../research/sopen-ssh.md`](../research/sopen-ssh.md)
+  — the forward added with `-O forward` on the master (a failed `-R` through a mux client logs in
+  again), a small static client in place of the 93 MB app on B.
+- **The contract**: [`../16-sopen-ssh.md`](../16-sopen-ssh.md), reviewed by two engines (gpt-6 and
+  opus) for four rounds before it was committed.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| OR-0, OR-units | ⚫ superseded 2026-12-01 | 11 §16's spike and units for route a2 (`ForwardAgent`). Message 32 chose the wrapper (16), and the wrapper's spike ran on 2026-12-01 ([`../research/origin-wrapper-spike.md`](../research/origin-wrapper-spike.md)); 11 is marked superseded by SS-docs | — |
