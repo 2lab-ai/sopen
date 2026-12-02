@@ -7,13 +7,15 @@ use crate::discover::{self, Found};
 use crate::{print, say, Context};
 use origin_proto::session;
 use origin_proto::{
-    ended_line, exit_code, is_bidi_control, parse_open_answer, read_line, Answer, Flags, Line,
-    PathProblem, Refusal, Request, MAX_PATHS, MAX_REQUEST,
+    ended_line, exit_code, parse_open_answer, read_line, Answer, Flags, Line, PathProblem, Refusal,
+    Request, MAX_PATHS, MAX_REQUEST,
 };
 use std::ffi::OsString;
-use std::io::{BufReader, Write as _};
+use std::io::{self, BufReader, Read, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Opens `paths` on A; the exit code.
 pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
@@ -77,27 +79,52 @@ pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
     ask(&found, &line)
 }
 
+/// How long A has to take an open — the connect, the request and its first answer (`started` or
+/// a refusal) together. After `started` the wait for `ended` has no bound (16 §4: B stays while
+/// A's window is open).
+pub const OPEN_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Sends `line` and stays until A's `ended`. Ctrl+C here ends this process with the default
 /// signal disposition: the connection closes, and A's window stays (11 §7 "The end").
 fn ask(found: &Found, line: &str) -> u8 {
     let label = &found.label;
-    let stream = match UnixStream::connect(&found.socket) {
-        Ok(stream) => stream,
-        Err(e) => {
+    let deadline = Instant::now() + OPEN_ANSWER_TIMEOUT;
+    let late = || {
+        say(&format!(
+            "the session to {label} did not answer the open within {} s",
+            OPEN_ANSWER_TIMEOUT.as_secs()
+        ));
+        1
+    };
+    let stream = match connect_by(&found.socket, deadline) {
+        Some(Ok(stream)) => stream,
+        Some(Err(e)) => {
             say(&format!("cannot reach the session to {label}: {e}"));
             return 1;
         }
+        None => return late(),
     };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
+        return late();
+    }
     if let Err(e) = (&stream).write_all(line.as_bytes()) {
+        if timed_out(&e) {
+            return late();
+        }
         say(&format!("cannot reach the session to {label}: {e}"));
         return 1;
     }
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(Bounded {
+        stream: &stream,
+        until: Some(deadline),
+    });
     let mut started = false;
     loop {
         let answer = match read_line(&mut reader, MAX_REQUEST) {
             Ok(Line::Line(answer)) => parse_open_answer(&answer),
             Ok(Line::TooLong) => None,
+            Err(e) if !started && timed_out(&e) => return late(),
             Ok(Line::End) | Err(_) => {
                 say(&if started {
                     format!("the session to {label} ended before sopen there did")
@@ -108,9 +135,12 @@ fn ask(found: &Found, line: &str) -> u8 {
             }
         };
         match answer {
-            Some(Answer::Started) => started = true,
+            Some(Answer::Started) => {
+                started = true;
+                reader.get_mut().until = None;
+            }
             Some(Answer::Refused(msg)) => {
-                say(&printable(&msg));
+                say(&msg);
                 return 1;
             }
             Some(Answer::Ended(code)) => {
@@ -130,15 +160,50 @@ fn ask(found: &Found, line: &str) -> u8 {
     }
 }
 
-/// A's sentence as B's terminal shows it: a control or bidi character becomes U+FFFD.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || is_bidi_control(c) {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                c
+/// A connect to `socket` by `deadline`, or `None` past it: std gives a connect no timeout (it can
+/// wait on a listener whose backlog is full), so it runs on a thread of its own, left behind
+/// when late.
+fn connect_by(socket: &Path, deadline: Instant) -> Option<io::Result<UnixStream>> {
+    let (tx, rx) = mpsc::channel();
+    let target = socket.to_path_buf();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(UnixStream::connect(target));
+    });
+    if spawned.is_err() {
+        return Some(UnixStream::connect(socket));
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+/// A socket timeout, as a read or write with `SO_RCVTIMEO` / `SO_SNDTIMEO` reports it.
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// The stream, every read bounded by what is left until `until` (none once it is `None`), so a
+/// line that trickles in cannot outlast the deadline.
+struct Bounded<'a> {
+    stream: &'a UnixStream,
+    until: Option<Instant>,
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = match self.until {
+            None => None,
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Some(left)
             }
-        })
-        .collect()
+        };
+        self.stream.set_read_timeout(timeout)?;
+        (&mut &*self.stream).read(buf)
+    }
 }

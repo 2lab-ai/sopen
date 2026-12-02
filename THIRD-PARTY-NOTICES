@@ -17,8 +17,8 @@ the BSD 3-Clause License, which asks for its notice in binary distributions.
 Every sopen binary built with the remote clients (`SOPEN_REMOTE_CLIENTS_DIR`, as the preview and
 release builds are) also embeds the four small programs a `sopen B` session puts on B
 (`crates/sopen-remote`, part of sopen and under its licence): the two Linux ones statically link
-musl, the C library Rust's `*-linux-musl` targets ship (section 6d); the two macOS ones link only
-the system's libSystem.
+musl, the C library Rust's `*-linux-musl` targets ship (section 6d), and LLVM's libunwind, their
+unwinder (section 6e); the two macOS ones link only the system's libSystem.
 
 The voice/music model, UVR-MDX-NET-Voc_FT, is not in the binary or the release assets:
 Homebrew downloads it with sopen (from sherpa-onnx's releases) and sopen loads it at run time.
@@ -7210,6 +7210,67 @@ negated the permissions granted in the license. In the spirit of
 permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 
+   Of the portions above with notices of their own, the clients hold only the AArch64 memcpy and
+   memset (the aarch64 client): linked here with symbols against the same musl (Rust 1.99.1's),
+   they keep no TRE regex, no crypt, and of src/math only __fpclassifyl, __signbitl and frexpl,
+   which carry no notice of their own, and CI's builds of the clients hold the same musl code
+   (every musl object whose code bytes are found in one is found in the other; measured
+   2026-12-02). The notice of src/string/aarch64/memcpy.S and memset.S, as the files carry it,
+   with the MIT licence text it names (the same text as musl's own, above):
+
+Copyright (c) 2012-2020, Arm Limited.
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+6e. LLVM libunwind 23.1.1 (the unwinder the embedded Linux remote clients link statically, both
+   arches)
+   https://github.com/rust-lang/llvm-project (branch rustc/23.1-2026-07-22, its libunwind/: Rust's
+   copy of https://github.com/llvm/llvm-project)
+   The libunwind.a of Rust's self-contained `*-linux-musl` targets, built from the src/llvm-project
+   submodule: for Rust 1.99.1, whose `rustc -vV` says LLVM 23.1.1, that branch (rust-lang/rust
+   1.99.1's .gitmodules; src/bootstrap/src/core/build_steps/llvm.rs, `Libunwind`, and compile.rs,
+   `copy_llvm_libunwind` into the self-contained folder). CI builds the clients with the current
+   stable, whose LLVM may be newer.
+   Licence: Apache-2.0 WITH LLVM-exception (the Apache License 2.0 is section 8). The LLVM exception
+   waives the notice conditions of Sections 4(a), 4(b) and 4(d) for portions embedded in object
+   form, which is how the clients carry it; it is listed here for completeness. The exception, as
+   libunwind/LICENSE.TXT has it:
+
+---- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+
 ==============================================================================
 7. UVR-MDX-NET-Voc_FT (the voice/music model; not in the binary, installed by Homebrew)
    From Ultimate Vocal Remover by Anjok07 & aufr33 — credit requested by its authors:
@@ -7241,7 +7302,8 @@ SOFTWARE.
 
 ==============================================================================
 8. Apache License 2.0 (sherpa-onnx, kaldi-native-fbank, OpenFst, simple-sentencepiece,
-   kaldi-decoder, kaldi-hmm-gmm, kaldi-native-io, kaldifst; encoding_rs's other option)
+   kaldi-decoder, kaldi-hmm-gmm, kaldi-native-io, kaldifst; encoding_rs's other option; LLVM
+   libunwind, with the LLVM exception of section 6e)
 
 
                                  Apache License

@@ -218,6 +218,8 @@ enum Reply {
     Write(String),
     /// `started`, then the connection held until B closes it.
     Hold,
+    /// Nothing at all: the open is read and the connection held, unanswered.
+    Withhold,
 }
 
 fn ended(code: i64) -> Reply {
@@ -258,6 +260,11 @@ fn stand_in(socket: &Path, label: &str, started: u64, reply: Reply) -> mpsc::Rec
                             }
                             Reply::Hold => {
                                 let _ = out.write_all(Answer::Started.to_line().as_bytes());
+                                let mut rest = Vec::new();
+                                let _ = reader.read_to_end(&mut rest);
+                                let _ = tx.send(Event::Closed);
+                            }
+                            Reply::Withhold => {
                                 let mut rest = Vec::new();
                                 let _ = reader.read_to_end(&mut rest);
                                 let _ = tx.send(Event::Closed);
@@ -878,4 +885,146 @@ fn the_tmux_hint_is_said_once_per_shell() {
     assert_eq!(out.code(), Some(0));
     assert_eq!(out.stderr, "");
     assert_eq!(opened(&a).len(), 2);
+}
+
+/// Two copies of the client on PATH, outside `remote/` and not this run's file: neither is a real
+/// sopen to the other, so a hand-off ends at once — and a real sopen after them still gets it.
+#[test]
+fn two_copies_of_the_client_never_run_each_other() {
+    let rig = Rig::new();
+    rig.file("a.txt");
+    let first = rig.bin("c1");
+    let second = rig.bin("c2");
+    for dir in [&first, &second] {
+        install(
+            Path::new(env!("CARGO_BIN_EXE_sopen-remote")),
+            &dir.join("sopen"),
+        );
+    }
+    let copy = first.join("sopen");
+    let out = run(rig.command(&copy, &[&first, &second]), &["--here", "a.txt"]);
+    assert_eq!(out.code(), Some(2), "{}", out.stderr);
+    assert_eq!(
+        out.stderr,
+        "sopen: this sopen only opens files: sopen [--hex|--gui] PATH…\n"
+    );
+    let out = run(rig.command(&copy, &[&first, &second]), &["a.txt"]);
+    assert_eq!(out.code(), Some(1), "{}", out.stderr);
+    assert_eq!(out.stderr, format!("sopen: {NO_SESSION}\n"));
+    let bin = rig.bin("b");
+    rig.real(&bin.join("sopen"), "real");
+    let out = run(
+        rig.command(&copy, &[&first, &second, &bin]),
+        &["--here", "a.txt"],
+    );
+    assert_eq!(out.code(), Some(7), "{}", out.stderr);
+    assert_eq!(rig.log(), "real [--here] [a.txt] hop=unset\n");
+}
+
+/// More sockets than one batch of probes: every one is asked, so a second label past the first
+/// batch is still seen (and refused with the first), never cut off.
+#[test]
+fn every_socket_is_asked_however_many() {
+    let rig = Rig::new();
+    let batch = sopen_remote::discover::PROBE_BATCH as u64;
+    let studio = stand_in(&rig.sock(0), "studio", 100, ended(0));
+    for n in 1..=batch + 1 {
+        dead_socket(&rig.sock(n));
+    }
+    let laptop = stand_in(&rig.sock(batch + 2), "laptop", 100, ended(0));
+    rig.file("a.txt");
+    let out = run(rig.client(&[]), &["a.txt"]);
+    assert_eq!(out.code(), Some(1), "{}", out.stderr);
+    assert_eq!(
+        out.stderr,
+        "sopen: sopen ssh sessions from several machines reach this host (laptop, studio) — \
+         SOPEN_ORIGIN=<label> picks one\n"
+    );
+    assert_eq!(opened(&studio), []);
+    assert_eq!(opened(&laptop), []);
+}
+
+/// A that answered `hello` but never answers the open — it holds the open unanswered, or it no
+/// longer accepts at all (the connect only queued) — ends the run at the open's deadline.
+#[test]
+fn an_open_a_never_answers_ends_at_its_deadline() {
+    let rig = Rig::new();
+    rig.file("a.txt");
+    let silent = rig.base.join("s.sock");
+    let a = stand_in(&silent, "studio", 100, Reply::Withhold);
+    let deaf = rig.base.join("d.sock");
+    let listener = UnixListener::bind(&deaf).unwrap();
+    std::thread::spawn(move || {
+        // `hello` once, then no connection is ever accepted again.
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let answer = Answer::Hello {
+            label: "studio".to_string(),
+            started: 100,
+        };
+        let _ = (&stream).write_all(answer.to_line().as_bytes());
+        loop {
+            std::thread::park();
+        }
+    });
+    for socket in [&silent, &deaf] {
+        let mut cmd = rig.client(&[]);
+        cmd.env("SOPEN_ORIGIN_SOCK", socket);
+        let out = run(cmd, &["a.txt"]);
+        assert_eq!(out.code(), Some(1), "{}: {}", socket.display(), out.stderr);
+        assert_eq!(
+            out.stderr,
+            "sopen: the session to studio did not answer the open within 10 s\n"
+        );
+    }
+    assert_eq!(opened(&a).len(), 1);
+}
+
+/// A file name's control bytes (ESC, an OSC title sequence, BEL) never reach the terminal from an
+/// error about it: they print as U+FFFD.
+#[test]
+fn a_file_names_control_bytes_never_reach_the_terminal() {
+    let rig = Rig::new();
+    let socket = rig.base.join("e.sock");
+    let a = stand_in(&socket, "studio", 100, ended(0));
+    let dangling = "\u{1b}]0;owned\u{7}.txt";
+    std::os::unix::fs::symlink(rig.files.join("nowhere"), rig.files.join(dangling)).unwrap();
+    let looping = "loop\u{1b}[2J";
+    std::os::unix::fs::symlink(rig.files.join(looping), rig.files.join(looping)).unwrap();
+    for name in [dangling, looping] {
+        let mut cmd = rig.client(&[]);
+        cmd.env("SOPEN_ORIGIN_SOCK", &socket);
+        let out = run(cmd, &[name]);
+        assert_eq!(out.code(), Some(1), "{:?}", out.stderr);
+        assert!(
+            !out.stderr.contains(['\u{1b}', '\u{7}']),
+            "{:?}",
+            out.stderr
+        );
+        assert!(out.stderr.contains('\u{fffd}'), "{:?}", out.stderr);
+    }
+    assert_eq!(seen(&a), []);
+}
+
+/// A tmux hint's marker of a shell that is gone is removed when the next one is written.
+#[test]
+fn a_gone_shells_tmux_marker_is_removed() {
+    let rig = Rig::new();
+    let _a = stand_in(&rig.sock(1), "studio", 100, ended(0));
+    rig.file("a.txt");
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let stale = rig.run_dir().join(format!(".tmux-hint-{}", gone.id()));
+    std::fs::write(&stale, b"").unwrap();
+    // The client's parent is this test's process: its marker is the one written.
+    let mine = rig
+        .run_dir()
+        .join(format!(".tmux-hint-{}", std::process::id()));
+    let mut cmd = rig.client(&[]);
+    cmd.env("TMUX", "/tmp/tmux-1/default,1,0");
+    let out = run(cmd, &["a.txt"]);
+    assert_eq!(out.code(), Some(0), "{}", out.stderr);
+    assert!(!stale.exists(), "the gone shell's marker is removed");
+    assert!(mine.exists(), "this shell's marker is written");
 }

@@ -11,10 +11,15 @@ repository = "https://github.com/2lab-ai/sopen"
 # `sopen B` (`.prd/16-sopen-ssh.md` §5): the client sopen puts on B and the protocol both sides
 # speak are crates of their own, std only. `default-members` keeps every plain `cargo` command —
 # and this package's build.rs, which links sherpa-onnx — on the app alone; the crates are built
-# and tested with `-p` (`.github/workflows/clients.yml`, `just check`).
+# and tested with `-p` (`.github/workflows/clients.yml`, `just check`). This package, the root,
+# is a member without being listed: a `"."` in `members` would cover every folder below it, and
+# the worktrees under `.worktrees/` (a branch from before this table) would then fail as packages
+# that believe they are in this workspace — `exclude` keeps them out only while no member covers
+# them.
 [workspace]
-members = [".", "crates/origin-proto", "crates/sopen-remote"]
+members = ["crates/origin-proto", "crates/sopen-remote"]
 default-members = ["."]
+exclude = [".worktrees"]
 
 [features]
 default = ["stems"]

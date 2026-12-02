@@ -62,10 +62,11 @@ we add X" question; the browser workstream (modes, git panel, file keys, directo
 
 ```sh
 just check   # cargo fmt --check · cargo clippy --all-targets --locked -- -D warnings · cargo test --locked
+             # · the same clippy and test with -p origin-proto -p sopen-remote
 ```
 
-`just check` also runs clippy and `cargo test --locked -p origin-proto -p sopen-remote`: the `sopen B`
-crates under `crates/`, which plain `cargo` commands leave out (`default-members`), as `clients.yml` does in CI.
+The `-p` lines are the `sopen B` crates under `crates/`, which plain `cargo` commands leave out
+(`default-members`); `clients.yml` runs them in CI.
 A change is done when the gate is green on macOS and Linux (CI) and, for anything user-visible, a receipt
 exists: a command output or a window screenshot that someone actually looked at. Locally, tests that need ffmpeg,
 zsh, fish, node or OpenSSH's `sftp-server` skip with a note when it is missing; CI installs them (node is on the

@@ -220,10 +220,18 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/remote-clients
 
+      # The embedding test by its full name, and the run must say it ran: a name that matched
+      # nothing would pass with 0 tests.
       - name: Build and test with the clients embedded
+        shell: bash
         env:
           SOPEN_REMOTE_CLIENTS_DIR: ${{ runner.temp }}/remote-clients
         run: |
+          set -euo pipefail
           ls -l "$SOPEN_REMOTE_CLIENTS_DIR"
           cargo build --locked
-          cargo test --locked --lib remote_clients
+          cargo test --locked --lib \
+            remote_clients::tests::the_embedded_clients_are_the_build_folders_files -- --exact \
+            > embed-test.txt 2>&1 || { cat embed-test.txt; exit 1; }
+          cat embed-test.txt
+          grep -q "test result: ok. 1 passed" embed-test.txt

@@ -1,7 +1,8 @@
 //! B's real sopen (16 §3.2): an executable `sopen` found the way `--target` finds one — on `PATH`,
 //! then `forward.rs`'s Homebrew and cargo folders — that is not one of this feature's own files:
 //! not under `~/.local/share/sopen/remote/`, not a launcher (`# sopen-remote launcher` in the
-//! head of a `#!` script), and not this client itself. And the hand-off to it.
+//! head of a `#!` script), and not a build of this client anywhere (two copies on `PATH` would
+//! otherwise run each other forever). And the hand-off to it.
 
 use crate::Context;
 use origin_proto::session::{self, LAUNCHER_MARKER};
@@ -15,6 +16,30 @@ use std::process::Command;
 /// How much of a file's head is read for the launcher's marker. A launcher is a few lines; the
 /// app's binary carries the launcher's text deep inside, never in its first bytes.
 pub const HEAD: usize = 4096;
+
+/// Every build of this client carries these bytes (they are what [`is_client_build`] looks for).
+pub const CLIENT_MARKER: &str =
+    "sopen-remote: the sopen client of a `sopen B` session, never a real sopen";
+
+/// A file larger than this is never taken for a client.
+pub const CLIENT_MAX_BYTES: u64 = 16 << 20;
+
+/// `path` is a build of this client (any copy, any version): a file of at most
+/// [`CLIENT_MAX_BYTES`] that holds [`CLIENT_MARKER`]. Every build holds it — it is what this looks
+/// for. The app holds it too (it embeds the clients) but is far larger, so it stays a real sopen.
+/// No variable is carried across the exec for this: 16 §4 keeps the hand-off's environment B's own.
+pub fn is_client_build(path: &Path) -> bool {
+    let small =
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= CLIENT_MAX_BYTES);
+    if !small {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let marker = CLIENT_MARKER.as_bytes();
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
 
 /// B's real sopen, if there is one.
 pub fn find(ctx: &Context) -> Option<PathBuf> {
@@ -55,13 +80,8 @@ pub fn is_ours(path: &Path, ctx: &Context) -> bool {
             return true;
         }
     }
-    if is_launcher(path) {
-        return true;
-    }
-    // This client itself, wherever it was put (not exec'd again: it would only look again).
-    let me = ctx.exe.as_ref().and_then(|exe| std::fs::metadata(exe).ok());
-    let it = std::fs::metadata(path).ok();
-    matches!((me, it), (Some(me), Some(it)) if me.dev() == it.dev() && me.ino() == it.ino())
+    // This client itself and any other copy of it, wherever it was put.
+    is_launcher(path) || is_client_build(path)
 }
 
 /// `path` is a launcher: a `#!` script with the marker line in its first [`HEAD`] bytes.

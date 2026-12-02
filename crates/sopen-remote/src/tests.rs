@@ -2,7 +2,7 @@
 //! the hop guard. The client as a process is `tests/client.rs`.
 
 use crate::args::{classify, is_foreign, Command};
-use crate::real::{is_launcher, may_exec, HEAD};
+use crate::real::{is_client_build, is_launcher, may_exec, CLIENT_MARKER, CLIENT_MAX_BYTES, HEAD};
 use origin_proto::session::LAUNCHER_MARKER;
 use origin_proto::Flags;
 use std::ffi::OsString;
@@ -229,4 +229,26 @@ fn fixed_paths_move_under_the_test_root() {
         ctx.rooted(Path::new("/tmp/sopen-1")),
         Path::new("/r/tmp/sopen-1")
     );
+}
+
+/// A copy of this client anywhere is not a real sopen (two copies on PATH would run each other):
+/// known by the marker every build carries, in a file no larger than a client. The app embeds the
+/// clients, so it carries the marker too, but it is far larger.
+#[test]
+fn a_copy_of_the_client_is_known_by_its_marker() {
+    let dir = Scratch::new("copy");
+    // (The built client itself, and copies of it, are `tests/client.rs`'s.)
+    let small = dir.0.join("small");
+    std::fs::write(&small, format!("\x7fELF..{CLIENT_MARKER}..")).unwrap();
+    assert!(is_client_build(&small));
+    // Over the size bound (sparse: nothing is written past the marker).
+    let large = dir.0.join("large");
+    let file = std::fs::File::create(&large).unwrap();
+    std::io::Write::write_all(&mut &file, CLIENT_MARKER.as_bytes()).unwrap();
+    file.set_len(CLIENT_MAX_BYTES + 1).unwrap();
+    assert!(!is_client_build(&large));
+    let other = dir.0.join("other");
+    std::fs::write(&other, b"\x7fELF and nothing of ours").unwrap();
+    assert!(!is_client_build(&other));
+    assert!(!is_client_build(&dir.0.join("missing")));
 }

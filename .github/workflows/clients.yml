@@ -84,11 +84,15 @@ jobs:
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/sopen-remote"
           file "$bin"
-          # Linux: static, nothing for B's loader to find.
-          if [ "${{ runner.os }}" = Linux ] && readelf -d "$bin" | grep -q NEEDED; then
-            readelf -d "$bin"
-            echo "::error::the Linux client links a shared library"
-            exit 1
+          # Linux: static, nothing for B's loader to find. readelf's output goes to a file first:
+          # a missing readelf fails the step here, and no pipe can end early.
+          if [ "${{ runner.os }}" = Linux ]; then
+            readelf -d "$bin" > dynamic.txt
+            if grep -q NEEDED dynamic.txt; then
+              cat dynamic.txt
+              echo "::error::the Linux client links a shared library"
+              exit 1
+            fi
           fi
           cp "$bin" "client-${{ matrix.name }}"
 

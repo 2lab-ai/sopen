@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 /// the scan's 200 ms (16 names no figure for it).
 pub const ENV_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The most sockets one scan asks.
-pub const MAX_SCANNED: usize = 64;
+/// The most sockets asked at once (one thread each); a scan asks every socket, batch after batch,
+/// each batch within [`SCAN_HELLO_TIMEOUT`].
+pub const PROBE_BATCH: usize = 64;
 
 /// The session found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,18 +75,39 @@ pub fn hint(ctx: &Context, found: &Found) {
     let Some(dir) = found.socket.parent() else {
         return;
     };
-    let marker = dir.join(format!(
-        ".tmux-hint-{}",
-        std::os::unix::process::parent_id()
-    ));
+    let shell = std::os::unix::process::parent_id();
     let first = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(marker)
+        .open(dir.join(format!("{HINT_MARKER}{shell}")))
         .is_ok();
     if first {
         crate::say(TMUX_HINT);
+        forget_gone_shells(dir, shell);
+    }
+}
+
+/// The name of a tmux hint's marker, before the shell's process id.
+const HINT_MARKER: &str = ".tmux-hint-";
+
+/// Removes the markers of shells that are gone (no process has their id), so they do not pile up.
+fn forget_gone_shells(dir: &Path, shell: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(HINT_MARKER))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != shell && crate::sys::process_is_gone(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -172,13 +194,13 @@ fn scan(ctx: &Context) -> Result<Found, Missing> {
             }
         }
     }
-    candidates.truncate(MAX_SCANNED);
-    let sockets: Vec<PathBuf> = candidates.iter().map(|(path, ..)| path.clone()).collect();
+    let mut probes = Vec::with_capacity(candidates.len());
+    for batch in candidates.chunks(PROBE_BATCH) {
+        let sockets: Vec<PathBuf> = batch.iter().map(|(path, ..)| path.clone()).collect();
+        probes.extend(probe_all(&sockets, SCAN_HELLO_TIMEOUT));
+    }
     let mut live = Vec::new();
-    for ((path, dev, ino), probe) in candidates
-        .into_iter()
-        .zip(probe_all(&sockets, SCAN_HELLO_TIMEOUT))
-    {
+    for ((path, dev, ino), probe) in candidates.into_iter().zip(probes) {
         match probe {
             Probe::Live(label, started) => live.push(Found {
                 socket: path,

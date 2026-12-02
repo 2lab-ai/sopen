@@ -13,7 +13,8 @@
 //!
 //! The scan reads fixed absolute paths (`/tmp/sopen-<uid>`, the Homebrew folders): the tests set
 //! `SOPEN_REMOTE_TEST_ROOT=<folder>` to have them read under that folder instead, so no test
-//! reaches a real sopen or a real session on the machine it runs on.
+//! reaches a real sopen or a real session on the machine it runs on. Only a debug build (the
+//! tests') reads it; the release clients B gets do not.
 
 pub mod args;
 pub mod discover;
@@ -46,8 +47,6 @@ pub struct Context {
     /// `/`, or [`TEST_ROOT_ENV`]'s folder.
     pub root: PathBuf,
     pub uid: u32,
-    /// This client's own file (never a real sopen).
-    pub exe: Option<PathBuf>,
 }
 
 impl Context {
@@ -61,9 +60,11 @@ impl Context {
             xdg_runtime_dir: set("XDG_RUNTIME_DIR").map(PathBuf::from),
             path: set("PATH"),
             tmux: set("TMUX").is_some(),
-            root: set(TEST_ROOT_ENV).map_or_else(|| PathBuf::from("/"), PathBuf::from),
+            // Read by a debug build only (the tests'), never by the release clients B gets.
+            root: set(TEST_ROOT_ENV)
+                .filter(|_| cfg!(debug_assertions))
+                .map_or_else(|| PathBuf::from("/"), PathBuf::from),
             uid: sys::uid(),
-            exe: std::env::current_exe().ok(),
         }
     }
 
@@ -116,9 +117,23 @@ pub fn run(args: &[OsString], ctx: &Context) -> u8 {
     }
 }
 
-/// `sopen: <line>` on the standard error; a closed one is not an error.
+/// `sopen: <line>` on the standard error, [`printable`]; a closed one is not an error.
 pub fn say(line: &str) {
-    let _ = writeln!(std::io::stderr(), "sopen: {line}");
+    let _ = writeln!(std::io::stderr(), "sopen: {}", printable(line));
+}
+
+/// `text` as a terminal may show it: a control or bidi character (a file name's ESC, an OSC
+/// sequence, BEL; anything A sent) becomes U+FFFD.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || origin_proto::is_bidi_control(c) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// `line` on the standard output; a closed one is not an error (never `println!`, which would
