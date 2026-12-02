@@ -3048,6 +3048,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "origin-proto"
+version = "0.1.0"
+
+[[package]]
 name = "os_pipe"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3947,6 +3951,7 @@ dependencies = [
  "openssh",
  "openssh-sftp-client",
  "openssh-sftp-client-lowlevel",
+ "origin-proto",
  "png",
  "ratatui-core",
  "rfd",
@@ -3961,6 +3966,13 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "winit",
+]
+
+[[package]]
+name = "sopen-remote"
+version = "0.1.0"
+dependencies = [
+ "origin-proto",
 ]
 
 [[package]]

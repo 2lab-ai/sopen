@@ -62,8 +62,11 @@ we add X" question; the browser workstream (modes, git panel, file keys, directo
 
 ```sh
 just check   # cargo fmt --check · cargo clippy --all-targets --locked -- -D warnings · cargo test --locked
+             # · the same clippy and test with -p origin-proto -p sopen-remote
 ```
 
+The `-p` lines are the `sopen B` crates under `crates/`, which plain `cargo` commands leave out
+(`default-members`); `clients.yml` runs them in CI.
 A change is done when the gate is green on macOS and Linux (CI) and, for anything user-visible, a receipt
 exists: a command output or a window screenshot that someone actually looked at. Locally, tests that need ffmpeg,
 zsh, fish, node or OpenSSH's `sftp-server` skip with a note when it is missing; CI installs them (node is on the
@@ -76,7 +79,9 @@ CJK faces run there, and skip locally where the font is not installed. The
 separation tests (`sopen stems`) need the model: they skip unless `SOPEN_STEMS_MODEL` names it; CI downloads it (cached, its
 SHA-256 checked) and sets `SOPEN_REQUIRE_STEMS=1`. The default build links sherpa-onnx (feature `stems`,
 downloaded and checked by build.rs; `SHERPA_ONNX_LIB_DIR` for offline builds); `cargo build
---no-default-features` builds without it.
+--no-default-features` builds without it. `SOPEN_REMOTE_CLIENTS_DIR=<folder>` at build time embeds the four
+B-side clients `.github/workflows/clients.yml` builds (`client-<os>-<arch>`, each with its SHA-256; all four or
+the build fails, `src/remote_clients.rs`), as the preview and release builds do; without it a binary carries none.
 
 ## Rules
 

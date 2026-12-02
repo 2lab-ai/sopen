@@ -262,6 +262,8 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 fn main() -> ExitCode {
+    // The app's marker and the embedded clients stay in the binary (`remote_clients`).
+    sopen::remote_clients::keep_in_binary();
     // `--state-stdin`: its relayed output is passed on to the session to the last byte when
     // `main` ends, a panic's message included (a no-op for any other run).
     let _relayed = gui::switch_host::EndOfRun;

@@ -23,6 +23,14 @@ jobs:
   gate:
     uses: ./.github/workflows/ci.yml
 
+  # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5), built for this publish; the build
+  # jobs embed it. `clients-*`, never `sopen-*`: the publish and tap-bump steps take their assets
+  # by that name. It does not wait for the gate.
+  clients:
+    uses: ./.github/workflows/clients.yml
+    with:
+      artifact-prefix: clients
+
   preflight:
     runs-on: ubuntu-latest
     permissions:
@@ -52,7 +60,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    needs: preflight
+    needs: [preflight, clients]
     permissions:
       contents: read
     strategy:
@@ -107,7 +115,17 @@ jobs:
         with:
           key: preview-${{ matrix.target }}
 
+      # The four clients `clients` built, one folder for build.rs (all four or the build fails).
+      - name: Download the remote clients
+        uses: actions/download-artifact@v4
+        with:
+          pattern: clients-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/remote-clients
+
       - name: Build
+        env:
+          SOPEN_REMOTE_CLIENTS_DIR: ${{ runner.temp }}/remote-clients
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package artifact
@@ -115,6 +133,16 @@ jobs:
         run: |
           set -euo pipefail
           cp "target/${{ matrix.target }}/release/sopen" "${{ matrix.name }}"
+          # The app carries its four clients' markers, one each, and its own once: a build without
+          # its clients, or one that lost its marker, is never published (each match counted, not
+          # each line; a test holds these lines to the code).
+          # shellcheck disable=SC2016 # the backquotes are the marker's own text
+          clients=$( { LC_ALL=C grep -aoF 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
+          app=$( { LC_ALL=C grep -aoF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
+          if [ "$clients" != 4 ] || [ "$app" != 1 ]; then
+            echo "::error::${{ matrix.name }} holds $clients client markers and $app app markers, not 4 and 1"
+            exit 1
+          fi
           if [ "${{ runner.os }}" = "Linux" ]; then
             sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256"
           else

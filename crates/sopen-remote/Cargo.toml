@@ -1,0 +1,22 @@
+[package]
+name = "sopen-remote"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "The sopen client a `sopen B` session puts on B: opens B's files on A (.prd/16-sopen-ssh.md §4)"
+
+[lib]
+name = "sopen_remote"
+path = "src/lib.rs"
+
+# Not `sopen`: the app's binary shares the workspace's target folder. On B it is installed as
+# `~/.local/share/sopen/remote/<sha12>/sopen` (16 §3.4).
+[[bin]]
+name = "sopen-remote"
+path = "src/main.rs"
+
+# Std only (16 §5), and the protocol's one copy.
+[dependencies]
+origin-proto = { path = "../origin-proto" }
