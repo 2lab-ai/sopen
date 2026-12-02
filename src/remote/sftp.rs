@@ -222,6 +222,48 @@ async fn start_sftp(session: Arc<openssh::Session>, writes: Arc<Writes>) -> Resu
     start_on(stdin, stdout, listening, keep, exited, writes).await
 }
 
+/// The SFTP subsystem through the master only (16 §6): `ssh <master-only options> -T -s <dest>
+/// -- sftp`, run here ([`own_subsystem_args`]) — never the crate's ssh — then the client on its
+/// pipes as [`start_sftp`] does.
+async fn start_sftp_own(args: Vec<OsString>, writes: Arc<Writes>) -> Result<Sftp> {
+    crate::debug!(
+        "{}",
+        crate::render_command(std::ffi::OsStr::new("ssh"), &args)
+    );
+    let mut child = tokio::process::Command::new("ssh")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("cannot run ssh")?;
+    let listening = child.stderr.take().and_then(listen);
+    let stdin = child
+        .stdin
+        .take()
+        .context("the sftp subsystem has no stdin")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("the sftp subsystem has no stdout")?;
+    let child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let keep = openssh_sftp_client::SftpAuxiliaryData::Arced(child.clone());
+    let exited = move || {
+        let taken = child.lock().unwrap_or_else(|p| p.into_inner()).take();
+        taken.map(|mut c| async move { c.wait().await.map_err(openssh::Error::ChildIo) })
+    };
+    start_on(stdin, stdout, listening, keep, exited, writes).await
+}
+
+/// The words of a master-only SFTP channel's ssh (16 §6): the master's `-S` and
+/// [`MASTER_ONLY_OPTIONS`], no terminal, the subsystem.
+pub(crate) fn own_subsystem_args(config: &SshConfig, dest: &str) -> Vec<OsString> {
+    let mut args = connection_args_for(config);
+    args.extend(["-T", "-s", dest, "--", "sftp"].map(OsString::from));
+    args
+}
+
 /// The client on a subsystem's pipes ([`start_sftp`]'s second half; tests give it a child of
 /// their own). A start that fails says how the subsystem ended (`exited`: its exit, taken
 /// from whoever keeps it) and what it said on its stderr.
@@ -308,26 +350,53 @@ fn timed_out(what: &str, limit: Duration) -> anyhow::Error {
 impl SftpRemote {
     /// Attaches to (or starts) the ssh master for `spec` and opens an SFTP channel over it.
     pub fn connect(spec: &RemoteSpec, state_dir: &Path) -> Result<Self> {
+        let config = ssh_config(&spec.destination(), state_dir)?;
+        Self::connect_on(spec, &config)
+    }
+
+    /// [`SftpRemote::connect`] with `ssh -G`'s answer already read (`sopen B` reads it once for
+    /// its own steps too, 16 §3.1). Under `--from-origin` ([`master_only`]) the master is never
+    /// started, and the SFTP channels are ssh runs of sopen's own with the master-only options:
+    /// the crate's `Session::resume` passes `-S <ctl> -o BatchMode=yes` and a destination of
+    /// `none`, so with the master gone its ssh would connect afresh (16 §6).
+    pub(crate) fn connect_on(spec: &RemoteSpec, config: &SshConfig) -> Result<Self> {
         let dest = spec.destination();
-        let config = ssh_config(&dest, state_dir)?;
-        ensure_master(&dest, &config)?;
+        ensure_master(&dest, config)?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("cannot start the async runtime")?;
-        // `resume` attaches to our master and never tears it down on drop; closing the session
-        // closes only the sftp channel (`Session::from_session` would `-O exit` the shared master).
-        let session = Arc::new(openssh::Session::resume(
-            config.control_path.into_boxed_path(),
-            None,
-        ));
         let writes = Arc::new(Writes::default());
-        let started = rt.block_on(within(
-            META_TIMEOUT,
-            start_sftp(session.clone(), writes.clone()),
-        ));
+        let (started, plain) = if config.master_only {
+            let args = own_subsystem_args(config, &dest);
+            let started = rt.block_on(within(
+                META_TIMEOUT,
+                start_sftp_own(args.clone(), writes.clone()),
+            ));
+            (started, rename::Slot::own(args))
+        } else {
+            // `resume` attaches to our master and never tears it down on drop; closing the
+            // session closes only the sftp channel (`Session::from_session` would `-O exit` the
+            // shared master).
+            let session = Arc::new(openssh::Session::resume(
+                config.control_path.clone().into_boxed_path(),
+                None,
+            ));
+            let started = rt.block_on(within(
+                META_TIMEOUT,
+                start_sftp(session.clone(), writes.clone()),
+            ));
+            (started, rename::Slot::over(session))
+        };
         let sftp = match started {
-            Ok(r) => r.map_err(|e| anyhow!("cannot start sftp on {}: {e:#}", spec.label()))?,
+            Ok(r) => r.map_err(|e| match config.master_only {
+                // The master's channel would not open: the session the owner opened is gone.
+                true => {
+                    crate::debug!("sftp {}: {e:#}", spec.label());
+                    session_ended(&dest)
+                }
+                false => anyhow!("cannot start sftp on {}: {e:#}", spec.label()),
+            })?,
             Err(()) => {
                 return Err(timed_out(
                     &format!("starting sftp on {}", spec.label()),
@@ -349,7 +418,7 @@ impl SftpRemote {
             sftp: Some(sftp),
             fs: Some(fs),
             writes,
-            plain: rename::Slot::over(session),
+            plain,
             #[cfg(test)]
             stats: 0,
             #[cfg(test)]
@@ -562,16 +631,77 @@ impl Drop for SftpRemote {
 }
 
 /// What `ssh -G` says about the destination that sopen needs.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SshConfig {
     pub(crate) control_path: PathBuf,
     /// The user's config sets ConnectTimeout; sopen then leaves it alone.
     pub(crate) connect_timeout_set: bool,
+    /// `remotecommand`, when the config sets one (`sopen B`'s session runs it, 16 §2).
+    pub(crate) remote_command: Option<String>,
+    /// `requesttty` as `ssh -G` prints it — `auto`, `true`, `false` or `force` (16 §3.6).
+    pub(crate) request_tty: String,
+    /// `--from-origin` (16 §6, [`master_only`]): this destination is reached through the
+    /// session's master and nothing else — never started, never `ControlMaster=auto`.
+    pub(crate) master_only: bool,
+}
+
+/// What every ssh a `--from-origin` run starts for B carries (16 §6): the session's master, never
+/// one of its own (`ControlMaster=no`), and a proxy that fails, so a master that is gone makes
+/// ssh fail instead of connecting afresh — a command-line `ProxyCommand` wins over the config's
+/// `ProxyJump`, which ssh reads after it — nothing asked, and no `RemoteCommand` of the config's
+/// (ssh refuses one beside a subsystem or a command: "Cannot execute command-line and remote
+/// command").
+pub const MASTER_ONLY_OPTIONS: [&str; 8] = [
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ProxyCommand=false",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "RemoteCommand=none",
+];
+
+/// `--from-origin`'s destination and the session's control path ([`master_only`]).
+struct MasterOnly {
+    dest: String,
+    control: PathBuf,
+}
+
+static MASTER_ONLY: std::sync::OnceLock<MasterOnly> = std::sync::OnceLock::new();
+
+/// `--from-origin <dest>` (16 §6): from now on, in this process, every ssh run for `dest` goes
+/// through the session's master at `control` and nothing else ([`MASTER_ONLY_OPTIONS`]); its
+/// start is never tried. Set once.
+pub fn master_only(dest: &str, control: PathBuf) -> Result<()> {
+    let wanted = MasterOnly {
+        dest: dest.to_string(),
+        control,
+    };
+    match MASTER_ONLY.set(wanted) {
+        Ok(()) => Ok(()),
+        Err(_) => bail!("the master-only destination is already set"),
+    }
+}
+
+/// What a master-only run says once the session's master is gone (16 §6).
+pub fn session_ended(dest: &str) -> anyhow::Error {
+    anyhow!("the session to {dest} has ended")
 }
 
 /// `ControlPath=<state>/cm-%C` expanded by ssh itself (`ssh -G` prints the expanded value).
 /// `pub(crate)` for `remote::exec`, which builds a git command's arguments from it (03 §3.2).
 pub(crate) fn ssh_config(dest: &str, state_dir: &Path) -> Result<SshConfig> {
+    if let Some(only) = MASTER_ONLY.get().filter(|only| only.dest == dest) {
+        // Nothing of the owner's config is read for it: the session's master is the way.
+        return Ok(SshConfig {
+            control_path: only.control.clone(),
+            connect_timeout_set: true,
+            remote_command: None,
+            request_tty: "false".to_string(),
+            master_only: true,
+        });
+    }
     create_private_dir(state_dir)?;
     let pattern = state_dir.join("cm-%C");
     let out = Command::new("ssh")
@@ -609,9 +739,16 @@ fn parse_ssh_g(stdout: &str) -> Result<SshConfig> {
         .map(PathBuf::from)
         .context("ssh -G printed no controlpath")?;
     let connect_timeout_set = value("connecttimeout").is_some_and(|v| v != "none");
+    let remote_command = value("remotecommand")
+        .filter(|v| !v.is_empty() && *v != "none")
+        .map(str::to_string);
+    let request_tty = value("requesttty").unwrap_or("auto").to_string();
     Ok(SshConfig {
         control_path,
         connect_timeout_set,
+        remote_command,
+        request_tty,
+        master_only: false,
     })
 }
 
@@ -692,11 +829,15 @@ pub fn connection_args(dest: &str, state_dir: &Path) -> Result<Vec<OsString>> {
     Ok(connection_args_for(&ssh_config(dest, state_dir)?))
 }
 
-fn connection_args_for(config: &SshConfig) -> Vec<OsString> {
+pub(crate) fn connection_args_for(config: &SshConfig) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-S"),
         config.control_path.clone().into_os_string(),
     ];
+    if config.master_only {
+        args.extend(MASTER_ONLY_OPTIONS.map(OsString::from));
+        return args;
+    }
     args.extend(master_options(config).into_iter().map(OsString::from));
     args
 }
@@ -745,6 +886,7 @@ fn stat_of(meta: &MetaData) -> Stat {
         is_dir: kind.is_some_and(|t| t.is_dir()),
         is_file: kind.is_some_and(|t| t.is_file()),
         is_symlink: kind.is_some_and(|t| t.is_symlink()),
+        is_socket: kind.is_some_and(|t| t.is_socket()),
         size: size.unwrap_or(0),
         mtime: mtime
             .map(|t| t.as_system_time())

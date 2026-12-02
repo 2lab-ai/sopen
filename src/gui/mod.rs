@@ -2458,6 +2458,8 @@ pub fn run_window_sized<W: Window + 'static>(
     window: W,
     hooks: &Hooks,
 ) -> Result<()> {
+    // A `--from-origin` run's windows say where the file came from first (16 §6).
+    let title = &crate::origin::title(title);
     let choice = renderer_choice()?;
     // The installed fonts are enumerated while the window starts: its first frame pins its
     // Hangul face (`fonts::pin_hangul`).
@@ -2954,6 +2956,10 @@ static FKEYS: OnceLock<Option<Arc<Feed>>> = OnceLock::new();
 /// This run may open windows: they feed the F-key switch, whose files go in `state_dir` (04
 /// §6.3). Nothing is read or started before the first window.
 pub fn fkeys_for_run(state_dir: PathBuf) {
+    // A `--from-origin` run never touches the switch, as a run a hook drives (16 §6, 11 §7).
+    if crate::origin::from_origin().is_some() {
+        return;
+    }
     *FKEYS_DIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_dir);
 }
 

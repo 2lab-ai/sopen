@@ -3,7 +3,7 @@
 //! `SOPEN_REMOTE_CLIENTS_DIR` names their folder at build time, each with its SHA-256
 //! (`include_bytes!` through `OUT_DIR`). A build without them carries none: [`remote_client`]
 //! answers `None`, and `sopen B` says [`NO_CLIENT`] and runs a plain session. Nothing in this
-//! unit calls it yet (SS-wrap does).
+//! (`origin::login`) reads it.
 
 /// What `sopen B` says when this build carries no client for B.
 pub const NO_CLIENT: &str = "this build carries no remote client";
@@ -25,6 +25,11 @@ include!(concat!(env!("OUT_DIR"), "/remote_clients.rs"));
 /// with `SOPEN_REMOTE_CLIENTS_DIR` would otherwise ship without its clients.
 pub fn keep_in_binary() {
     std::hint::black_box((&APP_MARKER, CLIENTS));
+}
+
+/// Whether this build carries the clients at all (`SOPEN_REMOTE_CLIENTS_DIR` at build time).
+pub fn carries_clients() -> bool {
+    !CLIENTS.is_empty()
 }
 
 /// The client for B's `uname -s` and `uname -m` (16 §3.2's probe), with its SHA-256.

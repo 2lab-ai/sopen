@@ -1902,6 +1902,7 @@ fn stat_of(meta: &std::fs::Metadata) -> Stat {
         is_dir: meta.is_dir(),
         is_file: meta.is_file(),
         is_symlink: meta.file_type().is_symlink(),
+        is_socket: std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()),
         size: meta.len(),
         mtime: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
         mode: meta.permissions().mode() & 0o7777,

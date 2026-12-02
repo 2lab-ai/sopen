@@ -6607,3 +6607,1189 @@ fn the_app_binary_holds_its_marker() {
     };
     assert!(!found.is_null());
 }
+
+// ---------------------------------------------------------------------------------------------
+// `sopen B` / `sopen ssh B` (`.prd/16-sopen-ssh.md` §2, §3; SS-1, SS-2, SS-5). `ssh` is a stand-in
+// that records every call's words (`calls`, each call's words a line each, then `---`) and plays
+// the master: `-O check` answers while `master` exists, `-f -N` makes it (and adds a line to
+// `logins`), `-O forward -R <B sock>:<A sock>` moves the socket the test bound at `pre.sock` to
+// B's path (as sshd makes it there; `FAKE_FORWARD_REFUSE=1`: exit 255 as a server that refuses
+// stream-local forwarding), `-O cancel` answers. A subsystem call (`-s`) is this machine's
+// OpenSSH `sftp-server`, so B's files are this machine's, under `b/`. A command runs as sshd runs
+// it — the words after `--` joined by spaces, `sh -c "<line>"` — with B's home `b/`, B's runtime
+// folder `x/`, a PATH of a few tools (and `b/.local/bin`), and a login shell (`login-shell`) that
+// answers the probe's `printenv PATH` and, as the session's shell, records its words and the
+// session's variables (`session`), says so (`session-started`), holds while `hold` exists and
+// exits with `FAKE_SESSION_EXIT`. The install candidates of the probe are pointed elsewhere, so a
+// sopen on the test machine is never B's real sopen; the client is the debug build's test file
+// (`SOPEN_TEST_REMOTE_CLIENT`).
+
+/// The tools B's commands run besides shell builtins.
+const B_TOOLS: [&str; 9] = [
+    "sh", "uname", "id", "head", "grep", "tail", "printenv", "cat", "env",
+];
+
+/// Where OpenSSH's `sftp-server` may be (`src/remote/sftp.rs`'s list).
+const SFTP_SERVERS: [&str; 4] = [
+    "/usr/libexec/sftp-server",
+    "/usr/lib/openssh/sftp-server",
+    "/usr/libexec/openssh/sftp-server",
+    "/usr/lib/ssh/sftp-server",
+];
+
+/// This machine's `sftp-server`, or `None` (the test skips, unless `SOPEN_REQUIRE_SFTP_SERVER`).
+fn sftp_server() -> Option<&'static str> {
+    let found = SFTP_SERVERS.into_iter().find(|p| Path::new(p).exists());
+    if found.is_none() {
+        assert!(
+            std::env::var_os("SOPEN_REQUIRE_SFTP_SERVER").is_none(),
+            "SOPEN_REQUIRE_SFTP_SERVER is set but there is no sftp-server"
+        );
+        eprintln!("skipping: no sftp-server on this machine");
+    }
+    found
+}
+
+struct OriginSsh {
+    dir: PathBuf,
+    path: String,
+    client: PathBuf,
+    /// The socket the stand-in's forward moves to B's path.
+    _pre: std::os::unix::net::UnixListener,
+}
+
+impl OriginSsh {
+    fn new(home: &Path, server: &str) -> Self {
+        let dir = home.join("o");
+        let bpath = dir.join("bpath");
+        for sub in ["b/.local/bin", "bpath"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        // B's runtime folder: private, as the run folder's check wants its parent's child.
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.join("x"))
+            .unwrap();
+        for tool in B_TOOLS {
+            let real = which(tool).unwrap_or_else(|| panic!("{tool} is not on PATH"));
+            std::os::unix::fs::symlink(real, bpath.join(tool)).unwrap();
+        }
+        let unplug: String = [
+            "/opt/homebrew/bin/sopen",
+            "/usr/local/bin/sopen",
+            "/home/linuxbrew/.linuxbrew/bin/sopen",
+        ]
+        .iter()
+        .map(|p| format!(" -e 's|{p}|{}/not-installed{p}|g'", dir.display()))
+        .collect();
+        let d = dir.display();
+        let sleep = which("sleep").unwrap();
+        write_stub(
+            dir.join("login-shell"),
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = -l ] && [ \"$2\" = -c ]; then exec /bin/sh -c \"$3\"; fi\n\
+                 {{ printf 'args'; printf ' [%s]' \"$@\"; printf '\\n'; \
+                 printf 'sock=%s\\n' \"${{SOPEN_ORIGIN_SOCK-unset}}\"; \
+                 printf 'label=%s\\n' \"${{SOPEN_ORIGIN-unset}}\"; \
+                 printf 'path=%s\\n' \"${{PATH%%:*}}\"; }} > '{d}/session'\n\
+                 : > '{d}/session-started'\n\
+                 while [ -e '{d}/hold' ]; do '{sleep}' 0.05; done\n\
+                 exit \"${{FAKE_SESSION_EXIT:-0}}\"\n",
+                sleep = sleep.display()
+            ),
+        );
+        write_stub(
+            dir.join("ssh"),
+            format!(
+                "#!/bin/sh\n\
+                 {{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; echo ---; }} >> '{d}/calls'\n\
+                 if [ \"$1\" = -G ]; then \
+                 printf 'controlpath {d}/cm\\nconnecttimeout none\\nrequesttty %s\\n' \"${{FAKE_REQUESTTY:-auto}}\"; \
+                 if [ -n \"${{FAKE_REMOTECOMMAND:-}}\" ]; then printf 'remotecommand %s\\n' \"$FAKE_REMOTECOMMAND\"; fi; \
+                 exit 0; fi\n\
+                 op=; spec=; sub=; prev=\n\
+                 for a in \"$@\"; do case $prev in -O) op=$a;; -R) spec=$a;; esac; \
+                 if [ \"$a\" = -s ]; then sub=1; fi; prev=$a; done\n\
+                 case $op in\n\
+                 check) if [ -e '{d}/master' ]; then exit 0; fi; exit 255 ;;\n\
+                 forward) if [ -n \"${{FAKE_FORWARD_REFUSE:-}}\" ]; then \
+                 echo 'mux_client_forward_request: forwarding request failed' >&2; exit 255; fi; \
+                 mv '{d}/pre.sock' \"${{spec%:*}}\"; exit 0 ;;\n\
+                 cancel) exit 0 ;;\n\
+                 '') ;;\n\
+                 *) exit 255 ;;\n\
+                 esac\n\
+                 case \" $* \" in *' -f -N '*) : > '{d}/master'; echo login >> '{d}/logins'; exit 0 ;; esac\n\
+                 if [ -n \"$sub\" ]; then exec '{server}'; fi\n\
+                 while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n\
+                 shift\n\
+                 line=$(printf '%s' \"$*\" | sed{unplug})\n\
+                 case $line in *sopen-probe*) if [ -n \"${{FAKE_PROBE_FLOOD:-}}\" ]; then exec '{yes}'; fi;; esac\n\
+                 HOME='{d}/b' XDG_RUNTIME_DIR='{d}/x' SHELL='{d}/login-shell' \
+                 PATH='{d}/b/.local/bin:{bpath}' exec /bin/sh -c \"$line\"\n",
+                bpath = bpath.display(),
+                yes = which("yes").unwrap().display()
+            ),
+        );
+        let client = dir.join("client");
+        std::fs::write(&client, b"\x7fELF the test's client").unwrap();
+        let pre = std::os::unix::net::UnixListener::bind(dir.join("pre.sock")).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self {
+            dir,
+            path,
+            client,
+            _pre: pre,
+        }
+    }
+
+    /// `sopen <args>` as the owner runs it, the stand-in first on PATH.
+    fn command(&self, home: &Path, args: &[&str]) -> Command {
+        let mut cmd = sopen_command(home);
+        cmd.args(args)
+            .env("PATH", &self.path)
+            .env("HOME", home.join("a-home"))
+            .env("SOPEN_TEST_REMOTE_CLIENT", &self.client);
+        cmd
+    }
+
+    /// Every call's words.
+    fn calls(&self) -> Vec<Vec<String>> {
+        let text = std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default();
+        text.split("---\n")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.lines().map(str::to_string).collect())
+            .collect()
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+
+    fn cm(&self) -> String {
+        self.dir.join("cm").display().to_string()
+    }
+
+    /// The `-O <op>` calls, in order.
+    fn ops(&self) -> Vec<Vec<String>> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.iter().any(|w| w == "-O"))
+            .collect()
+    }
+
+    /// The forward's spec (`-R`'s word): B's socket, then A's.
+    fn forward(&self) -> Option<(String, String)> {
+        let call = self
+            .ops()
+            .into_iter()
+            .find(|c| c.contains(&"forward".into()))?;
+        let spec = call[call.iter().position(|w| w == "-R")? + 1].clone();
+        let (b, a) = spec.rsplit_once(':')?;
+        Some((b.to_string(), a.to_string()))
+    }
+
+    /// Waits for the session's shell to be running (a ceiling only).
+    fn wait_session(&self) {
+        let until = std::time::Instant::now() + HANG_GUARD;
+        while !self.dir.join("session-started").exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the session did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// The master's options as `connection_args` gives them for the stand-in's control path.
+fn master_args(cm: &str) -> Vec<String> {
+    let mut args = vec!["-S".to_string(), cm.to_string()];
+    for opt in [
+        "ControlMaster=auto",
+        "ControlPersist=60s",
+        "ServerAliveInterval=10",
+        "ServerAliveCountMax=3",
+        "ConnectTimeout=15",
+    ] {
+        args.extend(["-o".to_string(), opt.to_string()]);
+    }
+    args
+}
+
+/// SS-1: every step's exact words — `ssh -G`, the master (the one login), the session's SFTP,
+/// the probe, the forward on the master, the session with BOOT — and the end: `-O check`, `-O
+/// cancel`, B's socket removed over SFTP, A's listener gone; the session's code is sopen's.
+#[test]
+fn ss1_every_step_on_the_master_and_the_end() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let out = finished(
+        {
+            let mut cmd = ssh.command(tmp.path(), &["ssh", "box"]);
+            cmd.env("FAKE_SESSION_EXIT", "7");
+            cmd
+        },
+        "sopen ssh box",
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{stderr}");
+    let cm = ssh.cm();
+    let calls = ssh.calls();
+    let state = tmp.path().join("state");
+    assert_eq!(
+        calls[0],
+        ["-G", "-S", &format!("{}/cm-%C", state.display()), "box"]
+    );
+    assert_eq!(calls[1], ["-S", &cm, "-O", "check", "box"]);
+    let mut start = master_args(&cm);
+    start.extend(["-f", "-N", "box"].map(String::from));
+    assert_eq!(calls[2], start, "the master: the one login");
+    assert_eq!(ssh.file("logins").lines().count(), 1);
+    assert_eq!(
+        calls[3],
+        [
+            "-S",
+            &cm,
+            "-o",
+            "BatchMode=yes",
+            "-T",
+            "-p",
+            "9",
+            "-s",
+            "none",
+            "--",
+            "sftp"
+        ]
+    );
+    // The probe: on the master, no terminal, no input.
+    let mut probe = master_args(&cm);
+    probe.extend(
+        [
+            "-T",
+            "-n",
+            "-o",
+            "RemoteCommand=none",
+            "-o",
+            "LogLevel=ERROR",
+            "box",
+            "--",
+            "exec",
+            "'sh'",
+            "'-c'",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(calls[4][..probe.len()], probe[..]);
+    assert_eq!(calls[4].last().unwrap(), "'sopen-probe'");
+    // The forward: B's socket in B's runtime folder, A's in A's state folder.
+    let (b_sock, a_sock) = ssh.forward().expect("a forward");
+    let run = ssh.dir.join("x/sopen");
+    assert!(
+        b_sock.starts_with(&format!("{}/", run.display())),
+        "{b_sock}"
+    );
+    let name = b_sock.rsplit('/').next().unwrap();
+    assert!(
+        name.len() == 21
+            && name.ends_with(".sock")
+            && name[..16].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{name}"
+    );
+    assert_eq!(a_sock, format!("{}/rev-{}", state.display(), name));
+    let spec = format!("{b_sock}:{a_sock}");
+    assert_eq!(calls[5], ["-S", &cm, "-O", "forward", "-R", &spec, "box"]);
+    // The session.
+    let session = &calls[6];
+    let mut head = master_args(&cm);
+    head.extend(
+        [
+            "-T",
+            "-o",
+            "RemoteCommand=none",
+            "box",
+            "--",
+            "exec",
+            "'sh'",
+            "'-c'",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(session[..head.len()], head[..], "{session:?}");
+    let client_dir = ssh.dir.join("b/.local/share/sopen/remote");
+    let words = &session[head.len() + 1..];
+    assert_eq!(words[0], "'sopen-ssh'");
+    assert_eq!(words[1], format!("'{b_sock}'"));
+    assert!(
+        words[3].starts_with(&format!("'{}/", client_dir.display())),
+        "{words:?}"
+    );
+    assert_eq!(words[4], "''");
+    // The end.
+    assert_eq!(calls[7], ["-S", &cm, "-O", "check", "box"]);
+    assert_eq!(calls[8], ["-S", &cm, "-O", "cancel", "-R", &spec, "box"]);
+    assert_eq!(calls.len(), 9, "{calls:?}");
+    assert!(!Path::new(&b_sock).exists(), "B's socket removed");
+    assert!(!Path::new(&a_sock).exists(), "A's listener gone");
+    // What the session's shell had: the socket, the label, the client first on PATH.
+    let rec = ssh.file("session");
+    assert!(rec.contains("args [-l]\n"), "{rec}");
+    assert!(rec.contains(&format!("sock={b_sock}\n")), "{rec}");
+    assert!(!rec.contains("label=unset"), "{rec}");
+    let installed = std::fs::read_dir(&client_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.len() == 12)
+        .unwrap();
+    let dir = client_dir.join(&installed);
+    assert!(rec.contains(&format!("path={}\n", dir.display())), "{rec}");
+    assert_eq!(
+        std::fs::read(dir.join("sopen")).unwrap(),
+        std::fs::read(&ssh.client).unwrap()
+    );
+    // `~/.local/bin` is on B's login PATH and B has no real sopen: the launcher there too.
+    assert!(ssh.dir.join("b/.local/bin/sopen").exists());
+    assert!(
+        stderr.contains(&format!(
+            "from a shell started before this session: {}/sopen --target origin FILE",
+            dir.display()
+        )),
+        "{stderr}"
+    );
+}
+
+/// SS-1: the end on SIGTERM and SIGHUP — `-O check`, `-O cancel`, B's socket removed, A's
+/// listener gone — and 128 + the signal; with the master gone by then, no step is taken and no
+/// login is started.
+#[test]
+fn ss1_the_end_on_a_signal_and_with_the_master_gone() {
+    let Some(server) = sftp_server() else { return };
+    for (signal, master_gone) in [
+        (libc::SIGTERM, false),
+        (libc::SIGHUP, false),
+        (libc::SIGTERM, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = OriginSsh::new(tmp.path(), server);
+        std::fs::write(ssh.dir.join("hold"), b"").unwrap();
+        let mut cmd = ssh.command(tmp.path(), &["ssh", "box"]);
+        // SIGHUP at its default too (a runner started under `nohup` ignores it).
+        default_signals(&mut cmd, &[libc::SIGHUP]);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut guard = Reaped(Some(cmd.spawn().unwrap()));
+        ssh.wait_session();
+        let (b_sock, a_sock) = ssh.forward().unwrap();
+        assert!(Path::new(&b_sock).exists() && Path::new(&a_sock).exists());
+        if master_gone {
+            std::fs::remove_file(ssh.dir.join("master")).unwrap();
+        }
+        let child = guard.0.as_mut().unwrap();
+        // SAFETY: a plain kill(2) on our child.
+        unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        let status = {
+            let until = std::time::Instant::now() + HANG_GUARD;
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < until, "sopen did not end");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        guard.0 = None;
+        assert_eq!(status.code(), Some(128 + signal), "{signal}");
+        let ops = ssh.ops();
+        let last = ops.last().unwrap();
+        assert!(!Path::new(&a_sock).exists(), "A's listener gone");
+        assert_eq!(ssh.file("logins").lines().count(), 1, "no new login");
+        if master_gone {
+            assert_eq!(last, &["-S", &ssh.cm(), "-O", "check", "box"], "{ops:?}");
+            assert!(
+                Path::new(&b_sock).exists(),
+                "nothing reaches B without the master"
+            );
+        } else {
+            assert_eq!(last[..4], ["-S", &ssh.cm(), "-O", "cancel"], "{ops:?}");
+            assert!(!Path::new(&b_sock).exists(), "B's socket removed");
+        }
+        let _ = std::fs::remove_file(ssh.dir.join("hold"));
+    }
+}
+
+/// SS-1: B refusing stream-local forwarding is one warning line and a plain session — no
+/// socket, nothing to cancel.
+#[test]
+fn ss1_a_refused_forward_is_one_warning_and_a_plain_session() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let mut cmd = ssh.command(tmp.path(), &["ssh", "box"]);
+    cmd.env("FAKE_FORWARD_REFUSE", "1");
+    let out = finished(cmd, "sopen ssh box");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    // One line, every line of stderr counted: ssh's own words are in it, not beside it.
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].starts_with("sopen: "), "{stderr}");
+    assert!(lines[0].contains("a plain session"), "{stderr}");
+    assert!(
+        lines[0].contains("mux_client_forward_request: forwarding request failed"),
+        "{stderr}"
+    );
+    let rec = ssh.file("session");
+    assert!(rec.contains("sock=unset\n"), "{rec}");
+    assert!(!ssh.ops().iter().any(|c| c.contains(&"cancel".into())));
+    let state = tmp.path().join("state");
+    assert!(!std::fs::read_dir(&state).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("rev-")));
+}
+
+/// SS-1: a command runs through B's shell (`$SHELL -c`), no terminal; ssh options are refused
+/// with 16 §2's sentence and nothing runs; SS-5: `RequestTTY force` with no terminal here is
+/// `-tt`, and a configured `RemoteCommand` is the command.
+#[test]
+fn ss1_a_command_options_refused_and_request_tty() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let out = finished(
+        ssh.command(tmp.path(), &["ssh", "box", "ls", "-l", "a b"]),
+        "cmd",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(ssh.file("session").contains("args [-c] [ls -l a b]\n"));
+    let session = ssh
+        .calls()
+        .into_iter()
+        .find(|c| c.contains(&"'sopen-ssh'".into()))
+        .unwrap();
+    assert!(session.contains(&"-T".to_string()) && session.contains(&"'ls -l a b'".to_string()));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let out = finished(ssh.command(tmp.path(), &["ssh", "-p", "22", "box"]), "-p");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr).trim_end(),
+        "sopen: ssh: '-p' starts with '-' — ports, users, jump hosts and other options live in \
+         ~/.ssh/config under the alias"
+    );
+    assert!(ssh.calls().is_empty());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let mut cmd = ssh.command(tmp.path(), &["ssh", "box"]);
+    cmd.env("FAKE_REQUESTTY", "force")
+        .env("FAKE_REMOTECOMMAND", "tmux new -A");
+    let out = finished(cmd, "force");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let session = ssh
+        .calls()
+        .into_iter()
+        .find(|c| c.contains(&"'sopen-ssh'".into()))
+        .unwrap();
+    assert!(session.contains(&"-tt".to_string()), "{session:?}");
+    assert!(ssh.file("session").contains("args [-c] [tmux new -A]\n"));
+}
+
+/// SS-2: `sopen box` with `Host box` in `~/.ssh/config` and nothing at `./box` is the login;
+/// `./box` there is the folder; a name that is no alias keeps today's meaning, no ssh.
+#[test]
+fn ss2_sopen_b_routes_by_the_ssh_config_and_dot_b() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let ssh_dir = tmp.path().join("a-home/.ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::write(ssh_dir.join("config"), "Host box\n  User me\n").unwrap();
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut cmd = ssh.command(tmp.path(), &["box"]);
+    cmd.current_dir(&cwd);
+    let out = finished(cmd, "sopen box");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(ssh.calls()[0][0], "-G");
+    assert!(ssh.dir.join("session-started").exists(), "the login");
+
+    std::fs::remove_file(ssh.dir.join("calls")).unwrap();
+    std::fs::create_dir(cwd.join("box")).unwrap();
+    std::fs::write(cwd.join("box/inside.txt"), b"x").unwrap();
+    let mut cmd = ssh.command(tmp.path(), &["box"]);
+    cmd.current_dir(&cwd).env("SOPEN_LIST", "1");
+    let out = finished(cmd, "sopen ./box");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("inside"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(ssh.calls().is_empty(), "the folder, no ssh");
+
+    let mut cmd = ssh.command(tmp.path(), &["nothere"]);
+    cmd.current_dir(&cwd);
+    let out = finished(cmd, "sopen nothere");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(ssh.calls().is_empty(), "not an alias: no ssh");
+}
+
+/// A private sshd on a free loopback port (16 §8 SS-4's master-only receipt): this machine's
+/// `sshd` as this user, a throwaway host key and user key, never the system's sshd; its log
+/// (`-e`, VERBOSE) says every connection and authentication. Killed when this goes.
+struct PrivateSshd {
+    dir: tempfile::TempDir,
+    pid: Option<u32>,
+    /// `ssh` that reads `ssh_config` here (`-F`), first on PATH.
+    path: String,
+}
+
+impl PrivateSshd {
+    /// `None` (a skip, said) without sshd, ssh-keygen or sftp-server, or when it does not start
+    /// — unless `SOPEN_REQUIRE_SSHD` is set.
+    fn start() -> Option<Self> {
+        let required = std::env::var_os("SOPEN_REQUIRE_SSHD").is_some();
+        let skip = |why: &str| {
+            assert!(!required, "SOPEN_REQUIRE_SSHD is set but {why}");
+            eprintln!("skipping: {why}");
+            None
+        };
+        let sshd = ["/usr/sbin/sshd", "/usr/local/sbin/sshd"]
+            .into_iter()
+            .find(|p| Path::new(p).exists());
+        let (Some(sshd), Some(keygen), Some(ssh), Some(server)) =
+            (sshd, which("ssh-keygen"), which("ssh"), sftp_server())
+        else {
+            return skip("no sshd, ssh-keygen, ssh or sftp-server");
+        };
+        // Short: ssh's control socket path must fit 104 bytes.
+        let dir = tempfile::Builder::new()
+            .prefix("so")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let d = dir.path().display().to_string();
+        for key in ["hostkey", "userkey"] {
+            let ok = Command::new(&keygen)
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(dir.path().join(key))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        std::fs::copy(
+            dir.path().join("userkey.pub"),
+            dir.path().join("authorized_keys"),
+        )
+        .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            dir.path().join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hostkey\n\
+                 AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\nStrictModes no\n\
+                 UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+                 PubkeyAuthentication yes\nSubsystem sftp {server}\nLogLevel VERBOSE\n"
+            ),
+        )
+        .unwrap();
+        let user = text(&Command::new("id").arg("-un").output().unwrap().stdout)
+            .trim()
+            .to_string();
+        let host = |name: &str, extra: &str| {
+            format!(
+                "Host {name}\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n{extra}\
+                 IdentityFile {d}/userkey\n  IdentitiesOnly yes\n  UserKnownHostsFile {d}/known\n\
+                 StrictHostKeyChecking no\n  BatchMode yes\n"
+            )
+        };
+        std::fs::write(
+            dir.path().join("ssh_config"),
+            format!(
+                "{}{}",
+                host("jump", "  "),
+                // A `RemoteCommand` as the owner's tmux attach is: ssh refuses it beside a
+                // subsystem or a command, so every master-only ssh must say `none`.
+                host(
+                    "b",
+                    "  ProxyJump jump\n  RemoteCommand echo remote-command-ran\n  "
+                )
+            ),
+        )
+        .unwrap();
+        let log = std::fs::File::create(dir.path().join("sshd.log")).unwrap();
+        let mut child = Command::new(sshd)
+            .args(["-D", "-e", "-f"])
+            .arg(dir.path().join("sshd_config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if child.try_wait().unwrap().is_some() || std::time::Instant::now() > until {
+                let _ = child.kill();
+                let said = std::fs::read_to_string(dir.path().join("sshd.log")).unwrap();
+                return skip(&format!("sshd did not start as this user: {said}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // That probe connection is in the log too: what counts is what comes after it.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        write_stub(
+            dir.path().join("ssh"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{d}/ssh-calls'\nexec '{}' -F '{d}/ssh_config' \"$@\"\n",
+                ssh.display()
+            ),
+        );
+        let path = format!("{d}:{}", std::env::var("PATH").unwrap_or_default());
+        Some(Self {
+            dir,
+            pid: Some(pid),
+            path,
+        })
+    }
+
+    /// Connections and authentications sshd has logged so far.
+    fn seen(&self) -> (usize, usize) {
+        let log = std::fs::read_to_string(self.dir.path().join("sshd.log")).unwrap();
+        (
+            log.matches("Connection from").count(),
+            log.matches("Accepted publickey").count(),
+        )
+    }
+
+    /// Waits until sshd's log has said `n` connections at least (a ceiling only).
+    fn wait_connections(&self, n: usize) {
+        let until = std::time::Instant::now() + HANG_GUARD;
+        while self.seen().0 < n {
+            assert!(std::time::Instant::now() < until, "sshd: {:?}", self.seen());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn ssh(&self) -> Command {
+        let mut cmd = Command::new(self.dir.path().join("ssh"));
+        cmd.stdin(std::process::Stdio::null());
+        cmd
+    }
+
+    fn control(&self) -> PathBuf {
+        self.dir.path().join("ctl")
+    }
+}
+
+impl Drop for PrivateSshd {
+    fn drop(&mut self) {
+        let _ = self
+            .ssh()
+            .arg("-S")
+            .arg(self.control())
+            .args(["-O", "exit", "b"])
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: a plain kill(2) on the sshd this test started.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
+/// SS-4, master-only (16 §6), against a real sshd: with the session's master up, a
+/// `--from-origin` child reads B's folder through it — an alias that reaches B by `ProxyJump`
+/// and has a `RemoteCommand` — and sshd sees no new connection; with the master gone (key authentication still there), the
+/// child fails as `the session to b has ended` and sshd sees nothing at all, and an ssh with the
+/// master-only options fails without connecting — where the same ssh without them does connect.
+#[test]
+fn ss4_master_only_never_connects_afresh() {
+    let Some(sshd) = PrivateSshd::start() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("on-b");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("from-b.txt"), b"x").unwrap();
+    sshd.wait_connections(1);
+    let ctl = sshd.control();
+    let master = sshd
+        .ssh()
+        .arg("-S")
+        .arg(&ctl)
+        .args([
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            "ControlPersist=120",
+            "-f",
+            "-N",
+            "b",
+        ])
+        .status()
+        .unwrap();
+    if !master.success() {
+        // A machine whose sshd runs but will not let this user in (a CI runner's): no receipt.
+        assert!(
+            std::env::var_os("SOPEN_REQUIRE_SSHD").is_none(),
+            "SOPEN_REQUIRE_SSHD is set but the private sshd refused the login"
+        );
+        eprintln!("skipping: the private sshd refused the login");
+        return;
+    }
+    // The probe, the jump host and B: three connections, two authentications.
+    sshd.wait_connections(3);
+    let before = sshd.seen();
+    let child = |home: &Path| {
+        let mut cmd = sopen_command(home);
+        cmd.args(["--here", "--from-origin", "b", "--"])
+            .arg(format!("b:{}", folder.display()))
+            .env("PATH", &sshd.path)
+            .env("SOPEN_ORIGIN_CONTROL", &ctl)
+            .env("SOPEN_LIST", "1")
+            .env("DISPLAY", ":99");
+        finished(cmd, "sopen --from-origin b")
+    };
+    let out = child(tmp.path());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("from-b"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(sshd.seen(), before, "through the master, nothing new");
+    let calls = std::fs::read_to_string(sshd.dir.path().join("ssh-calls")).unwrap();
+    assert!(
+        calls
+            .contains("-o ControlMaster=no -o ProxyCommand=false -o BatchMode=yes -o RemoteCommand=none -T -s b -- sftp"),
+        "{calls}"
+    );
+    assert!(!calls.contains("-p 9"), "never the crate's ssh: {calls}");
+    // Text from B never leaves sopen: a run the hooks keep without xtools would hand it to an
+    // editor, which a `--from-origin` run refuses (without hooks it is xtools's editor).
+    let mut cmd = sopen_command(tmp.path());
+    cmd.args(["--here", "--from-origin", "b", "--"])
+        .arg(format!("b:{}/from-b.txt", folder.display()))
+        .env("PATH", &sshd.path)
+        .env("SOPEN_ORIGIN_CONTROL", &ctl)
+        .env("SOPEN_LIST", "1")
+        .env("DISPLAY", ":99");
+    let out = finished(cmd, "text from b");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr)
+            .contains("an editor outside sopen is not offered for a file opened from b"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(sshd.seen(), before);
+    // The master goes; key authentication is still there.
+    let exit = sshd
+        .ssh()
+        .arg("-S")
+        .arg(&ctl)
+        .args(["-O", "exit", "b"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(exit.success());
+    let out = child(tmp.path());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("the session to b has ended"),
+        "{}",
+        text(&out.stderr)
+    );
+    // The master-only ssh itself, the master gone: it fails, never connecting (the `false`
+    // proxy wins over `ProxyJump`).
+    let only = sshd
+        .ssh()
+        .arg("-S")
+        .arg(&ctl)
+        .args(sopen::remote::MASTER_ONLY_OPTIONS)
+        .args(["-T", "-s", "b", "--", "sftp"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(only.code(), Some(255));
+    assert_eq!(sshd.seen(), before, "no connection, no authentication");
+    // The counter can see one: the same ssh without the options logs in afresh.
+    let afresh = sshd
+        .ssh()
+        .arg("-S")
+        .arg(&ctl)
+        .args(["-o", "ControlMaster=no", "-o", "RemoteCommand=none"])
+        .args(["-T", "b", "--", "true"])
+        .status()
+        .unwrap();
+    assert!(afresh.success());
+    assert!(sshd.seen().1 > before.1);
+}
+
+/// `--from-origin B` opens B's own files only, by the destination the handler gave, and needs
+/// the session's control path: anything else is refused before any ssh.
+#[test]
+fn from_origin_opens_only_bs_own_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (args, env, code) in [
+        (vec!["--here", "--from-origin", "b", "--", "c:/x"], true, 2),
+        (
+            vec!["--here", "--from-origin", "b", "--", "/local/x"],
+            true,
+            2,
+        ),
+        (vec!["--here", "--from-origin", "b", "--", "b:/x"], false, 1),
+        (vec!["--from-origin", "b", "--", "b:/x"], true, 2),
+    ] {
+        let mut cmd = sopen_command(tmp.path());
+        cmd.args(&args).env("PATH", "/nonexistent");
+        if env {
+            cmd.env("SOPEN_ORIGIN_CONTROL", "/s/ctl");
+        }
+        let out = finished(cmd, "from-origin");
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// A `--from-origin` child saving an image edit on B (`SOPEN_AUTOSAVE`, the crop of
+/// `SOPEN_STATE`), holding before its write (`SOPEN_AUTOSAVE_DELAY_MS`): started, and returned
+/// once it says it is waiting — connected to B through the session's master by then.
+fn holding_save(
+    sshd: &PrivateSshd,
+    home: &Path,
+    png: &Path,
+) -> (Reaped, std::sync::mpsc::Receiver<Vec<u8>>) {
+    use std::io::BufRead as _;
+    let mut cmd = sopen_command(home);
+    cmd.args(["--here", "--from-origin", "b", "--"])
+        .arg(format!("b:{}", png.display()))
+        .env("PATH", &sshd.path)
+        .env("SOPEN_ORIGIN_CONTROL", sshd.control())
+        .env("SOPEN_STATE", "rect=0,0,8,8;op=crop")
+        .env("SOPEN_AUTOSAVE", "1")
+        .env("SOPEN_AUTOSAVE_DELAY_MS", "6000")
+        .env("DISPLAY", ":99")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = Reaped(Some(cmd.spawn().unwrap()));
+    let stdout = collected(child.0.as_mut().unwrap().stdout.take());
+    let mut stderr = std::io::BufReader::new(child.0.as_mut().unwrap().stderr.take().unwrap());
+    let mut said = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(
+            stderr.read_line(&mut line).unwrap() > 0,
+            "ended first: {said}"
+        );
+        said.push_str(&line);
+        if line.starts_with("waiting ") {
+            break;
+        }
+    }
+    // The rest of what it says, to its end.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = said.into_bytes();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut rest);
+        let _ = tx.send(rest);
+    });
+    let _ = stdout;
+    (child, rx)
+}
+
+/// The child's exit (a ceiling only).
+fn ended(child: &mut Reaped) -> std::process::ExitStatus {
+    let until = std::time::Instant::now() + HANG_GUARD;
+    loop {
+        if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+            child.0 = None;
+            return status;
+        }
+        assert!(std::time::Instant::now() < until, "the child did not end");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// SS-4, data loss (16 §6): the owner logs out of B with a window from B still open, then Saves
+/// there — the Save lands: the window's own SFTP channel keeps the session's master, which
+/// would have gone 2 s after the session's last channel without it. And with the master gone
+/// before the Save, it fails as `the session to b has ended`, B's file untouched, the edit kept
+/// here (the path the failure names), no new login.
+#[test]
+fn ss4_a_save_after_logout_lands_and_without_the_master_fails() {
+    let Some(sshd) = PrivateSshd::start() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let on_b = tmp.path().join("on-b");
+    std::fs::create_dir_all(&on_b).unwrap();
+    sshd.wait_connections(1);
+    let master = |persist: &str| {
+        sshd.ssh()
+            .arg("-S")
+            .arg(sshd.control())
+            .args([
+                "-o",
+                "ControlMaster=yes",
+                "-o",
+                &format!("ControlPersist={persist}"),
+            ])
+            .args(["-f", "-N", "b"])
+            .status()
+            .unwrap()
+            .success()
+    };
+    if !master("2") {
+        assert!(
+            std::env::var_os("SOPEN_REQUIRE_SSHD").is_none(),
+            "the sshd refused the login"
+        );
+        eprintln!("skipping: the private sshd refused the login");
+        return;
+    }
+    // The session: a channel on the master, as `sopen b`'s is.
+    let mut session = Reaped(Some(
+        sshd.ssh()
+            .arg("-S")
+            .arg(sshd.control())
+            .args(["-o", "RemoteCommand=none", "-T", "b", "--", "sleep 600"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let png = on_b.join("from-b.png");
+    small_png(&png);
+    let before = sshd.seen();
+    let (mut child, said) = holding_save(&sshd, tmp.path(), &png);
+    // Log out: the session's channel ends; the window's stays.
+    session.0.as_mut().unwrap().kill().unwrap();
+    session.0.as_mut().unwrap().wait().unwrap();
+    session.0 = None;
+    let status = ended(&mut child);
+    let said = text(&said.recv_timeout(HANG_GUARD).unwrap());
+    assert!(status.success(), "{said}");
+    let saved = image::open(&png).unwrap();
+    assert_eq!(
+        (saved.width(), saved.height()),
+        (8, 8),
+        "the crop landed on B"
+    );
+    assert_eq!(sshd.seen(), before, "through the master, nothing new");
+
+    // The master gone before the Save: the Save fails as the session's end, nothing written.
+    assert!(master("120"));
+    small_png(&png);
+    let original = std::fs::read(&png).unwrap();
+    let before = sshd.seen();
+    let (mut child, said) = holding_save(&sshd, tmp.path(), &png);
+    let exit = sshd
+        .ssh()
+        .arg("-S")
+        .arg(sshd.control())
+        .args(["-O", "exit", "b"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(exit.success());
+    let status = ended(&mut child);
+    let said = text(&said.recv_timeout(HANG_GUARD).unwrap());
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(said.contains("the session to b has ended"), "{said}");
+    assert_eq!(std::fs::read(&png).unwrap(), original, "B's file untouched");
+    // The edit is kept here, where the failure says.
+    let kept = said
+        .split("your edit is at ")
+        .nth(1)
+        .map(|rest| rest.lines().next().unwrap().trim().to_string())
+        .unwrap_or_else(|| panic!("no kept edit named: {said}"));
+    let kept = image::open(&kept).unwrap();
+    assert_eq!((kept.width(), kept.height()), (8, 8), "the edit is kept");
+    assert_eq!(sshd.seen(), before, "no new connection, no authentication");
+}
+
+/// Review round 1: a probe that floods is cut at its byte bound and killed — one warning, a plain
+/// session, no hang.
+#[test]
+fn ss1_a_flooding_probe_is_cut_and_the_session_is_plain() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let mut cmd = ssh.command(tmp.path(), &["ssh", "box"]);
+    cmd.env("FAKE_PROBE_FLOOD", "1");
+    let out = finished(cmd, "sopen ssh box");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("said more than 65536 bytes"), "{stderr}");
+    assert!(lines[0].contains("a plain session"), "{stderr}");
+    assert!(ssh.file("session").contains("sock=unset\n"));
+    assert!(ssh.forward().is_none());
+}
+
+/// A `--from-origin box` run of a file on the stand-in's B (`b/…`), the master's control path
+/// handed to it: `SOPEN_LIST=1` for a folder, or `env` for whatever else the test asks.
+fn from_origin_on_stand_in(
+    ssh: &OriginSsh,
+    home: &Path,
+    source: &str,
+    env: &[(&str, &str)],
+) -> Output {
+    let mut cmd = sopen_command(home);
+    cmd.args(["--here", "--from-origin", "box", "--", source])
+        .env("PATH", &ssh.path)
+        .env("SOPEN_ORIGIN_CONTROL", ssh.cm())
+        .env("DISPLAY", ":99");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    finished(cmd, "sopen --from-origin box")
+}
+
+/// Review round 1 (SS-4, master-only, with no sshd): the child's SFTP channel is exactly the
+/// master-only ssh — no `-p 9`, `RemoteCommand=none` — and with the master gone the child ends
+/// with `the session to box has ended`, never starting a master (no `-f -N`).
+#[test]
+fn ss4_master_only_on_the_stand_in() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let folder = ssh.dir.join("b/folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("from-b.txt"), b"x").unwrap();
+    std::fs::write(ssh.dir.join("master"), b"").unwrap();
+    let source = format!("box:{}", folder.display());
+    let out = from_origin_on_stand_in(&ssh, tmp.path(), &source, &[("SOPEN_LIST", "1")]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("from-b"),
+        "{}",
+        text(&out.stdout)
+    );
+    let cm = ssh.cm();
+    let subsystem: Vec<Vec<String>> = ssh
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains(&"-s".to_string()))
+        .collect();
+    assert!(!subsystem.is_empty());
+    for call in &subsystem {
+        assert_eq!(
+            call,
+            &[
+                "-S",
+                &cm,
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ProxyCommand=false",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "RemoteCommand=none",
+                "-T",
+                "-s",
+                "box",
+                "--",
+                "sftp"
+            ]
+        );
+    }
+    assert!(!ssh.calls().iter().any(|c| c.contains(&"-G".to_string())));
+    std::fs::remove_file(ssh.dir.join("calls")).unwrap();
+    std::fs::remove_file(ssh.dir.join("master")).unwrap();
+    let out = from_origin_on_stand_in(&ssh, tmp.path(), &source, &[("SOPEN_LIST", "1")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("the session to box has ended"),
+        "{}",
+        text(&out.stderr)
+    );
+    let calls = ssh.calls();
+    assert!(
+        !calls.iter().any(|c| c.contains(&"-N".to_string())),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains(&"-s".to_string())),
+        "{calls:?}"
+    );
+    assert!(ssh.file("logins").is_empty());
+}
+
+/// Review round 1 (SS-4: text from B opens in xtools's editor): a `--from-origin` run reads the
+/// window's hooks for text as a run on terminals does — a hook it cannot read stops it before
+/// any window — where a run without terminals would hand the text to an editor (refused).
+#[test]
+fn ss4_text_from_b_takes_xtools_route() {
+    let Some(server) = sftp_server() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let ssh = OriginSsh::new(tmp.path(), server);
+    let folder = ssh.dir.join("b/folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("note.txt"), b"a note\n").unwrap();
+    std::fs::write(ssh.dir.join("master"), b"").unwrap();
+    let source = format!("box:{}/note.txt", folder.display());
+    let out = from_origin_on_stand_in(&ssh, tmp.path(), &source, &[("SOPEN_STATE", "bogus=1")]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("SOPEN_STATE: unknown key 'bogus'"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("not offered"), "{stderr}");
+}
+
+/// Review round 1: for a B named `https`, `B://host/x` is an address to A — a `--from-origin` run
+/// refuses it (exit 2) before anything is opened, the browser never started.
+#[test]
+fn from_origin_never_opens_an_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = tmp.path().join("browser-ran");
+    let browser = tmp.path().join("browser");
+    write_stub(&browser, format!("#!/bin/sh\n: > '{}'\n", record.display()));
+    for (dest, source) in [
+        ("https", "https://evil.example/x"),
+        ("http", "http://127.0.0.1:1/"),
+    ] {
+        let mut cmd = sopen_command(tmp.path());
+        cmd.args(["--here", "--from-origin", dest, "--", source])
+            .env("PATH", "/nonexistent")
+            .env("SOPEN_ORIGIN_CONTROL", "/s/ctl")
+            .env("SOPEN_WEB", "off")
+            .env("SOPEN_BROWSER", &browser)
+            .env("DISPLAY", ":99");
+        let out = finished(cmd, "from-origin address");
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{source}: {stderr}");
+        assert!(
+            stderr.contains("opens") && stderr.contains("own files"),
+            "{stderr}"
+        );
+        assert!(!record.exists(), "{source}: the browser ran");
+    }
+}

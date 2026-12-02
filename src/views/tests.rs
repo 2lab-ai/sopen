@@ -21,6 +21,7 @@ fn stat(size: u64) -> Stat {
         is_dir: false,
         is_file: true,
         is_symlink: false,
+        is_socket: false,
         size,
         mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         mode: 0o644,

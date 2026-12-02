@@ -52,10 +52,15 @@ const EXIT_CONFLICT: u8 = 3;
         --here opens on this machine anyway. A loopback address (localhost, 127.0.0.1, [::1]) \
         opens on HOST through an ssh tunnel from this machine that closes when sopen ends \
         (Ctrl-C) or its window there is closed.\n\n\
+        `sopen ssh B [COMMAND…]` — or `sopen B`, when B is a Host alias in ~/.ssh/config and \
+        nothing is at ./B — logs in to B as `ssh B` does, on sopen's own ssh master; inside \
+        that session `sopen FILE` on B opens FILE on this machine and waits for its window. \
+        B needs no sopen: the first session puts a small client under \
+        ~/.local/share/sopen/remote there.\n\n\
         `sopen channel` shows the release channel (stable or preview) and `sopen channel \
         stable|preview` switches it; `sopen update` updates sopen on its channel — both \
-        through Homebrew. A file named like a command (cut, stems, config, channel, update) is \
-        given as ./NAME.",
+        through Homebrew. A file named like a command (cut, stems, config, channel, update, \
+        ssh) is given as ./NAME.",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -152,6 +157,16 @@ struct Cli {
         conflicts_with_all = ["source", "app", "hex", "target", "here", "selftest_audio", "raise_window"]
     )]
     fkeys_watchdog: Option<String>,
+    /// Internal (`sopen B`'s child on this machine, `.prd/16-sopen-ssh.md` §6): B's file, opened
+    /// for B's session — through that session's ssh master only, in sopen's own windows.
+    #[arg(
+        long,
+        hide = true,
+        value_name = "B",
+        requires = "here",
+        conflicts_with_all = ["app", "tui", "target", "browser", "hold_until_eof", "state_stdin", "selftest_audio", "raise_window", "fkeys_watchdog"]
+    )]
+    from_origin: Option<String>,
     /// Internal: the holder's state folder (with --fkeys-watchdog).
     #[arg(
         long,
@@ -213,6 +228,21 @@ enum Cmd {
     },
     /// Update sopen through Homebrew on its channel (a file named `update` is `./update`)
     Update,
+    /// Log in to B as `ssh B` does; in that session `sopen FILE` on B opens FILE here (a file
+    /// named `ssh` is `./ssh`)
+    Ssh {
+        /// [user@]host, as --target takes it: ports, users, jump hosts and other options live in
+        /// ~/.ssh/config under the alias
+        #[arg(value_name = "B", allow_hyphen_values = true)]
+        host: String,
+        /// Run this on B instead of its login shell, as `ssh B COMMAND` does
+        #[arg(
+            value_name = "COMMAND",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -267,6 +297,10 @@ fn main() -> ExitCode {
     // `--state-stdin`: its relayed output is passed on to the session to the last byte when
     // `main` ends, a panic's message included (a no-op for any other run).
     let _relayed = gui::switch_host::EndOfRun;
+    // `sopen B` (16 §2): one argument naming a Host alias, nothing at `./B` — the login.
+    if let Some(alias) = login_alias() {
+        return exit(cache::dirs().and_then(|dirs| sopen::origin::login::run(&alias, None, &dirs)));
+    }
     let cli = Cli::parse();
     if let Some(editor) = cli
         .raise_window
@@ -299,6 +333,7 @@ fn main() -> ExitCode {
         Some(Cmd::Config { key }) => return exit(run_config(key).map(|()| 0)),
         Some(Cmd::Channel { channel }) => return exit(run_channel(channel.as_deref()).map(|()| 0)),
         Some(Cmd::Update) => return exit(run_update().map(|()| 0)),
+        Some(Cmd::Ssh { host, command }) => return exit(run_ssh(&host, command)),
         Some(Cmd::Cut {
             target,
             start,
@@ -317,6 +352,9 @@ fn main() -> ExitCode {
             run_stems(&target, model.as_deref(), child, dirs, &mut rec).map(|()| 0)
         }),
         None => with_dirs().and_then(|dirs| {
+            if let Some(dest) = &cli.from_origin {
+                from_origin(dest, cli.source.as_deref().unwrap_or_default())?;
+            }
             run_source(
                 cli.source.as_deref().unwrap_or_default(),
                 cli.target.as_deref(),
@@ -342,6 +380,59 @@ fn main() -> ExitCode {
         }
     }
     exit(result)
+}
+
+/// `sopen B`'s alias (16 §2, [`sopen::origin::route::login_alias`]): this command line, `HOME`'s
+/// ssh config and the working folder.
+fn login_alias() -> Option<String> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // The words sopen reads first stay its commands (16 §2: `./NAME` is the file, an alias of
+    // that name is `sopen ssh NAME`).
+    let commands = <Cli as clap::CommandFactory>::command();
+    if args.first().and_then(|a| a.to_str()).is_some_and(|word| {
+        word == "help" || commands.get_subcommands().any(|c| c.get_name() == word)
+    }) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().ok()?;
+    sopen::origin::route::login_alias(&args, home.as_deref(), &cwd)
+}
+
+/// The sentence a `sopen ssh` option is refused with (16 §2, as 01 §4a requires for HOST).
+const SSH_OPTIONS: &str =
+    "ports, users, jump hosts and other options live in ~/.ssh/config under the alias";
+
+/// `sopen ssh B [COMMAND…]` (16 §2): the login, whatever B is.
+fn run_ssh(host: &str, command: Vec<String>) -> Result<u8> {
+    forward::check_host(host).map_err(|why| Usage(format!("ssh: {why} — {SSH_OPTIONS}")))?;
+    let command = (!command.is_empty()).then(|| command.join(" "));
+    let dirs = cache::dirs()?;
+    sopen::origin::login::run(host, command, &dirs)
+}
+
+/// `--from-origin <B>` (16 §6): this run opens B's file for B's session — B's own path, by the
+/// destination the handler gave, in a window (no display here: exit 1, never another route).
+fn from_origin(dest: &str, source: &str) -> Result<()> {
+    let control = std::env::var_os(sopen::origin::handler::CONTROL_ENV).map(PathBuf::from);
+    sopen::origin::begin_from_origin(dest, control)?;
+    let own = || {
+        Usage(format!(
+            "--from-origin {dest} opens {dest}'s own files ({dest}:/path)"
+        ))
+    };
+    // An address is never B's file: for a B named `http`, `http://host/x` would be one, and the
+    // run would load it here (review round 1).
+    if sopen::url::parse(source).is_some() {
+        bail!(own());
+    }
+    match target::parse(source) {
+        Ok(Target::Remote(spec)) if spec.destination() == dest && spec.path.starts_with('/') => {}
+        _ => bail!(own()),
+    }
+    window_here(gui::display_available())
 }
 
 /// The exit code: a forwarded run's own, else 0, or 1 / 3 with the error on one stderr line —
@@ -915,7 +1006,9 @@ struct TextStart {
 
 /// [`TextStart`] for a text of `size` bytes, `new` or not, in this run.
 fn text_start(size: u64, new: bool) -> Result<TextStart> {
-    let terminals = on_terminals();
+    // A `--from-origin` run opens text as a terminal's run does, in a window (16 §6): its own
+    // input and output are a log, never the owner's terminal.
+    let terminals = on_terminals() || sopen::origin::from_origin().is_some();
     let hooks = match terminals {
         true => gui::Hooks::from_env()?,
         false => gui::Hooks::default(),

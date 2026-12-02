@@ -1,6 +1,7 @@
 //! The paths B may send (16 §7): absolute, UTF-8 (a JSON string is), at most
 //! [`MAX_PATH_BYTES`](crate::MAX_PATH_BYTES) bytes, no NUL, no control character (C0, DEL, C1), no
-//! bidi control of 11 §7's list, no `..` component. And the label A gives itself, which B prints.
+//! bidi control of 11 §7's list, no `..` component, not `//` first (`B://host/x` reads as an
+//! address on A). And the label A gives itself, which B prints.
 
 use crate::MAX_PATH_BYTES;
 use std::fmt;
@@ -14,6 +15,9 @@ pub enum PathProblem {
     Control,
     Bidi,
     DotDot,
+    /// `//` first: A writes a path as `B:/abs`, and `B://host/x` is an address to A for a B
+    /// named `http` or `https` (review round 1).
+    DoubleSlash,
     NotUtf8,
 }
 
@@ -26,6 +30,7 @@ impl fmt::Display for PathProblem {
             PathProblem::Control => "holds a control character",
             PathProblem::Bidi => "holds a bidi control",
             PathProblem::DotDot => "holds a .. component",
+            PathProblem::DoubleSlash => "starts with //",
             PathProblem::NotUtf8 => "is not UTF-8",
         })
     }
@@ -44,6 +49,9 @@ pub fn is_bidi_control(c: char) -> bool {
 pub fn check_path(path: &str) -> Result<(), PathProblem> {
     if !path.starts_with('/') {
         return Err(PathProblem::NotAbsolute);
+    }
+    if path.starts_with("//") {
+        return Err(PathProblem::DoubleSlash);
     }
     if path.len() > MAX_PATH_BYTES {
         return Err(PathProblem::TooLong);

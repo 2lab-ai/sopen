@@ -23,7 +23,11 @@ use sftp::refusal_row;
 pub(crate) use sftp::terminal_latched;
 #[cfg(test)]
 pub(crate) use sftp::unasked_refusal;
-pub use sftp::{connection_args, latch_terminal, take_refusals, SftpRemote};
+pub use sftp::{
+    connection_args, latch_terminal, master_only, session_ended, take_refusals, SftpRemote,
+    MASTER_ONLY_OPTIONS,
+};
+pub(crate) use sftp::{connection_args_for, ssh_config, SshConfig};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -55,6 +59,8 @@ pub struct Stat {
     pub is_file: bool,
     /// Only `lstat` reports links; `stat` follows them.
     pub is_symlink: bool,
+    /// A socket (a `sopen B` session's on B, 16 §3.3, §3.7: told apart from a folder or a file).
+    pub is_socket: bool,
     pub size: u64,
     /// SFTP v3 carries whole seconds; the local disk carries nanoseconds.
     pub mtime: SystemTime,
@@ -1370,7 +1376,7 @@ fn rename_staged<F: RemoteFs + ?Sized>(
 }
 
 /// The SHA-256 of `path` read whole, and its byte count.
-fn hash_of<F: RemoteFs + ?Sized>(fs: &mut F, path: &str) -> Result<Uploaded> {
+pub(crate) fn hash_of<F: RemoteFs + ?Sized>(fs: &mut F, path: &str) -> Result<Uploaded> {
     let mut sink = Hashing::new(std::io::sink());
     fs.read_to(path, &mut sink, &mut |_| {})?;
     Ok(sink.finish())

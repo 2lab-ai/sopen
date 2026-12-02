@@ -19,7 +19,9 @@
 //! (`.prd/01-spec.md` §4b), [`spawn`] starts a child in a session of its own — git's commands,
 //! ssh's masters, the remote switch, the F-key watchdog — without a fork of sopen on macOS, and
 //! [`remote_clients`] holds the B-side clients a build carries for `sopen B`
-//! (`.prd/16-sopen-ssh.md` §5).
+//! (`.prd/16-sopen-ssh.md` §5), and [`origin`] is `sopen B` itself on this side: the login on
+//! sopen's master, the install, the handler that opens B's files here and the `--from-origin`
+//! child's rules.
 
 // Under `sopen --tui` the standard output is the screen: a print there draws over it
 // (F-backup-stdout). The standard error is held while the terminal is, so it stays allowed; a
@@ -41,6 +43,7 @@ pub mod git;
 pub mod gui;
 pub mod journal;
 pub mod kind;
+pub mod origin;
 pub mod raise;
 pub mod remote;
 pub mod remote_clients;

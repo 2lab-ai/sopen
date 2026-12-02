@@ -83,6 +83,14 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
    client's dir first on PATH; with a command, `exec "${SHELL:-/bin/sh}" -c "$cmd"`; else print
    `/etc/motd` unless `~/.hushlogin` and `exec "${SHELL:-/bin/sh}" -l`. `-tt` when `requesttty` is
    `force`; `-t` when it is `yes`, or `auto` with no command and A's stdin a terminal; else `-T`.
+   **A login shell's startup can put other folders before the client's** (measured 2026-12-02, SS-6:
+   the laptop's fish config, brew's `shellenv`, put `/home/linuxbrew/.linuxbrew/bin` first, so a plain
+   `sopen` was B's old brew sopen). Where the shell lets BOOT act after its startup without touching
+   the owner's files, it does: **fish** gets `exec "$SHELL" -l -C 'set -gx PATH <client dir> $PATH'`
+   (`--init-command` runs after `config.fish`; the dir one word by `forward::quote`, which fish reads
+   the same; a command: `-C … -c "$cmd"`), a sixth BOOT word. **Other shells** (bash, zsh, …) keep
+   the order their startup leaves; there a plain `sopen` reaches A through B's own sopen honouring
+   `SOPEN_ORIGIN_SOCK` (SS-real), and until B's sopen has it the first line says so (§4).
 7. **End** — on the session's exit, SIGHUP, SIGTERM or SIGINT (the recorder of `forward.rs:1660-1710`,
    whose `SIGNALS` (`:1663`) gains SIGHUP for this command):
    only if `ssh -S <ctl> -O check B` answers, `-O cancel -R <spec>` and B's socket removed over that
@@ -95,7 +103,12 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
 ## 4. B's side: `sopen` inside the session
 
 - **Inside the session the client answers every plain open itself**, whatever sopen B has (none, an old
-  one without this feature, a new one): BOOT puts its folder first on PATH. It resolves each path on B
+  one without this feature, a new one): BOOT puts its folder first on PATH — after the login
+  shell's startup for fish, before it for other shells (§3.6), whose startup may put B's real sopen
+  first again; then SS-real's sopen sends the open to A itself, and an older one opens on B. So when B
+  has a real sopen and its login shell is not fish, the session's first line adds: `if sopen here
+  opens on this machine, its sopen predates sopen B sessions — run sopen update there, or use <client
+  path> --target origin FILE`. It resolves each path on B
   (`realpath`), sends one `open`, stays connected until A's `ended`, prints `opened on <label>` (or the
   fixed sentence for the code) and exits with A's code (0, 1, 3; 2 usage; signal → 1). Ctrl+C or a
   dropped session closes the connection only: A's window stays (11 §7 "The end"). `host:path` or a
@@ -195,7 +208,8 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   `hello`, `open`; flags `hex`, `gui`; never `--app`, a URL, `--browser`, `--target`, `--here`, env,
   cwd or a host.
 - Paths: absolute, UTF-8, ≤ 4096 bytes, no NUL, no C0/C1 or bidi/format controls (11 §7's list), no
-  `/../`; ≤ 16 per request (and the 8 KiB cap).
+  `/../`, not `//` first (A writes `B:/abs`, and `B://host/x` would be an address to A for a B
+  named `http`; review round 1); ≤ 16 per request (and the 8 KiB cap).
 - Rate: ≤ 4 children alive, ≤ 30 opens a minute; 2 s to read a request; errors never show A's paths or
   environment.
 - The socket: 0600 in a 0700 dir on B; A's listener in A's 0700 state dir; a compromised B cannot point
@@ -248,3 +262,11 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
 | SS-wrap | §2 command, §3 steps, §6 A handler incl. `--from-origin`, §7 limits | SS-client |
 | SS-real | §4 real sopen on B: `SOPEN_ORIGIN_SOCK` in `forward::choose`, 01 §4a | SS-wrap |
 | SS-docs | README (§2 differences), 01 §4a, AGENTS.md exception, 11's sections that 16 kept brought in and 11 retired | SS-real |
+
+## Tensions
+
+- **"The client answers every plain open itself" (§4) vs a login shell that reorders PATH (§3.6)**,
+  measured in SS-6 (2026-12-02): BOOT's PATH holds only until the login shell's startup runs. Settled
+  for fish by `-C` after its config; for bash and zsh — whose startup files BOOT cannot follow without
+  touching the owner's — a plain `sopen` inside the session is B's own sopen whenever its startup puts
+  that first, and reaches A only once that sopen has SS-real; the first line says so meanwhile.

@@ -1656,25 +1656,34 @@ pub fn tunnel(host: &str, url: &crate::url::Url, browser: bool, state_dir: &Path
 /// Ctrl-C and SIGTERM while a tunnel runs: the handler only records the signal, and the tunnel
 /// closes on its next poll. Installed for one delivery (`SA_RESETHAND`): the same signal again
 /// ends sopen at once — its pipe closes, and the guard ends ssh. Put back when the watch ends.
-mod signals {
+/// `sopen B`'s session watches SIGHUP as well ([`signals::SESSION`], 16 §3.7: the terminal gone).
+pub(crate) mod signals {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
     const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
+    /// What `sopen B`'s session ends on besides its own end (16 §3.7).
+    pub(crate) const SESSION: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
     extern "C" fn record(signal: libc::c_int) {
         let _ = SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    pub(super) struct Watch {
-        before: [Option<libc::sigaction>; 2],
+    pub(crate) struct Watch {
+        before: Vec<(libc::c_int, libc::sigaction)>,
     }
 
     impl Watch {
         pub(super) fn start() -> Self {
+            Self::start_with(&SIGNALS)
+        }
+
+        /// The watch on `signals`.
+        pub(crate) fn start_with(signals: &[libc::c_int]) -> Self {
             SIGNAL.store(0, Ordering::SeqCst);
-            let mut before = [None; 2];
-            for (signal, before) in SIGNALS.into_iter().zip(&mut before) {
+            let mut before = Vec::new();
+            for &signal in signals {
                 // SAFETY: whole `sigaction`s; the handler only stores into an atomic. An
                 // ignored signal (`nohup`, a background job without job control) stays ignored.
                 unsafe {
@@ -1689,7 +1698,7 @@ mod signals {
                     libc::sigemptyset(&mut new.sa_mask);
                     new.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
                     if libc::sigaction(signal, &new, std::ptr::null_mut()) == 0 {
-                        *before = Some(old);
+                        before.push((signal, old));
                     }
                 }
             }
@@ -1697,18 +1706,16 @@ mod signals {
         }
 
         /// The first signal since the start, if any.
-        pub(super) fn signal(&self) -> Option<i32> {
+        pub(crate) fn signal(&self) -> Option<i32> {
             Some(SIGNAL.load(Ordering::SeqCst)).filter(|&s| s != 0)
         }
     }
 
     impl Drop for Watch {
         fn drop(&mut self) {
-            for (signal, before) in SIGNALS.into_iter().zip(&self.before) {
-                if let Some(before) = before {
-                    // SAFETY: the disposition found at the start.
-                    unsafe { libc::sigaction(signal, before, std::ptr::null_mut()) };
-                }
+            for (signal, before) in &self.before {
+                // SAFETY: the disposition found at the start.
+                unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
             }
         }
     }

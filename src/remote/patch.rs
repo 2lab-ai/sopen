@@ -1087,7 +1087,11 @@ pub enum Refusal {
     CannotReplace,
     /// The target is no longer the file that was opened: deleted, no longer a regular file,
     /// another size or modification time, or — by the whole-content check — other content.
-    Changed { now: Option<Stat>, reason: String },
+    Changed {
+        /// Boxed: a `Stat` inline would make every `Result` carrying a refusal large.
+        now: Option<Box<Stat>>,
+        reason: String,
+    },
     /// The page check: an edited page no longer holds what the window showed.
     Page {
         offset: u64,
@@ -1557,7 +1561,12 @@ pub fn save(
     })?;
     let current = match checked {
         Check::Same(now) => now,
-        Check::Changed(now, reason) => return refused(Refusal::Changed { now, reason }),
+        Check::Changed(now, reason) => {
+            return refused(Refusal::Changed {
+                now: now.map(Box::new),
+                reason,
+            })
+        }
     };
     fire(&mut ctl.hook, Step::Room)?;
     let route = match route(fs, target, base.size, job.rate) {
@@ -1595,7 +1604,7 @@ fn with_source(
     })?;
     if let Some(reason) = differs(&opened, &snap.baseline) {
         return refused(Refusal::Changed {
-            now: Some(opened),
+            now: Some(Box::new(opened)),
             reason,
         });
     }
@@ -1931,12 +1940,15 @@ fn stage_and_swap(
     })?;
     if let Some(reason) = differs(&again, base) {
         return Ok(Err(Refusal::Changed {
-            now: Some(again),
+            now: Some(Box::new(again)),
             reason,
         }));
     }
     if let Check::Changed(now, reason) = check_target(fs, target, base)? {
-        return Ok(Err(Refusal::Changed { now, reason }));
+        return Ok(Err(Refusal::Changed {
+            now: now.map(Box::new),
+            reason,
+        }));
     }
     let stat = FileStat::of(&staged);
     let post = PostEvidence::hex(&stat, scanned.new_pages.clone(), scanned.new_whole)?;
@@ -2209,7 +2221,12 @@ pub fn save_copy(
     })?;
     let current = match checked {
         Check::Same(now) => now,
-        Check::Changed(now, reason) => return no(Refusal::Changed { now, reason }),
+        Check::Changed(now, reason) => {
+            return no(Refusal::Changed {
+                now: now.map(Box::new),
+                reason,
+            })
+        }
     };
     fire(&mut ctl.hook, Step::Room)?;
     let route = match staging_route(fs, target, base.size, job.rate) {
@@ -2244,7 +2261,7 @@ fn copy_from(
     if let Some(reason) = differs(&opened, base) {
         return Ok(CopyOutcome::Refused {
             why: Refusal::Changed {
-                now: Some(opened),
+                now: Some(Box::new(opened)),
                 reason,
             },
             notes: Vec::new(),
@@ -2342,7 +2359,7 @@ fn link_copy(
     })?;
     if let Some(reason) = differs(&again, base) {
         return Ok(Err(Refusal::Changed {
-            now: Some(again),
+            now: Some(Box::new(again)),
             reason,
         }));
     }
@@ -2429,7 +2446,10 @@ pub fn write_in_place(
         check_target(fs, target, base)
     })?;
     if let Check::Changed(now, reason) = checked {
-        return refused(Refusal::Changed { now, reason });
+        return refused(Refusal::Changed {
+            now: now.map(Box::new),
+            reason,
+        });
     }
     let mut file = ask(&mut ctl.hook, Step::OpenSource, false, "open", || {
         fs.open(target, OpenFor::Patch)
@@ -2460,7 +2480,7 @@ fn in_place(
     })?;
     if let Some(reason) = differs(&opened, base) {
         return refused(Refusal::Changed {
-            now: Some(opened),
+            now: Some(Box::new(opened)),
             reason,
         });
     }
@@ -2541,13 +2561,16 @@ fn in_place(
         })?;
         if let Some(reason) = differs(&again, base) {
             return Ok(Some(Refusal::Changed {
-                now: Some(again),
+                now: Some(Box::new(again)),
                 reason,
             }));
         }
         Ok(match check_target(fs, target, base)? {
             Check::Same(_) => None,
-            Check::Changed(now, reason) => Some(Refusal::Changed { now, reason }),
+            Check::Changed(now, reason) => Some(Refusal::Changed {
+                now: now.map(Box::new),
+                reason,
+            }),
         })
     })();
     match ready {

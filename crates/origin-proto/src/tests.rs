@@ -102,6 +102,10 @@ fn every_path_rule() {
     assert_eq!(refused("/a/../etc/passwd"), Some(PathProblem::DotDot));
     assert_eq!(refused("/a/.."), Some(PathProblem::DotDot));
     assert_eq!(refused("/.."), Some(PathProblem::DotDot));
+    // `B://host/x` is an address to A, for a B named `http` or `https`.
+    assert_eq!(refused("//evil.example/x"), Some(PathProblem::DoubleSlash));
+    assert_eq!(refused("//"), Some(PathProblem::DoubleSlash));
+    assert_eq!(refused("/a//b"), None, "only at the start");
     assert_eq!(refused("/a\0b"), Some(PathProblem::Nul));
     for control in [
         '\n', '\r', '\t', '\u{1b}', '\u{7f}', '\u{80}', '\u{85}', '\u{9f}',
@@ -145,6 +149,7 @@ fn a_refused_path_is_refused_by_the_builder_and_the_reader() {
         ("/a\\u0085b", PathProblem::Control),
         ("/a\\nb", PathProblem::Control),
         ("\\/..\\/x", PathProblem::DotDot),
+        ("\\/\\/evil.example\\/x", PathProblem::DoubleSlash),
         ("a", PathProblem::NotAbsolute),
     ] {
         let line = format!(r#"{{"v":1,"op":"open","paths":["/ok","{escaped}"]}}"#);
