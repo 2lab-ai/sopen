@@ -111,9 +111,6 @@ fn make_dir(fs: &mut dyn FileOps, path: &str) -> Result<()> {
     }
 }
 
-/// A temporary a killed install left is removed once it is older than this.
-const STALE: std::time::Duration = std::time::Duration::from_secs(86_400);
-
 /// `path` made if it is not there, then checked: a folder itself (not a link to one), B's
 /// `uid`'s. Nothing is ever removed through a folder of the client's tree that fails this — a
 /// link there would point a removal at a file outside it.
@@ -160,7 +157,6 @@ pub fn install(
         uid: owner.uid.unwrap_or(0),
         gid: owner.gid.unwrap_or(0),
     };
-    sweep_stale(fs, &remote, staging);
     let client_dir = format!("{remote}/{}", client.sha12());
     ours_dir(fs, &client_dir, uid)?;
     let target = format!("{client_dir}/sopen");
@@ -389,38 +385,6 @@ fn publish_kept(
     bail!("{target} on B kept changing while it was installed")
 }
 
-/// The temporaries a killed install left — `.tmp-*` files in the tree's folder on B,
-/// `remote-client-*.tmp` in `staging` here — removed once older than [`STALE`]; a younger one
-/// may be another install's, at work.
-fn sweep_stale(fs: &mut dyn FileOps, remote: &str, staging: &Path) {
-    let now = std::time::SystemTime::now();
-    let old = |mtime: std::time::SystemTime| now.duration_since(mtime).is_ok_and(|age| age > STALE);
-    for name in fs.list_dir(remote).unwrap_or_default() {
-        if !name.starts_with(".tmp-") {
-            continue;
-        }
-        let path = format!("{remote}/{name}");
-        if let Ok(Some(st)) = fs.lstat_opt(&path) {
-            if st.is_file && !st.is_symlink && old(st.mtime) {
-                let _ = fs.remove(&path);
-            }
-        }
-    }
-    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.starts_with("remote-client-") && name.ends_with(".tmp")) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.is_file() && meta.modified().is_ok_and(old) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
 /// `temp` as `target`, never replacing: a hard link where the server has `hardlink@` (16 §3.4),
 /// else SFTP's plain rename, which OpenSSH refuses onto an existing name (`Cargo.toml:37-42`) —
 /// probed once per connection as the browser's copies are. An existing `target` is
@@ -585,6 +549,17 @@ mod tests {
         // The counter's first temporary name.
         let squatter = format!("{remote}/.tmp-{:016x}", 2u64);
         std::fs::write(&squatter, b"someone else's").unwrap();
+        let err = installed(&f, false, false).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
+        assert_eq!(std::fs::read(&squatter).unwrap(), b"someone else's");
+        // Old as well (review round 1): still never removed, and still the collision refused.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&squatter)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         let err = installed(&f, false, false).unwrap_err();
         assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
         assert_eq!(std::fs::read(&squatter).unwrap(), b"someone else's");
@@ -762,35 +737,6 @@ mod tests {
             installed(&f, false, true).unwrap().local_bin,
             LocalBin::Kept
         );
-    }
-
-    /// Temporaries a killed install left on B (`.tmp-*`) and here (`remote-client-*.tmp`), older
-    /// than a day, go with the next install; younger ones stay (another install may be writing).
-    #[test]
-    fn ss5_old_temporaries_go() {
-        let f = fixture();
-        let remote = format!("{}/{REMOTE_DIR}", f.home);
-        std::fs::create_dir_all(&remote).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
-        let make = |path: std::path::PathBuf, aged: bool| {
-            std::fs::write(&path, b"left").unwrap();
-            if aged {
-                std::fs::File::options()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_modified(old)
-                    .unwrap();
-            }
-            path
-        };
-        let stale_b = make(Path::new(&remote).join(".tmp-00000000000000ff"), true);
-        let fresh_b = make(Path::new(&remote).join(".tmp-00000000000000fe"), false);
-        let stale_a = make(f.staging.join("remote-client-00000000000000ff.tmp"), true);
-        let fresh_a = make(f.staging.join("remote-client-00000000000000fe.tmp"), false);
-        installed(&f, false, false).unwrap();
-        assert!(!stale_b.exists() && !stale_a.exists());
-        assert!(fresh_b.exists() && fresh_a.exists());
     }
 
     /// 16 §3.3: the first run folder that fits and checks; a link, a folder open to others or
