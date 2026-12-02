@@ -95,6 +95,7 @@ pub(super) fn unread_origin(connect: Connect, label: Option<String>, listed: &Li
         is_dir: false,
         is_file: false,
         is_symlink: false,
+        is_socket: false,
         size: 0,
         mtime: std::time::UNIX_EPOCH,
         mode: 0,

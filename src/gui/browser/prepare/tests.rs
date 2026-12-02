@@ -1160,6 +1160,7 @@ fn the_placeholder_connection_reconnects_on_first_use() {
             is_dir: false,
             is_file: true,
             is_symlink: false,
+            is_socket: false,
             size: 1,
             mtime: std::time::SystemTime::UNIX_EPOCH,
             mode: 0o644,

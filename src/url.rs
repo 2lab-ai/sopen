@@ -334,6 +334,7 @@ fn opener_wait(value: Option<&std::ffi::OsStr>) -> Duration {
 /// error. Only the browser gets the address whole.
 pub fn open(url: &Url) -> Result<()> {
     use std::os::unix::process::CommandExt;
+    crate::origin::refuse_hand_off("the system browser")?;
     let browser = browser(std::env::var_os("SOPEN_BROWSER"));
     let shown = url.shown();
     crate::debug!("spawn: {} {shown}", browser.display());

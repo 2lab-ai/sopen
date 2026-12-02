@@ -162,6 +162,33 @@ impl Plain {
         }
     }
 
+    /// A second `sftp` subsystem through the master only (16 §6): `ssh` run here with `args`
+    /// ([`super::own_subsystem_args`]); a master that is gone makes it fail, never connect.
+    pub(crate) fn own(args: Vec<std::ffi::OsString>) -> Result<Self> {
+        let rt = runtime()?;
+        let spawned = rt.block_on(async {
+            tokio::process::Command::new("ssh")
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+        });
+        let mut child = spawned
+            .map_err(|e| anyhow!("cannot open a second sftp channel: cannot run ssh: {e}"))?;
+        let listening = child.stderr.take().and_then(super::listen);
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(anyhow!("the second sftp channel has no pipes"));
+        };
+        Plain::start(rt, Box::pin(stdin), Box::pin(stdout), Box::new(child)).map_err(|e| {
+            match &listening {
+                Some(listening) => super::with_said(e, &listening.said),
+                None => e,
+            }
+        })
+    }
+
     /// A second `sftp` subsystem over `session`, the master the session's own channel runs on
     /// (E2's route B). What `ssh` says on its stderr goes with a failed start. The master is
     /// checked first (`ssh -O check`, which never connects): the `ssh` the crate starts for a
@@ -282,6 +309,12 @@ impl Slot {
     /// first needed.
     pub(super) fn over(session: std::sync::Arc<openssh::Session>) -> Self {
         Slot::Closed(Box::new(move || Plain::over(session)))
+    }
+
+    /// A channel opened through the session's master only (16 §6, `--from-origin`): an ssh
+    /// run of sopen's own with these words ([`super::own_subsystem_args`]), when first needed.
+    pub(super) fn own(args: Vec<std::ffi::OsString>) -> Self {
+        Slot::Closed(Box::new(move || Plain::own(args)))
     }
 
     /// No channel.

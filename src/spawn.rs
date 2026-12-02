@@ -29,6 +29,9 @@ pub enum Stream {
     Piped,
     /// This process's own.
     Inherit,
+    /// This descriptor of this process, open until the start returns (a `sopen B` child's log
+    /// file, 16 §6: never a pipe).
+    Fd(std::os::fd::RawFd),
 }
 
 /// A child's standard input, output and error.
@@ -196,6 +199,7 @@ mod imp {
                     };
                     actions.open(fd, c"/dev/null", flags)?;
                 }
+                Stream::Fd(from) => actions.dup2(from, fd)?,
                 Stream::Piped => {
                     let (read, write) = pipe()?;
                     let (child, mine) = if fd == 0 {
@@ -501,14 +505,21 @@ mod imp {
 
     pub fn start(mut cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
         use std::os::unix::process::CommandExt as _;
-        let stdio = |s: Stream| match s {
-            Stream::Null => Stdio::null(),
-            Stream::Piped => Stdio::piped(),
-            Stream::Inherit => Stdio::inherit(),
+        let stdio = |s: Stream| -> io::Result<Stdio> {
+            Ok(match s {
+                Stream::Null => Stdio::null(),
+                Stream::Piped => Stdio::piped(),
+                Stream::Inherit => Stdio::inherit(),
+                // SAFETY: the caller keeps `fd` open until this start returns; a copy of it is
+                // what the child gets.
+                Stream::Fd(fd) => Stdio::from(
+                    unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?,
+                ),
+            })
         };
-        cmd.stdin(stdio(streams.stdin))
-            .stdout(stdio(streams.stdout))
-            .stderr(stdio(streams.stderr));
+        cmd.stdin(stdio(streams.stdin)?)
+            .stdout(stdio(streams.stdout)?)
+            .stderr(stdio(streams.stderr)?);
         // SAFETY: sigemptyset, pthread_sigmask, setsid and signal are async-signal-safe, as
         // `pre_exec` requires.
         unsafe {

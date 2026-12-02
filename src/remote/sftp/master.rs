@@ -125,6 +125,10 @@ fn ensure_master_on(
         crate::debug!("ssh master for {dest} is running; reusing it");
         return Ok(());
     }
+    // `--from-origin` (16 §6): the session's master or nothing — never a start of its own.
+    if config.master_only {
+        return Err(super::session_ended(dest));
+    }
     match guard.latched() {
         None => start_asking(ssh, dest, config),
         Some(tui) => {
@@ -374,6 +378,9 @@ mod tests {
         SshConfig {
             control_path: dir.join("cm"),
             connect_timeout_set: false,
+            remote_command: None,
+            request_tty: "auto".to_string(),
+            master_only: false,
         }
     }
 

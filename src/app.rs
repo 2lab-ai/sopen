@@ -21,6 +21,7 @@ pub enum Decision {
 /// macOS: `open -a <App> <file>`. Linux: `<App> <file>`, detached. Returns the command line.
 pub fn open_with(app: &str, file: &Path) -> Result<String> {
     use std::os::unix::process::CommandExt;
+    crate::origin::refuse_hand_off("another app")?;
     let (program, args): (&str, Vec<OsString>) = if cfg!(target_os = "macos") {
         (
             "open",

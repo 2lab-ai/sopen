@@ -527,6 +527,7 @@ mod fake {
                 is_dir: false,
                 is_file: true,
                 is_symlink: false,
+                is_socket: false,
                 size: self.size,
                 mtime: self.mtime,
                 mode: 0o644,

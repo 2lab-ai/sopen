@@ -407,7 +407,7 @@ impl super::super::Window for Walking {
             self.after = None;
         }
         if let Some(title) = self.title_due.take() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::origin::title(&title)));
         }
         self.current.ui(ui);
         if let Some(delta) = self.current.take_step() {

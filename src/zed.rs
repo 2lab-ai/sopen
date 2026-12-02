@@ -148,6 +148,7 @@ pub fn launch(
     abs: &str,
     is_dir: bool,
 ) -> Result<&'static str> {
+    crate::origin::refuse_hand_off("an editor outside sopen")?;
     match editor {
         Editor::Code(code) => {
             open_args(code, &code_args(remote, abs, is_dir))?;
@@ -513,6 +514,7 @@ pub fn refuse_sopen(shown: &str, would_pass: Option<&Path>) -> Result<()> {
 /// (`code -w`), so it goes through `sh -c '<editor> "$@"'` the way git runs `$EDITOR`. One that
 /// would take this route again is refused first ([`refuse_sopen`]).
 pub fn run_terminal_editor(file: &Path) -> Result<()> {
+    crate::origin::refuse_hand_off("an editor outside sopen")?;
     refuse_sopen(&file.display().to_string(), Some(file))?;
     let editor = terminal_editor();
     let depth = depth_of(std::env::var_os(IN_TERMINAL_EDITOR).as_deref()).saturating_add(1);

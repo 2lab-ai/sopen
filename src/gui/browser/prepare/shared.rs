@@ -1392,6 +1392,7 @@ mod tests {
             is_dir: false,
             is_file: true,
             is_symlink: false,
+            is_socket: false,
             size: 0,
             mtime: std::time::SystemTime::UNIX_EPOCH,
             mode: 0o644,

@@ -84,13 +84,16 @@ rtrb = "0.4.1"
 libc = "0.2.191"
 # openssh / openssh-sftp-client are async; sopen drives them from a current-thread runtime
 # (`sync`: a stream's transport thread takes its requests through a tokio channel; the SFTP
-# client already turns the feature on).
-tokio = { version = "1.54.1", features = ["rt", "time", "sync"] }
+# client already turns the feature on; `process`: a `--from-origin` run starts its SFTP channels'
+# ssh itself, 16 §6 — the openssh crate already turns it on).
+tokio = { version = "1.54.1", features = ["rt", "time", "sync", "process"] }
 # The config file (`target = "<host>"`, spec §4a) is TOML; a key sopen does not know is an error.
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
 # Is `--target HOST` this machine? (spec §4a) — HOST is compared with this machine's host name.
 gethostname = "1.1.0"
+# `sopen B` (16 §6): the protocol A's handler reads, the workspace's one copy (std only).
+origin-proto = { path = "crates/origin-proto" }
 # Pasted text in the image window (spec §1 message 12): the installed font with Hangul is found
 # by the provider eframe already puts in every window (same version, no new crates), and the
 # text is rasterised with ab_glyph (pure Rust; already in the Linux build through winit).
@@ -142,8 +145,6 @@ sha2 = "0.10.9"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-# The app's marker is the one the B-side client looks for (`src/remote_clients.rs`'s test).
-origin-proto = { path = "crates/origin-proto" }
 # Highlighting's tests run the grammars' patterns on the engine syntect runs them on, with its
 # backtrack limit set low: what a search costs, counted in steps. Already in the tree (syntect →
 # fancy-regex), at the same version and features; nothing new is linked into sopen.
