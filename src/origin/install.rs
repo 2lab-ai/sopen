@@ -56,8 +56,11 @@ pub struct Installed {
 pub enum LocalBin {
     /// Made now, as the launcher.
     Created,
-    /// Something is there (a launcher of an earlier session's, or anything else): left as it is.
+    /// A launcher is there already (an earlier session's): left as it is.
     Kept,
+    /// Something else is there: left as it is, and the first line says how to put the
+    /// launcher's folder on PATH.
+    Other,
     /// B has a real sopen: nothing is made.
     RealSopen,
     /// `~/.local/bin` is not on the login PATH: nothing is made.
@@ -108,35 +111,58 @@ fn make_dir(fs: &mut dyn FileOps, path: &str) -> Result<()> {
     }
 }
 
+/// A temporary a killed install left is removed once it is older than this.
+const STALE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// `path` made if it is not there, then checked: a folder itself (not a link to one), B's
+/// `uid`'s. Nothing is ever removed through a folder of the client's tree that fails this — a
+/// link there would point a removal at a file outside it.
+fn ours_dir(fs: &mut dyn FileOps, path: &str, uid: u32) -> Result<crate::remote::Stat> {
+    make_dir(fs, path).with_context(|| format!("cannot make {path} on B"))?;
+    match fs.lstat_opt(path)? {
+        Some(st) if st.is_dir && !st.is_symlink && st.uid == Some(uid) => Ok(st),
+        Some(st) if st.is_symlink => bail!("{path} on B is a link, not sopen's own folder"),
+        Some(st) if st.is_dir => bail!(
+            "{path} on B is owned by uid {}, not this account (uid {uid})",
+            st.uid.map_or_else(|| "?".to_string(), |u| u.to_string())
+        ),
+        _ => bail!("{path} on B is not a folder"),
+    }
+}
+
 /// Installs `client` under B's `home` (16 §3.4) and its launchers. `real`: B has a real sopen;
-/// `on_path`: `~/.local/bin` is on the login PATH. `staging` is a private folder of this machine
-/// for the bytes on their way; `random` names the temporaries.
+/// `on_path`: `~/.local/bin` is on the login PATH; `uid`: B's account, whose every folder of the
+/// client's tree must be. `staging` is a private folder of this machine for the bytes on their
+/// way; `random` names the temporaries.
+#[allow(clippy::too_many_arguments)]
 pub fn install(
     fs: &mut dyn FileOps,
     home: &str,
     client: Client,
     real: bool,
     on_path: bool,
+    uid: u32,
     staging: &Path,
     random: &mut dyn FnMut() -> u64,
 ) -> Result<Installed> {
     let remote = format!("{home}/{REMOTE_DIR}");
+    // The folders above the tree are the owner's (a dotfile manager may link them): made when
+    // missing, never removed from.
     let mut chain = String::from(home);
-    for part in REMOTE_DIR.split('/') {
+    let parts: Vec<&str> = REMOTE_DIR.split('/').collect();
+    for part in &parts[..parts.len() - 1] {
         chain = format!("{chain}/{part}");
         make_dir(fs, &chain).with_context(|| format!("cannot make {chain} on B"))?;
     }
-    let owner = fs
-        .lstat_opt(&remote)?
-        .filter(|st| st.is_dir && !st.is_symlink)
-        .with_context(|| format!("{remote} on B is not a folder"))?;
+    let owner = ours_dir(fs, &remote, uid)?;
     let like = Like {
         mode: 0o755,
         uid: owner.uid.unwrap_or(0),
         gid: owner.gid.unwrap_or(0),
     };
+    sweep_stale(fs, &remote, staging);
     let client_dir = format!("{remote}/{}", client.sha12());
-    make_dir(fs, &client_dir)?;
+    ours_dir(fs, &client_dir, uid)?;
     let target = format!("{client_dir}/sopen");
     let ours = |fs: &mut dyn FileOps, path: &str| -> Result<bool> {
         match fs.lstat_opt(path)? {
@@ -171,7 +197,7 @@ pub fn install(
     drop(staged);
     let launcher_text = launcher_script(&target);
     let bin = format!("{remote}/bin");
-    make_dir(fs, &bin)?;
+    ours_dir(fs, &bin, uid)?;
     let launcher = format!("{bin}/sopen");
     let is_launcher = |fs: &mut dyn FileOps, path: &str| -> Result<bool> {
         Ok(match fs.lstat_opt(path)? {
@@ -229,8 +255,13 @@ fn local_bin(
 ) -> Result<LocalBin> {
     let dir = format!("{home}/.local/bin");
     let path = format!("{dir}/sopen");
-    if fs.lstat_opt(&path)?.is_some() {
-        return Ok(LocalBin::Kept);
+    if let Some(st) = fs.lstat_opt(&path)? {
+        let launcher = st.is_file && !st.is_symlink && fs.read_head(&path, text.len() + 1)? == text;
+        return Ok(if launcher {
+            LocalBin::Kept
+        } else {
+            LocalBin::Other
+        });
     }
     if fs.lstat_opt(&dir)?.is_none() {
         // On the login PATH but not made yet: as `mkdir` makes it.
@@ -250,7 +281,7 @@ fn local_bin(
         }
         Err(e) if is_taken(&e) => {
             let _ = fs.remove(&temp);
-            Ok(LocalBin::Kept)
+            Ok(LocalBin::Other)
         }
         Err(e) => {
             let _ = fs.remove(&temp);
@@ -328,28 +359,66 @@ fn publish(
     dir: &str,
     good: &mut dyn FnMut(&mut dyn FileOps, &str) -> Result<bool>,
 ) -> Result<()> {
+    let got = publish_kept(fs, temp, target, dir, good);
+    // A link leaves the temporary's name, a failure leaves the file: it goes either way.
+    let _ = fs.remove(temp);
+    got
+}
+
+/// [`publish`] without the temporary's removal.
+fn publish_kept(
+    fs: &mut dyn FileOps,
+    temp: &str,
+    target: &str,
+    dir: &str,
+    good: &mut dyn FnMut(&mut dyn FileOps, &str) -> Result<bool>,
+) -> Result<()> {
     for _ in 0..2 {
         match publish_new(fs, temp, target, dir) {
-            Ok(()) => {
-                let _ = fs.remove(temp);
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(e) if is_taken(&e) => {
                 if good(fs, target)? {
-                    let _ = fs.remove(temp);
                     return Ok(());
                 }
                 fs.remove(target)
                     .with_context(|| format!("cannot remove the damaged {target} on B"))?;
             }
-            Err(e) => {
-                let _ = fs.remove(temp);
-                return Err(e);
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("{target} on B kept changing while it was installed")
+}
+
+/// The temporaries a killed install left — `.tmp-*` files in the tree's folder on B,
+/// `remote-client-*.tmp` in `staging` here — removed once older than [`STALE`]; a younger one
+/// may be another install's, at work.
+fn sweep_stale(fs: &mut dyn FileOps, remote: &str, staging: &Path) {
+    let now = std::time::SystemTime::now();
+    let old = |mtime: std::time::SystemTime| now.duration_since(mtime).is_ok_and(|age| age > STALE);
+    for name in fs.list_dir(remote).unwrap_or_default() {
+        if !name.starts_with(".tmp-") {
+            continue;
+        }
+        let path = format!("{remote}/{name}");
+        if let Ok(Some(st)) = fs.lstat_opt(&path) {
+            if st.is_file && !st.is_symlink && old(st.mtime) {
+                let _ = fs.remove(&path);
             }
         }
     }
-    let _ = fs.remove(temp);
-    bail!("{target} on B kept changing while it was installed")
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("remote-client-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_file() && meta.modified().is_ok_and(old) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `temp` as `target`, never replacing: a hard link where the server has `hardlink@` (16 §3.4),
@@ -418,6 +487,7 @@ mod tests {
             client(),
             real,
             on_path,
+            unsafe { libc::geteuid() },
             &f.staging,
             &mut counter(),
         )
@@ -495,6 +565,7 @@ mod tests {
             wrong,
             false,
             false,
+            unsafe { libc::geteuid() },
             &f.staging,
             &mut counter(),
         )
@@ -557,6 +628,7 @@ mod tests {
                         client(),
                         false,
                         false,
+                        unsafe { libc::geteuid() },
                         &staging,
                         &mut move || {
                             n += 1;
@@ -604,10 +676,121 @@ mod tests {
         std::fs::write(&local, b"the owner's own").unwrap();
         assert_eq!(
             installed(&f, false, true).unwrap().local_bin,
-            LocalBin::Kept
+            LocalBin::Other
         );
         assert_eq!(std::fs::read(&local).unwrap(), b"the owner's own");
         no_temporaries(&f);
+    }
+
+    /// Review round 1: a folder of the client's tree that is a link — the client's own `<sha12>`,
+    /// `bin`, the tree itself — is refused before anything is removed through it, so a file it
+    /// points at survives (a damaged client there, a launcher there), and nothing outside is
+    /// trusted either.
+    #[test]
+    fn ss5_no_removal_through_a_linked_folder() {
+        let remote_of = |f: &Fixture| format!("{}/{REMOTE_DIR}", f.home);
+        for linked in ["sha12", "bin", "remote"] {
+            let f = fixture();
+            let remote = remote_of(&f);
+            std::fs::create_dir_all(&remote).unwrap();
+            let outside = f.staging.parent().unwrap().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("sopen"), b"unrelated").unwrap();
+            let at = match linked {
+                "sha12" => format!("{remote}/{}", client().sha12()),
+                "bin" => format!("{remote}/bin"),
+                _ => {
+                    std::fs::remove_dir(&remote).unwrap();
+                    remote.clone()
+                }
+            };
+            std::os::unix::fs::symlink(&outside, &at).unwrap();
+            let got = installed(&f, false, false);
+            assert!(got.is_err(), "{linked}: {got:?}");
+            assert_eq!(
+                std::fs::read(outside.join("sopen")).unwrap(),
+                b"unrelated",
+                "{linked}"
+            );
+            let entries: Vec<_> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "{linked}: nothing written outside: {entries:?}"
+            );
+        }
+    }
+
+    /// The client's tree must be this account's: a folder of another owner is refused.
+    #[test]
+    fn ss5_the_tree_is_ours() {
+        let f = fixture();
+        let uid = unsafe { libc::geteuid() };
+        let got = install(
+            &mut LocalFs::new(),
+            &f.home,
+            client(),
+            false,
+            false,
+            uid + 1,
+            &f.staging,
+            &mut counter(),
+        );
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    /// Something not ours at `~/.local/bin/sopen` is kept, and said (the first line's PATH hint).
+    #[test]
+    fn ss5_another_files_local_bin_is_said() {
+        let f = fixture();
+        let local = format!("{}/.local/bin/sopen", f.home);
+        std::fs::create_dir_all(format!("{}/.local/bin", f.home)).unwrap();
+        std::fs::write(&local, b"the owner's own").unwrap();
+        assert_eq!(
+            installed(&f, false, true).unwrap().local_bin,
+            LocalBin::Other
+        );
+        std::fs::remove_file(&local).unwrap();
+        assert_eq!(
+            installed(&f, false, true).unwrap().local_bin,
+            LocalBin::Created
+        );
+        assert_eq!(
+            installed(&f, false, true).unwrap().local_bin,
+            LocalBin::Kept
+        );
+    }
+
+    /// Temporaries a killed install left on B (`.tmp-*`) and here (`remote-client-*.tmp`), older
+    /// than a day, go with the next install; younger ones stay (another install may be writing).
+    #[test]
+    fn ss5_old_temporaries_go() {
+        let f = fixture();
+        let remote = format!("{}/{REMOTE_DIR}", f.home);
+        std::fs::create_dir_all(&remote).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        let make = |path: std::path::PathBuf, aged: bool| {
+            std::fs::write(&path, b"left").unwrap();
+            if aged {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+            path
+        };
+        let stale_b = make(Path::new(&remote).join(".tmp-00000000000000ff"), true);
+        let fresh_b = make(Path::new(&remote).join(".tmp-00000000000000fe"), false);
+        let stale_a = make(f.staging.join("remote-client-00000000000000ff.tmp"), true);
+        let fresh_a = make(f.staging.join("remote-client-00000000000000fe.tmp"), false);
+        installed(&f, false, false).unwrap();
+        assert!(!stale_b.exists() && !stale_a.exists());
+        assert!(fresh_b.exists() && fresh_a.exists());
     }
 
     /// 16 §3.3: the first run folder that fits and checks; a link, a folder open to others or

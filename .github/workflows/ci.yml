@@ -137,7 +137,9 @@ jobs:
           # SFTP listing test (a real server over pipes; macOS ships it, Linux installs it above).
           # A missing voice/music model fails the separation tests (downloaded above). A missing
           # git fails the git panel's tests. A missing Noto Sans CJK (Linux) fails the Hangul ink
-          # test, which otherwise skips a face it does not find.
+          # test, which otherwise skips a face it does not find. On macOS a private `sshd` that will
+          # not start or let the runner's user in fails `sopen B`'s master-only tests (macOS ships
+          # /usr/sbin/sshd, and runs it as the user without root); the Linux lane does not set it yet.
           SOPEN_REQUIRE_FFMPEG: "1"
           SOPEN_REQUIRE_GIT: "1"
           SOPEN_REQUIRE_STEMS: "1"
@@ -147,6 +149,7 @@ jobs:
           SOPEN_REQUIRE_SFTP_SERVER: "1"
           SOPEN_REQUIRE_WEBKIT: ${{ runner.os == 'macOS' && '1' || '' }}
           SOPEN_REQUIRE_CJK: ${{ runner.os == 'Linux' && '1' || '' }}
+          SOPEN_REQUIRE_SSHD: ${{ runner.os == 'macOS' && '1' || '' }}
         run: cargo test --locked
 
       # The Linux binary loads libasound and glibc's and GCC's own runtime at start: libc, libm,

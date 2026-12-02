@@ -418,11 +418,19 @@ fn run_ssh(host: &str, command: Vec<String>) -> Result<u8> {
 fn from_origin(dest: &str, source: &str) -> Result<()> {
     let control = std::env::var_os(sopen::origin::handler::CONTROL_ENV).map(PathBuf::from);
     sopen::origin::begin_from_origin(dest, control)?;
-    match target::parse(source) {
-        Ok(Target::Remote(spec)) if spec.destination() == dest => {}
-        _ => bail!(Usage(format!(
+    let own = || {
+        Usage(format!(
             "--from-origin {dest} opens {dest}'s own files ({dest}:/path)"
-        ))),
+        ))
+    };
+    // An address is never B's file: for a B named `http`, `http://host/x` would be one, and the
+    // run would load it here (review round 1).
+    if sopen::url::parse(source).is_some() {
+        bail!(own());
+    }
+    match target::parse(source) {
+        Ok(Target::Remote(spec)) if spec.destination() == dest && spec.path.starts_with('/') => {}
+        _ => bail!(own()),
     }
     window_here(gui::display_available())
 }

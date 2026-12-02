@@ -30,6 +30,7 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,10 @@ const STAT_LIMIT: Duration = Duration::from_secs(8);
 /// Connections handled at once; past it a connection is closed at once (B's root or B's uid
 /// can connect as often as it likes, 16 §7's threat model).
 const MAX_CONNECTIONS: usize = 32;
+
+/// Stats left waiting on the session's connection at most (one an open): past them an open is
+/// refused at once — an SFTP that stopped answering cannot pile up threads.
+pub const MAX_STATS: usize = MAX_CHILDREN;
 
 /// The variable that hands the child the session's control path (`--from-origin`, 16 §6).
 pub const CONTROL_ENV: &str = "SOPEN_ORIGIN_CONTROL";
@@ -64,6 +69,33 @@ pub struct Handler {
     /// The session's SFTP, for the stats.
     pub fs: Arc<Mutex<Box<dyn RemoteFs + Send>>>,
     limits: Mutex<Limits>,
+    /// How long an open's stats may take ([`STAT_LIMIT`]; tests: less).
+    pub(crate) stat_limit: Duration,
+    /// How a child's wait gets its thread (tests: one that fails).
+    pub(crate) spawn_thread: Spawn,
+    /// Stat workers under way or waiting on the session's connection ([`MAX_STATS`]).
+    stats: Arc<AtomicUsize>,
+}
+
+/// One stat worker counted in [`Handler::stats`] until this goes — with the worker, or with its
+/// thread's failed start.
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A thread for `work`, or the error; `work` is dropped then.
+pub(crate) type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// A thread of its own for a child's wait.
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("sopen-origin-child".into())
+        .spawn(work)
+        .map(drop)
 }
 
 #[derive(Default)]
@@ -92,6 +124,9 @@ impl Handler {
             program,
             fs,
             limits: Mutex::default(),
+            stat_limit: STAT_LIMIT,
+            spawn_thread,
+            stats: Arc::default(),
         }
     }
 
@@ -128,6 +163,11 @@ impl Handler {
     /// The children of this session alive now.
     pub fn alive(&self) -> usize {
         self.limits().alive
+    }
+
+    /// The stats under way or waiting on the session's connection now.
+    pub fn stats(&self) -> usize {
+        self.stats.load(Ordering::SeqCst)
     }
 }
 
@@ -205,60 +245,110 @@ fn open(handler: &Handler, stream: &UnixStream, paths: Vec<String>, flags: Flags
     }
     answer(stream, &Answer::Started);
     let (tx, rx) = mpsc::channel();
+    // Children whose wait got no thread: waited for here, once the others are started.
+    let mut here = Vec::new();
     for (i, path) in paths.iter().enumerate() {
-        let tx = tx.clone();
-        let status = match spawn_child(handler, path, flags) {
-            Ok(child) => child,
+        match spawn_child(handler, path, flags) {
+            Ok(child) => here.extend(wait_for(handler, child, i, tx.clone())),
             Err(e) => {
                 crate::debug!("cannot start sopen for {}:{path}: {e}", handler.dest);
                 let _ = tx.send((i, 1));
-                continue;
             }
-        };
-        wait_for(status, i, tx);
+        }
+    }
+    for (i, mut child) in here {
+        let _ = tx.send((i, child.wait().map_or(1, ended_code)));
     }
     drop(tx);
-    // Each child's end gives its place back, whether or not B is still there to hear.
-    let mut codes = vec![0i64; n];
+    // Each child's end gives its place back, once, whether or not B is still there to hear; an
+    // end not heard is a failure, never 0.
+    let mut codes: Vec<Option<i64>> = vec![None; n];
     for _ in 0..n {
         let Ok((i, code)) = rx.recv() else { break };
         handler.release(1);
-        codes[i] = code;
+        codes[i] = Some(code);
     }
-    let code = codes.into_iter().find(|&c| c != 0).unwrap_or(0);
+    let unheard = codes.iter().filter(|c| c.is_none()).count();
+    handler.release(unheard);
+    let code = codes
+        .into_iter()
+        .map(|c| c.unwrap_or(1))
+        .find(|&c| c != 0)
+        .unwrap_or(0);
     answer(stream, &Answer::Ended(code));
 }
 
-/// Waits for `child` on a thread of its own; its code goes to `tx` as `(i, code)`.
-fn wait_for(mut child: crate::spawn::Child, i: usize, tx: mpsc::Sender<(usize, i64)>) {
-    let spawned = std::thread::Builder::new()
-        .name("sopen-origin-child".into())
-        .spawn(move || {
+/// Waits for `child` on a thread of its own; its code goes to `tx` as `(i, code)`. Without a
+/// thread the child comes back, to be waited for by the caller.
+fn wait_for(
+    handler: &Handler,
+    child: crate::spawn::Child,
+    i: usize,
+    tx: mpsc::Sender<(usize, i64)>,
+) -> Option<(usize, crate::spawn::Child)> {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let theirs = slot.clone();
+    let spawned = (handler.spawn_thread)(Box::new(move || {
+        let taken = theirs.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut child) = taken {
             let code = child.wait().map_or(1, ended_code);
             let _ = tx.send((i, code));
-        });
-    if let Err(e) = spawned {
-        crate::debug!("cannot wait for a child: {e}");
+        }
+    }));
+    match spawned {
+        Ok(()) => None,
+        Err(e) => {
+            crate::debug!("cannot wait for a child on a thread: {e}");
+            let taken = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            taken.map(|child| (i, child))
+        }
     }
 }
 
-/// Every path is a file (or folder) on B, within [`STAT_LIMIT`]; else the fixed sentence.
+/// Every path is a file (or folder) on B, within the stat limit ([`STAT_LIMIT`]); else the
+/// fixed sentence. The stat runs on a worker that may outlive the wait (an SFTP that stopped
+/// answering): at most [`MAX_STATS`] of them, past which an open is refused at once.
 fn stat_all(handler: &Handler, paths: &[String]) -> Result<(), String> {
+    // A compare-and-swap loop: `fetch_update` is deprecated after the MSRV's toolchain, and its
+    // successor is newer than it.
+    let mut n = handler.stats.load(Ordering::SeqCst);
+    let taken = loop {
+        if n >= MAX_STATS {
+            break false;
+        }
+        match handler
+            .stats
+            .compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => break true,
+            Err(now) => n = now,
+        }
+    };
+    if !taken {
+        return Err(format!(
+            "{} is not answering sopen on {} — try again in a moment",
+            handler.dest, handler.label
+        ));
+    }
+    let done = Counted(handler.stats.clone());
     let (tx, rx) = mpsc::channel();
     let fs = handler.fs.clone();
     let paths = paths.to_vec();
     let spawned = std::thread::Builder::new()
         .name("sopen-origin-stat".into())
         .spawn(move || {
-            let mut fs = fs.lock().unwrap_or_else(|p| p.into_inner());
-            let missing = paths.iter().any(|path| match fs.stat_opt(path) {
-                Ok(Some(_)) => false,
-                Ok(None) => true,
-                Err(e) => {
-                    crate::debug!("stat {path}: {e:#}");
-                    true
-                }
-            });
+            let missing = {
+                let mut fs = fs.lock().unwrap_or_else(|p| p.into_inner());
+                paths.iter().any(|path| match fs.stat_opt(path) {
+                    Ok(Some(_)) => false,
+                    Ok(None) => true,
+                    Err(e) => {
+                        crate::debug!("stat {path}: {e:#}");
+                        true
+                    }
+                })
+            };
+            drop(done);
             let _ = tx.send(missing);
         });
     let no_such = Refusal::NoSuchFile {
@@ -267,7 +357,7 @@ fn stat_all(handler: &Handler, paths: &[String]) -> Result<(), String> {
     if spawned.is_err() {
         return Err(no_such.to_string());
     }
-    match rx.recv_timeout(STAT_LIMIT) {
+    match rx.recv_timeout(handler.stat_limit) {
         Ok(false) => Ok(()),
         Ok(true) => Err(no_such.to_string()),
         Err(_) => Err(format!(
@@ -327,8 +417,12 @@ pub fn sweep_logs(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    // Regular files only: a link (to a file elsewhere) or a FIFO (whose open would wait for a
+    // writer) of the same name is passed over, never opened.
     let mut logs: Vec<(u128, String)> = entries
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
         .filter_map(|name| {
             let ms = name.strip_prefix("origin-")?.strip_suffix(".log")?;
             let ms = ms.split('-').next()?.parse().ok()?;
@@ -339,9 +433,16 @@ pub fn sweep_logs(dir: &Path, keep: usize) {
     let old = logs.len().saturating_sub(keep);
     for (_, name) in logs.into_iter().take(old) {
         let path = dir.join(&name);
-        let Ok(file) = std::fs::File::open(&path) else {
+        // Swapped since the listing: a link fails the open (O_NOFOLLOW), a FIFO does not wait
+        // (O_NONBLOCK) and fails the check after it.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let Ok(file) = opened else { continue };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
             continue;
-        };
+        }
         if let Ok(Some(_free)) = crate::cache::Locked::try_take(file) {
             let _ = std::fs::remove_file(&path);
         }

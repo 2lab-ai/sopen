@@ -208,7 +208,8 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   `hello`, `open`; flags `hex`, `gui`; never `--app`, a URL, `--browser`, `--target`, `--here`, env,
   cwd or a host.
 - Paths: absolute, UTF-8, ≤ 4096 bytes, no NUL, no C0/C1 or bidi/format controls (11 §7's list), no
-  `/../`; ≤ 16 per request (and the 8 KiB cap).
+  `/../`, not `//` first (A writes `B:/abs`, and `B://host/x` would be an address to A for a B
+  named `http`; review round 1); ≤ 16 per request (and the 8 KiB cap).
 - Rate: ≤ 4 children alive, ≤ 30 opens a minute; 2 s to read a request; errors never show A's paths or
   environment.
 - The socket: 0600 in a 0700 dir on B; A's listener in A's 0700 state dir; a compromised B cannot point

@@ -648,14 +648,18 @@ pub(crate) struct SshConfig {
 /// What every ssh a `--from-origin` run starts for B carries (16 §6): the session's master, never
 /// one of its own (`ControlMaster=no`), and a proxy that fails, so a master that is gone makes
 /// ssh fail instead of connecting afresh — a command-line `ProxyCommand` wins over the config's
-/// `ProxyJump`, which ssh reads after it — and nothing asked.
-pub const MASTER_ONLY_OPTIONS: [&str; 6] = [
+/// `ProxyJump`, which ssh reads after it — nothing asked, and no `RemoteCommand` of the config's
+/// (ssh refuses one beside a subsystem or a command: "Cannot execute command-line and remote
+/// command").
+pub const MASTER_ONLY_OPTIONS: [&str; 8] = [
     "-o",
     "ControlMaster=no",
     "-o",
     "ProxyCommand=false",
     "-o",
     "BatchMode=yes",
+    "-o",
+    "RemoteCommand=none",
 ];
 
 /// `--from-origin`'s destination and the session's control path ([`master_only`]).

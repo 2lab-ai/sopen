@@ -117,7 +117,18 @@ pub fn parse(stdout: &[u8], id: u64) -> Result<Probe> {
         .by_ref()
         .find(|l| *l == begin)
         .context("B's probe did not answer")?;
-    let answers: Vec<&str> = lines.by_ref().take_while(|l| *l != end).collect();
+    let mut answers: Vec<&str> = Vec::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line == end {
+            closed = true;
+            break;
+        }
+        answers.push(line);
+    }
+    if !closed {
+        bail!("B's probe was cut short (no closing marker)");
+    }
     let [os, arch, home, runtime, uid, real, path, shell] = answers.as_slice() else {
         bail!("B's probe answered {} lines, not 8", answers.len());
     };
@@ -193,6 +204,9 @@ mod tests {
         assert!(parse(b"Linux\n", 7).is_err());
         let short = format!("{b}\nLinux\n{e}\n");
         assert!(parse(short.as_bytes(), 7).is_err());
+        // The answers without the closing marker (a probe cut short) are no answer.
+        let cut = out.split(&e).next().unwrap();
+        assert!(parse(cut.as_bytes(), 7).is_err());
     }
 
     /// The script under `sh`, with a home of its own and a PATH holding `bins`: what it answers

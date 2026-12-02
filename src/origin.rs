@@ -83,6 +83,20 @@ pub fn from_origin() -> Option<&'static str> {
     FROM_ORIGIN.get().map(String::as_str)
 }
 
+/// `text` as a terminal or a title may show it: every control (C0, DEL, C1) and bidi control as
+/// U+FFFD.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || origin_proto::is_bidi_control(c) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// A window's title: in a `--from-origin` run, `[from <B>] ` first, and every control (C0, C1)
 /// or bidi control in what follows — B's file name and path among it — as U+FFFD (16 §6, 11 O29).
 pub fn title(title: &str) -> String {
@@ -94,18 +108,7 @@ pub fn title(title: &str) -> String {
 
 /// [`title`] for B `dest`.
 pub fn from_title(dest: &str, title: &str) -> String {
-    let clean = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if c.is_control() || origin_proto::is_bidi_control(c) {
-                    char::REPLACEMENT_CHARACTER
-                } else {
-                    c
-                }
-            })
-            .collect()
-    };
-    format!("[from {}] {}", clean(dest), clean(title))
+    format!("[from {}] {}", printable(dest), printable(title))
 }
 
 /// `Err` in a `--from-origin` run: `what` (an editor, an app, the system browser) would take B's

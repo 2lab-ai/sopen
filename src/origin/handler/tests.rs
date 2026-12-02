@@ -220,6 +220,10 @@ fn ss4_the_whitelist_and_the_path_rules_refuse_with_fixed_sentences() {
             open_line(&["/no/such/file"], &[]),
             "no such file on box".into(),
         ),
+        (
+            open_line(&["//evil.example/x"], &[]),
+            Refusal::Path(0, origin_proto::PathProblem::DoubleSlash).to_string(),
+        ),
     ];
     for (request, sentence) in cases {
         let mut asked = ask(&f.handler, request.as_bytes());
@@ -332,20 +336,30 @@ fn ss4_at_most_four_children_alive() {
     let f = fixture("box");
     f.hold();
     let file = f.file("a");
-    let held: Vec<Asked> = (0..4)
+    let mut held: Vec<Asked> = (0..3)
         .map(|_| {
             let mut asked = ask(&f.handler, open_line(&[&file], &[]).as_bytes());
             assert_eq!(asked.answer(), Some(Answer::Started));
             asked
         })
         .collect();
+    // Two paths when three are alive: refused whole, nothing started.
+    let mut two = ask(&f.handler, open_line(&[&file, &file], &[]).as_bytes());
+    assert_eq!(
+        two.answer(),
+        Some(Answer::Refused(Refusal::Busy.to_string()))
+    );
+    two.end();
+    assert_eq!(f.handler.alive(), 3);
+    let mut fourth = ask(&f.handler, open_line(&[&file], &[]).as_bytes());
+    assert_eq!(fourth.answer(), Some(Answer::Started));
+    held.push(fourth);
     let mut fifth = ask(&f.handler, open_line(&[&file], &[]).as_bytes());
     assert_eq!(
         fifth.answer(),
         Some(Answer::Refused(Refusal::Busy.to_string()))
     );
     fifth.end();
-    // Two paths when three are alive: refused whole.
     f.release();
     for mut asked in held {
         assert_eq!(asked.answer(), Some(Answer::Ended(0)));
@@ -406,7 +420,38 @@ fn the_logs_past_twenty_go_unless_held() {
         crate::origin::hold_log(log),
         "held as a live child holds it"
     );
-    sweep_logs(tmp.path(), KEEP_LOGS);
+    // Old enough to go, but not regular files: a link to a file elsewhere (which must not be
+    // unlinked through, nor opened) and a FIFO (whose open would block the sweep).
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("precious"), b"keep").unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("precious"),
+        tmp.path().join("origin-0000000000000-ln.log"),
+    )
+    .unwrap();
+    let fifo = std::ffi::CString::new(
+        tmp.path()
+            .join("origin-0000000000000-ff.log")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = mpsc::channel();
+    let dir = tmp.path().to_path_buf();
+    std::thread::spawn(move || {
+        sweep_logs(&dir, KEEP_LOGS);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(HANG_GUARD).expect("the sweep never blocks");
+    assert_eq!(std::fs::read(outside.join("precious")).unwrap(), b"keep");
+    assert!(std::fs::symlink_metadata(tmp.path().join("origin-0000000000000-ln.log")).is_ok());
+    assert!(std::fs::symlink_metadata(tmp.path().join("origin-0000000000000-ff.log")).is_ok());
+    for name in ["origin-0000000000000-ln.log", "origin-0000000000000-ff.log"] {
+        std::fs::remove_file(tmp.path().join(name)).unwrap();
+    }
+    std::fs::remove_dir_all(&outside).unwrap();
     let mut left: Vec<String> = std::fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -420,4 +465,163 @@ fn the_logs_past_twenty_go_unless_held() {
     );
     assert!(!left.contains(&"origin-0000000000000-aa.log".to_string()));
     assert!(left.contains(&"origin-0000000000024-aa.log".to_string()));
+}
+
+/// An SFTP that does not answer: every stat waits until `gate` opens; `waiting` counts the
+/// stats under way.
+struct Unanswering {
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    waiting: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RemoteFs for Unanswering {
+    fn stat_opt(&mut self, _: &str) -> anyhow::Result<Option<crate::remote::Stat>> {
+        use std::sync::atomic::Ordering;
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let (open, wake) = &*self.gate;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = wake.wait(open).unwrap();
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        Ok(None)
+    }
+    fn lstat_opt(&mut self, p: &str) -> anyhow::Result<Option<crate::remote::Stat>> {
+        self.stat_opt(p)
+    }
+    fn realpath(&mut self, p: &str) -> anyhow::Result<String> {
+        Ok(p.to_string())
+    }
+    fn read_head(&mut self, _: &str, _: usize) -> anyhow::Result<Vec<u8>> {
+        unreachable!()
+    }
+    fn list_dir(&mut self, _: &str) -> anyhow::Result<Vec<String>> {
+        unreachable!()
+    }
+    fn list_entries(&mut self, _: &str) -> anyhow::Result<Vec<crate::remote::Entry>> {
+        unreachable!()
+    }
+    fn read_to(
+        &mut self,
+        _: &str,
+        _: &mut dyn std::io::Write,
+        _: &mut dyn FnMut(u64),
+    ) -> anyhow::Result<u64> {
+        unreachable!()
+    }
+    fn create_from(
+        &mut self,
+        _: &Path,
+        _: &str,
+        _: Option<crate::remote::Like>,
+    ) -> std::result::Result<crate::remote::Uploaded, crate::remote::CreateError> {
+        unreachable!()
+    }
+    fn set_mode(&mut self, _: &str, _: u32) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn rename_over(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn link_new(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn remove(&mut self, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+}
+
+/// Review round 1: an SFTP that never answers a stat — each open's wait ends at the stat limit,
+/// and the stats left waiting on the session's connection are bounded: past them an open is
+/// refused at once, with no new waiting thread, until the connection answers again.
+#[test]
+fn ss4_unanswered_stats_do_not_pile_up() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = fixture("box");
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let fs: Box<dyn RemoteFs + Send> = Box::new(Unanswering {
+        gate: gate.clone(),
+        waiting: waiting.clone(),
+    });
+    let mut handler = Handler::new(
+        "a-label".into(),
+        1,
+        "box".into(),
+        f.dir().join("state"),
+        PathBuf::from("/s/cm-ctl"),
+        f.dir().join("sopen"),
+        Arc::new(Mutex::new(fs)),
+    );
+    handler.stat_limit = Duration::from_millis(100);
+    let handler = Arc::new(handler);
+    let late = "box did not answer sopen on a-label in time".to_string();
+    let busy = "box is not answering sopen on a-label — try again in a moment".to_string();
+    let mut said = Vec::new();
+    for _ in 0..8 {
+        let mut asked = ask(&handler, open_line(&["/x"], &[]).as_bytes());
+        match asked.answer() {
+            Some(Answer::Refused(msg)) => said.push(msg),
+            other => panic!("{other:?}"),
+        }
+        asked.end();
+        assert_eq!(handler.alive(), 0);
+    }
+    assert!(said[..MAX_STATS].iter().all(|m| *m == late), "{said:?}");
+    assert!(said[MAX_STATS..].iter().all(|m| *m == busy), "{said:?}");
+    // The first stat holds the connection; the others wait for it — never more than the bound.
+    assert!(waiting.load(Ordering::SeqCst) <= 1);
+    assert_eq!(handler.stats(), MAX_STATS);
+    // The connection answers again: the waiting stats end, and opens are taken again.
+    {
+        let (open, wake) = &*gate;
+        *open.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    let until = Instant::now() + HANG_GUARD;
+    while handler.stats() > 0 {
+        assert!(Instant::now() < until, "the stats did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut asked = ask(&handler, open_line(&["/x"], &[]).as_bytes());
+    assert_eq!(
+        asked.answer(),
+        Some(Answer::Refused("no such file on box".into()))
+    );
+    asked.end();
+}
+
+/// Review round 1: no thread for a child's wait — the child is waited for all the same, its
+/// place given back once and its own code relayed (never `ended 0` for an unknown end).
+#[test]
+fn ss4_a_wait_without_its_thread_still_relays_the_code() {
+    let f = fixture("box");
+    let file = f.file("a");
+    std::fs::write(f.dir().join("code"), b"3").unwrap();
+    let fs: Box<dyn RemoteFs + Send> = Box::new(LocalFs::new());
+    let mut handler = Handler::new(
+        "a-label".into(),
+        1,
+        "box".into(),
+        f.dir().join("state"),
+        PathBuf::from("/s/cm-ctl"),
+        f.dir().join("sopen"),
+        Arc::new(Mutex::new(fs)),
+    );
+    handler.spawn_thread = |_| Err(io::Error::other("no thread"));
+    let handler = Arc::new(handler);
+    let mut asked = ask(&handler, open_line(&[&file, &file], &[]).as_bytes());
+    assert_eq!(asked.answer(), Some(Answer::Started));
+    assert_eq!(asked.answer(), Some(Answer::Ended(3)));
+    asked.end();
+    assert_eq!(handler.alive(), 0);
+    // And taken again: the places were given back exactly once (four fit).
+    let mut asked = ask(
+        &handler,
+        open_line(&[&file, &file, &file, &file], &[]).as_bytes(),
+    );
+    assert_eq!(asked.answer(), Some(Answer::Started));
+    assert_eq!(asked.answer(), Some(Answer::Ended(3)));
+    asked.end();
+    assert_eq!(handler.alive(), 0);
 }

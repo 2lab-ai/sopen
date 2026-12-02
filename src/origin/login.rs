@@ -129,25 +129,120 @@ fn control_args(control: &Path, op: &str, extra: &[&str], dest: &str) -> Vec<OsS
     args
 }
 
-/// Runs `ssh <args>` with no input or output for at most [`END_STEP`]; its status, `None` when it
-/// could not run or did not end in time (then it is killed).
-fn run_bounded(ssh: &OsStr, args: &[OsString], quiet: bool) -> Option<ExitStatus> {
+/// How long the probe may take, and how much of its output is read (16 §3.2): past either it
+/// is killed, and the session is a plain one.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(15);
+pub const PROBE_MAX: usize = 64 * 1024;
+
+/// What a step's ssh said on its stderr that is kept: its last bytes.
+const SAID_MAX: usize = 4096;
+
+/// Runs `ssh <args>` with no input or output for at most [`END_STEP`]; its status and the last
+/// line it said on its stderr, `None` when it could not run or did not end in time (then it is
+/// killed and reaped).
+fn run_bounded(ssh: &OsStr, args: &[OsString]) -> Option<(ExitStatus, String)> {
     crate::debug!("{}", crate::render_command(ssh, args));
     let mut cmd = Command::new(ssh);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null());
-    if quiet {
-        cmd.stderr(Stdio::null());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (status, said) = bounded(cmd, END_STEP, Pipe::Stderr, SAID_MAX).ok()?;
+    let said = String::from_utf8_lossy(&said);
+    let last = said
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    Some((status, last))
+}
+
+/// Which of a child's streams [`bounded`] reads.
+#[derive(Clone, Copy)]
+enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// Runs `cmd` (that stream piped) for at most `limit`, reading at most `cap` bytes of it: its
+/// status and what it wrote. Past the limit or the cap it is killed and reaped, and that is the
+/// error. A stderr's bytes past the cap are not an error: only its last `cap` are kept.
+fn bounded(
+    mut cmd: Command,
+    limit: Duration,
+    pipe: Pipe,
+    cap: usize,
+) -> std::result::Result<(ExitStatus, Vec<u8>), String> {
+    use std::io::Read as _;
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run ssh: {e}"))?;
+    let stream: Option<Box<dyn std::io::Read + Send>> = match pipe {
+        Pipe::Stdout => child.stdout.take().map(|s| Box::new(s) as _),
+        Pipe::Stderr => child.stderr.take().map(|s| Box::new(s) as _),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut stream) = stream {
+        let spawned = std::thread::Builder::new()
+            .name("sopen-ssh-read".into())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let mut over = false;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            kept.extend_from_slice(&buf[..n]);
+                            if kept.len() > cap {
+                                match pipe {
+                                    Pipe::Stdout => {
+                                        over = true;
+                                        break;
+                                    }
+                                    Pipe::Stderr => {
+                                        kept.drain(..kept.len() - cap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send((kept, over));
+            });
+        if spawned.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cannot read ssh's output".to_string());
+        }
     }
-    let mut child = cmd.spawn().ok()?;
-    let until = Instant::now() + END_STEP;
+    let until = Instant::now() + limit;
+    let mut got: Option<(Vec<u8>, bool)> = None;
     loop {
+        if got.is_none() {
+            if let Ok(read) = rx.try_recv() {
+                if read.1 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("it said more than {cap} bytes"));
+                }
+                got = Some(read);
+            }
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => {
+                // The rest of what it wrote, briefly (a descendant may hold the pipe).
+                let read = got.or_else(|| rx.recv_timeout(Duration::from_millis(500)).ok());
+                let (kept, over) = read.unwrap_or_default();
+                if over {
+                    return Err(format!("it said more than {cap} bytes"));
+                }
+                return Ok((status, kept));
+            }
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(format!("it did not answer within {} s", limit.as_secs()));
             }
         }
     }
@@ -238,9 +333,35 @@ struct Origin {
     /// B's socket.
     sock: String,
     installed: Installed,
-    /// `-R`'s spec, for the cancel.
-    spec: String,
+    /// Ends the forward when it goes (16 §3.7) — whatever way `run` leaves.
+    _forwarded: Forwarded,
     _listener: Listener,
+}
+
+/// The forward's owner from the moment it is up: when this goes — the session's end, or any
+/// early way out of `run` after the forward (an error, a panic) — the end of 16 §3.7 runs.
+pub struct Forwarded {
+    pub ssh: OsString,
+    pub dest: String,
+    pub control: PathBuf,
+    /// `-R`'s spec, for the cancel.
+    pub spec: String,
+    /// B's socket.
+    pub sock: String,
+    pub fs: Arc<Mutex<Box<dyn RemoteFs + Send>>>,
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        end(
+            &self.ssh,
+            &self.dest,
+            &self.control,
+            &self.spec,
+            &self.sock,
+            &self.fs,
+        );
+    }
 }
 
 /// `sopen B` / `sopen ssh B [command…]`: the login, its exit code (the session's).
@@ -266,24 +387,29 @@ pub fn run(dest: &str, command: Option<String>, dirs: &Dirs) -> Result<u8> {
     let origin = match set {
         Ok(Some((probe, installed, run))) => {
             let sock = format!("{run}/{}", socket_name(id));
-            match forward_up(ssh, dest, &config, state, id, &sock) {
-                Ok((listener, socket, spec)) => {
-                    let handler = Arc::new(Handler::new(
-                        label.clone(),
-                        started,
-                        dest.to_string(),
-                        state.clone(),
-                        config.control_path.clone(),
-                        std::env::current_exe().context("cannot find this sopen")?,
-                        fs.clone(),
-                    ));
-                    handler::serve(socket, handler)
-                        .context("cannot start the session's handler")?;
+            // Everything that can fail here is done before the forward: once it is up, its
+            // owner ends it whatever happens next.
+            let up = listen(state, id, label.clone(), started, dest, &config, &fs).and_then(
+                |listener| {
+                    let spec = forward_up(ssh, dest, &config, &listener.path, &sock)?;
+                    let forwarded = Forwarded {
+                        ssh: ssh.to_os_string(),
+                        dest: dest.to_string(),
+                        control: config.control_path.clone(),
+                        spec,
+                        sock: sock.clone(),
+                        fs: fs.clone(),
+                    };
+                    Ok((listener, forwarded))
+                },
+            );
+            match up {
+                Ok((listener, forwarded)) => {
                     say(&first_line(&installed, &probe));
                     Some(Origin {
                         sock,
                         installed,
-                        spec,
+                        _forwarded: forwarded,
                         _listener: listener,
                     })
                 }
@@ -318,9 +444,7 @@ pub fn run(dest: &str, command: Option<String>, dirs: &Dirs) -> Result<u8> {
     };
     let args = session_args(remote::connection_args_for(&config), tty, dest, words);
     let ended = session(ssh, &args);
-    if let Some(o) = &origin {
-        end(ssh, dest, &config.control_path, &o.spec, &o.sock, &fs);
-    }
+    // The forward's end, then A's listener.
     drop(origin);
     // The SFTP session is left to the process's end: a link that is gone could hold its close.
     std::mem::forget(fs);
@@ -345,14 +469,15 @@ fn set_up(
         probe::words(id),
     );
     crate::debug!("{}", crate::render_command(ssh, &args));
-    let out = Command::new(ssh)
-        .args(&args)
+    let mut cmd = Command::new(ssh);
+    cmd.args(&args)
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .context("cannot run ssh")?;
-    let probe = probe::parse(&out.stdout, id)
-        .with_context(|| format!("cannot read what {dest} said about itself ({})", out.status))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (status, out) = bounded(cmd, PROBE_LIMIT, Pipe::Stdout, PROBE_MAX)
+        .map_err(|why| anyhow!("cannot read what {dest} said about itself ({why})"))?;
+    let probe = probe::parse(&out, id)
+        .with_context(|| format!("cannot read what {dest} said about itself ({status})"))?;
     let (bytes, sha256) = match client_for(&probe.os, &probe.arch) {
         Ok(client) => client,
         Err(why) => {
@@ -378,6 +503,7 @@ fn set_up(
         client,
         probe.real_sopen.is_some(),
         probe.on_login_path(&local_bin),
+        probe.uid,
         state,
         &mut super::random_u64,
     )
@@ -385,24 +511,56 @@ fn set_up(
     Ok(Some((probe, installed, run)))
 }
 
-/// Step 5: A's listener and the forward on the master. `Err` is the warning line.
+/// Step 5, A's half: the listener and its handler, serving. `Err` is the warning line.
+fn listen(
+    state: &Path,
+    id: u64,
+    label: String,
+    started: u64,
+    dest: &str,
+    config: &SshConfig,
+    fs: &Arc<Mutex<Box<dyn RemoteFs + Send>>>,
+) -> std::result::Result<Listener, String> {
+    let (listener, socket) = Listener::bind(state, id).map_err(|e| format!("{e:#}"))?;
+    let program = std::env::current_exe().map_err(|e| format!("cannot find this sopen: {e}"))?;
+    let handler = Arc::new(Handler::new(
+        label,
+        started,
+        dest.to_string(),
+        state.to_path_buf(),
+        config.control_path.clone(),
+        program,
+        fs.clone(),
+    ));
+    handler::serve(socket, handler)
+        .map_err(|e| format!("cannot start the session's handler: {e}"))?;
+    Ok(listener)
+}
+
+/// Step 5, the forward on the master: its `-R` spec. `Err` is the warning line, with the last
+/// line ssh said (the only line said for it, 16 §3.5).
 fn forward_up(
     ssh: &OsStr,
     dest: &str,
     config: &SshConfig,
-    state: &Path,
-    id: u64,
+    listener: &Path,
     sock: &str,
-) -> std::result::Result<(Listener, UnixListener, String), String> {
-    let (listener, socket) = Listener::bind(state, id).map_err(|e| format!("{e:#}"))?;
-    let spec = format!("{sock}:{}", listener.path.display());
+) -> std::result::Result<String, String> {
+    let spec = format!("{sock}:{}", listener.display());
     let args = control_args(&config.control_path, "forward", &["-R", &spec], dest);
-    match run_bounded(ssh, &args, false) {
-        Some(status) if status.success() => Ok((listener, socket, spec)),
-        Some(status) => Err(format!(
-            "{dest} did not take the session's socket ({status}: it refuses stream-local \
-             forwarding, or the path is taken)"
-        )),
+    match run_bounded(ssh, &args) {
+        Some((status, _)) if status.success() => Ok(spec),
+        Some((status, said)) => {
+            let why = if said.is_empty() {
+                status.to_string()
+            } else {
+                crate::origin::printable(&said)
+            };
+            Err(format!(
+                "{dest} did not take the session's socket ({why}): it refuses stream-local \
+                 forwarding, or the path is taken"
+            ))
+        }
         None => Err(format!("the forward to {dest} did not answer")),
     }
 }
@@ -476,16 +634,12 @@ fn end(
     sock: &str,
     fs: &Arc<Mutex<Box<dyn RemoteFs + Send>>>,
 ) {
-    let alive = run_bounded(ssh, &control_args(control, "check", &[], dest), true)
-        .is_some_and(|s| s.success());
+    let alive = run_bounded(ssh, &control_args(control, "check", &[], dest))
+        .is_some_and(|(s, _)| s.success());
     if !alive {
         return;
     }
-    let _ = run_bounded(
-        ssh,
-        &control_args(control, "cancel", &["-R", spec], dest),
-        true,
-    );
+    let _ = run_bounded(ssh, &control_args(control, "cancel", &["-R", spec], dest));
     let fs = fs.clone();
     let sock = sock.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -509,6 +663,101 @@ fn end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str, pipe: Pipe) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]).stdin(Stdio::null());
+        match pipe {
+            Pipe::Stdout => cmd.stdout(Stdio::piped()).stderr(Stdio::null()),
+            Pipe::Stderr => cmd.stdout(Stdio::null()).stderr(Stdio::piped()),
+        };
+        cmd
+    }
+
+    /// Review round 1: the probe is bounded in time and in bytes — one that never ends, and one
+    /// that floods, are killed and reaped, and said; one that answers is read whole.
+    #[test]
+    fn the_probe_is_bounded_in_time_and_bytes() {
+        let started = Instant::now();
+        let hung = bounded(
+            sh("exec sleep 30", Pipe::Stdout),
+            Duration::from_millis(300),
+            Pipe::Stdout,
+            1024,
+        );
+        assert_eq!(hung.unwrap_err(), "it did not answer within 0 s");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let flood = bounded(
+            sh("exec yes", Pipe::Stdout),
+            Duration::from_secs(60),
+            Pipe::Stdout,
+            1024,
+        );
+        assert_eq!(flood.unwrap_err(), "it said more than 1024 bytes");
+        let (status, out) = bounded(
+            sh("printf hi", Pipe::Stdout),
+            Duration::from_secs(60),
+            Pipe::Stdout,
+            1024,
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(out, b"hi");
+        // A stderr past the cap is no error: its last bytes are kept.
+        let (_, said) = bounded(
+            sh(
+                "i=0; while [ $i -lt 300 ]; do echo line $i >&2; i=$((i+1)); done",
+                Pipe::Stderr,
+            ),
+            Duration::from_secs(60),
+            Pipe::Stderr,
+            64,
+        )
+        .unwrap();
+        assert!(
+            said.len() <= 64 && said.ends_with(b"line 299\n"),
+            "{said:?}"
+        );
+        assert_eq!(PROBE_LIMIT, Duration::from_secs(15));
+        assert_eq!(PROBE_MAX, 64 * 1024);
+    }
+
+    /// Review round 1: once the forward is up, any way out of `run` ends it — the master asked,
+    /// the forward cancelled, B's socket removed (here an early `?`).
+    #[test]
+    fn the_forwards_owner_ends_it_on_an_early_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = tmp.path().join("ssh");
+        crate::testutil::write_stub(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/calls'\nexit 0\n",
+                tmp.path().display()
+            ),
+        );
+        let sock = tmp.path().join("b.sock");
+        drop(UnixListener::bind(&sock).unwrap());
+        let fs: Arc<Mutex<Box<dyn RemoteFs + Send>>> =
+            Arc::new(Mutex::new(Box::new(crate::remote::LocalFs::new())));
+        let failing = || -> Result<()> {
+            let _forwarded = Forwarded {
+                ssh: ssh.clone().into_os_string(),
+                dest: "box".into(),
+                control: "/s/cm".into(),
+                spec: "B:A".into(),
+                sock: sock.to_str().unwrap().into(),
+                fs: fs.clone(),
+            };
+            anyhow::bail!("the handler did not start")
+        };
+        assert!(failing().is_err());
+        let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+        assert_eq!(
+            calls,
+            "-S /s/cm -O check box\n-S /s/cm -O cancel -R B:A box\n"
+        );
+        assert!(!sock.exists(), "B's socket removed");
+    }
 
     /// 16 §3.6's terminal rule, SS-5's `RequestTTY force` with A's stdin not a terminal → `-tt`.
     #[test]
@@ -686,6 +935,18 @@ mod tests {
         assert!(first_line(&installed, &probe(true, "")).ends_with(hint));
         assert!(!first_line(&installed, &probe(true, "/usr/bin/fish")).contains("predates"));
         assert!(!first_line(&installed, &probe(false, "/bin/zsh")).contains("predates"));
+        // Something not ours at `~/.local/bin/sopen`: the PATH hint stays.
+        let other = Installed {
+            local_bin: LocalBin::Other,
+            ..installed.clone()
+        };
+        assert!(first_line(&other, &probe(false, "/usr/bin/fish"))
+            .contains("(or put /h/.local/share/sopen/remote/bin first on PATH)"));
+        let kept = Installed {
+            local_bin: LocalBin::Kept,
+            ..installed
+        };
+        assert!(!first_line(&kept, &probe(false, "/usr/bin/fish")).contains("first on PATH"));
     }
 
     /// 16 §3.6: the session's words are quoted as `forward` quotes them — `'` and `\` too.
