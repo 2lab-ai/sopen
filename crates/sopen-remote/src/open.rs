@@ -100,7 +100,7 @@ fn ask(found: &Found, line: &str) -> u8 {
         None => return late(),
     };
     let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
+    if left.is_zero() || timeout_set(stream.set_write_timeout(Some(left))).is_err() {
         return late();
     }
     if let Err(e) = (&stream).write_all(line.as_bytes()) {
@@ -183,6 +183,16 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
     std::thread::Builder::new().spawn(work).map(drop)
 }
 
+/// A socket timeout's setting, where a peer that has closed is no error: macOS refuses the option
+/// then (EINVAL), and a read of what the peer left before closing — A's answer — or a write that
+/// meets the close never blocks, so they go ahead without it.
+fn timeout_set(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
 /// A socket timeout, as a read or write with `SO_RCVTIMEO` / `SO_SNDTIMEO` reports it.
 fn timed_out(e: &io::Error) -> bool {
     matches!(
@@ -193,9 +203,9 @@ fn timed_out(e: &io::Error) -> bool {
 
 /// The stream, every read bounded by what is left until `until` (none once it is `None`), so a
 /// line that trickles in cannot outlast the deadline.
-struct Bounded<'a> {
-    stream: &'a UnixStream,
-    until: Option<Instant>,
+pub(crate) struct Bounded<'a> {
+    pub(crate) stream: &'a UnixStream,
+    pub(crate) until: Option<Instant>,
 }
 
 impl Read for Bounded<'_> {
@@ -210,7 +220,7 @@ impl Read for Bounded<'_> {
                 Some(left)
             }
         };
-        self.stream.set_read_timeout(timeout)?;
+        timeout_set(self.stream.set_read_timeout(timeout))?;
         (&mut &*self.stream).read(buf)
     }
 }

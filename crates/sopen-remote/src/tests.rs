@@ -348,8 +348,41 @@ fn the_workflows_check_the_markers_the_code_carries() {
             include_str!("../../../.github/workflows/clients.yml"),
         ),
         ("ci.yml", include_str!("../../../.github/workflows/ci.yml")),
+        (
+            "preview.yml",
+            include_str!("../../../.github/workflows/preview.yml"),
+        ),
+        (
+            "release.yml",
+            include_str!("../../../.github/workflows/release.yml"),
+        ),
     ] {
         assert!(yaml.contains(&client), "{name}");
         assert!(yaml.contains(&app), "{name}");
+    }
+}
+
+/// A's answer written just before it closed the connection is still read, with a deadline or
+/// without: setting a socket's read timeout once its peer has closed fails on macOS (EINVAL), and
+/// that must not lose what is already buffered (`the session ... closed before it answered`).
+#[test]
+fn an_answer_left_by_a_peer_that_closed_is_still_read() {
+    use crate::open::Bounded;
+    use origin_proto::{read_line, Line, MAX_REQUEST};
+    use std::io::{BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    let soon = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for until in [Some(soon), None] {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        a.write_all(b"{\"ok\":false,\"msg\":\"no such file on laptop\"}\n")
+            .unwrap();
+        drop(a);
+        let mut reader = BufReader::new(Bounded { stream: &b, until });
+        assert_eq!(
+            read_line(&mut reader, MAX_REQUEST).unwrap(),
+            Line::Line(b"{\"ok\":false,\"msg\":\"no such file on laptop\"}".to_vec()),
+            "{until:?}"
+        );
+        assert_eq!(read_line(&mut reader, MAX_REQUEST).unwrap(), Line::End);
     }
 }

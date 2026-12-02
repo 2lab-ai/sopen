@@ -6594,7 +6594,16 @@ fn x7_draw2_half_blocks_in_the_preview_and_with_no_answer() {
 #[test]
 fn the_app_binary_holds_its_marker() {
     let binary = std::fs::read(env!("CARGO_BIN_EXE_sopen")).unwrap();
-    let marker = std::str::from_utf8(&sopen::remote_clients::APP_MARKER).unwrap();
-    // std's search, built optimised, over the debug binary's hundreds of MB.
-    assert!(String::from_utf8_lossy(&binary).contains(marker));
+    let marker = &sopen::remote_clients::APP_MARKER;
+    // The C library's memmem over the raw bytes: the debug binary is hundreds of MB.
+    // SAFETY: both pointers and lengths are of live slices; memmem only reads them.
+    let found = unsafe {
+        libc::memmem(
+            binary.as_ptr().cast(),
+            binary.len(),
+            marker.as_ptr().cast(),
+            marker.len(),
+        )
+    };
+    assert!(!found.is_null());
 }
