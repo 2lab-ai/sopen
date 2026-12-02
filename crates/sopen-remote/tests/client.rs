@@ -5,6 +5,11 @@
 //! `/tmp/sopen-<uid>` and the Homebrew folders are read under the test's folder — never the real
 //! sopen or a real session of the machine the tests run on.
 
+// A release build of the client does not read SOPEN_REMOTE_TEST_ROOT: these tests would reach the
+// machine's own /tmp/sopen-<uid> and Homebrew sopen. They run against a debug build only.
+#[cfg(not(debug_assertions))]
+compile_error!("tests/client.rs needs a debug build of the client (SOPEN_REMOTE_TEST_ROOT)");
+
 use origin_proto::session::{self, LAUNCHER_MARKER, NO_SESSION, TMUX_HINT};
 use origin_proto::{Answer, Flags, Request};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -220,6 +225,8 @@ enum Reply {
     Hold,
     /// Nothing at all: the open is read and the connection held, unanswered.
     Withhold,
+    /// `started`, then `ended` with this code once longer than the open's deadline has passed.
+    Late(i64),
 }
 
 fn ended(code: i64) -> Reply {
@@ -263,6 +270,13 @@ fn stand_in(socket: &Path, label: &str, started: u64, reply: Reply) -> mpsc::Rec
                                 let mut rest = Vec::new();
                                 let _ = reader.read_to_end(&mut rest);
                                 let _ = tx.send(Event::Closed);
+                            }
+                            Reply::Late(code) => {
+                                let _ = out.write_all(Answer::Started.to_line().as_bytes());
+                                std::thread::sleep(
+                                    origin_proto::OPEN_ANSWER_TIMEOUT + Duration::from_secs(1),
+                                );
+                                let _ = out.write_all(Answer::Ended(code).to_line().as_bytes());
                             }
                             Reply::Withhold => {
                                 let mut rest = Vec::new();
@@ -1027,4 +1041,84 @@ fn a_gone_shells_tmux_marker_is_removed() {
     assert_eq!(out.code(), Some(0), "{}", out.stderr);
     assert!(!stale.exists(), "the gone shell's marker is removed");
     assert!(mine.exists(), "this shell's marker is written");
+}
+
+/// The client with `extra` bytes appended (an ELF or Mach-O still runs with them), installed at
+/// `path` as a new file.
+fn padded_client(rig: &Rig, path: &Path, extra: usize) {
+    let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_sopen-remote")).unwrap();
+    bytes.extend(std::iter::repeat_n(0u8, extra));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let staged = rig.base.join("padded.stage");
+    std::fs::write(&staged, &bytes).unwrap();
+    install(&staged, path);
+    std::fs::remove_file(&staged).unwrap();
+}
+
+/// Size is not identity: copies padded far past any client's size are still the client — one
+/// copy never finds and execs itself, two never run each other.
+#[test]
+fn padded_copies_of_the_client_never_run_themselves_or_each_other() {
+    let rig = Rig::new();
+    rig.file("a.txt");
+    let first = rig.bin("p1");
+    let second = rig.bin("p2");
+    padded_client(&rig, &first.join("sopen"), 24 << 20);
+    padded_client(&rig, &second.join("sopen"), 24 << 20);
+    let copy = first.join("sopen");
+    let (one, two): (&[&Path], &[&Path]) = (&[&first], &[&first, &second]);
+    for path in [one, two] {
+        let out = run(rig.command(&copy, path), &["--here", "a.txt"]);
+        assert_eq!(out.code(), Some(2), "{}", out.stderr);
+        assert_eq!(
+            out.stderr,
+            "sopen: this sopen only opens files: sopen [--hex|--gui] PATH…\n"
+        );
+    }
+}
+
+/// The app carries both markers (it embeds the clients): it stays a real sopen and gets the
+/// hand-off.
+#[test]
+fn a_real_sopen_that_carries_the_clients_still_gets_the_hand_off() {
+    let rig = Rig::new();
+    let bin = rig.bin("b");
+    let real = rig.real(&bin.join("sopen"), "app");
+    let mut script = std::fs::read(&real).unwrap();
+    script.extend_from_slice(b"# ");
+    script.extend_from_slice(&sopen_remote::real::CLIENT_MARKER);
+    script.extend_from_slice(b" ");
+    script.extend_from_slice(&origin_proto::session::app_marker());
+    script.push(b'\n');
+    write_exec(&real, &script);
+    let out = run(rig.client(&[&bin]), &["--here", "a.txt"]);
+    assert_eq!(out.code(), Some(7), "{}", out.stderr);
+    assert_eq!(rig.log(), "app [--here] [a.txt] hop=unset\n");
+}
+
+/// The built client holds its own marker and never the app's in one piece (it puts that one
+/// together at run time), so no client is ever taken for the app.
+#[test]
+fn the_built_client_holds_its_marker_and_not_the_apps() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_sopen-remote")).unwrap();
+    let text = String::from_utf8_lossy(&binary);
+    assert!(text.contains(std::str::from_utf8(&sopen_remote::real::CLIENT_MARKER).unwrap()));
+    let app = String::from_utf8(origin_proto::session::app_marker()).unwrap();
+    assert!(!text.contains(&app));
+}
+
+/// The deadline is the open's first answer only: once A has said `started`, B waits for `ended`
+/// however long A's window stays open (16 §4) — here past the deadline.
+#[test]
+fn after_started_the_wait_has_no_bound() {
+    let rig = Rig::new();
+    rig.file("a.txt");
+    let socket = rig.base.join("e.sock");
+    let a = stand_in(&socket, "studio", 100, Reply::Late(0));
+    let mut cmd = rig.client(&[]);
+    cmd.env("SOPEN_ORIGIN_SOCK", &socket);
+    let out = run(cmd, &["a.txt"]);
+    assert_eq!(out.code(), Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "opened on studio\n");
+    assert_eq!(opened(&a).len(), 1);
 }

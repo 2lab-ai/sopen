@@ -142,6 +142,8 @@ sha2 = "0.10.9"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The app's marker is the one the B-side client looks for (`src/remote_clients.rs`'s test).
+origin-proto = { path = "crates/origin-proto" }
 # Highlighting's tests run the grammars' patterns on the engine syntect runs them on, with its
 # backtrack limit set low: what a search costs, counted in steps. Already in the tree (syntect →
 # fancy-regex), at the same version and features; nothing new is linked into sopen.

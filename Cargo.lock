@@ -3951,6 +3951,7 @@ dependencies = [
  "openssh",
  "openssh-sftp-client",
  "openssh-sftp-client-lowlevel",
+ "origin-proto",
  "png",
  "ratatui-core",
  "rfd",

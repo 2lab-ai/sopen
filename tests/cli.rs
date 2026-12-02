@@ -6588,3 +6588,13 @@ fn x7_draw2_half_blocks_in_the_preview_and_with_no_answer() {
         );
     }
 }
+
+/// The built app holds its marker in one piece (`sopen::remote_clients::APP_MARKER`): the B-side
+/// client takes it for a real sopen by it, though the app also holds the clients' marker.
+#[test]
+fn the_app_binary_holds_its_marker() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_sopen")).unwrap();
+    let marker = std::str::from_utf8(&sopen::remote_clients::APP_MARKER).unwrap();
+    // std's search, built optimised, over the debug binary's hundreds of MB.
+    assert!(String::from_utf8_lossy(&binary).contains(marker));
+}

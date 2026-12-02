@@ -230,6 +230,16 @@ jobs:
           set -euo pipefail
           ls -l "$SOPEN_REMOTE_CLIENTS_DIR"
           cargo build --locked
+          # The app holds both markers: its own, and the clients' through the clients it embeds
+          # (a test holds these lines to the code).
+          # shellcheck disable=SC2016 # the backquotes are the marker's own text
+          for marker in 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' \
+            'sopen-app: the sopen application itself, a real sopen to its remote clients'; do
+            if ! grep -qF "$marker" target/debug/sopen; then
+              echo "::error::the app does not hold: $marker"
+              exit 1
+            fi
+          done
           cargo test --locked --lib \
             remote_clients::tests::the_embedded_clients_are_the_build_folders_files -- --exact \
             > embed-test.txt 2>&1 || { cat embed-test.txt; exit 1; }

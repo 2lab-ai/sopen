@@ -46,5 +46,11 @@ pub const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long B's scan waits for each socket's `hello` answer, connect included (16 §4).
 pub const SCAN_HELLO_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// How long B gives A to take an open — the connect, the request and A's first answer
+/// (`started` or a refusal) together; A's handler (SS-wrap) must answer within it, its SFTP stat
+/// of the paths included. After `started` B's wait for `ended` has no bound (16 §4: B stays while
+/// A's window is open).
+pub const OPEN_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 mod tests;

@@ -47,6 +47,8 @@ pub struct Context {
     /// `/`, or [`TEST_ROOT_ENV`]'s folder.
     pub root: PathBuf,
     pub uid: u32,
+    /// This client's own file (never a real sopen, whatever it holds).
+    pub exe: Option<PathBuf>,
 }
 
 impl Context {
@@ -65,6 +67,7 @@ impl Context {
                 .filter(|_| cfg!(debug_assertions))
                 .map_or_else(|| PathBuf::from("/"), PathBuf::from),
             uid: sys::uid(),
+            exe: std::env::current_exe().ok(),
         }
     }
 

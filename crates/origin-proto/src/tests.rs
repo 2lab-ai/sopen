@@ -611,3 +611,11 @@ fn what_b_says() {
         "sopen ssh sessions from several machines reach this host (a, b) — SOPEN_ORIGIN=<label> picks one"
     );
 }
+
+#[test]
+fn the_app_marker_is_put_together_at_run_time() {
+    assert_eq!(
+        session::app_marker(),
+        b"sopen-app: the sopen application itself, a real sopen to its remote clients"
+    );
+}

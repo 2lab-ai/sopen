@@ -8,8 +8,24 @@
 /// What `sopen B` says when this build carries no client for B.
 pub const NO_CLIENT: &str = "this build carries no remote client";
 
+/// The marker only the app carries, in one piece (`#[used]`, and [`keep_in_binary`] reads it
+/// through `black_box`, so the optimiser can neither drop it nor fold it). The client on B takes a file
+/// holding its own marker but not this one for a client, never a real sopen (16 §3.2); the app
+/// holds both, since it embeds the clients. The client puts the same bytes together only at run
+/// time (`origin_proto::session::app_marker`), so it never holds them itself.
+#[used]
+pub static APP_MARKER: [u8; 75] =
+    *b"sopen-app: the sopen application itself, a real sopen to its remote clients";
+
 // `static CLIENTS: &[(os, arch, bytes, sha256)]`, written by build.rs.
 include!(concat!(env!("OUT_DIR"), "/remote_clients.rs"));
+
+/// Keeps the app's marker and the embedded clients in the binary; `main` calls it first. Nothing
+/// reads them before `sopen B` does (SS-wrap), and a linker drops what nothing reads — a build
+/// with `SOPEN_REMOTE_CLIENTS_DIR` would otherwise ship without its clients.
+pub fn keep_in_binary() {
+    std::hint::black_box((&APP_MARKER, CLIENTS));
+}
 
 /// The client for B's `uname -s` and `uname -m` (16 §3.2's probe), with its SHA-256.
 pub fn remote_client(os: &str, arch: &str) -> Option<(&'static [u8], [u8; 32])> {
@@ -36,6 +52,15 @@ fn platform(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// The client looks for exactly these bytes.
+    #[test]
+    fn the_app_marker_is_the_one_the_client_looks_for() {
+        assert_eq!(
+            APP_MARKER.as_slice(),
+            origin_proto::session::app_marker().as_slice()
+        );
+    }
 
     /// What B's probe may answer, and the file build.rs takes it from.
     const PROBED: [(&str, &str, &str); 6] = [

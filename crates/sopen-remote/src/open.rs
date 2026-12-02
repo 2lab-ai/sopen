@@ -8,14 +8,14 @@ use crate::{print, say, Context};
 use origin_proto::session;
 use origin_proto::{
     ended_line, exit_code, parse_open_answer, read_line, Answer, Flags, Line, PathProblem, Refusal,
-    Request, MAX_PATHS, MAX_REQUEST,
+    Request, MAX_PATHS, MAX_REQUEST, OPEN_ANSWER_TIMEOUT,
 };
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Opens `paths` on A; the exit code.
 pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
@@ -79,11 +79,6 @@ pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
     ask(&found, &line)
 }
 
-/// How long A has to take an open — the connect, the request and its first answer (`started` or
-/// a refusal) together. After `started` the wait for `ended` has no bound (16 §4: B stays while
-/// A's window is open).
-pub const OPEN_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Sends `line` and stays until A's `ended`. Ctrl+C here ends this process with the default
 /// signal disposition: the connection closes, and A's window stays (11 §7 "The end").
 fn ask(found: &Found, line: &str) -> u8 {
@@ -96,7 +91,7 @@ fn ask(found: &Found, line: &str) -> u8 {
         ));
         1
     };
-    let stream = match connect_by(&found.socket, deadline) {
+    let stream = match connect_by(&found.socket, deadline, spawn_thread) {
         Some(Ok(stream)) => stream,
         Some(Err(e)) => {
             say(&format!("cannot reach the session to {label}: {e}"));
@@ -163,17 +158,29 @@ fn ask(found: &Found, line: &str) -> u8 {
 /// A connect to `socket` by `deadline`, or `None` past it: std gives a connect no timeout (it can
 /// wait on a listener whose backlog is full), so it runs on a thread of its own, left behind
 /// when late.
-fn connect_by(socket: &Path, deadline: Instant) -> Option<io::Result<UnixStream>> {
+pub(crate) fn connect_by(
+    socket: &Path,
+    deadline: Instant,
+    spawn: Spawn,
+) -> Option<io::Result<UnixStream>> {
     let (tx, rx) = mpsc::channel();
     let target = socket.to_path_buf();
-    let spawned = std::thread::Builder::new().spawn(move || {
+    // No thread, no connect: one without the deadline could wait forever.
+    if let Err(e) = spawn(Box::new(move || {
         let _ = tx.send(UnixStream::connect(target));
-    });
-    if spawned.is_err() {
-        return Some(UnixStream::connect(socket));
+    })) {
+        return Some(Err(e));
     }
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()
+}
+
+/// How [`connect_by`] starts its thread (the tests pass one that fails).
+pub(crate) type Spawn = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// A thread of its own.
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new().spawn(work).map(drop)
 }
 
 /// A socket timeout, as a read or write with `SO_RCVTIMEO` / `SO_SNDTIMEO` reports it.

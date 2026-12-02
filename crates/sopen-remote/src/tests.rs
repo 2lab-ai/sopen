@@ -2,7 +2,14 @@
 //! the hop guard. The client as a process is `tests/client.rs`.
 
 use crate::args::{classify, is_foreign, Command};
-use crate::real::{is_client_build, is_launcher, may_exec, CLIENT_MARKER, CLIENT_MAX_BYTES, HEAD};
+use crate::real::{
+    is_client_build, is_launcher, markers, may_exec, CANDIDATE_MAX_BYTES, CLIENT_MARKER, HEAD,
+};
+
+/// [`CLIENT_MARKER`] as text.
+fn client_marker() -> &'static str {
+    std::str::from_utf8(&CLIENT_MARKER).unwrap()
+}
 use origin_proto::session::LAUNCHER_MARKER;
 use origin_proto::Flags;
 use std::ffi::OsString;
@@ -231,24 +238,118 @@ fn fixed_paths_move_under_the_test_root() {
     );
 }
 
-/// A copy of this client anywhere is not a real sopen (two copies on PATH would run each other):
-/// known by the marker every build carries, in a file no larger than a client. The app embeds the
-/// clients, so it carries the marker too, but it is far larger.
+/// Which markers a file holds, read in chunks: a marker split across two chunks is still found,
+/// and the app's marker (which only the app carries) makes a file with the client's a real sopen.
 #[test]
-fn a_copy_of_the_client_is_known_by_its_marker() {
+fn markers_are_found_across_chunks() {
+    let client = &CLIENT_MARKER[..];
+    let app = origin_proto::session::app_marker();
+    for chunk in [1, 7, 64, 4096] {
+        for pad in [0, 3, 63, 4095] {
+            let mut file = vec![b'x'; pad];
+            file.extend_from_slice(client);
+            file.extend(vec![b'y'; pad]);
+            assert_eq!(
+                markers(&file[..], chunk).unwrap(),
+                (true, false),
+                "{chunk} {pad}"
+            );
+            file.extend_from_slice(&app);
+            assert_eq!(
+                markers(&file[..], chunk).unwrap(),
+                (true, true),
+                "{chunk} {pad}"
+            );
+        }
+    }
+    assert_eq!(markers(&b"nothing of ours"[..], 4).unwrap(), (false, false));
+    assert_eq!(markers(&app[..], 5).unwrap(), (false, true));
+}
+
+/// A copy of this client is ours whatever its size (bytes appended to an ELF do not stop it
+/// running); a file with both markers (the app, which embeds the clients) is a real sopen; what
+/// cannot be read or is past the cap is never exec'd (ours).
+#[test]
+fn a_client_is_known_by_its_markers_not_its_size() {
     let dir = Scratch::new("copy");
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let app = origin_proto::session::app_marker();
     // (The built client itself, and copies of it, are `tests/client.rs`'s.)
-    let small = dir.0.join("small");
-    std::fs::write(&small, format!("\x7fELF..{CLIENT_MARKER}..")).unwrap();
-    assert!(is_client_build(&small));
-    // Over the size bound (sparse: nothing is written past the marker).
-    let large = dir.0.join("large");
-    let file = std::fs::File::create(&large).unwrap();
-    std::io::Write::write_all(&mut &file, CLIENT_MARKER.as_bytes()).unwrap();
-    file.set_len(CLIENT_MAX_BYTES + 1).unwrap();
-    assert!(!is_client_build(&large));
-    let other = dir.0.join("other");
-    std::fs::write(&other, b"\x7fELF and nothing of ours").unwrap();
-    assert!(!is_client_build(&other));
-    assert!(!is_client_build(&dir.0.join("missing")));
+    assert!(is_client_build(&write(
+        "small",
+        format!("\x7fELF..{}..", client_marker()).as_bytes()
+    )));
+    let padded = write(
+        "padded",
+        format!("\x7fELF..{}..", client_marker()).as_bytes(),
+    );
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&padded)
+        .unwrap();
+    file.set_len(64 << 20).unwrap();
+    assert!(
+        is_client_build(&padded),
+        "a client padded far past its size"
+    );
+    let mut both = format!("\x7fELF..{}..", client_marker()).into_bytes();
+    both.extend_from_slice(&app);
+    assert!(
+        !is_client_build(&write("app", &both)),
+        "the app is a real sopen"
+    );
+    assert!(!is_client_build(&write(
+        "other",
+        b"\x7fELF and nothing of ours"
+    )));
+    // Past the cap (sparse): not read, never exec'd.
+    let huge = write("huge", b"\x7fELF");
+    let file = std::fs::OpenOptions::new().write(true).open(&huge).unwrap();
+    file.set_len(CANDIDATE_MAX_BYTES + 1).unwrap();
+    assert!(is_client_build(&huge), "too large to classify: ours");
+    let locked = write("locked", b"\x7fELF and nothing of ours");
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o111)).unwrap();
+    if std::fs::File::open(&locked).is_err() {
+        assert!(is_client_build(&locked), "unreadable: ours");
+    }
+}
+
+/// A connect whose thread cannot be started fails as a sentence's error, never by a connect
+/// without the deadline: the listener here sees no connection.
+#[test]
+fn no_thread_for_the_connect_is_an_error_not_an_unbounded_connect() {
+    let dir = Scratch::new("spawn");
+    let socket = dir.0.join("s.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let refuse: crate::open::Spawn = |_| Err(std::io::Error::other("no thread"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let got = crate::open::connect_by(&socket, deadline, refuse);
+    assert!(matches!(got, Some(Err(_))), "{got:?}");
+    assert!(listener.accept().is_err(), "nothing connected");
+}
+
+/// CI checks the release clients and the app for the markers by their text: the workflows hold
+/// exactly the code's.
+#[test]
+fn the_workflows_check_the_markers_the_code_carries() {
+    let client = format!("'{}'", client_marker());
+    let app = format!(
+        "'{}'",
+        String::from_utf8(origin_proto::session::app_marker()).unwrap()
+    );
+    for (name, yaml) in [
+        (
+            "clients.yml",
+            include_str!("../../../.github/workflows/clients.yml"),
+        ),
+        ("ci.yml", include_str!("../../../.github/workflows/ci.yml")),
+    ] {
+        assert!(yaml.contains(&client), "{name}");
+        assert!(yaml.contains(&app), "{name}");
+    }
 }
