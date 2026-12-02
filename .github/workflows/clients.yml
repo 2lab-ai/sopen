@@ -98,11 +98,11 @@ jobs:
           # itself from a real sopen by them (sopen_remote::real::CLIENT_MARKER and
           # sopen::remote_clients::APP_MARKER; a test holds these lines to the code).
           # shellcheck disable=SC2016 # the backquotes are the marker's own text
-          if ! grep -qF 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' "$bin"; then
+          if ! LC_ALL=C grep -qF 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' "$bin"; then
             echo "::error::the client does not hold its marker"
             exit 1
           fi
-          if grep -qF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "$bin"; then
+          if LC_ALL=C grep -qF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "$bin"; then
             echo "::error::the client holds the app's marker"
             exit 1
           fi

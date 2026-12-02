@@ -235,7 +235,7 @@ jobs:
           # shellcheck disable=SC2016 # the backquotes are the marker's own text
           for marker in 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' \
             'sopen-app: the sopen application itself, a real sopen to its remote clients'; do
-            if ! grep -qF "$marker" target/debug/sopen; then
+            if ! LC_ALL=C grep -qF "$marker" target/debug/sopen; then
               echo "::error::the app does not hold: $marker"
               exit 1
             fi

@@ -183,14 +183,28 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
     std::thread::Builder::new().spawn(work).map(drop)
 }
 
-/// A socket timeout's setting, where a peer that has closed is no error: macOS refuses the option
-/// then (EINVAL), and a read of what the peer left before closing — A's answer — or a write that
-/// meets the close never blocks, so they go ahead without it.
+/// A socket timeout's setting, where a peer that has closed is no error on macOS: its kernel
+/// refuses the option then (EINVAL), and a read of what the peer left before closing — A's answer
+/// — or a write that meets the close never blocks, so they go ahead without it. Any other error,
+/// std's own `InvalidInput` (no OS code) and EINVAL elsewhere included, is still one.
 fn timeout_set(set: io::Result<()>) -> io::Result<()> {
     match set {
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) if peer_closed(&e) => Ok(()),
         other => other,
     }
+}
+
+/// Measured: the socket-pair test gets EINVAL (22; std only, no libc crate) from a closed peer's
+/// socket on macOS.
+#[cfg(target_os = "macos")]
+fn peer_closed(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(22)
+}
+
+/// Elsewhere every error of the setting is one.
+#[cfg(not(target_os = "macos"))]
+fn peer_closed(_: &io::Error) -> bool {
+    false
 }
 
 /// A socket timeout, as a read or write with `SO_RCVTIMEO` / `SO_SNDTIMEO` reports it.

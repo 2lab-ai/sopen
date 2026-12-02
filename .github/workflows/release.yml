@@ -118,8 +118,8 @@ jobs:
           # its clients, or one that lost its marker, is never published (each match counted, not
           # each line; a test holds these lines to the code).
           # shellcheck disable=SC2016 # the backquotes are the marker's own text
-          clients=$( { grep -aoF 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
-          app=$( { grep -aoF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
+          clients=$( { LC_ALL=C grep -aoF 'sopen-remote: the sopen client of a `sopen B` session, never a real sopen' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
+          app=$( { LC_ALL=C grep -aoF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "${{ matrix.name }}" || true; } | wc -l | tr -d ' ')
           if [ "$clients" != 4 ] || [ "$app" != 1 ]; then
             echo "::error::${{ matrix.name }} holds $clients client markers and $app app markers, not 4 and 1"
             exit 1
