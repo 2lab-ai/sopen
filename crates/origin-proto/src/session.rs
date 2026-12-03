@@ -160,6 +160,21 @@ pub fn no_app_through(label: &str) -> String {
     )
 }
 
+/// A real sopen's refusal when `SOPEN_ORIGIN_SOCK`'s socket is there but does not answer `hello`
+/// (16 §4: only a refused connect, or no socket at all, means the session is gone): the open goes
+/// nowhere else. `label` is the session's (`SOPEN_ORIGIN`), when set. Exit 1.
+pub fn not_answering(label: Option<&str>) -> String {
+    let session = match label {
+        Some(label) => format!("the sopen ssh session to {label}"),
+        None => "this sopen ssh session".to_string(),
+    };
+    format!("{session} is not answering — try again, or use --here to open it on this machine")
+}
+
+/// What a real sopen adds to its refusal of a file that is not there yet inside a session (16
+/// §4: the session carries only B's files that exist; `--here` makes a new one on B).
+pub const NEW_FILE_HERE: &str = "sopen --here opens a new file on this machine";
+
 /// `origin:path` (16 §4, §7: opening A's files from B is deferred). Exit 2.
 pub const ORIGIN_NOT_A_SOURCE: &str = "origin:path is not a source — origin is the machine of \
      the sopen ssh session (--target origin); a host named origin is user@origin or another alias";

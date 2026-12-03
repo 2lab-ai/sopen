@@ -621,6 +621,12 @@ fn what_b_says() {
     assert!(session::ORIGIN_NOT_A_SOURCE.starts_with("origin:path is not a source"));
     assert!(session::ORIGIN_NO_SWITCH.contains("--here switches on this machine"));
     assert_eq!(
+        session::not_answering(Some("studio")),
+        "the sopen ssh session to studio is not answering — try again, or use --here to open it \
+         on this machine"
+    );
+    assert!(session::not_answering(None).starts_with("this sopen ssh session is not answering"));
+    assert_eq!(
         session::several_origins(&["a".to_string(), "b".to_string()]),
         "sopen ssh sessions from several machines reach this host (a, b) — SOPEN_ORIGIN=<label> picks one"
     );

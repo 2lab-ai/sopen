@@ -50,27 +50,47 @@ impl std::fmt::Display for Missing {
     }
 }
 
-/// The session the client — and `--target origin` — opens through: [`from_env`], else the scan.
+/// The session the client — and `--target origin` — opens through: [`from_env`]'s when it is
+/// live, else the scan (a gone or a silent variable alike: the scan may still find one).
 pub fn discover(ctx: &Context) -> Result<Found, Missing> {
     match from_env(ctx) {
-        Some(found) => Ok(found),
-        None => scan(ctx),
+        EnvSession::Live(found) => Ok(found),
+        EnvSession::Unset | EnvSession::Gone | EnvSession::Silent => scan(ctx),
     }
 }
 
-/// `$SOPEN_ORIGIN_SOCK`'s session when it answers `hello`, else `None` — never the scan: all a
+/// What `$SOPEN_ORIGIN_SOCK` says ([`from_env`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvSession {
+    /// No variable (or an empty one): not in a session.
+    Unset,
+    /// It answered `hello`.
+    Live(Found),
+    /// Nothing is there — no file at the path, or a refused connect (16 §4: the only marks of a
+    /// dead socket; a clean logout removes B's socket, so a stale variable names nothing).
+    Gone,
+    /// Something is there that did not answer `hello` in time, or answered something else, or
+    /// any other error: never taken for a gone session.
+    Silent,
+}
+
+/// `$SOPEN_ORIGIN_SOCK`'s session, asked once within [`ENV_HELLO_TIMEOUT`] — never the scan: all a
 /// real sopen asks on a plain open (16 §4), so a sopen on B's own desktop is never pulled to A.
-pub fn from_env(ctx: &Context) -> Option<Found> {
-    let socket = ctx.sock.as_ref()?;
+/// Nothing is removed, whatever the answer.
+pub fn from_env(ctx: &Context) -> EnvSession {
+    let Some(socket) = ctx.sock.as_ref() else {
+        return EnvSession::Unset;
+    };
     let probes = probe_all(std::slice::from_ref(socket), ENV_HELLO_TIMEOUT);
     match probes.into_iter().next() {
-        Some(Probe::Live(label, started)) => Some(Found {
+        Some(Probe::Live(label, started)) => EnvSession::Live(Found {
             socket: socket.clone(),
             label,
             started,
             by_scan: false,
         }),
-        _ => None,
+        Some(Probe::Refused | Probe::Absent) => EnvSession::Gone,
+        Some(Probe::Silent) | None => EnvSession::Silent,
     }
 }
 
@@ -125,6 +145,8 @@ enum Probe {
     Live(String, u64),
     /// The connect was refused: nothing listens there.
     Refused,
+    /// No file at the path.
+    Absent,
     /// No answer in time, or not one this client reads.
     Silent,
 }
@@ -153,6 +175,7 @@ fn hello(socket: &Path, deadline: Instant) -> Probe {
     let stream = match UnixStream::connect(socket) {
         Ok(stream) => stream,
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Probe::Refused,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Probe::Absent,
         Err(_) => return Probe::Silent,
     };
     let left = deadline.saturating_duration_since(Instant::now());
@@ -217,7 +240,8 @@ fn scan(ctx: &Context) -> Result<Found, Missing> {
                 by_scan: true,
             }),
             Probe::Refused => remove_dead(&path, dev, ino, ctx.uid),
-            Probe::Silent => {}
+            // Gone since the listing: nothing to remove.
+            Probe::Absent | Probe::Silent => {}
         }
     }
     if let Some(pick) = &ctx.pick {

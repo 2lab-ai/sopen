@@ -1839,7 +1839,7 @@ fn no_host(_: &mut Backend<Tape, Bytes>, host: &str) -> io::Result<Option<String
 /// 16 §4, T11: the switch's destination is 01 §4a's order, then the display, and `origin` as its
 /// destination — from `--target`, `SOPEN_TARGET` or the config — is refused naming `--here`. That
 /// it skips a `sopen B` session is structural, not tested here: its session step is
-/// `None::<Infallible>` (`Destination::place_by`).
+/// `Ok(None::<Infallible>)` (`Destination::place_by`).
 #[test]
 fn the_switch_keeps_01s_order_and_refuses_origin() {
     type Read = Result<Option<String>>;

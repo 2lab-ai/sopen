@@ -847,10 +847,23 @@ fn config_target() -> Result<Option<String>> {
 
 /// The `sopen B` session this sopen runs in (16 §4, SS-real): `SOPEN_ORIGIN_SOCK`'s, when it
 /// answers `hello`. Never a scan — so a sopen on B's own desktop is never pulled to A — and
-/// nothing is asked without the variable.
-fn this_session() -> Option<Found> {
-    std::env::var_os(origin_proto::session::SOCK_ENV).filter(|sock| !sock.is_empty())?;
-    discover::from_env(&client::Context::from_env())
+/// nothing is asked without the variable. No socket there, or a refused connect, is a session
+/// gone: `None`, B's own order goes on. A socket there that does not answer (in time, or in the
+/// protocol) is an error, so the open goes nowhere else — not to B, not to another host — and
+/// the socket is kept (16 §4: only a refused connect marks one dead).
+fn this_session() -> Result<Option<Found>> {
+    if std::env::var_os(origin_proto::session::SOCK_ENV).is_none_or(|sock| sock.is_empty()) {
+        return Ok(None);
+    }
+    let ctx = client::Context::from_env();
+    match discover::from_env(&ctx) {
+        discover::EnvSession::Live(found) => Ok(Some(found)),
+        discover::EnvSession::Unset | discover::EnvSession::Gone => Ok(None),
+        discover::EnvSession::Silent => {
+            let label = ctx.pick.as_deref().map(client::printable);
+            bail!(origin_proto::session::not_answering(label.as_deref()))
+        }
+    }
 }
 
 /// SOURCE opened on A through the `sopen B` session (16 §4, SS-real) — the client's own steps,
@@ -891,6 +904,21 @@ fn to_session(
         )));
     }
     rec.ext = kind::extension(remote::split_parent(source).1);
+    // A file that is not there yet, in a folder that is (16 §4): the session carries only B's
+    // files that exist — the client's refusal, and `--here`, which makes a new one here (ED-new).
+    let folder = Path::new(source)
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Err(e) = std::fs::symlink_metadata(source) {
+        if e.kind() == std::io::ErrorKind::NotFound && folder.is_dir() {
+            bail!(
+                "{}: {e} — {}",
+                client::printable(source),
+                origin_proto::session::NEW_FILE_HERE
+            );
+        }
+    }
     let line = match open::request(&[source.into()], flags) {
         Ok(line) => line,
         Err(code) => return Ok(code),

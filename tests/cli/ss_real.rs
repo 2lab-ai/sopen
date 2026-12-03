@@ -483,9 +483,109 @@ fn ss_real_origin_is_never_a_source() {
         format!("sopen: {}\n", session::ORIGIN_NOT_A_SOURCE)
     );
     assert!(!b.ssh_ran());
+    // `cut` and `stems` take a SOURCE too.
+    for args in [
+        &["cut", "origin:/x.mp4", "0", "5"][..],
+        &["stems", "origin:/x.mp3"],
+    ] {
+        let out = b.sopen(args, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(
+            text(&out.stderr),
+            format!("sopen: {}\n", session::ORIGIN_NOT_A_SOURCE),
+            "{args:?}"
+        );
+    }
+    assert!(!b.ssh_ran());
     let out = b.sopen(&["me@origin:/x"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(b.ssh_ran(), "user@origin is a host");
+}
+
+/// A socket that takes connections and never answers.
+fn mute(socket: &Path) {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+}
+
+/// A socket that answers anything with a line that is not a `hello` answer.
+fn garbled(socket: &Path) {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let _ = stream.write_all(b"{\"lable\":7}\n");
+        }
+    });
+}
+
+/// 16 §4 (review round 1): only a socket that is gone — no file there, or a refused connect —
+/// leaves the run to B's own order. One that is there but silent or garbled refuses the open,
+/// naming `--here`: nothing is listed, no ssh runs (`SOPEN_TARGET` is set), the socket is kept.
+#[test]
+fn ss_real_a_session_that_does_not_answer_refuses_the_open() {
+    let b = B::new();
+    let dir = b.folder("d");
+    let nothing = b.env_sock("none.sock");
+    let out = b.sopen(&["d"], &[("SOPEN_ORIGIN_SOCK", s(&nothing))]);
+    assert!(listed_here(&out, &dir), "no socket: {}", text(&out.stderr));
+    let silent = b.env_sock("mute.sock");
+    mute(&silent);
+    let odd = b.env_sock("odd.sock");
+    garbled(&odd);
+    for (sock, label) in [(&silent, None), (&odd, Some("studio"))] {
+        let mut env = vec![("SOPEN_ORIGIN_SOCK", s(sock)), ("SOPEN_TARGET", HOST)];
+        if let Some(label) = label {
+            env.push(("SOPEN_ORIGIN", label));
+        }
+        let out = b.sopen(&["d"], &env);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stderr),
+            format!("sopen: {}\n", session::not_answering(label))
+        );
+        assert_eq!(text(&out.stdout), "", "nothing listed");
+        assert!(sock.exists(), "the socket is kept");
+    }
+    assert!(!b.ssh_ran(), "SOPEN_TARGET was never reached");
+    // `--here` still opens on B.
+    let out = b.sopen(&["--here", "d"], &[("SOPEN_ORIGIN_SOCK", s(&silent))]);
+    assert!(listed_here(&out, &dir), "{}", text(&out.stderr));
+}
+
+/// 16 §4 (review round 1): inside the session a file that is not there yet is refused as the
+/// client refuses it, `--here` named as the way to make one on B; A is never asked to open, and
+/// the name's control bytes never reach the terminal.
+#[test]
+fn ss_real_a_file_not_there_yet_is_refused_naming_here() {
+    let b = B::new();
+    let sock = b.env_sock("e.sock");
+    let a = stand_in(&sock, "studio", 100, 0);
+    for name in ["new.txt", "new\u{1b}[2J.txt"] {
+        let out = b.sopen(&[name], &[("SOPEN_ORIGIN_SOCK", s(&sock))]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.starts_with("sopen: new"), "{err}");
+        assert!(
+            err.ends_with(&format!(" — {}\n", session::NEW_FILE_HERE)),
+            "{err}"
+        );
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+        assert!(!b.files.join(name).exists(), "nothing made on B");
+    }
+    assert_eq!(opened(&a), [], "A was never asked to open");
 }
 
 /// A stand-in A at `socket` that holds an open: it says `started` and keeps the connection (A's

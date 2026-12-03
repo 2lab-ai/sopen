@@ -2652,7 +2652,7 @@ impl Destination {
         display: bool,
     ) -> Result<Place> {
         use crate::forward::Choice;
-        let skip_session = || None::<std::convert::Infallible>;
+        let skip_session = || Ok(None::<std::convert::Infallible>);
         let chosen =
             crate::forward::choose(self.here, self.target.as_deref(), skip_session, env, config)?;
         let hostname = crate::forward::hostname();

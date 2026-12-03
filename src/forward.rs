@@ -117,14 +117,16 @@ pub enum Choice<S> {
 
 /// Where to open (spec §4a, 16 §4): `--here` or `--target` (never both — the command line refuses
 /// that), else the `sopen B` session this sopen runs in (`session`: `SOPEN_ORIGIN_SOCK`
-/// answering, never a scan), else `SOPEN_TARGET`, else the config's `target`, else this machine.
-/// `origin` as a target, wherever it comes from, is [`Choice::Origin`]. `session`, `env` and
-/// `config` are read only when nothing before them decided, so a broken config file or an
-/// unreadable `SOPEN_TARGET` does not stop `--here`, `--target` or the session.
+/// answering, never a scan; `Ok(None)` when it is unset or gone, an error when it is there and
+/// does not answer — the open then goes nowhere else), else `SOPEN_TARGET`, else the config's
+/// `target`, else this machine. `origin` as a target, wherever it comes from, is
+/// [`Choice::Origin`]. `session`, `env` and `config` are read only when nothing before them
+/// decided, so a broken config file, an unreadable `SOPEN_TARGET` or a silent session does not
+/// stop `--here` or `--target`.
 pub fn choose<S>(
     here: bool,
     flag: Option<&str>,
-    session: impl FnOnce() -> Option<S>,
+    session: impl FnOnce() -> Result<Option<S>>,
     env: impl FnOnce() -> Result<Option<String>>,
     config: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<Choice<S>> {
@@ -139,7 +141,7 @@ pub fn choose<S>(
         check_host(host).map_err(|problem| anyhow!("--target: {problem}"))?;
         return Ok(named(host.to_string()));
     }
-    if let Some(found) = session() {
+    if let Some(found) = session()? {
         return Ok(Choice::Session(found));
     }
     if let Some(host) = env()?.filter(|h| !h.is_empty()) {
@@ -1800,12 +1802,13 @@ mod tests {
         let host = |h: &'static str| move || -> Read { Ok(Some(h.to_string())) };
         let never_env = || -> Read { panic!("SOPEN_TARGET was read") };
         let never = || -> Read { panic!("the config was read") };
-        let no_session = || None::<&'static str>;
-        let session = || Some("A");
-        let never_session = || -> Option<&'static str> { panic!("the session was asked") };
+        type Asked = Result<Option<&'static str>>;
+        let no_session = || -> Asked { Ok(None) };
+        let session = || -> Asked { Ok(Some("A")) };
+        let never_session = || -> Asked { panic!("the session was asked") };
         let pick = |here,
                     flag,
-                    session: &dyn Fn() -> Option<&'static str>,
+                    session: &dyn Fn() -> Asked,
                     env: &dyn Fn() -> Read,
                     cfg: &dyn Fn() -> Read| {
             choose(here, flag, session, env, cfg).map(|choice| match choice {
@@ -1816,11 +1819,9 @@ mod tests {
             })
         };
         let pick_ok =
-            |here,
-             flag,
-             s: &dyn Fn() -> Option<&'static str>,
-             e: &dyn Fn() -> Read,
-             c: &dyn Fn() -> Read| { pick(here, flag, s, e, c).unwrap() };
+            |here, flag, s: &dyn Fn() -> Asked, e: &dyn Fn() -> Read, c: &dyn Fn() -> Read| {
+                pick(here, flag, s, e, c).unwrap()
+            };
         assert_eq!(
             pick_ok(true, None, &never_session, &never_env, &never),
             "here"
@@ -1874,6 +1875,15 @@ mod tests {
             pick_ok(false, None, &session, &bad_env, &broken),
             "session A"
         );
+        // A session that is there and does not answer: the run goes nowhere else — but `--here`
+        // and `--target` never ask it.
+        let silent = || -> Asked { Err(anyhow!("this sopen ssh session is not answering")) };
+        let e = pick(false, None, &silent, &never_env, &never)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not answering"), "{e}");
+        assert_eq!(pick_ok(true, None, &silent, &never_env, &never), "here");
+        assert_eq!(pick_ok(false, Some("f"), &silent, &never_env, &never), "f");
         let e = pick(false, Some("-x"), &never_session, &none, &none)
             .unwrap_err()
             .to_string();
