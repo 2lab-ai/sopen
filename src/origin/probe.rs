@@ -5,15 +5,12 @@
 //! **A real sopen** is an executable `sopen` found the way `--target` finds one (`command -v
 //! sopen`, then `forward::INSTALL_PATHS`) that is none of this feature's own files: not under
 //! `~/.local/share/sopen/remote/`, not a launcher (a `#!` script holding the marker line in its
-//! head), not a build of the client (its marker without the app's) — the client's own rule
-//! (`sopen_remote::real`), in `sh`.
+//! head), not a build of the client (its marker without the app's; both put together at run
+//! time, `origin_proto::session`, so the app never holds the client's in one piece) — the
+//! client's own rule (`sopen_remote::real`), in `sh`.
 
 use anyhow::{bail, Context, Result};
-use origin_proto::session::{app_marker, LAUNCHER_MARKER, REMOTE_DIR};
-
-/// The client's marker (`sopen_remote::real::CLIENT_MARKER`): every build of the client holds it.
-pub const CLIENT_MARKER: &str =
-    "sopen-remote: the sopen client of a `sopen B` session, never a real sopen";
+use origin_proto::session::{app_marker, client_marker, LAUNCHER_MARKER, REMOTE_DIR};
 
 /// What B said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +60,10 @@ pub fn script(id: u64) -> String {
 fn script_with(id: u64, install_paths: &str) -> String {
     let (begin, end) = markers(id);
     let q = crate::forward::quote;
+    // Both markers put together at run time: the app holds the client's only inside the clients
+    // it embeds (its publish counts four), and its own once.
     let app = String::from_utf8(app_marker()).expect("the app's marker is text");
+    let client = String::from_utf8(client_marker()).expect("the client's marker is text");
     [
         format!("printf '%s\\n' {};", q(&begin)),
         "uname -s; uname -m;".to_string(),
@@ -80,7 +80,7 @@ fn script_with(id: u64, install_paths: &str) -> String {
         ),
         format!(
             r#"if LC_ALL=C grep -qF {} "$c" 2>/dev/null && ! LC_ALL=C grep -qF {} "$c" 2>/dev/null; then continue; fi;"#,
-            q(CLIENT_MARKER),
+            q(&client),
             q(&app)
         ),
         "real=$c; break;".to_string(),
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn the_client_marker_is_the_clients() {
         assert_eq!(
-            CLIENT_MARKER.as_bytes(),
+            client_marker(),
             sopen_remote_marker(),
             "crates/sopen-remote/src/real.rs CLIENT_MARKER"
         );
@@ -249,7 +249,7 @@ mod tests {
         crate::testutil::write_stub(&sopen, origin_proto::session::launcher_script("/x/client"));
         assert_eq!(real_sopen_in(&home, &bins), None, "a launcher");
         let mut client = b"\x7fELF...".to_vec();
-        client.extend_from_slice(CLIENT_MARKER.as_bytes());
+        client.extend_from_slice(&client_marker());
         crate::testutil::write_stub(&sopen, &client);
         assert_eq!(real_sopen_in(&home, &bins), None, "the client");
         let mut app = client.clone();
