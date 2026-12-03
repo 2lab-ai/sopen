@@ -91,6 +91,11 @@ impl B {
     /// ssh first on PATH (it fails any connection, recording it), folders listed, text to
     /// `VISUAL=true`.
     fn sopen(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        finished(self.command(args, env), &format!("sopen {args:?} {env:?}"))
+    }
+
+    /// The command [`B::sopen`] runs, for a run of another shape (on a terminal).
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = sopen_command(&self.base);
         cmd.args(args)
             .current_dir(&self.files)
@@ -106,7 +111,7 @@ impl B {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        finished(cmd, &format!("sopen {args:?} {env:?}"))
+        cmd
     }
 
     /// `target = "origin"` (or any HOST) in the run's config file.
@@ -566,29 +571,35 @@ fn ss_real_a_session_that_does_not_answer_refuses_the_open() {
 }
 
 /// 16 §4 (review round 1): inside the session a file that is not there yet is refused as the
-/// client refuses it, `--here` named as the way to make one on B — but not where `--here` makes
-/// none (`--hex`, a name that is not text); A is never asked to open, and the name's control bytes
-/// never reach the terminal.
+/// client refuses it, `--here` named as the way to make one on B — only where `--here` would make
+/// it (ED-new's own rule, `new_text_run`: a text name, no `--hex`, input and output terminals, no
+/// hook keeping the run from xtools's editor); A is never asked to open, and the name's control
+/// bytes never reach the terminal.
 #[test]
 fn ss_real_a_file_not_there_yet_is_refused_naming_here() {
     let b = B::new();
     let sock = b.env_sock("e.sock");
     let a = stand_in(&sock, "studio", 100, 0);
     for name in ["new.txt", "new\u{1b}[2J.txt"] {
-        let out = b.sopen(&[name], &[("SOPEN_ORIGIN_SOCK", s(&sock))]);
-        let err = text(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{err}");
-        assert!(err.starts_with("sopen: new"), "{err}");
+        let mut cmd = b.command(&[name], &[("SOPEN_ORIGIN_SOCK", s(&sock))]);
+        // A plain run on terminals: no hook keeps `--here` from xtools's editor. The refusal comes
+        // before anything opens.
+        cmd.env_remove("SOPEN_LIST");
+        let (status, shown) = on_a_terminal(cmd, true, &format!("sopen {name:?} on a terminal"));
+        assert_eq!(status.code(), Some(1), "{shown:?}");
+        assert!(shown.starts_with("sopen: new"), "{shown:?}");
         assert!(
-            err.ends_with(&format!(" — {}\n", session::NEW_FILE_HERE)),
-            "{err}"
+            shown.contains(&format!(" — {}", session::NEW_FILE_HERE)),
+            "{shown:?}"
         );
-        assert!(!err.contains('\u{1b}'), "{err:?}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
         assert!(!b.files.join(name).exists(), "nothing made on B");
     }
-    // Where `--here` would make no new file either — `--hex` (ED-new takes neither `--hex` nor
-    // `--app`) or a name that is not text — the refusal names no `--here`.
+    // Where `--here` would make no new file either — a run whose input and output are pipes (01
+    // A2's route to an editor, which takes no missing file), `--hex` (ED-new takes neither `--hex`
+    // nor `--app`), a name that is not text — the refusal names no `--here`.
     for (args, name) in [
+        (&["new.txt"][..], "new.txt"),
         (&["--hex", "new.txt"][..], "new.txt"),
         (&["new.png"][..], "new.png"),
     ] {

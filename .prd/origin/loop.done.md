@@ -140,3 +140,14 @@ taken live on the owner's machines (A = the Mac, B = the Linux laptop), then SS-
 | SS-docs | ✅ done 2026-12-03 | README, 01 §4a, AGENTS.md's exceptions, 16 shipped with §6.1, 11 retired; the `--hex` new-file hint. Its PR is the one this ledger rides in | coder |
 | SS-7 | ✅ done 2026-12-03 | 16 §8 SS-7 live on a clean B container: the first session installs, `~/.local/bin/sopen` made, a plain open and a pre-session shell's open reach A; forwarding refused → one warning, a plain session | coder |
 | SS-units | ✅ done 2026-12-03 | Message 32's route, the rows above | coder |
+
+### SS-docs review round 1 (2026-12-04)
+
+- The `--here` hint's rule was still partial: `to_session` asked `new_text`, but `--here` makes a
+  new file only on ED-new's whole rule, `new_text_run` — also this run's terminals and hooks (with
+  pipes, 01 A2's route to an editor takes no missing file). It now asks `new_text_run`, the rule
+  `run_open` asks. RED (a pipe's `sopen new.txt` in a session named `--here`), then GREEN; a run
+  on a pty pins the terminal case, the hint shown, in the same test.
+- README: `--here` needs sopen itself on B — the client only opens files and refuses `--here`,
+  `--app` and sopen's other commands (`this sopen only opens files`) — and makes a new text file
+  only on a terminal.

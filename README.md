@@ -85,7 +85,7 @@ sopen ssh myserver                # the same login, whatever the name (even with
 sopen ssh myserver make test      # a command there, as `ssh myserver make test` runs it
 # then, in that session on myserver:
 sopen ~/report/dashboard.png      # opens on the machine you typed `sopen myserver` on
-sopen --here ~/notes.txt          # …but this one on myserver
+sopen --here ~/notes.txt          # …but this one on myserver (sopen installed there, not only the client)
 ```
 
 `--target` needs the server to reach your machine by ssh. When it cannot — it has no way to reach
@@ -107,18 +107,23 @@ How it differs from `ssh B`:
   `~/.local/bin` is on its login PATH, `~/.local/bin/sopen` is added — never over anything — so a
   shell started before the session finds `sopen` too. Nothing else is ever installed on a remote.
 - A shell started before the session (a tmux pane) reaches it with `sopen --target origin FILE`,
-  or with the client's own path, which the session's first line prints. `--here` keeps an open on B.
+  or with the client's own path, which the session's first line prints; where B has only the
+  client, a plain `sopen FILE` there finds the session too.
+- The client only opens files on your machine. `--here`, `--app` and sopen's other commands need
+  sopen itself installed on B (`brew install 2lab-ai/tap/sopen-preview`), to which the client
+  hands them; with only the client they are refused (`this sopen only opens files`). With sopen
+  installed on B, `--here` keeps an open on B.
 - sopen keeps its own ssh connection, with a keepalive (a link down for about 30 s ends the
   session); `/etc/motd` is printed, PAM's messages and "Last login" are not.
 
 What B can do through the session — open B's own existing files in sopen's windows on your screen,
 where you may edit them and save them back to B — and what it cannot:
 
-- no address, `host:path` or `--app` (refused, `--here` named), and none of your machine's files
-  (`origin:path` is refused);
+- no address, `host:path` or `--app` (refused; sopen installed on B names `--here`, which does
+  them on B), and none of your machine's files (`origin:path` is refused);
 - no editor outside sopen, no other app, no browser, no git on your machine;
-- at most four opens at once and 30 a minute; a file not there yet is refused (`sopen --here` makes
-  it on B);
+- at most four opens at once and 30 a minute; a file not there yet is refused — `sopen --here`
+  makes a new text file on B, in its editor, where sopen is installed there and runs on a terminal;
 - `Ctrl+C` on B closes only its connection: the window stays, with any unsaved edits.
 
 Shells: in fish, and in any shell when B has no sopen or a sopen with this feature, a plain `sopen`

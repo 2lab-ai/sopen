@@ -142,8 +142,9 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   `--here` named as the way to do it on B: an address (URL), `host:path`, `--app`; `--tui`'s F12
   switch to the GUI skips the session and otherwise works as today (01 §4a's order, then the display,
   10 T11). A file that does not exist yet is refused as the client refuses it, `--here` named (no
-  new-text-file route through the session; `--here` makes one on B) — named only where ED-new would
-  make one (`main.rs` `new_text`: a text name, no `--hex`), else the refusal names nothing.
+  new-text-file route through the session; `--here` makes one on B) — named only where `--here` would
+  make one, by ED-new's own rule (`main.rs` `new_text_run`: a text name, no `--hex`, input and
+  output terminals, no hook keeping the run from xtools's editor), else the refusal names nothing.
   `SOPEN_ORIGIN_SOCK` naming no
   file, or refusing the connect, is a session gone (the order goes on); one that is there and does
   not answer `hello` refuses the open (exit 1, `--here` named) — never sent elsewhere.
