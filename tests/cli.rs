@@ -6608,6 +6608,47 @@ fn the_app_binary_holds_its_marker() {
     assert!(!found.is_null());
 }
 
+/// How many times `needle` is in `hay` (the C library's memmem, match after match).
+fn count_in(hay: &[u8], needle: &[u8]) -> usize {
+    let mut n = 0;
+    let mut at = 0;
+    while at < hay.len() {
+        // SAFETY: both pointers and lengths are of live slices; memmem only reads them.
+        let found = unsafe {
+            libc::memmem(
+                hay[at..].as_ptr().cast(),
+                hay.len() - at,
+                needle.as_ptr().cast(),
+                needle.len(),
+            )
+        };
+        if found.is_null() {
+            break;
+        }
+        n += 1;
+        at = found as usize - hay.as_ptr() as usize + needle.len();
+    }
+    n
+}
+
+/// The app holds the client's marker only inside the clients it embeds — four with
+/// `SOPEN_REMOTE_CLIENTS_DIR`, none without — and its own once, as the publish's Package step
+/// counts them (preview.yml): a client marker in the app's own code would fail every publish.
+#[test]
+fn the_app_holds_the_client_marker_only_in_its_clients() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_sopen")).unwrap();
+    let embedded = match option_env!("SOPEN_REMOTE_CLIENTS_DIR") {
+        Some(dir) if !dir.is_empty() => 4,
+        _ => 0,
+    };
+    let client = origin_proto::session::client_marker();
+    let app = origin_proto::session::app_marker();
+    assert_eq!(
+        (count_in(&binary, &client), count_in(&binary, &app)),
+        (embedded, 1)
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // `sopen B` / `sopen ssh B` (`.prd/16-sopen-ssh.md` §2, §3; SS-1, SS-2, SS-5). `ssh` is a stand-in
 // that records every call's words (`calls`, each call's words a line each, then `---`) and plays

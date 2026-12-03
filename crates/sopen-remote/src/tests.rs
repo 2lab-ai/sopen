@@ -333,6 +333,15 @@ fn no_thread_for_the_connect_is_an_error_not_an_unbounded_connect() {
     assert!(listener.accept().is_err(), "nothing connected");
 }
 
+/// The app's copy of the client's marker, put together at run time, is the client's.
+#[test]
+fn the_apps_client_marker_is_the_clients() {
+    assert_eq!(
+        origin_proto::session::client_marker(),
+        crate::real::CLIENT_MARKER.to_vec()
+    );
+}
+
 /// CI checks the release clients and the app for the markers by their text: the workflows hold
 /// exactly the code's.
 #[test]
