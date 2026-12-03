@@ -2635,16 +2635,34 @@ pub type Fresh = Rc<dyn Fn() -> Result<browser::Start>>;
 
 impl Destination {
     fn place(&self) -> Result<Place> {
-        let chosen = crate::forward::choose(
-            self.here,
-            self.target.as_deref(),
+        self.place_by(
             crate::forward::target_env,
             || Ok(crate::config::load(&crate::config::path()?)?.target),
-        )?;
+            super::display_available(),
+        )
+    }
+
+    /// [`Destination::place`] with `SOPEN_TARGET`, the config's target and the display given.
+    /// The switch skips a `sopen B` session (16 §4, T11): it carries a whole browser, which the
+    /// session's protocol cannot — so `origin` as its destination is refused, naming `--here`.
+    fn place_by(
+        &self,
+        env: impl FnOnce() -> Result<Option<String>>,
+        config: impl FnOnce() -> Result<Option<String>>,
+        display: bool,
+    ) -> Result<Place> {
+        use crate::forward::Choice;
+        let skip_session = || None::<std::convert::Infallible>;
+        let chosen =
+            crate::forward::choose(self.here, self.target.as_deref(), skip_session, env, config)?;
         let hostname = crate::forward::hostname();
         Ok(match chosen {
-            Some(host) if !crate::forward::is_here(&host, hostname.as_deref()) => Place::Host(host),
-            _ if !super::display_available() => Place::NoDisplay,
+            Choice::Origin => anyhow::bail!(origin_proto::session::ORIGIN_NO_SWITCH),
+            Choice::Session(never) => match never {},
+            Choice::Host(host) if !crate::forward::is_here(&host, hostname.as_deref()) => {
+                Place::Host(host)
+            }
+            _ if !display => Place::NoDisplay,
             _ => Place::Here,
         })
     }

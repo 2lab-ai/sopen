@@ -1,6 +1,7 @@
 //! What the command line asks (16 §4): a plain open this client answers, `--target origin`, or
 //! something for B's real sopen.
 
+use origin_proto::session::ORIGIN;
 use origin_proto::Flags;
 use std::ffi::OsString;
 
@@ -46,11 +47,11 @@ pub fn classify(args: &[OsString]) -> Command {
             "--hex" => flags.hex = true,
             "--gui" => flags.gui = true,
             "--target" => match words.next().and_then(|host| host.to_str()) {
-                Some("origin") => origin = true,
+                Some(ORIGIN) => origin = true,
                 _ => other = true,
             },
             _ if text.starts_with("--target=") => match &text["--target=".len()..] {
-                "origin" => origin = true,
+                ORIGIN => origin = true,
                 _ => other = true,
             },
             "-" => paths.push(arg.clone()),
@@ -74,28 +75,6 @@ pub fn classify(args: &[OsString]) -> Command {
     }
 }
 
-/// `arg` names another machine's file or an address — `host:path` by sopen's own rule
-/// (`src/target.rs`'s `colon`: a `:` before any `/`, `[v6]:` bracketed, `./a:b` and `/x:y`
-/// local), `http(s)://…` among them.
-pub fn is_foreign(arg: &str) -> bool {
-    let bytes = arg.as_bytes();
-    if bytes.first() == Some(&b':') {
-        return false;
-    }
-    let mut bracket = bytes.first() == Some(&b'[');
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'@' && bytes.get(i + 1) == Some(&b'[') {
-            bracket = true;
-        }
-        if b == b']' && bytes.get(i + 1) == Some(&b':') && bracket {
-            return true;
-        }
-        if b == b':' && !bracket {
-            return true;
-        }
-        if b == b'/' {
-            return false;
-        }
-    }
-    false
-}
+/// `host:path` or an address by sopen's own rule (`origin_proto::client`, which B's real sopen
+/// reads them by too).
+pub use origin_proto::client::is_foreign;

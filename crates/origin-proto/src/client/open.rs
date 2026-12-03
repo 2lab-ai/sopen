@@ -1,12 +1,13 @@
-//! A plain open answered by the client (16 §4): each path resolved on B, one `open`, connected
-//! until A's `ended`. What the protocol cannot carry is refused here before A is asked anything
-//! — A checks again whatever B sent.
+//! An open sent to A (16 §4): each path resolved on B, one `open`, connected until A's `ended`.
+//! What the protocol cannot carry is refused here before A is asked anything — A checks again
+//! whatever B sent. [`open`] is the client's whole run; a real sopen, which finds its session by
+//! its own order (`forward::choose`), uses [`request`] and [`ask`] — the same steps.
 
-use crate::args::is_foreign;
-use crate::discover::{self, Found};
-use crate::{print, say, Context};
-use origin_proto::session;
-use origin_proto::{
+use super::discover::{self, Found};
+use super::is_foreign;
+use super::{print, say, Context};
+use crate::session;
+use crate::{
     ended_line, exit_code, parse_open_answer, read_line, Answer, Flags, Line, PathProblem, Refusal,
     Request, MAX_PATHS, MAX_REQUEST, OPEN_ANSWER_TIMEOUT,
 };
@@ -36,37 +37,9 @@ pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
             }
         };
     }
-    if paths.len() > MAX_PATHS {
-        say(&Refusal::TooManyPaths.to_string());
-        return 1;
-    }
-    let mut resolved = Vec::with_capacity(paths.len());
-    for (i, path) in paths.iter().enumerate() {
-        let real = match std::fs::canonicalize(path) {
-            Ok(real) => real,
-            Err(e) => {
-                say(&format!("{}: {e}", Path::new(path).display()));
-                return 1;
-            }
-        };
-        match real.into_os_string().into_string() {
-            Ok(real) => resolved.push(real),
-            Err(_) => {
-                say(&Refusal::Path(i, PathProblem::NotUtf8).to_string());
-                return 1;
-            }
-        }
-    }
-    let request = Request::Open {
-        paths: resolved,
-        flags,
-    };
-    let line = match request.to_line() {
+    let line = match request(paths, flags) {
         Ok(line) => line,
-        Err(refusal) => {
-            say(&refusal.to_string());
-            return 1;
-        }
+        Err(code) => return code,
     };
     let found = match discover::discover(ctx) {
         Ok(found) => found,
@@ -79,9 +52,44 @@ pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
     ask(&found, &line)
 }
 
-/// Sends `line` and stays until A's `ended`. Ctrl+C here ends this process with the default
+/// The `open` request's line for `paths` (local paths of B's, not `host:path` — the caller has
+/// refused those), each resolved on B (`realpath`); else what is wrong, said, and the exit code.
+pub fn request(paths: &[OsString], flags: Flags) -> Result<String, u8> {
+    if paths.len() > MAX_PATHS {
+        say(&Refusal::TooManyPaths.to_string());
+        return Err(1);
+    }
+    let mut resolved = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(e) => {
+                say(&format!("{}: {e}", Path::new(path).display()));
+                return Err(1);
+            }
+        };
+        match real.into_os_string().into_string() {
+            Ok(real) => resolved.push(real),
+            Err(_) => {
+                say(&Refusal::Path(i, PathProblem::NotUtf8).to_string());
+                return Err(1);
+            }
+        }
+    }
+    let request = Request::Open {
+        paths: resolved,
+        flags,
+    };
+    request.to_line().map_err(|refusal| {
+        say(&refusal.to_string());
+        1
+    })
+}
+
+/// Sends `line` ([`request`]) to `found` and stays until A's `ended`; `opened on <label>` or the
+/// fixed sentence, A's code as the exit code. Ctrl+C here ends this process with the default
 /// signal disposition: the connection closes, and A's window stays (11 §7 "The end").
-fn ask(found: &Found, line: &str) -> u8 {
+pub fn ask(found: &Found, line: &str) -> u8 {
     let label = &found.label;
     let deadline = Instant::now() + OPEN_ANSWER_TIMEOUT;
     let late = || {

@@ -1836,6 +1836,53 @@ fn no_host(_: &mut Backend<Tape, Bytes>, host: &str) -> io::Result<Option<String
     panic!("no switch to {host} in this test")
 }
 
+/// 16 §4, T11: the switch's destination is 01 §4a's order, then the display, and `origin` as its
+/// destination — from `--target`, `SOPEN_TARGET` or the config — is refused naming `--here`. That
+/// it skips a `sopen B` session is structural, not tested here: its session step is
+/// `None::<Infallible>` (`Destination::place_by`).
+#[test]
+fn the_switch_keeps_01s_order_and_refuses_origin() {
+    type Read = Result<Option<String>>;
+    let to = |here: bool, target: Option<&str>| Destination {
+        here,
+        target: target.map(str::to_string),
+        ..Destination::default()
+    };
+    let none = || -> Read { Ok(None) };
+    let origin = || -> Read { Ok(Some("origin".to_string())) };
+    let box_ = || -> Read { Ok(Some("box".to_string())) };
+    for (dest, env, config) in [
+        (
+            to(false, Some("origin")),
+            &none as &dyn Fn() -> Read,
+            &none as &dyn Fn() -> Read,
+        ),
+        (to(false, None), &origin, &none),
+        (to(false, None), &none, &origin),
+    ] {
+        let e = dest.place_by(env, config, true).unwrap_err().to_string();
+        assert_eq!(e, origin_proto::session::ORIGIN_NO_SWITCH);
+    }
+    assert_eq!(
+        to(true, None).place_by(origin, origin, true).unwrap(),
+        Place::Here
+    );
+    assert_eq!(
+        to(false, Some("box"))
+            .place_by(origin, origin, false)
+            .unwrap(),
+        Place::Host("box".into())
+    );
+    assert_eq!(
+        to(false, None).place_by(box_, origin, true).unwrap(),
+        Place::Host("box".into())
+    );
+    assert_eq!(
+        to(false, None).place_by(none, none, false).unwrap(),
+        Place::NoDisplay
+    );
+}
+
 /// A HOST is the remote switch's (`remote::to_host`, X2-switch), never a window here: its line is
 /// what the terminal says; no display and a window that does not open say why.
 #[test]

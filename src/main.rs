@@ -4,9 +4,12 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use origin_proto::client::discover::{self, Found};
+use origin_proto::client::{self, open};
 use sopen::cache::{self, Dirs, Fetched};
 use sopen::cut::{self, CutRequest};
 use sopen::ffmpeg::{self, Rect};
+use sopen::forward::Choice;
 use sopen::gui;
 use sopen::human;
 use sopen::kind::{self, Kind};
@@ -56,7 +59,9 @@ const EXIT_CONFLICT: u8 = 3;
         nothing is at ./B — logs in to B as `ssh B` does, on sopen's own ssh master; inside \
         that session `sopen FILE` on B opens FILE on this machine and waits for its window. \
         B needs no sopen: the first session puts a small client under \
-        ~/.local/share/sopen/remote there.\n\n\
+        ~/.local/share/sopen/remote there; a sopen installed on B follows the session too \
+        (--here keeps a run on B), and --target origin reaches it from a shell started \
+        before it.\n\n\
         `sopen channel` shows the release channel (stable or preview) and `sopen channel \
         stable|preview` switches it; `sopen update` updates sopen on its channel — both \
         through Homebrew. A file named like a command (cut, stems, config, channel, update, \
@@ -73,10 +78,11 @@ struct Cli {
         required_unless_present_any = ["selftest_audio", "raise_window", "fkeys_watchdog"]
     )]
     source: Option<String>,
-    /// Open on HOST's screen instead of this machine's (sopen runs on HOST, over ssh)
+    /// Open on HOST's screen instead of this machine's (sopen runs on HOST, over ssh); origin:
+    /// the machine of the `sopen ssh` session this machine is in
     #[arg(long, value_name = "HOST", conflicts_with = "here")]
     target: Option<String>,
-    /// Open on this machine, whatever SOPEN_TARGET or the config say
+    /// Open on this machine, whatever a `sopen ssh` session, SOPEN_TARGET or the config say
     #[arg(long)]
     here: bool,
     /// Open a copy in this local app; Enter in the terminal uploads the changes
@@ -700,6 +706,10 @@ fn run_source(
     if state_stdin {
         return run_state_stdin(source, dirs, rec).map(|()| 0);
     }
+    // A `--from-origin` run's source is the session's B's own (`from_origin` checked it).
+    if sopen::origin::from_origin().is_none() {
+        refuse_origin_source(source)?;
+    }
     // An address before anything reads SOURCE as a path or `host:path` (`http` would be a host).
     if let Some(url) = sopen::url::parse(source) {
         if tui {
@@ -726,13 +736,14 @@ fn run_source(
             .into());
         }
     }
-    let chosen = forward::choose(here, flag, forward::target_env, || {
-        Ok(config::load(&config::path()?)?.target)
-    })?;
+    let chosen = forward::choose(here, flag, this_session, forward::target_env, config_target)?;
     let hostname = forward::hostname();
+    let flags = origin_proto::Flags { hex, gui };
     let host = match chosen {
-        Some(host) if !forward::is_here(&host, hostname.as_deref()) => host,
-        _ => {
+        Choice::Session(found) => return to_session(Some(found), source, app_name, flags, rec),
+        Choice::Origin => return to_session(None, source, app_name, flags, rec),
+        Choice::Host(host) if !forward::is_here(&host, hostname.as_deref()) => host,
+        Choice::Here | Choice::Host(_) => {
             if gui {
                 window_here(gui::display_available())?;
             }
@@ -791,13 +802,24 @@ fn run_url(
     }
     let url = url.map_err(|why| anyhow::anyhow!("not an address sopen can open: {why}"))?;
     rec.action = Some("open");
-    let chosen = forward::choose(here, flag, forward::target_env, || {
-        Ok(config::load(&config::path()?)?.target)
-    })?;
+    let chosen = forward::choose(here, flag, this_session, forward::target_env, config_target)?;
     let hostname = forward::hostname();
     let host = match chosen {
-        Some(host) if !forward::is_here(&host, hostname.as_deref()) => host,
-        _ => {
+        // The session carries no address (16 §4): refused there, as `host:path` is.
+        Choice::Session(found) => {
+            return to_session(
+                Some(found),
+                source,
+                None,
+                origin_proto::Flags::default(),
+                rec,
+            )
+        }
+        Choice::Origin => {
+            return to_session(None, source, None, origin_proto::Flags::default(), rec)
+        }
+        Choice::Host(host) if !forward::is_here(&host, hostname.as_deref()) => host,
+        Choice::Here | Choice::Host(_) => {
             if gui {
                 window_here(gui::display_available())?;
             }
@@ -815,6 +837,82 @@ fn run_url(
             ..forward::Flags::default()
         };
         forward::run(&host, url.as_str(), flags, &dirs.state)
+    }
+}
+
+/// The config's `target` (01 §4a), read only when it decides.
+fn config_target() -> Result<Option<String>> {
+    Ok(config::load(&config::path()?)?.target)
+}
+
+/// The `sopen B` session this sopen runs in (16 §4, SS-real): `SOPEN_ORIGIN_SOCK`'s, when it
+/// answers `hello`. Never a scan — so a sopen on B's own desktop is never pulled to A — and
+/// nothing is asked without the variable.
+fn this_session() -> Option<Found> {
+    std::env::var_os(origin_proto::session::SOCK_ENV).filter(|sock| !sock.is_empty())?;
+    discover::from_env(&client::Context::from_env())
+}
+
+/// SOURCE opened on A through the `sopen B` session (16 §4, SS-real) — the client's own steps,
+/// `origin_proto::client`'s one copy: `found`, the session that answered, or (`origin` as the
+/// target) `SOPEN_ORIGIN_SOCK`'s, else the scan's, with its tmux hint; then B's own path resolved,
+/// one `open`, connected until A's `ended`, `opened on <label>` or the fixed sentence, A's code
+/// the exit code. What the protocol cannot carry is refused as the client refuses it, `--here`
+/// named as the way to do it here (exit 2): `--app`, an address, `host:path`. So B makes A do
+/// nothing but open B's own files in sopen's windows (16 §7).
+fn to_session(
+    found: Option<Found>,
+    source: &str,
+    app_name: Option<&str>,
+    flags: origin_proto::Flags,
+    rec: &mut Record,
+) -> Result<u8> {
+    let found = match found {
+        Some(found) => found,
+        None => {
+            let ctx = client::Context::from_env();
+            let found = discover::discover(&ctx).map_err(|missing| anyhow::anyhow!("{missing}"))?;
+            discover::hint(&ctx, &found);
+            found
+        }
+    };
+    rec.action = Some("open");
+    rec.target = Some(origin_proto::session::ORIGIN.to_string());
+    if app_name.is_some() {
+        bail!(Usage(origin_proto::session::no_app_through(&found.label)));
+    }
+    // `host:path` or an address: not this machine's file (16 §4). By sopen's own reading of
+    // SOURCE — what it would have opened here, it sends.
+    let local = sopen::url::parse(source).is_none()
+        && matches!(target::parse(source), Ok(Target::Local(_)));
+    if !local {
+        bail!(Usage(origin_proto::session::only_this_machine_here(
+            &found.label
+        )));
+    }
+    rec.ext = kind::extension(remote::split_parent(source).1);
+    let line = match open::request(&[source.into()], flags) {
+        Ok(line) => line,
+        Err(code) => return Ok(code),
+    };
+    Ok(open::ask(&found, &line))
+}
+
+/// `origin:path` is never a source (16 §4, §7): `origin` names the `sopen B` session's machine,
+/// whose files B never chooses (deferred). A host really named so is `user@origin`.
+fn refuse_origin_source(source: &str) -> Result<()> {
+    if sopen::url::parse(source).is_some() {
+        return Ok(());
+    }
+    match target::parse(source) {
+        Ok(Target::Remote(spec))
+            if spec.user.is_none() && spec.host == origin_proto::session::ORIGIN =>
+        {
+            bail!(Usage(
+                origin_proto::session::ORIGIN_NOT_A_SOURCE.to_string()
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2037,6 +2135,7 @@ fn run_cut(
     rec: &mut Record,
 ) -> Result<()> {
     rec.action = Some("cut");
+    refuse_origin_source(arg)?;
     let tools = ffmpeg::resolve()?;
     let req = CutRequest {
         in_s: ffmpeg::parse_time(start)?,
@@ -2102,6 +2201,7 @@ fn run_stems(
     rec: &mut Record,
 ) -> Result<()> {
     rec.action = Some("stems");
+    refuse_origin_source(arg)?;
     if !stems::AVAILABLE {
         bail!("this sopen was built without voice/music separation (cargo feature `stems`)");
     }

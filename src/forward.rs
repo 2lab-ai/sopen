@@ -2,7 +2,8 @@
 //! `SOPEN_TARGET` or the config's `target` — on HOST's screen: sopen runs on HOST over the system
 //! `ssh` (the same multiplexed master the SFTP layer uses) with SOURCE rewritten as HOST sees it,
 //! and `--here`, so HOST never forwards again. Only HOST needs sopen; a file's host still needs
-//! nothing but sshd.
+//! nothing but sshd. Inside a `sopen B` session ([`choose`]'s [`Choice::Session`], or `origin`
+//! as the target) the open goes to A through the session's socket instead (16 §4, `main.rs`).
 //!
 //! sshd hands the command to the login shell on HOST as one string, so every word is quoted
 //! here ([`quote`]) and the script on HOST is plain POSIX `sh`.
@@ -99,28 +100,53 @@ pub fn check_host(host: &str) -> std::result::Result<(), String> {
     }
 }
 
-/// Where to open (`None` = this machine): `--here` or `--target` (never both — the command line
-/// refuses that), else `SOPEN_TARGET`, else the config's `target`, else this machine. `env` and
+/// Where a run opens ([`choose`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice<S> {
+    /// This machine: `--here`, or nothing chose another.
+    Here,
+    /// HOST, from `--target`, `SOPEN_TARGET` or the config (it may still be this machine:
+    /// [`is_here`]).
+    Host(String),
+    /// The `sopen B` session `SOPEN_ORIGIN_SOCK` names, which answered (16 §4): A, through its
+    /// socket.
+    Session(S),
+    /// `origin` named as the target (16 §4): the session, by `SOPEN_ORIGIN_SOCK` else the scan.
+    Origin,
+}
+
+/// Where to open (spec §4a, 16 §4): `--here` or `--target` (never both — the command line refuses
+/// that), else the `sopen B` session this sopen runs in (`session`: `SOPEN_ORIGIN_SOCK`
+/// answering, never a scan), else `SOPEN_TARGET`, else the config's `target`, else this machine.
+/// `origin` as a target, wherever it comes from, is [`Choice::Origin`]. `session`, `env` and
 /// `config` are read only when nothing before them decided, so a broken config file or an
-/// unreadable `SOPEN_TARGET` does not stop `--here` or `--target`.
-pub fn choose(
+/// unreadable `SOPEN_TARGET` does not stop `--here`, `--target` or the session.
+pub fn choose<S>(
     here: bool,
     flag: Option<&str>,
+    session: impl FnOnce() -> Option<S>,
     env: impl FnOnce() -> Result<Option<String>>,
     config: impl FnOnce() -> Result<Option<String>>,
-) -> Result<Option<String>> {
+) -> Result<Choice<S>> {
+    let named = |host: String| match host == origin_proto::session::ORIGIN {
+        true => Choice::Origin,
+        false => Choice::Host(host),
+    };
     if here {
-        return Ok(None);
+        return Ok(Choice::Here);
     }
     if let Some(host) = flag {
         check_host(host).map_err(|problem| anyhow!("--target: {problem}"))?;
-        return Ok(Some(host.to_string()));
+        return Ok(named(host.to_string()));
+    }
+    if let Some(found) = session() {
+        return Ok(Choice::Session(found));
     }
     if let Some(host) = env()?.filter(|h| !h.is_empty()) {
         check_host(&host).map_err(|problem| anyhow!("SOPEN_TARGET: {problem}"))?;
-        return Ok(Some(host));
+        return Ok(named(host));
     }
-    config()
+    Ok(config()?.map_or(Choice::Here, named))
 }
 
 /// `SOPEN_TARGET` from the environment; one that is not UTF-8 is an error.
@@ -1765,6 +1791,8 @@ mod tests {
         }
     }
 
+    /// 01 §4a and 16 §4's order, each level beating the next: `--here` > `--target` > the session
+    /// > `SOPEN_TARGET` > the config's `target`; nothing after the level that decides is read.
     #[test]
     fn precedence() {
         type Read = Result<Option<String>>;
@@ -1772,27 +1800,85 @@ mod tests {
         let host = |h: &'static str| move || -> Read { Ok(Some(h.to_string())) };
         let never_env = || -> Read { panic!("SOPEN_TARGET was read") };
         let never = || -> Read { panic!("the config was read") };
-        let pick = |here, flag, env: &dyn Fn() -> Read, cfg: &dyn Fn() -> Read| {
-            choose(here, flag, env, cfg).map(|h| h.unwrap_or_else(|| "here".to_string()))
+        let no_session = || None::<&'static str>;
+        let session = || Some("A");
+        let never_session = || -> Option<&'static str> { panic!("the session was asked") };
+        let pick = |here,
+                    flag,
+                    session: &dyn Fn() -> Option<&'static str>,
+                    env: &dyn Fn() -> Read,
+                    cfg: &dyn Fn() -> Read| {
+            choose(here, flag, session, env, cfg).map(|choice| match choice {
+                Choice::Here => "here".to_string(),
+                Choice::Host(host) => host,
+                Choice::Session(found) => format!("session {found}"),
+                Choice::Origin => "origin".to_string(),
+            })
         };
-        assert_eq!(pick(true, None, &never_env, &never).unwrap(), "here");
-        assert_eq!(pick(false, Some("f"), &never_env, &never).unwrap(), "f");
-        assert_eq!(pick(false, None, &host("e"), &never).unwrap(), "e");
-        assert_eq!(pick(false, None, &host(""), &host("c")).unwrap(), "c");
-        assert_eq!(pick(false, None, &none, &host("c")).unwrap(), "c");
-        assert_eq!(pick(false, None, &none, &none).unwrap(), "here");
+        let pick_ok =
+            |here,
+             flag,
+             s: &dyn Fn() -> Option<&'static str>,
+             e: &dyn Fn() -> Read,
+             c: &dyn Fn() -> Read| { pick(here, flag, s, e, c).unwrap() };
+        assert_eq!(
+            pick_ok(true, None, &never_session, &never_env, &never),
+            "here"
+        );
+        assert_eq!(
+            pick_ok(false, Some("f"), &never_session, &never_env, &never),
+            "f"
+        );
+        assert_eq!(
+            pick_ok(false, None, &session, &never_env, &never),
+            "session A"
+        );
+        assert_eq!(pick_ok(false, None, &no_session, &host("e"), &never), "e");
+        assert_eq!(
+            pick_ok(false, None, &no_session, &host(""), &host("c")),
+            "c"
+        );
+        assert_eq!(pick_ok(false, None, &no_session, &none, &host("c")), "c");
+        assert_eq!(pick_ok(false, None, &no_session, &none, &none), "here");
+        // `origin` is the session wherever a target is taken; `user@origin` is a host.
+        assert_eq!(
+            pick_ok(false, Some("origin"), &never_session, &never_env, &never),
+            "origin"
+        );
+        assert_eq!(
+            pick_ok(false, None, &no_session, &host("origin"), &never),
+            "origin"
+        );
+        assert_eq!(
+            pick_ok(false, None, &no_session, &none, &host("origin")),
+            "origin"
+        );
+        assert_eq!(
+            pick_ok(false, Some("me@origin"), &never_session, &never_env, &never),
+            "me@origin"
+        );
         // A broken config or SOPEN_TARGET only matters when it is consulted.
         let broken = || -> Read { Err(anyhow!("/c/config.toml: line 1: bad")) };
-        assert!(pick(false, None, &none, &broken).is_err());
+        assert!(pick(false, None, &no_session, &none, &broken).is_err());
         let bad_env = || -> Read { Err(anyhow!("SOPEN_TARGET is not valid UTF-8")) };
-        assert!(pick(false, None, &bad_env, &none).is_err());
-        assert_eq!(pick(true, None, &bad_env, &broken).unwrap(), "here");
-        assert_eq!(pick(false, Some("f"), &bad_env, &broken).unwrap(), "f");
-        let e = pick(false, Some("-x"), &none, &none)
+        assert!(pick(false, None, &no_session, &bad_env, &none).is_err());
+        assert_eq!(
+            pick_ok(true, None, &never_session, &bad_env, &broken),
+            "here"
+        );
+        assert_eq!(
+            pick_ok(false, Some("f"), &never_session, &bad_env, &broken),
+            "f"
+        );
+        assert_eq!(
+            pick_ok(false, None, &session, &bad_env, &broken),
+            "session A"
+        );
+        let e = pick(false, Some("-x"), &never_session, &none, &none)
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("--target: "), "{e}");
-        let e = pick(false, None, &host("a b"), &none)
+        let e = pick(false, None, &no_session, &host("a b"), &none)
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("SOPEN_TARGET: "), "{e}");

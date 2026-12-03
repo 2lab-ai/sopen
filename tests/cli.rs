@@ -38,9 +38,20 @@ fn isolated(mut cmd: Command, home: &Path) -> Command {
     for key in sopen::forward::FORWARDED_ENV {
         cmd.env_remove(key);
     }
+    // A test run inside a `sopen B` session (16 §4): its opens would go to the session's A.
+    for key in [
+        origin_proto::session::SOCK_ENV,
+        origin_proto::session::LABEL_ENV,
+    ] {
+        cmd.env_remove(key);
+    }
     default_signals(&mut cmd, &SENT);
     cmd
 }
+
+/// SS-real (16 §4): this sopen as B's real sopen inside a `sopen B` session.
+#[path = "cli/ss_real.rs"]
+mod ss_real;
 
 /// The signals a test sends sopen to stop it. A test runner started in the background of a
 /// non-interactive shell ignores SIGINT and hands that on, and sopen keeps it ignored

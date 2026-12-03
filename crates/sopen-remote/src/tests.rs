@@ -318,21 +318,6 @@ fn a_client_is_known_by_its_markers_not_its_size() {
     }
 }
 
-/// A connect whose thread cannot be started fails as a sentence's error, never by a connect
-/// without the deadline: the listener here sees no connection.
-#[test]
-fn no_thread_for_the_connect_is_an_error_not_an_unbounded_connect() {
-    let dir = Scratch::new("spawn");
-    let socket = dir.0.join("s.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let refuse: crate::open::Spawn = |_| Err(std::io::Error::other("no thread"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let got = crate::open::connect_by(&socket, deadline, refuse);
-    assert!(matches!(got, Some(Err(_))), "{got:?}");
-    assert!(listener.accept().is_err(), "nothing connected");
-}
-
 /// The app's copy of the client's marker, put together at run time, is the client's.
 #[test]
 fn the_apps_client_marker_is_the_clients() {
@@ -368,30 +353,5 @@ fn the_workflows_check_the_markers_the_code_carries() {
     ] {
         assert!(yaml.contains(&client), "{name}");
         assert!(yaml.contains(&app), "{name}");
-    }
-}
-
-/// A's answer written just before it closed the connection is still read, with a deadline or
-/// without: setting a socket's read timeout once its peer has closed fails on macOS (EINVAL), and
-/// that must not lose what is already buffered (`the session ... closed before it answered`).
-#[test]
-fn an_answer_left_by_a_peer_that_closed_is_still_read() {
-    use crate::open::Bounded;
-    use origin_proto::{read_line, Line, MAX_REQUEST};
-    use std::io::{BufReader, Write as _};
-    use std::os::unix::net::UnixStream;
-    let soon = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    for until in [Some(soon), None] {
-        let (mut a, b) = UnixStream::pair().unwrap();
-        a.write_all(b"{\"ok\":false,\"msg\":\"no such file on laptop\"}\n")
-            .unwrap();
-        drop(a);
-        let mut reader = BufReader::new(Bounded { stream: &b, until });
-        assert_eq!(
-            read_line(&mut reader, MAX_REQUEST).unwrap(),
-            Line::Line(b"{\"ok\":false,\"msg\":\"no such file on laptop\"}".to_vec()),
-            "{until:?}"
-        );
-        assert_eq!(read_line(&mut reader, MAX_REQUEST).unwrap(), Line::End);
     }
 }
