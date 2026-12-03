@@ -78,3 +78,65 @@ for a2 are superseded, nothing of them was built.
 | ID | Status | What | Who |
 |---|---|---|---|
 | OR-0, OR-units | ⚫ superseded 2026-12-01 | 11 §16's spike and units for route a2 (`ForwardAgent`). Message 32 chose the wrapper (16), and the wrapper's spike ran on 2026-12-01 ([`../research/origin-wrapper-spike.md`](../research/origin-wrapper-spike.md)); 11 is marked superseded by SS-docs | — |
+
+## R1 part 2 — `sopen B` shipped, closed 2026-12-03
+
+SS-units (16 §9) closed: the four units in order, each merged, published to the preview channel and
+taken live on the owner's machines (A = the Mac, B = the Linux laptop), then SS-7 on a clean B.
+
+- **SS-client** — #228 · merge 38cfe24 · preview 38cfe24ab88f (2026-12-02): the protocol and client
+  crates (`crates/origin-proto`, `crates/sopen-remote`), the CI `clients` workflow, the four clients
+  embedded with their SHA-256.
+- **SS-wrap** — #229 · merge 1ff24cc (2026-12-02): `sopen B` / `sopen ssh B`, the steps on the
+  master, A's handler and `--from-origin`, the limits. Its preview did not publish: the app carried
+  the client's marker once, 5 not 4. The fix, #230 · merge eb394db · preview eb394db71626
+  (2026-12-03). After that deploy: in a `sopen B` session on the Linux laptop with a fish login
+  shell the client came first, and a plain `sopen <png>` opened on the Mac titled `[from <B>]`,
+  exit 0; logout left nothing.
+- **SS-real** — #231 · merge 174b460 · preview 174b46038599 (2026-12-03, after one rerun of an
+  unrelated flaky test, `s8::es3…`, recorded in `../xtools/loop.md` F-timing): B's own sopen
+  follows the session (`forward::choose`, 01 §4a). After that deploy: in bash with brew's sopen first
+  on PATH, a listing probe and a plain `sopen <png>` went to the Mac, the same title, exit 0; logout
+  left nothing.
+- **SS-docs** (this ledger's PR): README's `sopen B` section; 01 §4a's order with the session and
+  `origin` as a target; AGENTS.md's two exceptions (the client installed on B; the private-sshd
+  tests); 16 marked shipped, present tense, `forward::choose` cited by name, 11's child and end rules
+  brought in as §6.1 as the code keeps them; 11 deleted (git history keeps it), every link to it
+  re-pointed but this ledger's frozen R0 part 2 line. The review's one code nit: inside a session
+  `sopen --hex <a file not there yet>` — and, found on the way, `sopen new.png` — named `sopen
+  --here opens a new file on this machine`, which `--here` never does there (ED-new takes no
+  `--hex`, `--app` or non-text name); `to_session` now names it only where ED-new's own predicate
+  (`new_text`) would make the file — RED then GREEN for each in `tests/cli/ss_real.rs`
+  (`ss_real_a_file_not_there_yet_is_refused_naming_here`).
+- **SS-7** (16 §8), live, 2026-12-03, with A the Mac's installed preview 174b46038599 and B a
+  throwaway Ubuntu 24.04 container (openssh-server on a loopback port, a user `b` with
+  `~/.local/bin` on its login PATH, no sopen, key authentication): `sopen ssh <alias>` — the first
+  session installed the linux-aarch64 client under `~/.local/share/sopen/remote/<sha12>/` (its
+  SHA-256 starting with the folder's name), the launcher at `…/remote/bin/sopen`, and
+  `~/.local/bin/sopen` (B had no sopen); the first line was only `from a shell started before this
+  session: <client path> --target origin FILE`; the socket 0600 in `~/.sopen/run` (no
+  `XDG_RUNTIME_DIR` there). In the session `command -v sopen` gave `~/.local/bin/sopen`, and
+  `sopen ~/x.png` said `opened on <A>`, exit 0: A's child shot its window titled `[from <alias>]
+  <alias>:/home/b/x.png` (looked at: the picture in the image window). A bash login shell started
+  before the session (`docker exec`, its PATH already holding `~/.local/bin`, no session variables)
+  then ran `sopen ~/y.png`: `~/.local/bin/sopen` found the session by the scan, `opened on <A>`,
+  exit 0, its window shot the same way. Logout: exit 0, B's run folder empty, no `rev-*.sock` on A.
+  The second clause: with `AllowStreamLocalForwarding no` on B, `sopen ssh <alias> <command>` said
+  one line — `<alias> did not take the session's socket (muxclient: master forward request failed):
+  it refuses stream-local forwarding, or the path is taken; a plain session — sopen there opens on
+  <alias>` — ran the command with no `SOPEN_ORIGIN_SOCK`, exit 0, nothing left. The container, its
+  image and the scratch ssh config were removed. The plain `sopen <alias>` route was not taken here:
+  it reads only `~/.ssh/config`, which this receipt did not edit (SS-2's tests and SS-6 cover it).
+- Route a2's decisions 1–17 (2026-11-24/25), kept in `loop.md` while 11 was the plan, leave it with
+  11; `loop.md` at 174b460 and 11 in git history hold them.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| SS-client | ✅ done 2026-12-02 | 16 §5 crates and CI (`clients`, the embedding), §4's client, §6's protocol in `origin-proto`. #228 | coder |
+| SS-wrap | ✅ done 2026-12-03 | 16 §2 command, §3 steps, §6 A's handler and `--from-origin`, §7 limits. #229, its publish fixed by #230 | coder |
+| SS-real | ✅ done 2026-12-03 | 16 §4: B's own sopen follows `SOPEN_ORIGIN_SOCK` (`forward::choose`); `origin` as a target; a silent session refuses. #231 | coder |
+| SS-docs | ✅ done 2026-12-03 | README, 01 §4a, AGENTS.md's exceptions, 16 shipped with §6.1, 11 retired; the `--hex` new-file hint. Its PR is the one this ledger rides in | coder |
+| SS-7 | ✅ done 2026-12-03 | 16 §8 SS-7 live on a clean B container: the first session installs, `~/.local/bin/sopen` made, a plain open and a pre-session shell's open reach A; forwarding refused → one warning, a plain session | coder |
+| SS-units | ✅ done 2026-12-03 | Message 32's route, the rows above | coder |

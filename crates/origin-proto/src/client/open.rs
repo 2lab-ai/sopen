@@ -88,7 +88,7 @@ pub fn request(paths: &[OsString], flags: Flags) -> Result<String, u8> {
 
 /// Sends `line` ([`request`]) to `found` and stays until A's `ended`; `opened on <label>` or the
 /// fixed sentence, A's code as the exit code. Ctrl+C here ends this process with the default
-/// signal disposition: the connection closes, and A's window stays (11 §7 "The end").
+/// signal disposition: the connection closes, and A's window stays (16 §6.1 "The end").
 pub fn ask(found: &Found, line: &str) -> u8 {
     let label = &found.label;
     let deadline = Instant::now() + OPEN_ANSWER_TIMEOUT;

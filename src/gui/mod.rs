@@ -2956,7 +2956,7 @@ static FKEYS: OnceLock<Option<Arc<Feed>>> = OnceLock::new();
 /// This run may open windows: they feed the F-key switch, whose files go in `state_dir` (04
 /// §6.3). Nothing is read or started before the first window.
 pub fn fkeys_for_run(state_dir: PathBuf) {
-    // A `--from-origin` run never touches the switch, as a run a hook drives (16 §6, 11 §7).
+    // A `--from-origin` run never touches the switch, as a run a hook drives (16 §6, §6.1).
     if crate::origin::from_origin().is_some() {
         return;
     }

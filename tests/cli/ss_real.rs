@@ -566,8 +566,9 @@ fn ss_real_a_session_that_does_not_answer_refuses_the_open() {
 }
 
 /// 16 §4 (review round 1): inside the session a file that is not there yet is refused as the
-/// client refuses it, `--here` named as the way to make one on B; A is never asked to open, and
-/// the name's control bytes never reach the terminal.
+/// client refuses it, `--here` named as the way to make one on B — but not where `--here` makes
+/// none (`--hex`, a name that is not text); A is never asked to open, and the name's control bytes
+/// never reach the terminal.
 #[test]
 fn ss_real_a_file_not_there_yet_is_refused_naming_here() {
     let b = B::new();
@@ -583,6 +584,22 @@ fn ss_real_a_file_not_there_yet_is_refused_naming_here() {
             "{err}"
         );
         assert!(!err.contains('\u{1b}'), "{err:?}");
+        assert!(!b.files.join(name).exists(), "nothing made on B");
+    }
+    // Where `--here` would make no new file either — `--hex` (ED-new takes neither `--hex` nor
+    // `--app`) or a name that is not text — the refusal names no `--here`.
+    for (args, name) in [
+        (&["--hex", "new.txt"][..], "new.txt"),
+        (&["new.png"][..], "new.png"),
+    ] {
+        let out = b.sopen(args, &[("SOPEN_ORIGIN_SOCK", s(&sock))]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.starts_with(&format!("sopen: {name}: ")),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains(session::NEW_FILE_HERE), "{args:?}: {err}");
         assert!(!b.files.join(name).exists(), "nothing made on B");
     }
     assert_eq!(opened(&a), [], "A was never asked to open");

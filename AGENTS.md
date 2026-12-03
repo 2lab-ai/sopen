@@ -85,7 +85,10 @@ the build fails, `src/remote_clients.rs`), as the preview and release builds do;
 
 ## Rules
 
-- **The remote needs only sshd.** Never install, upload or run a helper on the remote. Transport is the system
+- **The remote needs only sshd.** Never install, upload or run a helper on the remote — with one exception, the
+  owner's (message 32, `.prd/origin/ssot.md`): `sopen B` / `sopen ssh B` installs its own static client on B, by
+  its hash, under `~/.local/share/sopen/remote/` (and the launcher `~/.local/bin/sopen` only where B has no sopen;
+  `.prd/16-sopen-ssh.md` §3.4) — nothing else, and never a daemon. Transport is the system
   `ssh` binary (so `~/.ssh/config` is honoured); file operations are SFTP over that session. The git panel
   runs the remote's own `git` over the same master, its words quoted as `--target` quotes them, and uploads
   nothing (`.prd/03-git-panel.md` §3.2); without a git there, it is not offered.
@@ -141,7 +144,11 @@ the build fails, `src/remote_clients.rs`), as the preview and release builds do;
   read frames with `-fps_mode passthrough`. ffmpeg 9.1's mp3 muxer writes 529 samples too little encoder delay
   into the LAME tag below 32 kHz (47 for LAME's 576): every `.mp3` sopen writes — Save, Export, `sopen cut`,
   `sopen stems` — is mended before it is published (`src/ffmpeg/mp3.rs`).
-- Tests must not need ssh or a network: the remote layer sits behind a trait with a local-filesystem
+- Tests must not need ssh or a network — but for the `sopen B` tests that run a private sshd
+  (`tests/cli.rs`, `PrivateSshd`: this machine's `sshd` as the test's own user, not root, on a free
+  loopback port with throwaway keys; they skip with a note where sshd, `ssh-keygen` or `sftp-server` is
+  missing or the login is refused, and fail there instead under `SOPEN_REQUIRE_SSHD`, which macOS CI
+  sets — "Receipts"): the remote layer sits behind a trait with a local-filesystem
   implementation used by tests. SFTP itself is tested against this machine's own OpenSSH `sftp-server`, run
   as a child over pipes (`SftpRemote::local_server()`, `src/remote/sftp.rs`; `local_server_args` passes it
   flags such as `-P copy-data`, `local_server_with` puts a proxy between); a stream's transport against the

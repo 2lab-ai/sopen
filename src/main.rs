@@ -905,18 +905,24 @@ fn to_session(
     }
     rec.ext = kind::extension(remote::split_parent(source).1);
     // A file that is not there yet, in a folder that is (16 §4): the session carries only B's
-    // files that exist — the client's refusal, and `--here`, which makes a new one here (ED-new).
+    // files that exist — the client's refusal, and `--here`, which makes a new one here (ED-new),
+    // named only where ED-new would ([`new_text`]: a text name, no `--hex`; `--app` is refused
+    // above).
     let folder = Path::new(source)
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if let Err(e) = std::fs::symlink_metadata(source) {
         if e.kind() == std::io::ErrorKind::NotFound && folder.is_dir() {
-            bail!(
-                "{}: {e} — {}",
-                client::printable(source),
-                origin_proto::session::NEW_FILE_HERE
-            );
+            let shown = client::printable(source);
+            let made_here = target::parse(source)
+                .ok()
+                .and_then(|target| new_text(&target, flags.hex))
+                .is_some();
+            if !made_here {
+                bail!("{shown}: {e}");
+            }
+            bail!("{shown}: {e} — {}", origin_proto::session::NEW_FILE_HERE);
         }
     }
     let line = match open::request(&[source.into()], flags) {

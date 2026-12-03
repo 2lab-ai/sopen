@@ -6,7 +6,10 @@ tags: [sopen, spec, xtools, web-view]
 
 # 09 — Web pages in xtools: the OS web engine inside the window
 
-Status: planned (2026-11-24; review round 1 applied the same day)
+Status: shipped (2026-11-27; review round 1 applied 2026-11-24) — §12's X-W1, WV-0, WV-A, WV-B, WV-C,
+WV-D, WV-E1 and WV-E2 are on main ([`xtools/loop.done.md`](xtools/loop.done.md)). Still open
+([`xtools/loop.md`](xtools/loop.md), WV-rest): WV-C2 (pipelined steps) and WV-F (the page in 08's view
+set).
 
 Answers [`xtools/ssot.md`](xtools/ssot.md) item 5 (owner message 18), inside item 2 (message 23: xtools
 is a TUI first; a page, like an image, is GUI-only content) and item 4 (message 20: views 1/2/3 in the

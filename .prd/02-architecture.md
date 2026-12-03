@@ -6,7 +6,9 @@ tags: [sopen, architecture, browser, git-panel, preview]
 
 # sopen — browser workstream architecture (02)
 
-Status: planned (2026-11-20)
+Status: shipped (2026-11-24) — every slice S1–S7 of §8 is on main, S4-C (#92) the last
+([`browser/loop.done.md`](browser/loop.done.md)). Still open there ([`browser/loop.md`](browser/loop.md)):
+04's receipt K-F3 and its Linux units after K-L2 (KL-W), and 03's G-R3-bash.
 
 This document covers only the browser workstream: owner messages 14–16 (spec §1), fixed in
 [`browser/ssot.md`](browser/ssot.md). It sets the browser's two modes, what each side of the window
