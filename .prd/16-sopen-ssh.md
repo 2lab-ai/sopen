@@ -139,7 +139,10 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   owner's own word. What the protocol cannot carry is refused as the client refuses it, with
   `--here` named as the way to do it on B: an address (URL), `host:path`, `--app`; `--tui`'s F12
   switch to the GUI skips the session and otherwise works as today (01 §4a's order, then the display,
-  10 T11).
+  10 T11). A file that does not exist yet is refused as the client refuses it, `--here` named (no
+  new-text-file route through the session; `--here` makes one on B). `SOPEN_ORIGIN_SOCK` naming no
+  file, or refusing the connect, is a session gone (the order goes on); one that is there and does
+  not answer `hello` refuses the open (exit 1, `--here` named) — never sent elsewhere.
 - **`origin` as a target** (owner message 24's own words) means the session wherever a target is taken
   — `--target origin`, `SOPEN_TARGET=origin`, config `target = origin` (never a source: `origin:path`
   is deferred, §7): env, else the scan above. It is the
@@ -151,7 +154,9 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
 ## 5. The client binary
 
 - `crates/origin-proto` (std only: protocol, path rules, limits — one copy, used by both sides) and
-  `crates/sopen-remote` (std only: path resolution, the socket, discovery). The root becomes a workspace
+  `crates/sopen-remote` (std only: the command line, the real-sopen rule). Discovery and the open
+  (path resolution, the socket) live in origin-proto's `client` module, which sopen-remote re-exports
+  and B's real sopen runs too (SS-real), so the app never links the client's marker. The root becomes a workspace
   with `default-members = ["."]`, so today's `cargo` commands and `build.rs` (which links sherpa-onnx
   and `stdc++` for the root package, `build.rs:62-100`) are unchanged for the app.
 - CI: a reusable workflow `clients.yml` builds `x86_64`/`aarch64-unknown-linux-musl` (musl-tools; the

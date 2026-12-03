@@ -138,6 +138,52 @@ pub fn only_this_machine(label: &str) -> String {
     format!("this sopen opens only this machine's files (on {label})")
 }
 
+/// The target that means the session (16 §4: `--target origin`, `SOPEN_TARGET=origin`, the
+/// config's `target = "origin"`) — reserved: a host really named so is `user@origin`.
+pub const ORIGIN: &str = "origin";
+
+/// A real sopen's refusal of an address or `host:path` the session cannot carry (16 §4): the
+/// client's sentence, and `--here` as the way to do it on B. Exit 2.
+pub fn only_this_machine_here(label: &str) -> String {
+    format!(
+        "{} — sopen --here opens it on this machine",
+        only_this_machine(label)
+    )
+}
+
+/// A real sopen's refusal of `--app` through the session (16 §4, §7: B makes A open only its
+/// files, in sopen's own windows). Exit 2.
+pub fn no_app_through(label: &str) -> String {
+    format!(
+        "--app does not go through the session to {label}, which opens only files in sopen's own \
+         windows — sopen --here --app opens it on this machine"
+    )
+}
+
+/// A real sopen's refusal when `SOPEN_ORIGIN_SOCK`'s socket is there but does not answer `hello`
+/// (16 §4: only a refused connect, or no socket at all, means the session is gone): the open goes
+/// nowhere else. `label` is the session's (`SOPEN_ORIGIN`), when set. Exit 1.
+pub fn not_answering(label: Option<&str>) -> String {
+    let session = match label {
+        Some(label) => format!("the sopen ssh session to {label}"),
+        None => "this sopen ssh session".to_string(),
+    };
+    format!("{session} is not answering — try again, or use --here to open it on this machine")
+}
+
+/// What a real sopen adds to its refusal of a file that is not there yet inside a session (16
+/// §4: the session carries only B's files that exist; `--here` makes a new one on B).
+pub const NEW_FILE_HERE: &str = "sopen --here opens a new file on this machine";
+
+/// `origin:path` (16 §4, §7: opening A's files from B is deferred). Exit 2.
+pub const ORIGIN_NOT_A_SOURCE: &str = "origin:path is not a source — origin is the machine of \
+     the sopen ssh session (--target origin); a host named origin is user@origin or another alias";
+
+/// `sopen --tui`'s switch (F12) with `origin` as its destination (16 §4, 10 T11: the switch skips
+/// the session, whose protocol carries only opens of files).
+pub const ORIGIN_NO_SWITCH: &str = "the switch does not go to origin: the sopen ssh session \
+     opens only files there — --here switches on this machine";
+
 /// The refusal when sessions from more than one machine answer (16 §4), naming them.
 pub fn several_origins(labels: &[String]) -> String {
     format!(

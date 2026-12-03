@@ -4,9 +4,9 @@
 //! socket dead — removed then on an exact name, type and owner match; a timeout or a missing
 //! answer never removes one.
 
-use crate::Context;
-use origin_proto::session::{self, NO_SESSION, TMUX_HINT};
-use origin_proto::{parse_hello, read_line, Line, Request, MAX_REQUEST, SCAN_HELLO_TIMEOUT};
+use super::Context;
+use crate::session::{self, NO_SESSION, TMUX_HINT};
+use crate::{parse_hello, read_line, Line, Request, MAX_REQUEST, SCAN_HELLO_TIMEOUT};
 use std::fs::Metadata;
 use std::io::{self, BufReader, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -50,23 +50,51 @@ impl std::fmt::Display for Missing {
     }
 }
 
-/// The session the client opens through.
+/// The session the client — and `--target origin` — opens through: [`from_env`]'s when it is
+/// live, else the scan (a gone or a silent variable alike: the scan may still find one).
 pub fn discover(ctx: &Context) -> Result<Found, Missing> {
-    if let Some(socket) = &ctx.sock {
-        let probes = probe_all(std::slice::from_ref(socket), ENV_HELLO_TIMEOUT);
-        if let Some(Probe::Live(label, started)) = probes.into_iter().next() {
-            return Ok(Found {
-                socket: socket.clone(),
-                label,
-                started,
-                by_scan: false,
-            });
-        }
+    match from_env(ctx) {
+        EnvSession::Live(found) => Ok(found),
+        EnvSession::Unset | EnvSession::Gone | EnvSession::Silent => scan(ctx),
     }
-    scan(ctx)
 }
 
-/// Says the tmux hint once per shell — the client's parent process — when `found` came from the
+/// What `$SOPEN_ORIGIN_SOCK` says ([`from_env`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvSession {
+    /// No variable (or an empty one): not in a session.
+    Unset,
+    /// It answered `hello`.
+    Live(Found),
+    /// Nothing is there — no file at the path, or a refused connect (16 §4: the only marks of a
+    /// dead socket; a clean logout removes B's socket, so a stale variable names nothing).
+    Gone,
+    /// Something is there that did not answer `hello` in time, or answered something else, or
+    /// any other error: never taken for a gone session.
+    Silent,
+}
+
+/// `$SOPEN_ORIGIN_SOCK`'s session, asked once within [`ENV_HELLO_TIMEOUT`] — never the scan: all a
+/// real sopen asks on a plain open (16 §4), so a sopen on B's own desktop is never pulled to A.
+/// Nothing is removed, whatever the answer.
+pub fn from_env(ctx: &Context) -> EnvSession {
+    let Some(socket) = ctx.sock.as_ref() else {
+        return EnvSession::Unset;
+    };
+    let probes = probe_all(std::slice::from_ref(socket), ENV_HELLO_TIMEOUT);
+    match probes.into_iter().next() {
+        Some(Probe::Live(label, started)) => EnvSession::Live(Found {
+            socket: socket.clone(),
+            label,
+            started,
+            by_scan: false,
+        }),
+        Some(Probe::Refused | Probe::Absent) => EnvSession::Gone,
+        Some(Probe::Silent) | None => EnvSession::Silent,
+    }
+}
+
+/// Says the tmux hint once per shell — the sopen's parent process — when `found` came from the
 /// scan inside tmux. The shells it was said to are marked in the socket's own run folder.
 pub fn hint(ctx: &Context, found: &Found) {
     if !found.by_scan || !ctx.tmux {
@@ -83,7 +111,7 @@ pub fn hint(ctx: &Context, found: &Found) {
         .open(dir.join(format!("{HINT_MARKER}{shell}")))
         .is_ok();
     if first {
-        crate::say(TMUX_HINT);
+        super::say(TMUX_HINT);
         forget_gone_shells(dir, shell);
     }
 }
@@ -105,7 +133,7 @@ fn forget_gone_shells(dir: &Path, shell: u32) {
         else {
             continue;
         };
-        if pid != shell && crate::sys::process_is_gone(pid) {
+        if pid != shell && super::sys::process_is_gone(pid) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -117,6 +145,8 @@ enum Probe {
     Live(String, u64),
     /// The connect was refused: nothing listens there.
     Refused,
+    /// No file at the path.
+    Absent,
     /// No answer in time, or not one this client reads.
     Silent,
 }
@@ -145,6 +175,7 @@ fn hello(socket: &Path, deadline: Instant) -> Probe {
     let stream = match UnixStream::connect(socket) {
         Ok(stream) => stream,
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Probe::Refused,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Probe::Absent,
         Err(_) => return Probe::Silent,
     };
     let left = deadline.saturating_duration_since(Instant::now());
@@ -209,7 +240,8 @@ fn scan(ctx: &Context) -> Result<Found, Missing> {
                 by_scan: true,
             }),
             Probe::Refused => remove_dead(&path, dev, ino, ctx.uid),
-            Probe::Silent => {}
+            // Gone since the listing: nothing to remove.
+            Probe::Absent | Probe::Silent => {}
         }
     }
     if let Some(pick) = &ctx.pick {

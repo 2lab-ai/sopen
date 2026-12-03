@@ -4,13 +4,15 @@
 //! [`Request`] with [`Request::to_line`], which refuses what A would refuse, and reads A's answers
 //! with [`parse_hello`] and [`parse_open_answer`]. [`session`] holds B's side of the layout both
 //! sides agree on: the variables, the run folders and socket names, the client's folder, the
-//! launcher and the sentences B prints.
+//! launcher and the sentences B prints. [`client`] is B's side of an open — finding the session
+//! and sending the open — which both sopens on B run: the client and B's real sopen (SS-real).
 //!
 //! The protocol is one JSON line each way: `{"v":1,"op":"hello"}` → `{"label":…,"started":…}`;
 //! `{"v":1,"op":"open","paths":[…],"flags":[…]}` → `{"started":true}` or `{"ok":false,"msg":…}`,
 //! then `{"ended":<code>}`. A request is at most [`MAX_REQUEST`] bytes, which wins over the
 //! counts of [`MAX_PATHS`] and [`MAX_PATH_BYTES`].
 
+pub mod client;
 mod json;
 mod message;
 mod path;

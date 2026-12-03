@@ -681,6 +681,41 @@ fn what_the_client_does_not_do_goes_to_the_real_sopen() {
     assert_eq!(seen(&a), []);
 }
 
+/// 16 §4 (SS-real): `SOPEN_REMOTE_HOP` never reaches B's real sopen. In a session, through the
+/// launcher (which sets it) and with the client started holding it, every hand-off — `--here`,
+/// another `--target`, a subcommand — runs the real sopen without it.
+#[test]
+fn in_a_session_the_hop_never_reaches_the_real_sopen() {
+    let rig = Rig::new();
+    let socket = rig.base.join("e.sock");
+    let a = stand_in(&socket, "studio", 100, ended(0));
+    let local_bin = rig.home.join(".local/bin");
+    let launcher = rig.launcher(&local_bin.join("sopen"), None);
+    let bin = rig.bin("b");
+    rig.real(&bin.join("sopen"), "real");
+    let cases: [&[&str]; 3] = [&["--here", "a"], &["--target", "box", "a"], &["config"]];
+    let mut want = String::new();
+    for args in cases {
+        let mut through = rig.command(&launcher, &[&local_bin, &bin]);
+        through.env("SOPEN_ORIGIN_SOCK", &socket);
+        let mut holding = rig.client(&[&local_bin, &bin]);
+        holding
+            .env("SOPEN_ORIGIN_SOCK", &socket)
+            .env("SOPEN_REMOTE_HOP", "1");
+        for cmd in [through, holding] {
+            let out = run(cmd, args);
+            assert_eq!(out.code(), Some(7), "{args:?}: {}", out.stderr);
+            want.push_str("real");
+            for arg in args {
+                want.push_str(&format!(" [{arg}]"));
+            }
+            want.push_str(" hop=unset\n");
+        }
+    }
+    assert_eq!(rig.log(), want);
+    assert_eq!(seen(&a), []);
+}
+
 #[test]
 fn the_real_sopen_rule() {
     let rig = Rig::new();

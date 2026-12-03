@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.95"
 license = "MIT"
 publish = false
-description = "The protocol between sopen on A and the sopen client on B in a `sopen B` session (.prd/16-sopen-ssh.md §6, §7)"
+description = "The protocol between sopen on A and the sopens on B in a `sopen B` session, and B's side of an open (.prd/16-sopen-ssh.md §4, §6, §7)"
 
 # Std only (16 §5): the one JSON line each way is written and read by hand (`src/json.rs`), its
 # schema being closed.

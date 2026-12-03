@@ -611,6 +611,21 @@ fn what_b_says() {
         session::only_this_machine("studio"),
         "this sopen opens only this machine's files (on studio)"
     );
+    // B's real sopen (SS-real): the client's sentence and `--here` as the way to do it on B.
+    assert_eq!(
+        session::only_this_machine_here("studio"),
+        "this sopen opens only this machine's files (on studio) — sopen --here opens it on this \
+         machine"
+    );
+    assert!(session::no_app_through("studio").contains("sopen --here --app"));
+    assert!(session::ORIGIN_NOT_A_SOURCE.starts_with("origin:path is not a source"));
+    assert!(session::ORIGIN_NO_SWITCH.contains("--here switches on this machine"));
+    assert_eq!(
+        session::not_answering(Some("studio")),
+        "the sopen ssh session to studio is not answering — try again, or use --here to open it \
+         on this machine"
+    );
+    assert!(session::not_answering(None).starts_with("this sopen ssh session is not answering"));
     assert_eq!(
         session::several_origins(&["a".to_string(), "b".to_string()]),
         "sopen ssh sessions from several machines reach this host (a, b) — SOPEN_ORIGIN=<label> picks one"
