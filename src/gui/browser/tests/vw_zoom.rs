@@ -100,6 +100,16 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
     // Leave would drop it: 08 §4's "Leave wins").
     fx.open("photo.png");
     full_screen_on(&mut fx);
+    one_input(&mut fx, &[(Key::Escape, ""), (Key::Num2, "2")]);
+    fx.settle();
+    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.b.viewer.is_some());
+    assert!(hex_shown(&fx), "view 2: the PNG's bytes");
+}
+
+/// One input of `keys` as egui-winit 0.37 sends them (08 §12): each key's press with its physical
+/// key, its typed text when it types (`""`: none), its release.
+fn one_input(fx: &mut Fx, keys: &[(Key, &str)]) {
     let press = |key, pressed| Event::Key {
         key,
         physical_key: Some(key),
@@ -107,25 +117,203 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
         repeat: false,
         modifiers: Modifiers::NONE,
     };
+    let mut input = Vec::new();
+    for &(key, text) in keys {
+        input.push(press(key, true));
+        if !text.is_empty() {
+            input.push(Event::Text(text.into()));
+        }
+        input.push(press(key, false));
+    }
+    fx.drv.frame(&mut fx.b, input, Modifiers::NONE);
+}
+
+/// The hex view of `photo.png` is on screen: the PNG's first bytes.
+fn hex_shown(fx: &Fx) -> bool {
+    fx.drv.text_starting_with("89 50 4E 47").is_some()
+        || (fx.drv.texts().iter()).any(|(_, _, t)| t.contains("89 50 4E 47"))
+}
+
+/// Opens `photo.png`, makes its hex view (2) and shows the image again (1): the hex view is
+/// kept hidden, so a 2 shows it at once.
+fn hex_made(fx: &mut Fx) {
+    fx.open("photo.png");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    fx.drv.press_typed(&mut fx.b, Key::Num1, "1");
+    fx.settle();
+}
+
+/// VZ-1b (08 §4: the keys of one input act in order): Esc and 2 in one input while the image is
+/// full screen, its hex view made already, so 2 shows it at once — the Esc is full screen's own
+/// and reaches the image before the switch: full screen left, the hex view on screen, the viewer
+/// kept. (Mutation: the switch carried out before the view's pass — the hex view on screen with
+/// the Esc, which leaves the viewer — and this test fails.)
+#[test]
+fn vz1b_esc_and_2_in_one_input_with_the_hex_view_made_keep_the_viewer() {
+    let mut fx = fixture();
+    hex_made(&mut fx);
+    full_screen_on(&mut fx);
+    one_input(&mut fx, &[(Key::Escape, ""), (Key::Num2, "2")]);
+    fx.settle();
+    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+    assert!(hex_shown(&fx), "view 2: the PNG's bytes");
+}
+
+/// VZ-1c: VZ-1's Esc and 2 in one input, the hex view's make answering by the first look at it
+/// (`Views::make_lands_first`: a loaded machine's pass held up after its worker began — VZ-1
+/// failing on CI macOS, 2026-12-03 and 12-04, when that look was in the pass with the Esc): the
+/// image has its Esc first, the hex view comes up after it, the viewer stays.
+#[test]
+fn vz1c_esc_and_2_in_one_input_whose_make_lands_at_once_keep_the_viewer() {
+    let mut fx = fixture();
+    fx.open("photo.png");
+    full_screen_on(&mut fx);
+    let viewer = fx.b.viewer.as_mut().expect("a viewer");
+    viewer.views.make_lands_first = true;
+    one_input(&mut fx, &[(Key::Escape, ""), (Key::Num2, "2")]);
+    fx.settle();
+    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+    assert_eq!(fx.b.viewer.as_ref().unwrap().views.makes, 1, "made once");
+    assert!(hex_shown(&fx), "view 2: the PNG's bytes");
+}
+
+/// VZ-1d (08 §4): any key passed on to the view on screen acts there before a view key later in
+/// its input switches — the image's `0` (contain ↔ fill) then 2, the hex view kept hidden: the
+/// image fills before the hex view shows, and shown again by 1 it is filling.
+#[test]
+fn vz1d_the_images_0_then_2_in_one_input_fills_it_first() {
+    let mut fx = fixture();
+    hex_made(&mut fx);
+    one_input(&mut fx, &[(Key::Num0, "0"), (Key::Num2, "2")]);
+    fx.settle();
+    assert!(hex_shown(&fx), "view 2");
+    fx.drv.press_typed(&mut fx.b, Key::Num1, "1");
+    fx.settle();
+    let window = &fx.b.viewer.as_ref().expect("a viewer").embedded.window;
+    assert!(window.kept().fill, "the image's 0 filled it");
+}
+
+/// VZ-1e (08 §4): the same the other way — the hex view's ↓ then 1 in one input, the image kept
+/// hidden: the cursor moves a row before the image shows, and shown again by 2 the hex view has
+/// it there.
+#[test]
+fn vz1e_the_hex_views_down_then_1_in_one_input_moves_its_cursor_first() {
+    let mut fx = fixture();
+    fx.open("photo.png");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    assert!(hex_shown(&fx), "view 2");
+    one_input(&mut fx, &[(Key::ArrowDown, ""), (Key::Num1, "1")]);
+    fx.settle();
+    assert!(!hex_shown(&fx), "view 1");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    let window = &fx.b.viewer.as_ref().expect("a viewer").embedded.window;
+    assert_eq!(
+        window.byte_place(),
+        Some(16),
+        "the ↓ moved the cursor a row"
+    );
+}
+
+/// VZ-1f (08 §4, §7.5): a key passed on to the view that brings up a question keeps the view
+/// key after it from choosing, as a view key never chooses under one — F8 then 2 in one input on
+/// a text file, its hex view made already: F8's list of encodings comes up over the text view and
+/// keeps it; 2 shows nothing, and the encoding chosen from the list is the text view's. (Mutation:
+/// the 2 carried out after the pass whatever came up — the hex view on screen under the list,
+/// which then tells the hex window the encoding — and this test fails.)
+#[test]
+fn vz1f_f8_then_2_in_one_input_keeps_the_list_with_the_text_view() {
+    let mut fx = fixture();
+    fx.open("notes.txt");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    fx.drv.press_typed(&mut fx.b, Key::Num1, "1");
+    fx.settle();
+    let text_view = |fx: &Fx| {
+        let window = &fx.b.viewer.as_ref().expect("a viewer").embedded.window;
+        window.encoding().map(|(enc, _)| enc)
+    };
+    let before = text_view(&fx).expect("the text view");
+    one_input(&mut fx, &[(Key::F8, ""), (Key::Num2, "2")]);
+    fx.settle();
+    let listed = (fx.b.viewer.as_ref()).and_then(|v| v.views.status());
+    assert!(
+        listed
+            .as_ref()
+            .is_some_and(|s| s.text.contains("an encoding")),
+        "F8's list is up: {listed:?}"
+    );
+    assert_eq!(text_view(&fx), Some(before), "the text view stays");
+    fx.key(Key::ArrowDown);
+    fx.key(Key::Enter);
+    fx.settle();
+    let after = text_view(&fx).expect("the text view, told the encoding");
+    assert_ne!(after, before, "the encoding chosen is the text view's");
+}
+
+/// VZ-1g (08 §4): a key held down across a view key — V pressed in the hex view, then 1 and V's
+/// release in one input on a sound: the release is the hex view's, whose press it was, and the
+/// sound shown by 1 never hears it (the media window pastes at a V release it never saw pressed,
+/// `media.rs` `clipboard`): nothing is pasted, nothing said about it.
+#[test]
+fn vz1g_a_release_after_a_view_key_is_the_view_it_was_pressed_in() {
+    let tools = match crate::ffmpeg::resolve() {
+        Ok(t) => t,
+        Err(e) if std::env::var_os("SOPEN_REQUIRE_FFMPEG").is_some() => {
+            panic!("SOPEN_REQUIRE_FFMPEG is set but {e}")
+        }
+        Err(e) => {
+            eprintln!("skipping: {e}");
+            return;
+        }
+    };
+    let mut fx = fixture();
+    let wav = format!("{}/tone.wav", fx.root);
+    let ok = std::process::Command::new(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .arg(&wav)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "fixture");
+    let root = fx.root.clone();
+    fx.b.list(Some(0), root, None, None);
+    fx.settle();
+    fx.open("tone.wav");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // V down in the hex view (viewing: its typed text is not read).
+    let v = vec![key(Key::V, true), Event::Text("v".into())];
+    fx.drv.frame(&mut fx.b, v, Modifiers::NONE);
+    // 1, and V let go, in one input.
     let input = vec![
-        press(Key::Escape, true),
-        press(Key::Escape, false),
-        press(Key::Num2, true),
-        Event::Text("2".into()),
-        press(Key::Num2, false),
+        key(Key::Num1, true),
+        Event::Text("1".into()),
+        key(Key::Num1, false),
+        key(Key::V, false),
     ];
     fx.drv.frame(&mut fx.b, input, Modifiers::NONE);
     fx.settle();
-    assert_eq!(fx.drv.full_screen, None);
-    assert!(fx.b.viewer.is_some());
+    let all: Vec<String> = fx.drv.texts().into_iter().map(|(_, _, t)| t).collect();
     assert!(
-        fx.drv.text_starting_with("89 50 4E 47").is_some()
-            || fx
-                .drv
-                .texts()
-                .iter()
-                .any(|(_, _, t)| t.contains("89 50 4E 47")),
-        "view 2: the PNG's bytes"
+        all.iter().any(|t| t.starts_with("0:0")),
+        "the sound on screen: {all:?}"
+    );
+    assert!(
+        !all.iter().any(|t| t.contains("nothing to paste")),
+        "no paste in the sound: {all:?}"
     );
 }
 

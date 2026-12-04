@@ -912,6 +912,10 @@ pub(crate) struct ViewKeySlot {
     pub state: crate::view_keys::State,
     pub keys: crate::view_keys::ViewKeys,
     pub commands: Vec<crate::view_keys::Command>,
+    /// A view chosen in an input that passed keys on to the view
+    /// ([`crate::view_keys::ViewKeys::take_ordered`]): the browser carries it out after the
+    /// view's pass, which has those keys first (08 §4).
+    pub after_pass: Option<crate::view_keys::Command>,
 }
 
 /// Where the context keeps the viewer's [`ViewKeySlot`].
@@ -937,15 +941,18 @@ pub(crate) fn set_view_keys(ctx: &egui::Context, slot: Option<Arc<Mutex<ViewKeyS
 
 /// Takes the view keys out of `events` while a viewer is open: each taken press (its key, its
 /// typed text, its release) is removed, and what the viewer does about it is kept for the
-/// browser's pass ([`ViewKeySlot::commands`]).
+/// browser's pass ([`ViewKeySlot::commands`], [`ViewKeySlot::after_pass`]).
 pub(crate) fn route_view_keys(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
     let Some(ViewKeysAt(slot)) = ctx.data(|d| d.get_temp::<ViewKeysAt>(view_keys_id())) else {
         return;
     };
     let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
     let state = slot.state;
-    let taken = slot.keys.take(state, events);
+    let (taken, after_pass) = slot.keys.take_ordered(state, events);
     slot.commands.extend(taken);
+    if after_pass.is_some() {
+        slot.after_pass = after_pass;
+    }
 }
 
 /// While a window is hosted inside another (the file browser shows a viewer in its own
