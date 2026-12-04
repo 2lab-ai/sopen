@@ -34,6 +34,18 @@ pub struct Tagged {
     /// The value the file holds now: 1 where it has none.
     pub value: u8,
     how: How,
+    /// A JPEG that holds more images than the one shown (MPF, CIPA DC-007: an Ultra HDR gain
+    /// map, an MPO's second picture): its MP header — the APP2 `MPF\0` segment's byte-order mark,
+    /// where the other images' offsets count from.
+    mpf: Option<usize>,
+}
+
+impl Tagged {
+    /// The file holds more images than the one shown (MPF): a write that changes its length
+    /// mends their entries, and a Save never turns its pixels instead (that drops them).
+    pub fn multi(&self) -> bool {
+        self.mpf.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +83,10 @@ fn u32_at(b: &[u8], at: usize, big: bool) -> Option<usize> {
 }
 
 /// The orientation in a TIFF block (`tiff` is the whole block): its value and where, or that it
-/// has none. `None` where the block cannot take a lossless write — BigTIFF, an IFD0 past the
-/// end, an orientation entry not SHORT × 1 or outside 1–8 (never a second entry beside it).
+/// has none. A SHORT outside 1–8 (0, say) is what every reader takes as none: 1, written in
+/// place. `None` where the block cannot take a lossless write — BigTIFF, an IFD0 past the end,
+/// an orientation entry not SHORT × 1, or two of them (readers differ on which counts: never a
+/// guess).
 fn in_tiff(tiff: &[u8]) -> Option<(Option<(u8, usize)>, bool)> {
     let big = match tiff.get(..4)? {
         b"II*\0" => false,
@@ -83,6 +97,7 @@ fn in_tiff(tiff: &[u8]) -> Option<(Option<(u8, usize)>, bool)> {
     let n = usize::from(u16_at(tiff, ifd, big)?);
     // The whole IFD and its next-IFD offset are inside the block.
     tiff.get(ifd..ifd.checked_add(2 + 12 * n + 4)?)?;
+    let mut found = None;
     for k in 0..n {
         let entry = ifd + 2 + 12 * k;
         if u16_at(tiff, entry, big)? != ORIENTATION {
@@ -90,26 +105,42 @@ fn in_tiff(tiff: &[u8]) -> Option<(Option<(u8, usize)>, bool)> {
         }
         let (kind, count) = (u16_at(tiff, entry + 2, big)?, u32_at(tiff, entry + 4, big)?);
         let value = u16_at(tiff, entry + 8, big)?;
-        if kind != SHORT || count != 1 || !(1..=8).contains(&value) {
+        if found.is_some() || kind != SHORT || count != 1 {
             return None;
         }
-        return Some((Some((value as u8, entry + 8)), big));
+        let value = if (1..=8).contains(&value) {
+            value as u8
+        } else {
+            1
+        };
+        found = Some((value, entry + 8));
     }
-    Some((None, big))
+    Some((found, big))
 }
 
-/// An APP1 Exif segment: where it starts, and its TIFF block's range in the file.
-type Segment = (usize, std::ops::Range<usize>);
+/// A JPEG's segments before its image data, as a write of the tag needs them.
+struct Segments {
+    /// The APP1 Exif segment: where it starts, and its TIFF block's range in the file.
+    exif: Option<(usize, std::ops::Range<usize>)>,
+    /// Where an APP1 goes when there is none: after SOI, or after JFIF's APP0 (JFIF 1.02 wants
+    /// it first).
+    insert: usize,
+    /// The MPF APP2's MP header (see [`Tagged::mpf`]).
+    mpf: Option<usize>,
+}
 
-/// The APP1 Exif segment of a JPEG, and where to put one when there is none: `(Some((segment
-/// start, TIFF block range)), _)` or `(None, insert at)`. `None` where the markers before the
-/// image data do not read.
-fn jpeg_exif(b: &[u8]) -> Option<(Option<Segment>, usize)> {
+/// The segments of a JPEG before its image data (SOS). `None` where the markers do not read, or
+/// where a write could not know what readers take: two Exif APP1s (the crate reads the last,
+/// others the first), two MPF APP2s.
+fn jpeg_segments(b: &[u8]) -> Option<Segments> {
     if b.get(..2)? != [0xFF, 0xD8] {
         return None;
     }
-    // After SOI, or after JFIF's APP0 (JFIF 1.02 wants it first).
-    let mut insert = 2;
+    let mut found = Segments {
+        exif: None,
+        insert: 2,
+        mpf: None,
+    };
     let mut i = 2;
     loop {
         if *b.get(i)? != 0xFF {
@@ -121,21 +152,145 @@ fn jpeg_exif(b: &[u8]) -> Option<(Option<Segment>, usize)> {
                 i += 1;
                 continue;
             }
-            // The image data (SOS) or its end: no Exif before it.
-            0xDA | 0xD9 => return Some((None, insert)),
+            // The image data (SOS) or its end.
+            0xDA | 0xD9 => return Some(found),
             0x01 | 0xD0..=0xD8 => return None,
             _ => {}
         }
         let len = usize::from(u16_at(b, i + 2, true)?);
-        let data = b.get(i + 4..(i + 2).checked_add(len)?)?;
+        let end = (i + 2).checked_add(len)?;
+        let data = b.get(i + 4..end)?;
         if marker == 0xE0 && i == 2 && data.starts_with(b"JFIF\0") {
-            insert = i + 2 + len;
+            found.insert = end;
         }
         if marker == 0xE1 && data.starts_with(b"Exif\0\0") {
-            return Some((Some((i, i + 10..i + 2 + len)), insert));
+            if found.exif.is_some() {
+                return None;
+            }
+            found.exif = Some((i, i + 10..end));
         }
-        i += 2 + len;
+        if marker == 0xE2 && data.starts_with(b"MPF\0") {
+            if found.mpf.is_some() {
+                return None;
+            }
+            found.mpf = Some(i + 8);
+        }
+        i = end;
     }
+}
+
+/// The MP Index IFD's entries (CIPA DC-007 §5.2.3) of the MP header at `header`: each entry's 16
+/// bytes' place in the file, and the byte order. `None` where they do not read.
+fn mp_entries(b: &[u8], header: usize) -> Option<(Vec<usize>, bool)> {
+    let h = b.get(header..)?;
+    let big = match h.get(..4)? {
+        b"II*\0" => false,
+        b"MM\0*" => true,
+        _ => return None,
+    };
+    let ifd = u32_at(h, 4, big)?;
+    let n = usize::from(u16_at(h, ifd, big)?);
+    for k in 0..n {
+        let e = ifd.checked_add(2 + 12 * k)?;
+        if u16_at(h, e, big)? != 0xB002 {
+            continue;
+        }
+        let count = u32_at(h, e + 4, big)?;
+        if count == 0 || count % 16 != 0 {
+            return None;
+        }
+        let at = u32_at(h, e + 8, big)?;
+        h.get(at..at.checked_add(count)?)?;
+        return Some(((0..count / 16).map(|i| header + at + 16 * i).collect(), big));
+    }
+    None
+}
+
+/// The length of the first JPEG in `b`, SOI to its EOI: its segments, then its entropy-coded
+/// data (stuffed `FF 00` and RSTn inside it; a progressive file's next segments after it).
+fn first_jpeg_len(b: &[u8]) -> Option<usize> {
+    if b.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        if *b.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *b.get(i + 1)?;
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xD9 => return Some(i + 2),
+            0x01 | 0xD0..=0xD7 => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        let end = (i + 2).checked_add(usize::from(u16_at(b, i + 2, true)?))?;
+        i = end;
+        if marker == 0xDA {
+            // Entropy-coded data up to the next marker.
+            while !(*b.get(i)? == 0xFF && !matches!(*b.get(i + 1)?, 0x00 | 0xD0..=0xD7 | 0xFF)) {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Whether the MPF at `header` says what `b` holds: the first entry is the shown image — offset
+/// 0, its size the first JPEG's — and every other entry a JPEG inside the file at its offset
+/// from the header; every one of them decodes.
+fn mpf_holds(b: &[u8], header: usize) -> bool {
+    let check = || -> Option<()> {
+        let (entries, big) = mp_entries(b, header)?;
+        let first = *entries.first()?;
+        let primary = first_jpeg_len(b)?;
+        if u32_at(b, first + 8, big)? != 0 || u32_at(b, first + 4, big)? != primary {
+            return None;
+        }
+        for e in entries {
+            let (size, offset) = (u32_at(b, e + 4, big)?, u32_at(b, e + 8, big)?);
+            let start = if offset == 0 {
+                0
+            } else {
+                header.checked_add(offset)?
+            };
+            let image = b.get(start..start.checked_add(size)?)?;
+            image::load_from_memory_with_format(image, ImageFormat::Jpeg).ok()?;
+        }
+        Some(())
+    };
+    check().is_some()
+}
+
+/// The MPF of `out` after a write that grew the shown image by `grown` bytes at `at` (its header
+/// now at `header`, `was` before): the shown image's size follows, and so do the other images'
+/// offsets where the header stayed before the change (they moved, it did not). `None` where it
+/// does not read, or a number does not fit.
+fn mend_mpf(out: &mut [u8], header: usize, was: usize, at: usize, grown: usize) -> Option<()> {
+    let (entries, big) = mp_entries(out, header)?;
+    let grown = u32::try_from(grown).ok()?;
+    let put = |out: &mut [u8], at: usize, v: u32| {
+        let four = match big {
+            true => v.to_be_bytes(),
+            false => v.to_le_bytes(),
+        };
+        out.get_mut(at..at + 4).map(|s| s.copy_from_slice(&four))
+    };
+    for e in entries {
+        let (size, offset) = (u32_at(out, e + 4, big)?, u32_at(out, e + 8, big)?);
+        let (size, offset) = (u32::try_from(size).ok()?, u32::try_from(offset).ok()?);
+        if offset == 0 {
+            put(out, e + 4, size.checked_add(grown)?)?;
+        } else if was < at {
+            put(out, e + 8, offset.checked_add(grown)?)?;
+        }
+    }
+    Some(())
 }
 
 /// Where `bytes` (a JPEG or a TIFF) hold their orientation, as this module can write it without
@@ -143,51 +298,74 @@ fn jpeg_exif(b: &[u8]) -> Option<(Option<Segment>, usize)> {
 /// turns the pixels, as for any other edit).
 pub fn tagged(bytes: &[u8], format: ImageFormat) -> Option<Tagged> {
     match format {
-        ImageFormat::Jpeg => match jpeg_exif(bytes)? {
-            (None, at) => Some(Tagged {
-                value: 1,
-                how: How::Insert { at },
-            }),
-            (Some((app1, tiff)), _) => {
-                let (found, big) = in_tiff(&bytes[tiff.clone()])?;
-                Some(match found {
-                    Some((value, at)) => Tagged {
+        ImageFormat::Jpeg => {
+            let found = jpeg_segments(bytes)?;
+            let mpf = found.mpf;
+            let (value, how) = match found.exif {
+                None => (1, How::Insert { at: found.insert }),
+                Some((app1, tiff)) => match in_tiff(bytes.get(tiff.clone())?)? {
+                    (Some((value, at)), big) => (
                         value,
-                        how: How::Patch {
+                        How::Patch {
                             at: tiff.start + at,
                             big,
                         },
-                    },
-                    None => Tagged {
-                        value: 1,
-                        how: How::Append {
+                    ),
+                    (None, _) => (
+                        1,
+                        How::Append {
                             tiff: tiff.start,
                             end: tiff.end,
                             app1: Some(app1),
                         },
-                    },
-                })
-            }
-        },
+                    ),
+                },
+            };
+            Some(Tagged { value, how, mpf })
+        }
         ImageFormat::Tiff => {
             let (found, big) = in_tiff(bytes)?;
-            Some(match found {
-                Some((value, at)) => Tagged {
-                    value,
-                    how: How::Patch { at, big },
-                },
-                None => Tagged {
-                    value: 1,
-                    how: How::Append {
+            let (value, how) = match found {
+                Some((value, at)) => (value, How::Patch { at, big }),
+                None => (
+                    1,
+                    How::Append {
                         tiff: 0,
                         end: bytes.len(),
                         app1: None,
                     },
-                },
+                ),
+            };
+            Some(Tagged {
+                value,
+                how,
+                mpf: None,
             })
         }
         _ => None,
     }
+}
+
+/// A JPEG that holds more images than the one shown (an MPF APP2 before its image data), as far
+/// as its segments read.
+pub fn multi_image(bytes: &[u8]) -> bool {
+    let mut i = 2;
+    while bytes.get(i) == Some(&0xFF) {
+        let Some(&marker) = bytes.get(i + 1) else {
+            break;
+        };
+        if matches!(marker, 0xDA | 0xD9) {
+            break;
+        }
+        let Some(len) = u16_at(bytes, i + 2, true).map(usize::from) else {
+            break;
+        };
+        if marker == 0xE2 && bytes.get(i + 4..i + 8) == Some(b"MPF\0") {
+            return true;
+        }
+        i += 2 + len;
+    }
+    false
 }
 
 /// A big-endian TIFF block whose IFD0 holds only the orientation `value`.
@@ -253,8 +431,35 @@ fn appended(tiff: &[u8], value: u8) -> Option<Vec<u8>> {
 
 /// `bytes` with their orientation set to `value` (1–8) as `tagged` found it, nothing else
 /// changed: the two bytes patched, a minimal APP1 inserted, or IFD0 appended. `None` where that
-/// cannot be done (an APP1 past 64 KiB, a TIFF past 4 GiB).
+/// cannot be done (an APP1 past 64 KiB, a TIFF past 4 GiB) — and, for a JPEG holding more
+/// images (MPF), where its MP entries do not say what the file holds before the write, or after
+/// it once mended: a length-changing write moves those images.
 pub fn write(bytes: &[u8], tagged: Tagged, value: u8) -> Option<Vec<u8>> {
+    let mut out = written(bytes, tagged, value)?;
+    let Some(header) = tagged.mpf else {
+        return Some(out);
+    };
+    let grown = out.len().checked_sub(bytes.len())?;
+    if grown == 0 {
+        // Patched in place: nothing moved.
+        return Some(out);
+    }
+    if !mpf_holds(bytes, header) {
+        return None;
+    }
+    // Where the file grew: the inserted APP1, or the end of the grown Exif block.
+    let at = match tagged.how {
+        How::Insert { at } => at,
+        How::Append { end, .. } => end,
+        How::Patch { .. } => return None,
+    };
+    let now = if header > at { header + grown } else { header };
+    mend_mpf(&mut out, now, header, at, grown)?;
+    mpf_holds(&out, now).then_some(out)
+}
+
+/// [`write`]'s bytes, before a JPEG's MPF is mended.
+fn written(bytes: &[u8], tagged: Tagged, value: u8) -> Option<Vec<u8>> {
     match tagged.how {
         How::Patch { at, big } => {
             let mut out = bytes.to_vec();

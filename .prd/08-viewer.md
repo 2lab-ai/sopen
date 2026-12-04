@@ -190,8 +190,9 @@ PL-SPEC's (ssot item 12).
   an Undo / Redo across one) goes. The status row says the turn from the file: `· 90°`, `180°`, `270°`.
   Save writes a turn alone by the research's two-step rule ([`research/orientation.md`](research/orientation.md);
   01 §6): a JPEG's or a TIFF's orientation tag — the bytes read back before they are written, never a
-  second tag — and PNG, WebP, GIF and BMP pixels turned exactly; with any other edit, the pixels turned and
-  re-encoded upright as before. The video viewer's turn (the `tkhd` matrix, Matroska's roll) is still
+  second tag, a multi-picture JPEG's (MPF) other images kept whole or the Save refused — and PNG, WebP,
+  GIF and BMP pixels turned exactly; with any other edit, the pixels turned and re-encoded upright as
+  before. The video viewer's turn (the `tkhd` matrix, Matroska's roll) is still
   open; the probe already counts a video's rotation clockwise from both the display matrix and the old
   `rotate` tag (`ffmpeg::Probe::rotation`).
 - **← / → in the image viewer** are the folder's previous / next image, around the ends: the entries of
@@ -751,6 +752,10 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
 
 ## Tensions
 
+- **A turn while a Save runs** (VW-orient): `R` / `L` are refused with the other edits while a Save,
+  Save copy or Save As holds them (`saving — editing resumes when the save is done`, 07 §10), against
+  message 36's "회전은 뷰어 모드일때는 항상 가능" — a turn is an edit (ssot item 11's reading), and the
+  picture being written must not change under the Save. The owner's call.
 - **"Raw text" for JSON.** D7/D8 make 3 the unhighlighted text, since JSON's 1 is already text; a
   pretty-printed or tree view as JSON's 1 would make "raw" mean "as stored". The owner's call.
 - **CP949's guess has narrow margins** (D39). A GB2312 text whose characters all decode in CP949 is

@@ -1022,9 +1022,23 @@ impl Doc {
             let value = orient::turned(at.value, self.shape.turned);
             (source, at, value)
         });
+        // A turn alone of a JPEG holding more images (MPF) that the tag cannot take: turning
+        // the pixels would drop the others — refused, never re-encoded.
+        let multi = tag.is_none()
+            && self.shape.pure
+            && self.shape.turned != 0
+            && self.format == ImageFormat::Jpeg
+            && self.source.as_ref().is_some_and(|s| orient::multi_image(s));
         let (img, format) = (self.img.clone(), self.format);
         let (icc, exif) = (self.icc.clone(), self.exif.clone());
         let mut carried = Vec::new();
+        // A turn alone that a JPEG's or a TIFF's tag cannot take (LONG, BigTIFF, two of them,
+        // its bytes not known since a Save): the pixels turn, and the result says so.
+        let pure_turn = self.shape.pure && self.shape.turned != 0 && self.read_only.is_none();
+        let tag_format = matches!(format, ImageFormat::Jpeg | ImageFormat::Tiff);
+        if tag.is_none() && !multi && pure_turn && tag_format {
+            carried.push(TURNED_PIXELS.to_string());
+        }
         if !self.foreign.is_empty() {
             carried.push(format!("not kept: {}", self.foreign.join(", ")));
         }
@@ -1039,6 +1053,9 @@ impl Doc {
         let encoder = move || {
             if let Some(reason) = read_only {
                 bail!("read-only — {reason}");
+            }
+            if multi {
+                bail!("{MULTI_IMAGE}");
             }
             let mut fell_back = None;
             if let Some((source, at, value)) = tag {
@@ -1055,13 +1072,8 @@ impl Doc {
                         }
                         return Ok(Encoded::plain(bytes));
                     }
-                    None => {
-                        fell_back = Some(
-                            "the turn could not be written as the orientation tag: the pixels \
-                             were turned and re-encoded"
-                                .to_string(),
-                        )
-                    }
+                    None if at.multi() => bail!("{MULTI_IMAGE}"),
+                    None => fell_back = Some(TURNED_PIXELS.to_string()),
                 }
             }
             let mut out = encode(&img, format, icc, exif)?;
@@ -1128,6 +1140,13 @@ impl Doc {
         self.source = None;
     }
 
+    /// A Save whose outcome is unknown may have landed (07 §3.1): no picture on the line is known
+    /// to be the file's until it is found — Undo back to the opened picture is not clean. The
+    /// line of edits stays as it was: the journal keeps them against the file as before.
+    pub fn file_unknown(&mut self) {
+        self.reshape(false);
+    }
+
     /// A Save of the picture on screen landed, its encoder's output left in `landing`
     /// ([`Doc::save_encoder`]): those bytes are the file's now — what the next turn alone is
     /// written into.
@@ -1143,16 +1162,6 @@ impl Doc {
         if self.source.as_ref().is_some_and(|s| s == original) {
             self.source = Some(original.clone());
         }
-    }
-
-    /// A read-only picture's turn on screen taken back (it is editable again: a file at a
-    /// revision shown as itself).
-    pub fn unturn_shown(&mut self) {
-        let back = (4 - self.shown_turn) % 4;
-        if back != 0 {
-            self.img = turned_pixels(&self.img, back);
-        }
-        self.shown_turn = 0;
     }
 
     /// The state is written nowhere — neither the original nor a Save copy (the close prompt).
@@ -1524,6 +1533,10 @@ impl Doc {
     }
 
     pub fn undo(&mut self) -> bool {
+        // A read-only picture's turn on screen is not on the line: nothing moves under it.
+        if self.read_only.is_some() {
+            return false;
+        }
         let Some((prev, shape)) = self.undo.pop() else {
             return false;
         };
@@ -1536,6 +1549,9 @@ impl Doc {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only.is_some() {
+            return false;
+        }
         let Some((next, shape)) = self.redo.pop() else {
             return false;
         };
@@ -1554,6 +1570,17 @@ impl Doc {
         self.encoder()()
     }
 }
+
+/// Why a turn alone of a JPEG holding more images than the one shown (MPF: an Ultra HDR gain
+/// map, an MPO's second picture) was not saved: its tag could not be written with their entries
+/// mended and read back whole, and turning its pixels would drop them.
+const MULTI_IMAGE: &str = "not saved: this JPEG holds more images than the one shown (MPF — a \
+     gain map or a second picture), and the turn could not be written into its orientation tag \
+     with them kept whole; turning its pixels would drop them, so nothing was written";
+
+/// What a Save of a turn alone says when the file's orientation tag could not take it.
+const TURNED_PIXELS: &str =
+    "the turn could not be written as the orientation tag: the pixels were turned and re-encoded";
 
 /// Where a finished Save's encoder left the bytes it made ([`Doc::save_encoder`]).
 pub(super) type Landing = Arc<std::sync::OnceLock<Arc<Vec<u8>>>>;
@@ -2393,6 +2420,8 @@ struct ImageWindow {
     /// A Save whose outcome is unknown: its revision and place, for when the next Save finds
     /// it landed (07 §3.1).
     pending: Option<(u64, Spot)>,
+    /// That Save's encoder's bytes: the file's, once it is found landed ([`Doc::landed`]).
+    pending_landing: Option<Landing>,
     /// A scripted run (`SOPEN_SCREENSHOT`): its edits are the state's, and it keeps no journal
     /// of them — unless a Save's outcome is unknown.
     scripted: bool,
@@ -2536,6 +2565,7 @@ impl ImageWindow {
             save_spot: Spot { at: 0, era: 0 },
             save_landing: Landing::default(),
             pending: None,
+            pending_landing: None,
             scripted: false,
             script: Default::default(),
             script_gap: 0,
@@ -2754,8 +2784,10 @@ impl ImageWindow {
     /// Restore (07 §3): the row's operations replayed on the picture as decoded — only while it
     /// has no edits of its own — and its journal this session's from now on.
     fn restore(&mut self, at: usize) {
-        // The edits are replayed on the file: the picture must be it, with no edits of its own.
-        let on_the_file = self.doc.journal_edits().is_some_and(|ops| ops.is_empty());
+        // The edits are replayed on the file: the picture must be it, with no edits of its own
+        // — or only edits that leave it the file's (R then L), which the journal keeps first.
+        let on_the_file =
+            (self.doc.journal_edits()).is_some_and(|ops| ops.is_empty() || !self.doc.dirty());
         if self.edits_held() || !on_the_file {
             return self.status = Status::error(
                 "Restore replays its edits on the file as it is: undo your edits first",
@@ -2785,9 +2817,11 @@ impl ImageWindow {
         let edits = gen.edits.clone();
         let orphan = &row.orphan;
         let mut paste = |sha: &journal::Sha| orphan.read_paste(sha);
+        let turned = self.doc.turned();
         match self.doc.replay(&edits, &mut paste, fonts::hangul()) {
             Ok(n) => {
                 self.status = Status::info(format!("restored {}", plural(n, "edit")));
+                self.reframed(turned);
                 match row.orphan.adopt() {
                     Ok(mut journal) => {
                         // A Save its session left cut off ends here: its row named what to
@@ -3472,6 +3506,7 @@ impl ImageWindow {
                 self.doc.landed(&self.save_landing);
                 self.landed();
                 self.pending = None;
+                self.pending_landing = None;
                 matches!(job.kind, JobKind::Save { close_after: true }) && notes.is_empty()
             }
             Ok(JobDone::Copy(..)) => {
@@ -3483,8 +3518,13 @@ impl ImageWindow {
             Ok(JobDone::Saved(Saved::Found { .. })) => {
                 match self.pending.take() {
                     // Only the revision that Save took is saved: edits made since stay
-                    // unsaved, kept against the file it wrote.
-                    Some((rev, spot)) => self.doc.mark_saved_at(rev, spot),
+                    // unsaved, kept against the file it wrote — whose bytes it left.
+                    Some((rev, spot)) => {
+                        self.doc.mark_saved_at(rev, spot);
+                        if let Some(landing) = self.pending_landing.take() {
+                            self.doc.landed(&landing);
+                        }
+                    }
                     // Which revision landed is not known here: nothing is called saved, and no
                     // operations on the file make the picture any more.
                     None => self.doc.unbase(),
@@ -3501,11 +3541,16 @@ impl ImageWindow {
                 if self.saving.pending() && self.saving.began() {
                     // This Save's own record: its revision is the one a later "landed" saves.
                     self.pending = Some((job.rev, self.save_spot));
+                    self.pending_landing = Some(self.save_landing.clone());
+                    // It may have landed: no picture is known to be the file's until it is
+                    // found (the journal keeps its edits against the file as before).
+                    self.doc.file_unknown();
                 } else if self.saving.pending() {
                     // An earlier Save's record stays (this one was refused before beginning
                     // its own): that Save's revision still is.
                 } else {
                     self.pending = None;
+                    self.pending_landing = None;
                 }
                 false
             }
@@ -4539,14 +4584,7 @@ impl super::Window for ImageWindow {
                 }
             }
             (true, kept) => self.at_revision = kept,
-            (false, Some(own)) => {
-                // Its turn on screen was a read-only picture's: not an edit of this one, once it
-                // is editable again (an animated one stays read-only, and turned).
-                if own.is_none() {
-                    self.doc.unturn_shown();
-                }
-                self.doc.read_only = own;
-            }
+            (false, Some(own)) => self.doc.read_only = own,
             (false, None) => {}
         }
     }

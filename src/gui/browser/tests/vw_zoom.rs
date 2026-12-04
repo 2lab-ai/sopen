@@ -209,13 +209,22 @@ fn vw_orient_r_then_2_in_one_input_turns_the_image_first() {
             full_screen_on(&mut fx);
         }
         one_input(&mut fx, &[(Key::R, "r"), (Key::Num2, "2")]);
-        fx.settle();
-        let texts: Vec<String> = (fx.drv.texts().into_iter()).map(|(_, _, t)| t).collect();
-        assert!(!hex_shown(&fx), "{full}: not switched yet");
-        assert!(
-            texts.iter().any(|t| t.contains("Save the changes to")),
-            "{full}: the image's close prompt: {texts:?}"
-        );
+        // The prompt the switch asks for comes up in the passes after the image's: egui lays a
+        // new modal out unseen in its first pass, and the browser can be ready before the
+        // next — waited for itself (Linux, 2026-12-04: ready after one pass, the prompt unseen).
+        let began = std::time::Instant::now();
+        let texts = loop {
+            let texts: Vec<String> = (fx.drv.texts().into_iter()).map(|(_, _, t)| t).collect();
+            if texts.iter().any(|t| t.contains("Save the changes to")) {
+                break texts;
+            }
+            assert!(
+                began.elapsed() < crate::gui::testkit::HANG,
+                "{full}: the image's close prompt never came: {texts:?}"
+            );
+            fx.drv.idle(&mut fx.b, 1);
+        };
+        assert!(!hex_shown(&fx), "{full}: not switched");
         let window = &mut fx.b.viewer.as_mut().expect("a viewer").embedded.window;
         assert!(
             matches!(window.hold(), crate::views::Hold::Unsaved),

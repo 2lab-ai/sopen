@@ -293,7 +293,16 @@ fn a_jpeg_whose_exif_lacks_the_tag_gets_ifd0_appended() {
     };
     assert_eq!(pointer(&new), pointer(&old));
     assert!(pointer(&new).is_some());
-    // Tags in ascending order (TIFF 6.0 p.15).
+    // The appended IFD0's tags in ascending order (TIFF 6.0 p.15), the orientation among them.
+    let tags = |t: &[u8]| {
+        let ifd = u32::from_be_bytes(t[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_be_bytes([t[ifd], t[ifd + 1]]) as usize;
+        (0..n)
+            .map(|k| u16::from_be_bytes([t[ifd + 2 + 12 * k], t[ifd + 3 + 12 * k]]))
+            .collect::<Vec<u16>>()
+    };
+    assert_eq!(tags(&old), [0x010E, 0x8769]);
+    assert_eq!(tags(&new), [0x010E, 0x0112, 0x8769]);
     assert_eq!(tagged(&after, ImageFormat::Jpeg).unwrap().value, 8);
 }
 
@@ -307,7 +316,9 @@ fn a_tiff_takes_tag_274_patched_or_appended() {
         let at = tagged(&plain, ImageFormat::Tiff).unwrap();
         let appended = write(&plain, at, 6).unwrap();
         assert_eq!(orientation(&appended), Orientation::Rotate90, "{little}");
-        assert_eq!(&appended[..8][..2], &plain[..2]);
+        // Nothing before the end moves but the header's pointer to IFD0.
+        assert_eq!(&appended[..4], &plain[..4]);
+        assert_eq!(appended[8..plain.len()], plain[8..], "{little}");
         let pixels = |b: &[u8]| image::load_from_memory(b).unwrap().to_rgba8();
         assert_eq!(pixels(&appended), pixels(&plain), "{little}");
         let at = tagged(&appended, ImageFormat::Tiff).unwrap();
@@ -334,4 +345,260 @@ fn what_cannot_take_the_tag_losslessly_says_so() {
     let bytes = jpeg(Some(full));
     let at = tagged(&bytes, ImageFormat::Jpeg).unwrap();
     assert_eq!(write(&bytes, at, 6), None);
+}
+
+/// A 16×8 picture of its own: the "gain map" or second image an MPF names.
+fn second() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(16, 8, |x, y| image::Rgb([x as u8 * 15, y as u8 * 30, 99]));
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .write_image(img.as_raw(), 16, 8, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    out
+}
+
+/// A multi-picture JPEG (MPF, CIPA DC-007; an Ultra HDR file's layout): the fixture with JFIF's
+/// APP0, `exif` as its APP1 and an MPF APP2 — after the APP1, or before it with `app2_first` —
+/// whose two entries name the shown image (offset 0, its size) and [`second`] appended after its
+/// EOI (offset from the MP header).
+pub(in crate::gui::image) fn mpo(exif: Option<Vec<u8>>, app2_first: bool) -> Vec<u8> {
+    let primary = jpeg(None);
+    let app0_end = 4 + u16::from_be_bytes([primary[4], primary[5]]) as usize;
+    let app1 = exif.map(|t| {
+        let mut seg = vec![0xFF, 0xE1];
+        seg.extend_from_slice(&((t.len() + 8) as u16).to_be_bytes());
+        seg.extend_from_slice(b"Exif\0\0");
+        seg.extend_from_slice(&t);
+        seg
+    });
+    // MP header: byte order, IFD at 8 with three entries, the two MP entries after it.
+    let mut h = b"MM\0*".to_vec();
+    h.extend_from_slice(&8u32.to_be_bytes());
+    h.extend_from_slice(&3u16.to_be_bytes());
+    h.extend_from_slice(&[0xB0, 0x00, 0, 7, 0, 0, 0, 4]);
+    h.extend_from_slice(b"0100");
+    h.extend_from_slice(&[0xB0, 0x01, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2]);
+    h.extend_from_slice(&[0xB0, 0x02, 0, 7, 0, 0, 0, 32, 0, 0, 0, 50]);
+    h.extend_from_slice(&0u32.to_be_bytes());
+    h.extend_from_slice(&[0; 32]);
+    let mut app2 = vec![0xFF, 0xE2];
+    app2.extend_from_slice(&((h.len() + 6) as u16).to_be_bytes());
+    app2.extend_from_slice(b"MPF\0");
+    app2.extend_from_slice(&h);
+    let mut out = primary[..app0_end].to_vec();
+    let segments = match (app1, app2_first) {
+        (Some(app1), false) => [app1, app2].concat(),
+        (Some(app1), true) => [app2, app1].concat(),
+        (None, _) => app2,
+    };
+    out.extend_from_slice(&segments);
+    out.extend_from_slice(&primary[app0_end..]);
+    let header = out.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
+    let (primary_len, second) = (out.len(), second());
+    let entry = |out: &mut Vec<u8>, i: usize, attr: u32, size: usize, offset: usize| {
+        let at = header + 50 + 16 * i;
+        out[at..at + 4].copy_from_slice(&attr.to_be_bytes());
+        out[at + 4..at + 8].copy_from_slice(&(size as u32).to_be_bytes());
+        out[at + 8..at + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+    };
+    entry(&mut out, 0, 0x0003_0000, primary_len, 0);
+    entry(&mut out, 1, 0, second.len(), primary_len - header);
+    out.extend_from_slice(&second);
+    assert!(
+        mpf_holds(&out, header),
+        "the fixture's MPF says what it holds"
+    );
+    out
+}
+
+/// What an MPF names, read with the image crate: each entry's picture.
+fn mp_pictures(b: &[u8]) -> Vec<image::RgbaImage> {
+    let header = b.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
+    let (entries, big) = mp_entries(b, header).unwrap();
+    entries
+        .iter()
+        .map(|&e| {
+            let size = u32_at(b, e + 4, big).unwrap();
+            let start = match u32_at(b, e + 8, big).unwrap() {
+                0 => 0,
+                offset => header + offset,
+            };
+            image::load_from_memory(&b[start..start + size])
+                .unwrap()
+                .to_rgba8()
+        })
+        .collect()
+}
+
+/// gpt-6 must-fix (MPF): a multi-picture JPEG's turn by its tag keeps its other pictures — the
+/// entries mended where the write changes the file's length (the shown image's size; the second
+/// image's offset where the MP header stays before the change), untouched by a patch in place.
+#[test]
+fn a_multi_picture_jpegs_tag_write_keeps_its_other_pictures() {
+    let without = exif_block(&[(0x010E, 2, 4, u32::from_be_bytes(*b"hi!\0"))]);
+    let cases = [
+        (
+            "no Exif: APP1 inserted before the APP2",
+            mpo(None, false),
+            false,
+        ),
+        (
+            "Exif before the APP2: grown",
+            mpo(Some(without.clone()), false),
+            false,
+        ),
+        (
+            "APP2 before the Exif: grown after the header",
+            mpo(Some(without), true),
+            false,
+        ),
+        (
+            "Exif with the tag: patched",
+            mpo(Some(exif_block(&[(0x0112, 3, 1, 1)])), false),
+            true,
+        ),
+    ];
+    for (case, before, patched) in cases {
+        let pictures = mp_pictures(&before);
+        let at = tagged(&before, ImageFormat::Jpeg).unwrap();
+        assert!(at.multi(), "{case}");
+        let after = write(&before, at, 6).unwrap_or_else(|| panic!("{case}: refused"));
+        assert_eq!(orientation(&after), Orientation::Rotate90, "{case}");
+        if patched {
+            assert_eq!(changed(&before, &after), 1, "{case}");
+        }
+        // Every picture the MPF names reads as before; the second is the same bytes.
+        assert_eq!(mp_pictures(&after), pictures, "{case}");
+        assert!(after.ends_with(&second()), "{case}");
+    }
+}
+
+/// An MPF that does not say what the file holds (the second image's offset off by one) takes no
+/// length-changing write — refused, never guessed; nor does a file with two MPF APP2s.
+#[test]
+fn a_multi_picture_jpeg_whose_entries_are_wrong_is_refused() {
+    let mut broken = mpo(None, false);
+    let header = broken.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
+    let offset = header + 50 + 16 + 8;
+    let v = u32::from_be_bytes(broken[offset..offset + 4].try_into().unwrap());
+    broken[offset..offset + 4].copy_from_slice(&(v + 1).to_be_bytes());
+    let at = tagged(&broken, ImageFormat::Jpeg).unwrap();
+    assert!(at.multi());
+    assert_eq!(write(&broken, at, 6), None);
+    // Two MPF APP2s: not read at all.
+    let good = mpo(None, false);
+    let app2 = good.windows(4).position(|w| w == b"MPF\0").unwrap() - 4;
+    let len = 2 + u16::from_be_bytes([good[app2 + 2], good[app2 + 3]]) as usize;
+    let twice = [&good[..app2 + len], &good[app2..]].concat();
+    assert_eq!(tagged(&twice, ImageFormat::Jpeg), None);
+    assert!(multi_image(&twice));
+}
+
+/// gpt-6 nice-to-have: hostile files, table-driven — each refused (`None`), or written so that
+/// the crate reads the turn meant; never a panic.
+#[test]
+fn hostile_files_are_refused_or_written_as_meant() {
+    let entry = |tag: u16, kind: u16, count: u32, value: u32| (tag, kind, count, value);
+    // A TIFF block of these IFD0 entries (values inline), its header's IFD0 offset `ifd0`,
+    // its next-IFD pointer `next`; `n` the count it claims.
+    let block = |entries: &[(u16, u16, u32, u32)], n: u16, ifd0: u32, next: u32| {
+        let mut t = b"MM\0*".to_vec();
+        t.extend_from_slice(&ifd0.to_be_bytes());
+        t.extend_from_slice(&n.to_be_bytes());
+        for &(tag, kind, count, value) in entries {
+            t.extend_from_slice(&tag.to_be_bytes());
+            t.extend_from_slice(&kind.to_be_bytes());
+            t.extend_from_slice(&count.to_be_bytes());
+            match kind {
+                3 => {
+                    t.extend_from_slice(&(value as u16).to_be_bytes());
+                    t.extend_from_slice(&[0, 0]);
+                }
+                _ => t.extend_from_slice(&value.to_be_bytes()),
+            }
+        }
+        t.extend_from_slice(&next.to_be_bytes());
+        t
+    };
+    let orient = entry(0x0112, 3, 1, 1);
+    let desc = entry(0x010E, 2, 4, u32::from_be_bytes(*b"hi!\0"));
+    let xmp = {
+        let mut b = jpeg(None);
+        let payload = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>";
+        let mut seg = vec![0xFF, 0xE1];
+        seg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        seg.extend_from_slice(payload);
+        let at = 4 + u16::from_be_bytes([b[4], b[5]]) as usize;
+        b.splice(at..at, seg);
+        b
+    };
+    let two_exif = {
+        let one = jpeg(Some(block(&[orient], 1, 8, 0)));
+        let at = 4 + u16::from_be_bytes([one[4], one[5]]) as usize;
+        let len = 2 + u16::from_be_bytes([one[at + 2], one[at + 3]]) as usize;
+        [&one[..at + len], &one[at..]].concat()
+    };
+    let truncated = {
+        let mut b = jpeg(Some(block(&[desc], 1, 8, 0)));
+        b.truncate(30);
+        b
+    };
+    let cases: Vec<(&str, Vec<u8>, Option<Orientation>)> = vec![
+        (
+            "entries fewer than the count says",
+            jpeg(Some(block(&[orient], 9, 8, 0))),
+            None,
+        ),
+        (
+            "IFD0 past the block",
+            jpeg(Some(block(&[orient], 1, 0xFFFF_FFF0, 0))),
+            None,
+        ),
+        (
+            "orientation count 2",
+            jpeg(Some(block(&[entry(0x0112, 3, 2, 6)], 1, 8, 0))),
+            None,
+        ),
+        (
+            "two orientation entries",
+            jpeg(Some(block(&[orient, entry(0x0112, 3, 1, 3)], 2, 8, 0))),
+            None,
+        ),
+        (
+            "next IFD pointing at itself",
+            jpeg(Some(block(&[desc], 1, 8, 8))),
+            Some(Orientation::Rotate90),
+        ),
+        ("two Exif APP1s", two_exif, None),
+        ("XMP only", xmp, Some(Orientation::Rotate90)),
+        ("cut short in its segments", truncated, None),
+        ("SOI alone", vec![0xFF, 0xD8], None),
+        ("nothing", Vec::new(), None),
+        (
+            "a segment of length 0",
+            vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 0, 0xFF, 0xD9],
+            None,
+        ),
+    ];
+    for (case, bytes, meant) in cases {
+        let wrote = tagged(&bytes, ImageFormat::Jpeg).and_then(|at| write(&bytes, at, 6));
+        assert_eq!(wrote.as_deref().map(orientation), meant, "{case}");
+    }
+    // TIFF: the same block as a whole file (its strips do not matter to the tag).
+    for (case, bytes) in [
+        (
+            "TIFF entries fewer than the count says",
+            block(&[orient], 9, 8, 0),
+        ),
+        (
+            "TIFF IFD0 past the end",
+            block(&[orient], 1, 0xFFFF_FFF0, 0),
+        ),
+        (
+            "TIFF duplicate orientation",
+            block(&[orient, orient], 2, 8, 0),
+        ),
+    ] {
+        assert_eq!(tagged(&bytes, ImageFormat::Tiff), None, "{case}");
+    }
 }

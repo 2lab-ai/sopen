@@ -5,7 +5,7 @@
 //! exactly; a turn with any other edit re-encoded upright.
 
 use super::edit_tests::{current, journal_dirs, window_on};
-use super::orient::tests::quadrants;
+use super::orient::tests::{mpo, quadrants};
 use super::*;
 use crate::gui::testkit::{command, Driver};
 use eframe::egui::{Event, Key, Modifiers};
@@ -19,14 +19,21 @@ fn bytes(format: ImageFormat) -> Vec<u8> {
 }
 
 /// A JPEG of the fixture whose Exif holds the orientation `value` and a description.
-fn jpeg_tagged(value: u8) -> Vec<u8> {
+pub(super) fn jpeg_tagged(value: u8) -> Vec<u8> {
+    jpeg_orientation_entry([0, 3, 0, 0, 0, 1, 0, value, 0, 0])
+}
+
+/// A JPEG of the fixture whose Exif IFD0 holds a description and an orientation entry of these
+/// ten bytes (type, count, value as stored, big-endian).
+fn jpeg_orientation_entry(entry: [u8; 10]) -> Vec<u8> {
     let mut t = b"MM\0*".to_vec();
     t.extend_from_slice(&8u32.to_be_bytes());
     t.extend_from_slice(&2u16.to_be_bytes());
     // ImageDescription "hi!" inline, then the orientation: tags ascending.
     t.extend_from_slice(&[0x01, 0x0E, 0, 2, 0, 0, 0, 4]);
     t.extend_from_slice(b"hi!\0");
-    t.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, value, 0, 0]);
+    t.extend_from_slice(&[0x01, 0x12]);
+    t.extend_from_slice(&entry);
     t.extend_from_slice(&0u32.to_be_bytes());
     let rgb = DynamicImage::ImageRgba8(quadrants()).to_rgb8();
     let mut out = Vec::new();
@@ -503,4 +510,109 @@ fn an_edit_of_a_picture_that_was_turned_by_its_tag_saves_upright() {
         let read = image::load_from_memory(&out.bytes).unwrap();
         assert_eq!(read.dimensions(), (20, 50), "{name}");
     }
+}
+
+/// Review S2: an orientation SHORT outside 1–8 (0 here) is what every reader takes as none — so
+/// it is 1, and patched; a tag that cannot be written in place (LONG) turns the pixels, and the
+/// result says so.
+#[test]
+fn an_out_of_range_tag_is_patched_and_any_other_fallback_is_said() {
+    let zero = jpeg_orientation_entry([0, 3, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(orientation(&zero), Orientation::NoTransforms);
+    let mut doc = Doc::decode(&zero).unwrap();
+    doc.turn(1).unwrap();
+    let out = doc.encode().unwrap();
+    assert!(out.not_kept.is_empty(), "{:?}", out.not_kept);
+    assert!(changed(&zero, &out.bytes) <= 2);
+    assert_eq!(orientation(&out.bytes), Orientation::Rotate90);
+    let long = jpeg_orientation_entry([0, 4, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let mut doc = Doc::decode(&long).unwrap();
+    doc.turn(1).unwrap();
+    let out = doc.encode().unwrap();
+    assert_eq!(orientation(&out.bytes), Orientation::NoTransforms);
+    assert!(
+        out.not_kept
+            .iter()
+            .any(|n| n.contains("could not be written as the orientation tag")),
+        "{:?}",
+        out.not_kept
+    );
+}
+
+/// Kill and Restore with turns, a crop and a pixelize — after a clean turn back (R, L) in both
+/// sessions: the next session's Restore is not refused for the R and L on the file's own
+/// picture (review S5), replays every pixel, drops the rectangle drawn in the old frame, and a
+/// later edit is kept after the restored ones.
+#[test]
+fn a_turned_crop_and_pixelize_restore_after_a_kill_pixel_for_pixel() {
+    let mut fx = open("q.png", &bytes(ImageFormat::Png));
+    fx.key(Key::R, Modifiers::NONE);
+    fx.key(Key::L, Modifiers::NONE);
+    assert!(!fx.win.doc.unsaved(), "turned back: clean");
+    fx.key(Key::R, Modifiers::NONE);
+    fx.win.sel.set([2, 4, 20, 40]);
+    fx.drv.idle(&mut fx.win, 1);
+    fx.key(Key::C, Modifiers::NONE);
+    fx.win.sel.set([0, 0, 10, 10]);
+    fx.drv.idle(&mut fx.win, 1);
+    fx.key(Key::P, Modifiers::NONE);
+    fx.blur();
+    let shown = fx.win.doc.img.clone();
+    assert_eq!(shown.dimensions(), (20, 40));
+    // A kill, and the next open: R and L first, then Restore.
+    let next = window_on(&fx.path, &fx.cache);
+    drop(std::mem::replace(&mut fx.win, next));
+    fx.drv = Driver::new(1000.0, 700.0);
+    fx.drv.until(&mut fx.win, 10, |w| !w.rows.is_empty());
+    fx.key(Key::R, Modifiers::NONE);
+    fx.key(Key::L, Modifiers::NONE);
+    fx.win.sel.set([0, 0, 30, 20]);
+    fx.drv.idle(&mut fx.win, 2);
+    fx.drv.click_text(&mut fx.win, "Restore");
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(
+        fx.win.status.text.starts_with("restored"),
+        "{}",
+        fx.win.status.text
+    );
+    assert_eq!(fx.win.doc.img, shown, "every pixel");
+    assert_eq!(fx.win.rect(), None, "the old frame's rectangle went");
+    assert_eq!(fx.win.doc.turned(), 1);
+    fx.win.sel.set([0, 0, 4, 4]);
+    fx.drv.idle(&mut fx.win, 1);
+    fx.key(Key::P, Modifiers::NONE);
+    fx.blur();
+    let dirs = journal_dirs(&fx.cache, &fx.path);
+    assert_eq!(dirs.len(), 1);
+    let edits = current(&dirs[0]).edits;
+    assert!(edits.ends_with("pixelize 0,0,4,4,16"), "{edits}");
+    assert!(edits.contains("crop 2,4,20,40"), "{edits}");
+}
+
+/// gpt-6 must-fix (MPF): a turn alone of a multi-picture JPEG saves by its tag with the other
+/// pictures kept; where that cannot be proven (its entries wrong), Save refuses and says why —
+/// never the pixels, which would drop the other pictures.
+#[test]
+fn a_multi_picture_jpegs_turn_is_its_tag_or_refused() {
+    let good = mpo(None, false);
+    let mut doc = Doc::decode(&good).unwrap();
+    doc.turn(1).unwrap();
+    let out = doc.encode().unwrap();
+    assert_eq!(orientation(&out.bytes), Orientation::Rotate90);
+    assert!(out.not_kept.is_empty(), "{:?}", out.not_kept);
+    let header = good.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
+    let entry = header + 50 + 16 + 8;
+    let mut broken = good.clone();
+    let v = u32::from_be_bytes(broken[entry..entry + 4].try_into().unwrap());
+    broken[entry..entry + 4].copy_from_slice(&(v + 1).to_be_bytes());
+    let mut doc = Doc::decode(&broken).unwrap();
+    doc.turn(1).unwrap();
+    let refused = doc.encode().expect_err("refused").to_string();
+    assert!(
+        refused.contains("more images than the one shown"),
+        "{refused}"
+    );
+    // A crop is today's re-encode, as before.
+    doc.crop([0, 0, 10, 10]).unwrap();
+    assert!(doc.encode().is_ok());
 }

@@ -46,9 +46,11 @@ A file that does not decode opens in the hex editor, saying why.
 
 Save writes a turn the standard way, by what the turn alone needs: a JPEG or a TIFF keeps every
 byte of its picture and changes only its orientation tag (Exif `Orientation`, TIFF tag 274 — two
-bytes, or a small Exif block added where there was none), which every viewer applies; PNG, WebP,
-GIF and BMP are turned pixel for pixel (lossless). A turn with any other edit is saved as that edit
-is, the pixels turned and the tag reset, as before.
+bytes, or a small Exif block added where there was none), which every viewer measured applies; PNG,
+WebP, GIF and BMP are turned pixel for pixel (lossless). Where the tag cannot take the turn, the
+pixels are turned and the result says so. A JPEG holding more than one picture (an Ultra HDR gain
+map, an MPO) keeps them all, or Save refuses and says why. A turn with any other edit is saved as
+that edit is, the pixels turned and the tag reset, as before.
 
 Animated GIF/PNG/WebP and multi-page TIFF open read-only (first frame / page; `⌘C` still copies);
 `R` / `L` turn them on screen only.

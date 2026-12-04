@@ -1023,11 +1023,16 @@ prereleases) and, from the first `v*` release on, `sopen` (stable); both link `b
   an edit like the others; the status row says the turn from the file (`90°`, `180°`, `270°`). Turned back
   (R then L, four R) the picture is the file's again: nothing unsaved, the journal goes. A read-only image
   turns on screen only. Any picture back at the file's own — R then L, or an Undo back past every edit —
-  is not unsaved: Save is off, closing does not ask, and the journal goes (a Redo brings them back). Save
-  writes a turn alone the standard way ([`research/orientation.md`](research/orientation.md)):
-  a JPEG's or a TIFF's orientation tag (Exif IFD0 0x0112 patched, a minimal APP1 inserted, or IFD0 appended;
-  TIFF tag 274), nothing else of the file changed and nothing said lost — the bytes read back for the tag
-  before they are written, else the pixels are turned and the result says so; PNG, WebP, GIF and BMP the
+  is not unsaved: Save is off, closing does not ask, and the journal goes (a Redo brings them back) — but
+  not while a Save's outcome is unknown (§5's reconciliation): no picture is the file's until it is found.
+  Save writes a turn alone the standard way ([`research/orientation.md`](research/orientation.md)):
+  a JPEG's or a TIFF's orientation tag (Exif IFD0 0x0112 patched — a SHORT outside 1–8 read as 1 — a
+  minimal APP1 inserted, or IFD0 appended; TIFF tag 274), nothing else of the file changed and nothing
+  said lost — the bytes read back for the tag before they are written; where the tag cannot take it (a
+  LONG entry, two of them, two Exif APP1s, BigTIFF) the pixels are turned and the result says so. A JPEG
+  holding more images (an MPF APP2: an Ultra HDR gain map, an MPO's second picture) has its MP entries
+  mended for a write that changes its length and every image decoded back; where that cannot be proven
+  Save refuses and says why — never its pixels, which would drop the others. PNG, WebP, GIF and BMP the
   pixels turned exactly. A turn with any other edit is re-encoded as that edit is, upright, its tag reset.
 - Edits are kept in the journal (§5) as operations on the file as last saved — `crop`, `pixelize`, `cut`,
   `paste` with its picture kept by its hash, `text`, `turn` with its quarters clockwise — and Restore replays them on the decoded original once its
