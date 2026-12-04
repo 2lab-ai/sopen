@@ -979,12 +979,12 @@ fn full_screen_keeps_esc_and_f3_leaves() {
     );
 }
 
-/// §4, one input's keys in order: a view chosen after a key the input passes on to the view
+/// §4, one input's keys in order: a view chosen in an input that passes keys on to the view
 /// waits for the view's pass (`take_ordered`'s second half) — full screen's Esc then 2, the
-/// image's own key then 2 — and only then; Leave wins as before, and every other command stays
-/// before the view's pass.
+/// image's own key then 2, 2 then the release of a key the view holds — and only then; Leave
+/// wins as before, and every other command stays before the view's pass.
 #[test]
-fn a_choice_after_a_passed_key_waits_for_the_views_pass() {
+fn a_choice_in_an_input_that_passes_keys_waits_for_the_views_pass() {
     let take = |state: State, input: &[Event]| {
         let mut left = input.to_vec();
         let taken = gui().take_ordered(state, &mut left);
@@ -1007,6 +1007,15 @@ fn a_choice_after_a_passed_key_waits_for_the_views_pass() {
         take(State::Free, &cat(&[&two, &x])).0,
         (vec![Choose(2)], None)
     );
+    // 2, then the release of V, pressed in an earlier input and passed: the release is the view
+    // on screen's, the choice after it.
+    let mut keys = gui();
+    let mut left = tap(Key::V, Some("v"));
+    assert_eq!(keys.take_ordered(State::Free, &mut left), (vec![], None));
+    let mut left = cat(&[&two, &[up(Key::V)]]);
+    let taken = keys.take_ordered(State::Free, &mut left);
+    assert_eq!(taken, (vec![], Some(Choose(2))));
+    assert_eq!(left, [up(Key::V)]);
     // Leave wins: Esc, 2, Esc in full screen leaves, nothing chosen.
     let again = tap(Key::Escape, None);
     assert_eq!(

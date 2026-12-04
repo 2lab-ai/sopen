@@ -116,10 +116,10 @@ pub(super) struct Views {
     giving: Option<prepare::Asked>,
     /// The view a switch chose that waits for what the view on screen runs (D2).
     waited: Option<Slot>,
-    /// This pass's view chosen after a key its input passed on to the view
+    /// This pass's view chosen in an input that passed keys on to the view
     /// ([`ViewKeySlot::after_pass`]): carried out in [`Browser::views_after`], once the view's
-    /// pass has had the key. One whose pass never got there (the view asked to close) is dropped
-    /// by the next pass's.
+    /// pass has had them — dropped there when that pass brought up a question, and by the next
+    /// pass's when it never got there (the view asked to close).
     after_pass: Option<Command>,
     /// That choice was carried out after the pass had drawn: what it shows is on screen from the
     /// next pass (which it asked for), and the views are not settled until then.
@@ -740,7 +740,7 @@ impl Browser {
             Some(viewer) => {
                 let mut slot = (viewer.views.slot.lock()).unwrap_or_else(PoisonError::into_inner);
                 let commands = std::mem::take(&mut slot.commands);
-                // Waits for the view's pass (`views_after`): the key passed on before it first.
+                // Waits for the view's pass (`views_after`): the keys passed on to it first.
                 let after_pass = slot.after_pass.take();
                 drop(slot);
                 viewer.views.after_pass = after_pass;
@@ -777,33 +777,26 @@ impl Browser {
         }
     }
 
-    /// After the view's pass: a view chosen after a key the input passed on to the view, now
-    /// that the view has had it (08 §4: one input's keys act in order); then what the view
-    /// declares to the view keys for the next input.
+    /// After the view's pass: a view chosen in an input that passed keys on to the view, now
+    /// that the view has had them (08 §4: one input's keys act in order) — unless the pass
+    /// brought up what keeps the keyboard (F8's list, a prompt: no view key chooses under a
+    /// question); then what the view declares to the view keys for the next input.
     pub(super) fn views_after(&mut self, ctx: &egui::Context) {
-        if let Some(viewer) = self.viewer.as_mut() {
-            if let Some(command) = viewer.views.after_pass.take() {
-                viewer.views.late = true;
+        if let Some(command) = self.viewer.as_mut().and_then(|v| v.views.after_pass.take()) {
+            if self.views_declare(ctx).is_some_and(|s| !s.keeps_keyboard()) {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.views.late = true;
+                }
                 self.view_command(ctx, command);
             }
         }
-        // The question before a switch to another machine (10 §7.4) is a question too: no view
-        // digit and no hex view's Esc acts under it.
-        let switch_asking = self.switch_asking();
+        let Some(state) = self.views_declare(ctx) else {
+            return;
+        };
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
         let views = &mut viewer.views;
-        let asking = views.picker.is_some() || help::is_open(ctx) || views.set.asking();
-        let state = if asking || switch_asking {
-            view_keys::State::Question
-        } else if ctx.text_edit_focused() {
-            view_keys::State::Field
-        } else if views.shown.is_none() {
-            view_keys::State::Free
-        } else {
-            viewer.embedded.window.view_state()
-        };
         views
             .slot
             .lock()
@@ -822,6 +815,26 @@ impl Browser {
                 self.view_input(ctx, Input::Encoding(label.to_string()));
             }
         }
+    }
+
+    /// What the view on screen declares to the view keys as its pass ends; none without a
+    /// viewer.
+    fn views_declare(&mut self, ctx: &egui::Context) -> Option<view_keys::State> {
+        // The question before a switch to another machine (10 §7.4) is a question too: no view
+        // digit and no hex view's Esc acts under it.
+        let switch_asking = self.switch_asking();
+        let viewer = self.viewer.as_mut()?;
+        let views = &viewer.views;
+        let asking = views.picker.is_some() || help::is_open(ctx) || views.set.asking();
+        Some(if asking || switch_asking {
+            view_keys::State::Question
+        } else if ctx.text_edit_focused() {
+            view_keys::State::Field
+        } else if views.shown.is_none() {
+            view_keys::State::Free
+        } else {
+            viewer.embedded.window.view_state()
+        })
     }
 
     /// The view on screen asked to close in its pass: when its prompt was up for a switch, its

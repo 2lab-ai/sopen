@@ -219,6 +219,104 @@ fn vz1e_the_hex_views_down_then_1_in_one_input_moves_its_cursor_first() {
     );
 }
 
+/// VZ-1f (08 §4, §7.5): a key passed on to the view that brings up a question keeps the view
+/// key after it from choosing, as a view key never chooses under one — F8 then 2 in one input on
+/// a text file, its hex view made already: F8's list of encodings comes up over the text view and
+/// keeps it; 2 shows nothing, and the encoding chosen from the list is the text view's. (Mutation:
+/// the 2 carried out after the pass whatever came up — the hex view on screen under the list,
+/// which then tells the hex window the encoding — and this test fails.)
+#[test]
+fn vz1f_f8_then_2_in_one_input_keeps_the_list_with_the_text_view() {
+    let mut fx = fixture();
+    fx.open("notes.txt");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    fx.drv.press_typed(&mut fx.b, Key::Num1, "1");
+    fx.settle();
+    let text_view = |fx: &Fx| {
+        let window = &fx.b.viewer.as_ref().expect("a viewer").embedded.window;
+        window.encoding().map(|(enc, _)| enc)
+    };
+    let before = text_view(&fx).expect("the text view");
+    one_input(&mut fx, &[(Key::F8, ""), (Key::Num2, "2")]);
+    fx.settle();
+    let listed = (fx.b.viewer.as_ref()).and_then(|v| v.views.status());
+    assert!(
+        listed
+            .as_ref()
+            .is_some_and(|s| s.text.contains("an encoding")),
+        "F8's list is up: {listed:?}"
+    );
+    assert_eq!(text_view(&fx), Some(before), "the text view stays");
+    fx.key(Key::ArrowDown);
+    fx.key(Key::Enter);
+    fx.settle();
+    let after = text_view(&fx).expect("the text view, told the encoding");
+    assert_ne!(after, before, "the encoding chosen is the text view's");
+}
+
+/// VZ-1g (08 §4): a key held down across a view key — V pressed in the hex view, then 1 and V's
+/// release in one input on a sound: the release is the hex view's, whose press it was, and the
+/// sound shown by 1 never hears it (the media window pastes at a V release it never saw pressed,
+/// `media.rs` `clipboard`): nothing is pasted, nothing said about it.
+#[test]
+fn vz1g_a_release_after_a_view_key_is_the_view_it_was_pressed_in() {
+    let tools = match crate::ffmpeg::resolve() {
+        Ok(t) => t,
+        Err(e) if std::env::var_os("SOPEN_REQUIRE_FFMPEG").is_some() => {
+            panic!("SOPEN_REQUIRE_FFMPEG is set but {e}")
+        }
+        Err(e) => {
+            eprintln!("skipping: {e}");
+            return;
+        }
+    };
+    let mut fx = fixture();
+    let wav = format!("{}/tone.wav", fx.root);
+    let ok = std::process::Command::new(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .arg(&wav)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "fixture");
+    let root = fx.root.clone();
+    fx.b.list(Some(0), root, None, None);
+    fx.settle();
+    fx.open("tone.wav");
+    fx.drv.press_typed(&mut fx.b, Key::Num2, "2");
+    fx.settle();
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    // V down in the hex view (viewing: its typed text is not read).
+    let v = vec![key(Key::V, true), Event::Text("v".into())];
+    fx.drv.frame(&mut fx.b, v, Modifiers::NONE);
+    // 1, and V let go, in one input.
+    let input = vec![
+        key(Key::Num1, true),
+        Event::Text("1".into()),
+        key(Key::Num1, false),
+        key(Key::V, false),
+    ];
+    fx.drv.frame(&mut fx.b, input, Modifiers::NONE);
+    fx.settle();
+    let all: Vec<String> = fx.drv.texts().into_iter().map(|(_, _, t)| t).collect();
+    assert!(
+        all.iter().any(|t| t.starts_with("0:0")),
+        "the sound on screen: {all:?}"
+    );
+    assert!(
+        !all.iter().any(|t| t.contains("nothing to paste")),
+        "no paste in the sound: {all:?}"
+    );
+}
+
 /// VZ-2: F3 leaves the viewer and full screen together; so does a view key's hex view, which
 /// shows no picture (full screen is asked for by the view that has it, every pass).
 #[test]

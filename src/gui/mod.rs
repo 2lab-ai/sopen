@@ -912,9 +912,9 @@ pub(crate) struct ViewKeySlot {
     pub state: crate::view_keys::State,
     pub keys: crate::view_keys::ViewKeys,
     pub commands: Vec<crate::view_keys::Command>,
-    /// A view chosen after a key its input passed on to the view
+    /// A view chosen in an input that passed keys on to the view
     /// ([`crate::view_keys::ViewKeys::take_ordered`]): the browser carries it out after the
-    /// view's pass, which has that key first (08 §4).
+    /// view's pass, which has those keys first (08 §4).
     pub after_pass: Option<crate::view_keys::Command>,
 }
 

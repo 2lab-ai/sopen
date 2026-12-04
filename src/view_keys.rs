@@ -10,10 +10,10 @@
 //! only a whole input or a held key decides: a key's typed text goes where its key went, Leave wins,
 //! auto-repeats. The egui binding (VM-7) calls [`ViewKeys::take_ordered`] in the shell's input
 //! hook, after the Cmd/Ctrl+digit aliases (`fkey_events`, `gui/mod.rs:815`): Cmd/Ctrl+1…3 reach it
-//! as F1…F3, Cmd/Ctrl+9 and a click on slot 9 as F9; a view it chooses after a key the input passes
-//! on to the view is carried out after the view's pass. A terminal binding (VM-8) gets the same
-//! events from the translator (`gui::term_input`): a digit as its key and its text, and every press
-//! followed at once
+//! as F1…F3, Cmd/Ctrl+9 and a click on slot 9 as F9; a view it chooses in an input that passes
+//! keys on to the view is carried out after the view's pass. A terminal binding (VM-8) gets the
+//! same events from the translator (`gui::term_input`): a digit as its key and its text, and every
+//! press followed at once
 //! by a made release (`ViewKeys::new(term_input::RELEASES, [])`). A window on
 //! its own (`--hex`, the binary dialog, the image and
 //! media windows) has no views and no view keys (D24).
@@ -79,8 +79,8 @@ pub enum Row {
 
 impl State {
     /// Every key belongs to the view, F9 too, and an armed F9 is disarmed: a question (D5), or
-    /// the editor while its own Ctrl+K or `^S` waits (12 §5.4).
-    fn keeps_keyboard(self) -> bool {
+    /// the editor while its own Ctrl+K or `^S` waits (12 §5.4). No view key chooses under it.
+    pub fn keeps_keyboard(self) -> bool {
         matches!(
             self,
             State::Question | State::Editing(Editing { arming: true })
@@ -541,24 +541,29 @@ impl ViewKeys {
         commands.into_iter().filter(|c| c.acts()).collect()
     }
 
-    /// [`ViewKeys::take`], a view chosen after a key the input passes on to the view held apart:
-    /// `.0` is carried out before the view's pass, as `take`'s, and `.1` once that pass has had
-    /// the key — the keys of one input act in order (§4): full screen's Esc leaves full screen
-    /// before 2 shows the hex view, an image's `0` fills it before 2. Nothing of the input after
-    /// a choice reaches the view (the rest meets a view not known yet: `Now::Unknown`), and an
-    /// Esc or F3 after it leaves instead (Leave wins, the choice dropped), so the choice carried
-    /// out last keeps the whole input in order; every other command stays where `take` has it.
+    /// [`ViewKeys::take`], a view chosen in an input that passes the keyboard's events on to the
+    /// view held apart: `.0` is carried out before the view's pass, as `take`'s, and `.1` once
+    /// that pass has had them — the keys of one input act in order (§4): full screen's Esc
+    /// leaves full screen before 2 shows the hex view, an image's `0` fills it before 2. After a
+    /// choice the input's presses are dropped (the rest meets a view not known yet:
+    /// `Now::Unknown`) or leave instead (Leave wins, the choice dropped); what still passes is
+    /// the release of a key the view on screen holds — its press passed in an earlier input —
+    /// and a modifier's own key and the pointer, which act on no view. So held, the choice comes
+    /// after every key of the input that the view on screen acts on, and a release never
+    /// reaches a view that did not see its press (the media window pastes at such a V release).
+    /// Every other command stays where `take` has it.
     pub fn take_ordered(
         &mut self,
         state: State,
         events: &mut Vec<Event>,
     ) -> (Vec<Command>, Option<Command>) {
         let commands = self.route(state, events);
-        let (mut now, mut after_pass, mut passed) = (Vec::new(), None, false);
-        for (event, &command) in events.iter().zip(&commands) {
+        let passes = (events.iter().zip(&commands))
+            .any(|(event, &command)| command == Command::Pass && of_the_keyboard(event));
+        let (mut now, mut after_pass) = (Vec::new(), None);
+        for &command in &commands {
             match command {
-                Command::Choose(_) if passed => after_pass = Some(command),
-                Command::Pass if of_the_keyboard(event) => passed = true,
+                Command::Choose(_) if passes => after_pass = Some(command),
                 _ if command.acts() => now.push(command),
                 _ => {}
             }
