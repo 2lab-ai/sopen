@@ -8,10 +8,12 @@
 //! a digit, F9, Esc, Enter, any other). [`ViewKeys`] runs it over one input of egui events — egui's
 //! input side is the input of both backends (`research/tui-gui.md` §11, option A) — and adds what
 //! only a whole input or a held key decides: a key's typed text goes where its key went, Leave wins,
-//! auto-repeats. The egui binding (VM-7) calls [`ViewKeys::take`] in the shell's input hook, after
-//! the Cmd/Ctrl+digit aliases (`fkey_events`, `gui/mod.rs:815`): Cmd/Ctrl+1…3 reach it as F1…F3,
-//! Cmd/Ctrl+9 and a click on slot 9 as F9. A terminal binding (VM-8) gets the same events from the
-//! translator (`gui::term_input`): a digit as its key and its text, and every press followed at once
+//! auto-repeats. The egui binding (VM-7) calls [`ViewKeys::take_ordered`] in the shell's input
+//! hook, after the Cmd/Ctrl+digit aliases (`fkey_events`, `gui/mod.rs:815`): Cmd/Ctrl+1…3 reach it
+//! as F1…F3, Cmd/Ctrl+9 and a click on slot 9 as F9; a view it chooses in an input that passes
+//! keys on to the view is carried out after the view's pass. A terminal binding (VM-8) gets the
+//! same events from the translator (`gui::term_input`): a digit as its key and its text, and every
+//! press followed at once
 //! by a made release (`ViewKeys::new(term_input::RELEASES, [])`). A window on
 //! its own (`--hex`, the binary dialog, the image and
 //! media windows) has no views and no view keys (D24).
@@ -77,8 +79,8 @@ pub enum Row {
 
 impl State {
     /// Every key belongs to the view, F9 too, and an armed F9 is disarmed: a question (D5), or
-    /// the editor while its own Ctrl+K or `^S` waits (12 §5.4).
-    fn keeps_keyboard(self) -> bool {
+    /// the editor while its own Ctrl+K or `^S` waits (12 §5.4). No view key chooses under it.
+    pub fn keeps_keyboard(self) -> bool {
         matches!(
             self,
             State::Question | State::Editing(Editing { arming: true })
@@ -214,6 +216,22 @@ fn is_modifier(key: Key) -> bool {
             | SuperRight
             | Key::Fn
     )
+}
+
+/// Whether `event` is the keyboard's, something the view acts on when it is passed on: a key that
+/// is not a modifier's own — its press, repeat or release (the media window pastes at V's
+/// release) — typed text, an input method's commit, a clipboard shortcut. Not the pointer's.
+fn of_the_keyboard(event: &Event) -> bool {
+    match event {
+        Event::Key { key, .. } => !is_modifier(*key),
+        Event::Text(_)
+        | Event::Ime(ImeEvent::Commit(_))
+        | Event::Copy
+        | Event::Cut
+        | Event::Paste(_)
+        | Event::PasteImage(_) => true,
+        _ => false,
+    }
 }
 
 /// The key a hardware Cut, Copy or Paste key's shortcut is held as (its event is the one the
@@ -521,6 +539,38 @@ impl ViewKeys {
         let mut each = commands.iter();
         events.retain(|_| !each.next().is_some_and(|c| c.taken()));
         commands.into_iter().filter(|c| c.acts()).collect()
+    }
+
+    /// [`ViewKeys::take`], a view chosen in an input that passes the keyboard's events on to the
+    /// view held apart: `.0` is carried out before the view's pass, as `take`'s, and `.1` once
+    /// that pass has had them — the keys of one input act in order (§4): full screen's Esc
+    /// leaves full screen before 2 shows the hex view, an image's `0` fills it before 2. After a
+    /// choice the input's presses are dropped (the rest meets a view not known yet:
+    /// `Now::Unknown`) or leave instead (Leave wins, the choice dropped); what still passes is
+    /// the release of a key the view on screen holds — its press passed in an earlier input —
+    /// and a modifier's own key and the pointer, which act on no view. So held, the choice comes
+    /// after every key of the input that the view on screen acts on, and a release never
+    /// reaches a view that did not see its press (the media window pastes at such a V release).
+    /// Every other command stays where `take` has it.
+    pub fn take_ordered(
+        &mut self,
+        state: State,
+        events: &mut Vec<Event>,
+    ) -> (Vec<Command>, Option<Command>) {
+        let commands = self.route(state, events);
+        let passes = (events.iter().zip(&commands))
+            .any(|(event, &command)| command == Command::Pass && of_the_keyboard(event));
+        let (mut now, mut after_pass) = (Vec::new(), None);
+        for &command in &commands {
+            match command {
+                Command::Choose(_) if passes => after_pass = Some(command),
+                _ if command.acts() => now.push(command),
+                _ => {}
+            }
+        }
+        let mut each = commands.iter();
+        events.retain(|_| !each.next().is_some_and(|c| c.taken()));
+        (now, after_pass)
     }
 
     /// Where the key of an event is held, matched by its logical or its physical key.
