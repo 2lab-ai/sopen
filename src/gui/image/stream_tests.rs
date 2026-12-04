@@ -2146,3 +2146,20 @@ fn f_and_0_pressed_while_loading_carry_into_the_image() {
     );
     assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
 }
+
+/// VW-orient (08 §4a): `R`, `R` and `L` pressed while a remote image is still loading are its
+/// turn once it is whole — a quarter clockwise, as an edit.
+#[test]
+fn r_and_l_pressed_while_loading_turn_the_image() {
+    let mut fx = fx(png(64, 48, false));
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(fx.win.image.is_none(), "still loading: nothing served");
+    for key in [Key::R, Key::R, Key::L] {
+        fx.drv.key(&mut fx.win, key, Modifiers::NONE);
+    }
+    fx.until("the image whole", |fx| fx.win.image.is_some());
+    fx.drv.idle(&mut fx.win, 2);
+    let image = fx.win.image.as_ref().unwrap();
+    assert_eq!((image.doc.turned(), image.doc.size()), (1, (48, 64)));
+    assert!(image.doc.unsaved(), "an edit");
+}

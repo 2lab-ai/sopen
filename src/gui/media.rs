@@ -142,7 +142,7 @@ pub struct Media {
     /// rotates frames before filters run, so the preview, the crop rectangle and the export's
     /// crop are all in these pixels.
     pub video: Option<(u32, u32)>,
-    /// Display rotation in degrees (0, 90, 180, 270).
+    /// Display rotation in degrees clockwise (0, 90, 180, 270; `ffmpeg::Probe::rotation`).
     pub rotation: u32,
     pub fps: f64,
     pub has_audio: bool,

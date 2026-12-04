@@ -49,7 +49,8 @@ given, is at the commit named beside it, else at `main` 3a426b6.
 - **Save As writes the edited result to a local path** (Alt+Cmd/Ctrl+S, F7), streaming the unchanged
   ranges from the remote and applying the edits on the way. It never writes over anything (§7).
 - **The edit list is unchanged.** Hex overwrites bytes and never changes the size. Image edits are
-  crop, pixelize and clipboard copy / cut / paste. Media edits are PR #15's. AGENTS.md "No new edit
+  crop, pixelize, clipboard copy / cut / paste and, since VW-orient (owner messages 35–38), the quarter
+  turn. Media edits are PR #15's. AGENTS.md "No new edit
   features without the owner" stands: this document changes where edits live and how they are
   written, not what can be edited. The text viewer has one editing state, xtools's editor (owner
   message 21, `.prd/12-editor.md`): F4 in the browser; its buffer, journal and guarded Save are 12
@@ -95,7 +96,8 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
         `pixelize x,y,w,h,block`, `cut x,y,w,h,fill`, `paste x,y,w,h,mode,background,<sha256>`
         (mode `stretch`, `fit` or `1:1`; the background is what Fit puts around the picture), and
         `text x,y,w,h,colour,size,<escaped text>` (size `fill`, or `px=N` for text pasted without
-        a rectangle; `%`, line breaks and other control characters as `%XX`). Colours are
+        a rectangle; `%`, line breaks and other control characters as `%XX`), and `turn q` (the
+        picture turned q quarters clockwise, 1–3: `R` is 1, `L` 3; VW-orient). Colours are
         `RRGGBBAA`. Every edit is checked against the picture the ones before it leave before
         the first is applied, so a journal that cannot be replayed whole applies nothing.
       - Media: the clip list in ticks, stereo, the crop, In/Out.

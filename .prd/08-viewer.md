@@ -8,7 +8,8 @@ tags: [sopen, spec, xtools, viewer, encoding]
 
 Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on main
 ([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
-2026-12-02). Still open ([`xtools/loop.md`](xtools/loop.md)): VM-9 (09's WV-F), VM-D0 and VW-orient.
+2026-12-02), and VW-orient's image turn (§4a). Still open ([`xtools/loop.md`](xtools/loop.md)): VM-9 (09's
+WV-F), VM-D0 and VW-orient's video turn.
 §2–§7 are the contract: the model of which views a file has, which key means what, what a switch
 keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
 terminal (VM-8, 10 T21): one screen of cells in both, the window's input its own.
@@ -127,8 +128,9 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
-browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line) are VW-orient's and stay
-unbound here; the displays and the player are PL-SPEC's (ssot item 12).
+browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line, ssot item 11) are VW-orient's:
+bound in the image viewer (below), still unbound in the video viewer; the displays and the player are
+PL-SPEC's (ssot item 12).
 
 - **Contain by default**: the whole picture, aspect kept, as large as its room allows — a small picture
   grows too ("가장 많이 나오는걸로", "최대한 비율유지하고 최대로"). **`0`** flips to **fill** — no black: the
@@ -173,6 +175,26 @@ unbound here; the displays and the player are PL-SPEC's (ssot item 12).
   nor after a play that never went on from where it started. **`Shift+L`** (mpv's loop-file key; `L`
   turns) turns it off and on, said on the status row (`loop off`, `loop on`); off, playback stops at the
   last frame. A sound alone does not loop until `Shift+L` (message 35 names video).
+- **`R` / `L` turn the image** a quarter clockwise / counter-clockwise (VW-orient, messages 35–38) — in a
+  window of its own, as the browser's view 1, full screen or not, and pressed while it loads, once it is
+  whole. In a terminal the image view runs the same keys and its picture region is made again on a turn
+  (`ImageWindow::terminal_picture` keys on `Doc::look`): a private tmux receipt (2026-12-04, a 320×160
+  JPEG, `r`) read `160×320 JPEG · 90° · unsaved — keeping… · turned 90° clockwise` on its status row. Exactly
+  the plain key: Shift+L is the video's loop, Cmd/Ctrl or Alt with them another key, and a held key turns
+  once. A turn is an edit (ssot's reading of message 36): the unsaved mark, Undo / Redo, the journal's
+  `turn q` (07 §3), the close prompt — and a view key after it in the same input waits for it (§4), so R
+  then 2 asks the close prompt over the turned picture (§5). Turned back to the file (R then L, four R) it
+  is the file again: nothing unsaved, the journal goes. A read-only picture (animated, many pages, a file
+  at a revision) turns on screen only. The picture, its frame and the rectangle's map are the turned
+  picture's: contain / fill and the zoom start again for its size, and a rectangle drawn before a turn (or
+  an Undo / Redo across one) goes. The status row says the turn from the file: `· 90°`, `180°`, `270°`.
+  Save writes a turn alone by the research's two-step rule ([`research/orientation.md`](research/orientation.md);
+  01 §6): a JPEG's or a TIFF's orientation tag — the bytes read back before they are written, never a
+  second tag, a multi-picture JPEG's (MPF) other images kept whole or the Save refused — and PNG, WebP,
+  GIF and BMP pixels turned exactly; with any other edit, the pixels turned and re-encoded upright as
+  before. The video viewer's turn (the `tkhd` matrix, Matroska's roll) is still
+  open; the probe already counts a video's rotation clockwise from both the display matrix and the old
+  `rotate` tag (`ffmpeg::Probe::rotation`).
 - **← / → in the image viewer** are the folder's previous / next image, around the ends: the entries of
   kind Image (by extension, as Enter routes them) in the order the file list shows the folder (its sort:
   by name, `panel::sort`; there is no size sort yet, 04-file-keys.md:103). In the browser the list's bar
@@ -730,6 +752,10 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
 
 ## Tensions
 
+- **A turn while a Save runs** (VW-orient): `R` / `L` are refused with the other edits while a Save,
+  Save copy or Save As holds them (`saving — editing resumes when the save is done`, 07 §10), against
+  message 36's "회전은 뷰어 모드일때는 항상 가능" — a turn is an edit (ssot item 11's reading), and the
+  picture being written must not change under the Save. The owner's call.
 - **"Raw text" for JSON.** D7/D8 make 3 the unhighlighted text, since JSON's 1 is already text; a
   pretty-printed or tree view as JSON's 1 would make "raw" mean "as stored". The owner's call.
 - **CP949's guess has narrow margins** (D39). A GB2312 text whose characters all decode in CP949 is

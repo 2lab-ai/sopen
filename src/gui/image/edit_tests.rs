@@ -164,6 +164,13 @@ pub(super) fn current(dir: &Path) -> journal::Generation {
     journal::parse_generation(&std::fs::read(dir.join(format!("gen-{}", at.n))).unwrap()).unwrap()
 }
 
+/// [`current`] while a worker may be writing the next generation: `None` where the one `CURRENT`
+/// named was replaced between the two reads (its file removed), or nothing reads yet.
+pub(super) fn current_now(dir: &Path) -> Option<journal::Generation> {
+    let at = journal::parse_current(&std::fs::read(dir.join("CURRENT")).ok()?).ok()?;
+    journal::parse_generation(&std::fs::read(dir.join(format!("gen-{}", at.n))).ok()?).ok()
+}
+
 /// The operation each line of a generation's edits names.
 pub(super) fn words(gen: &journal::Generation) -> Vec<String> {
     gen.edits

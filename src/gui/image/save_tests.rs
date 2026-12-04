@@ -4,7 +4,7 @@
 //! Esc stopping a Save before its rename (§10), a scripted run's journal (none kept, unless an
 //! outcome is unknown), and `SOPEN_KEYS` played into a window of its own.
 
-use super::edit_tests::{bytes_of, current, journal_dirs_of, words};
+use super::edit_tests::{bytes_of, current, current_now, journal_dirs_of, words};
 use super::*;
 use crate::gui::testkit::{command, Driver};
 use crate::remote::patch::{CopyCtl, Each, Handle, OpenFor, PatchFs};
@@ -349,11 +349,16 @@ fn window_through(path: &Path, cache: &Path, mut fs: Box<dyn RemoteFs + Send>) -
 }
 
 fn rig(side: Side) -> Option<Rig> {
+    rig_of(side, "shot.png", &bytes_of(ImageFormat::Png))
+}
+
+/// [`rig`] on the file `name` holding `bytes`.
+fn rig_of(side: Side, name: &str, bytes: &[u8]) -> Option<Rig> {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("remote");
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("shot.png");
-    std::fs::write(&path, bytes_of(ImageFormat::Png)).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
     let cache = tmp.path().join("cache");
     let control = Arc::new(Control::default());
     let fs = Box::new(Cutting {
@@ -1435,7 +1440,9 @@ fn discard_during_a_write_keeps_the_record_without_waiting() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let dirs = rig.journals();
-        if dirs.len() == 1 && words(&current(&dirs[0])).is_empty() {
+        // Read while the worker writes: a generation replaced between `CURRENT` and its file
+        // is read again on the next look (2/20 runs of the module panicked here, 2026-12-04).
+        if dirs.len() == 1 && current_now(&dirs[0]).is_some_and(|g| words(&g).is_empty()) {
             break;
         }
         assert!(
@@ -2863,4 +2870,128 @@ fn a_landed_save_above_256_mib_is_found_by_its_first_and_last_mib() {
         }
         assert_eq!(std::fs::metadata(&target).unwrap().len(), SIZE);
     }
+}
+
+/// Review M1 (VW-orient): a Save whose outcome is unknown may have landed — so Undo back to the
+/// picture as opened is not "the file" any more: still unsaved, Save not refused as having no
+/// changes, closing asks. (The rename's reply lost: the file is the crop.)
+#[test]
+fn after_a_save_of_unknown_outcome_undo_to_the_opened_picture_is_still_unsaved() {
+    let mut rig = rig(Side::Local).unwrap();
+    rig.crop();
+    rig.cut(Cut::RenameReplyLost);
+    rig.save();
+    assert!(rig.win.pending.is_some(), "the outcome is unknown");
+    rig.cut(Cut::None);
+    rig.key(Key::Z, command(false));
+    assert_eq!(rig.win.doc.size(), (120, 80), "the picture as opened");
+    assert!(rig.win.doc.unsaved(), "the file may hold the crop");
+    assert!(rig.win.doc.dirty(), "Save is not off");
+    assert!(
+        !crate::gui::Window::close_requested(&mut rig.win),
+        "closing asks"
+    );
+    assert!(rig.win.prompt);
+}
+
+/// Review S1 (VW-orient): a turn's Save whose outcome is unknown, found landed by the next Save,
+/// is the file's bytes from then on — the next turn alone is written into its tag (two bytes),
+/// not re-encoded.
+#[test]
+fn a_turn_found_landed_is_the_base_of_the_next_turns_tag() {
+    let original = super::turn_tests::jpeg_tagged(1);
+    let mut rig = rig_of(Side::Local, "shot.jpg", &original).unwrap();
+    rig.key(Key::R, Modifiers::NONE);
+    rig.cut(Cut::RenameReplyLost);
+    rig.save();
+    assert!(rig.win.pending.is_some(), "the outcome is unknown");
+    rig.cut(Cut::None);
+    rig.save();
+    assert!(
+        rig.win.status.text.contains("landed (found now)"),
+        "{}",
+        rig.win.status.text
+    );
+    assert!(!rig.win.doc.unsaved());
+    let landed = std::fs::read(&rig.path).unwrap();
+    rig.key(Key::R, Modifiers::NONE);
+    rig.save();
+    let now = std::fs::read(&rig.path).unwrap();
+    assert_eq!(now.len(), landed.len(), "{}", rig.win.status.text);
+    let changed = now.iter().zip(&landed).filter(|(a, b)| a != b).count();
+    assert!(changed <= 2, "the tag, not a re-encode: {changed} bytes");
+}
+
+/// Review round 2, M1 again: a Save cut off before anything landed (the temp's create got no
+/// reply), its outcome unknown, keeps the turn a turn — the next Save, which finds it did not
+/// land, writes the original's tag (two bytes), never a silent re-encode; on a multi-picture
+/// JPEG the other pictures stay.
+#[test]
+fn a_turn_after_a_save_of_unknown_outcome_is_still_written_as_its_tag() {
+    use super::orient::tests::{mp_pictures, mpo};
+    for (name, original) in [
+        ("shot.jpg", super::turn_tests::jpeg_tagged(1)),
+        ("mpo.jpg", mpo(None, false)),
+    ] {
+        let mut rig = rig_of(Side::Local, name, &original).unwrap();
+        rig.key(Key::R, Modifiers::NONE);
+        rig.cut(Cut::CreateNoReply);
+        rig.save();
+        assert!(rig.win.pending.is_some(), "{name}: the outcome is unknown");
+        assert_eq!(
+            std::fs::read(&rig.path).unwrap(),
+            original,
+            "{name}: not landed"
+        );
+        rig.cut(Cut::None);
+        rig.save();
+        let now = std::fs::read(&rig.path).unwrap();
+        assert_eq!(
+            super::orient::tests::orientation_of_bytes(&now),
+            image::metadata::Orientation::Rotate90,
+            "{name}: {}",
+            rig.win.status.text
+        );
+        if name == "shot.jpg" {
+            assert_eq!(now.len(), original.len(), "{name}: {}", rig.win.status.text);
+            let changed = now.iter().zip(&original).filter(|(a, b)| a != b).count();
+            assert!(
+                changed <= 2,
+                "{name}: the tag, not a re-encode: {changed} bytes"
+            );
+        } else {
+            assert_eq!(
+                mp_pictures(&now),
+                mp_pictures(&original),
+                "{name}: all kept"
+            );
+        }
+    }
+}
+
+/// Review round 2: a turn's Save found landed is a pure turn of the file from then on — Undo and
+/// Save write the original's bytes back (the tag back to 1), not a re-encode.
+#[test]
+fn undo_after_a_turn_found_landed_saves_the_original_bytes() {
+    let original = super::turn_tests::jpeg_tagged(1);
+    let mut rig = rig_of(Side::Local, "shot.jpg", &original).unwrap();
+    rig.key(Key::R, Modifiers::NONE);
+    rig.cut(Cut::RenameReplyLost);
+    rig.save();
+    rig.cut(Cut::None);
+    rig.save();
+    assert!(
+        rig.win.status.text.contains("landed (found now)"),
+        "{}",
+        rig.win.status.text
+    );
+    rig.key(Key::Z, command(false));
+    assert!(rig.win.doc.unsaved());
+    rig.save();
+    assert_eq!(
+        std::fs::read(&rig.path).unwrap(),
+        original,
+        "{}",
+        rig.win.status.text
+    );
 }

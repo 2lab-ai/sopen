@@ -293,9 +293,12 @@ pub fn create_keep(cached: &Path, tag: &str) -> Result<(PathBuf, std::fs::File)>
 pub enum Op {
     Crop,
     Pixelize,
+    /// `R` / `L` (VW-orient): a quarter turn clockwise / counter-clockwise, no rectangle needed.
+    TurnRight,
+    TurnLeft,
 }
 
-/// `SOPEN_STATE=rect=x,y,w,h;t=3.5;in=2;out=6;op=crop|pixelize;block=16` — source pixels and
+/// `SOPEN_STATE=rect=x,y,w,h;t=3.5;in=2;out=6;op=crop|pixelize|r|l;block=16` — source pixels and
 /// seconds. `op` may list several, comma-separated, applied in order. The hex window takes
 /// `at=OFFSET;patch=OFFSET:HEXBYTES[,OFFSET:HEXBYTES]` (offsets `0x…` or decimal); the file
 /// browser `open=NAME`, and `at=OFFSET` for the first text file it opens — by `open=NAME` or by
@@ -435,7 +438,11 @@ impl State {
                         state.ops.push(match op {
                             "crop" => Op::Crop,
                             "pixelize" => Op::Pixelize,
-                            other => bail!("SOPEN_STATE: unknown op '{other}' (crop, pixelize)"),
+                            "r" => Op::TurnRight,
+                            "l" => Op::TurnLeft,
+                            other => {
+                                bail!("SOPEN_STATE: unknown op '{other}' (crop, pixelize, r, l)")
+                            }
                         });
                     }
                 }
@@ -3151,6 +3158,8 @@ mod tests {
         assert_eq!(s.block, Some(8));
         let s = State::parse(" op=crop,pixelize ; ").unwrap();
         assert_eq!(s.ops, vec![Op::Crop, Op::Pixelize]);
+        let s = State::parse("op=r,l,r").unwrap();
+        assert_eq!(s.ops, vec![Op::TurnRight, Op::TurnLeft, Op::TurnRight]);
         assert!(State::parse("op=blur").is_err());
         assert!(State::parse("zoom=2").is_err());
         assert!(State::parse("rect=1,2,3").is_err());

@@ -1041,6 +1041,27 @@ fn a_choice_in_an_input_that_passes_keys_waits_for_the_views_pass() {
     );
 }
 
+/// VW-orient: `R` and `L` are the image's and the video's own keys, passed on to the view — so a
+/// view chosen after one in the same input waits for the view's pass, which turns the picture
+/// first; full screen too. Shift+L (the video's loop) the same.
+#[test]
+fn a_turn_then_a_view_key_in_one_input_turns_first() {
+    let shift_l = down(Key::L, Some(Key::L), Modifiers::SHIFT, Some("L"));
+    for state in [State::Free, State::FullScreen] {
+        for (key, press) in [
+            (Key::R, tap(Key::R, Some("r"))),
+            (Key::L, tap(Key::L, Some("l"))),
+            (Key::L, shift_l.clone()),
+        ] {
+            let turn = cat(&[&press, &[up(key)]]);
+            let mut left = cat(&[&turn, &digit(2)]);
+            let taken = gui().take_ordered(state, &mut left);
+            assert_eq!(taken, (vec![], Some(Choose(2))), "{state:?}");
+            assert_eq!(left, turn, "{state:?}: the turn goes to the view whole");
+        }
+    }
+}
+
 /// `take_ordered` against `take` over every state, armed or not, and every input of two or
 /// three presses (each let go): the same events left for the view, the same commands, a choice
 /// the only one ever held for after the view's pass — no key lost or doubled, Leave untouched.

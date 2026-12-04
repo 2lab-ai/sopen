@@ -224,8 +224,10 @@ sopen myserver:/tmp/shot.png
 
 The picture opens as large as it fits; `F` shows it full screen, `0` fills the screen instead (the
 longer side cut), `A` is 100 %, `+` / `-`, the wheel and a pinch zoom, a right-drag moves it, and
-`←` / `→` go to the folder's previous / next image. Drag a rectangle, then `C` crops, `P`
-pixelizes, and `⌘X` / `⌘C` / `⌘V` cut, copy and paste a picture or text into it (Ctrl on Linux).
+`←` / `→` go to the folder's previous / next image; `R` / `L` turn it 90° (Save writes a JPEG's or
+TIFF's turn into its orientation tag, the picture's bytes untouched). Drag a rectangle, then `C`
+crops, `P` pixelizes, and `⌘X` / `⌘C` / `⌘V` cut, copy and paste a picture or text into it (Ctrl on
+Linux).
 `⌘S` backs the original up locally and saves over the remote file in the same format; `⇧⌘S` writes
 `<name>.edited.<ext>` next to it; `⌥⌘S` a new file on this machine. Details:
 [docs/images.md](docs/images.md).
