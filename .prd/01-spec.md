@@ -608,9 +608,18 @@ exits 1 with `sopen on HOST ended with status N (signal n?)`. HOST needs sopen i
 told `--here`, it never forwards again, whatever its own default is. `sopen cut` and `sopen stems` always run here.
 
 Which machine opens it: `--here` (this machine) or `--target HOST` — one or the other, the command line refuses
-both — else the environment variable `SOPEN_TARGET`, else the `target` key of the config file, else this machine.
-`SOPEN_TARGET` and the config file are read only when they are the ones deciding, so a broken file or an unreadable
-variable does not stop `--here` or `--target`, and `cut` and `stems` read neither. HOST is `[user@]host` — an ssh alias or a
+both — else the `sopen B` session this sopen runs in ([16](16-sopen-ssh.md) §4: the socket `SOPEN_ORIGIN_SOCK`
+names, when it answers; never a scan), else the environment variable `SOPEN_TARGET`, else the `target` key of the
+config file, else this machine (`forward::choose`). A session that is gone — nothing at that path, or a connect
+refused — lets the order go on; a socket that is there and does not answer refuses the open (exit 1, `--here`
+named), which is never sent elsewhere. `origin` as a target — `--target origin`, `SOPEN_TARGET=origin`, `target =
+"origin"` — is that session wherever it is named: `SOPEN_ORIGIN_SOCK`'s, else the one a scan of this machine's
+session folders finds (16 §4), never a host; a host really named `origin` is `user@origin` or another alias, and
+`origin:path` is never a source (exit 2; 16 §7). Through the session go only this machine's existing files, to
+sopen's windows on the machine the session came from: an address, `host:path` and `--app` are refused there,
+`--here` named (exit 2). The session, `SOPEN_TARGET` and the config file are read only when they are the ones
+deciding, so a broken file, an unreadable variable or a silent session does not stop `--here` or `--target`, and
+`cut` and `stems` read none of them. HOST is `[user@]host` — an ssh alias or a
 host name; a port or an IPv6 address goes into `~/.ssh/config` under an alias. Wherever it comes from it must be
 non-empty, without whitespace or `:`, and must not start with `-`. HOST is this machine — opened here, no ssh — only when
 its host part (without `user@`) is loopback (exactly `localhost`, a name under `.localhost`, or one of the

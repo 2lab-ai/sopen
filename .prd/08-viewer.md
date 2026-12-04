@@ -6,10 +6,12 @@ tags: [sopen, spec, xtools, viewer, encoding]
 
 # 08 — The viewer: views 1 / 2 / 3 and text encodings
 
-Status: planned (2026-11-24). §2–§7 are the contract: the model of which views a file has, which key
-means what, what a switch keeps, and how text is decoded over byte ranges; its units (§13) are ready
-to build. §8 binds the model to the window (VM-7), §9 to the terminal (VM-8, 10 T21): one screen of
-cells in both, the window's input its own.
+Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on main
+([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
+2026-12-02). Still open ([`xtools/loop.md`](xtools/loop.md)): VM-9 (09's WV-F), VM-D0 and VW-orient.
+§2–§7 are the contract: the model of which views a file has, which key means what, what a switch
+keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
+terminal (VM-8, 10 T21): one screen of cells in both, the window's input its own.
 
 The target is item 4 of [`xtools/ssot.md`](xtools/ssot.md) (owner message 20), shaped by its item 2
 (message 23): xtools becomes a terminal UI first, with a GUI that is the same screen, built as XR-T's

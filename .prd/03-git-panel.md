@@ -6,7 +6,10 @@ tags: [sopen, spec, git-panel, browser]
 
 # sopen — git panel (03)
 
-Status: planned (2026-11-20)
+Status: shipped (2026-11-24) — 02 §8's slices S2 (the graph, details, diffs), S3 (the actions, backups,
+the log) and S4 (history editing; S4-C, #92) are on main ([`browser/loop.done.md`](browser/loop.done.md)).
+Still open: G-R3-bash, §11's live Esc-stop of a remote fetch under a bash login shell
+([`browser/loop.md`](browser/loop.md)); 14's and 15's units, planned, will rewrite the rows they name.
 
 Owner message 14 (spec §1; [`browser/ssot.md`](browser/ssot.md) items 1, 2 and 4): when the browser's
 current folder is inside a git work tree — on this machine or on a remote — the opposite side shows a

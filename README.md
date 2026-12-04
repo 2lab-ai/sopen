@@ -8,7 +8,7 @@ a web view. One tool with the same keys, in a window or in the terminal, on this
 another's.
 
 <p align="center">
-  <a href="#streaming-any-file-however-big-opens-at-once">streaming</a> · <a href="#on-another-machines-screen---target">--target</a> · <a href="#folders-the-file-browser-with-git">folders and git</a> · <a href="#text-the-viewer-and-xtoolss-editor">text and the editor</a> · <a href="#web-pages-sopen-url">web pages</a> · <a href="#images-crop-pixelize-paste-save-back">images</a> · <a href="#video-and-audio-cut-on-the-timeline-save-back">video and audio</a> · <a href="#big-and-binary-files">big files</a> · <a href="#in-the-terminal---tui">--tui</a> · <a href="#from-the-command-line-sopen-cut-sopen-stems---app">cut and stems</a> · <a href="#install">install</a> · <a href="docs/README.md">docs</a>
+  <a href="#streaming-any-file-however-big-opens-at-once">streaming</a> · <a href="#on-another-machines-screen---target">--target</a> · <a href="#back-to-the-machine-you-came-from-sopen-b">sopen B</a> · <a href="#folders-the-file-browser-with-git">folders and git</a> · <a href="#text-the-viewer-and-xtoolss-editor">text and the editor</a> · <a href="#web-pages-sopen-url">web pages</a> · <a href="#images-crop-pixelize-paste-save-back">images</a> · <a href="#video-and-audio-cut-on-the-timeline-save-back">video and audio</a> · <a href="#big-and-binary-files">big files</a> · <a href="#in-the-terminal---tui">--tui</a> · <a href="#from-the-command-line-sopen-cut-sopen-stems---app">cut and stems</a> · <a href="#install">install</a> · <a href="docs/README.md">docs</a>
 </p>
 
 [![sopen: the tutorial and 13 demos at 2lab.ai/sopen, with English and Korean captions — over a terminal on laptop where "sopen --target laptop dashboard.png" was typed on server, and the image window it opened on laptop's screen](screenshots/sopen-film-poster.png)](https://www.2lab.ai/sopen)
@@ -76,6 +76,60 @@ waited for, and `Ctrl+C` in the waiting terminal ends the window there — or le
 has unsaved edits. The target reaches this
 machine's files by its own ssh, by this machine's short host name. Details:
 [docs/target.md](docs/target.md) and [docs/tui.md](docs/tui.md).
+
+## Back to the machine you came from: `sopen B`
+
+```sh
+sopen myserver                    # log in as `ssh myserver` does (a Host alias in ~/.ssh/config)
+sopen ssh myserver                # the same login, whatever the name (even with a file of that name here)
+sopen ssh myserver make test      # a command there, as `ssh myserver make test` runs it
+# then, in that session on myserver:
+sopen ~/report/dashboard.png      # opens on the machine you typed `sopen myserver` on
+sopen --here ~/notes.txt          # …but this one on myserver (sopen installed there, not only the client)
+```
+
+`--target` needs the server to reach your machine by ssh. When it cannot — it has no way to reach
+your machine, or may not connect to it — log in with `sopen B` instead of `ssh B`. It is the same
+login: your ssh config, keys and jump hosts, a terminal, your login shell. Inside it, `sopen FILE`
+opens FILE on the machine you came from, in xtools, read from B over that same login; B never
+connects to that machine and is never told how to reach it. The `sopen` on B waits while the window is
+open, says `opened on <your machine>` and exits with its code.
+
+How it differs from `ssh B`:
+
+- `sopen B` is the login only when B is the one argument, has no `:` or `/`, nothing is at `./B`,
+  and B is a literal `Host` name in `~/.ssh/config` (or a file it `Include`s); otherwise it opens
+  the file `B`, or a new text file, as before. `sopen ssh B` is always the login.
+- Ports, users, jump hosts and other ssh options live in `~/.ssh/config` under the alias:
+  `sopen ssh -p 2222 B` is refused.
+- The first session puts a small static client on B, checked by its hash, under
+  `~/.local/share/sopen/remote/`; later sessions reuse it. Only when B has no sopen of its own and
+  `~/.local/bin` is on its login PATH, `~/.local/bin/sopen` is added — never over anything — so a
+  shell started before the session finds `sopen` too. Nothing else is ever installed on a remote.
+- A shell started before the session (a tmux pane) reaches it with `sopen --target origin FILE`,
+  or with the client's own path, which the session's first line prints; where B has only the
+  client, a plain `sopen FILE` there finds the session too.
+- The client only opens files on your machine. `--here`, `--app` and sopen's other commands need
+  sopen itself installed on B (`brew install 2lab-ai/tap/sopen-preview`), to which the client
+  hands them; with only the client they are refused (`this sopen only opens files`). With sopen
+  installed on B, `--here` keeps an open on B.
+- sopen keeps its own ssh connection, with a keepalive (a link down for about 30 s ends the
+  session); `/etc/motd` is printed, PAM's messages and "Last login" are not.
+
+What B can do through the session — open B's own existing files in sopen's windows on your screen,
+where you may edit them and save them back to B — and what it cannot:
+
+- no address, `host:path` or `--app` (refused; sopen installed on B names `--here`, which does
+  them on B), and none of your machine's files (`origin:path` is refused);
+- no editor outside sopen, no other app, no browser, no git on your machine;
+- at most four opens at once and 30 a minute; a file not there yet is refused — `sopen --here`
+  makes a new text file on B, in its editor, where sopen is installed there and runs on a terminal;
+- `Ctrl+C` on B closes only its connection: the window stays, with any unsaved edits.
+
+Shells: in fish, and in any shell when B has no sopen or a sopen with this feature, a plain `sopen`
+reaches your machine. With an older sopen on B and bash or zsh, whose startup may put it first on
+PATH, the session's first line says what to do: `sopen update` there, or the client's path with
+`--target origin`. Details: [the spec](.prd/16-sopen-ssh.md).
 
 ## Folders: the file browser, with git
 
@@ -259,7 +313,9 @@ fetches a copy for any local app and uploads your changes when you press Enter. 
   a crash loses at most that moment's — and Save writes back to the remote file, Save As to a local
   one. After a crash the next open offers them back.
 - **Nothing is installed on the remote.** It needs only sshd with its SFTP subsystem (the default);
-  sopen installs and runs nothing there. The git panel runs the remote's own `git` over the same
+  sopen installs and runs nothing there — but for the small client a
+  [`sopen B` login](#back-to-the-machine-you-came-from-sopen-b) puts in your home there, which
+  nothing else needs. The git panel runs the remote's own `git` over the same
   connection and uploads nothing. Text that goes to VS Code Remote - SSH or Zed (`Shift+F4`, or
   `sopen file.txt` with no terminal) is theirs: they install their own remote server — that is the
   editor's, not sopen's. [What the remote needs](docs/requirements.md#what-the-remote-needs).

@@ -1,6 +1,6 @@
 # origin — fixed target (sopen back to the machine the owner came from, with no ssh that way)
 
-Status: in-progress (opened 2026-11-24)
+Status: done (2026-12-03; opened 2026-11-24) — scope item 6's `sopen B` shipped, `../16-sopen-ssh.md`.
 
 This file fixes the target of the origin workstream, which covers owner message 24. It is not
 reinterpreted during the loop; a change of scope comes only from a new owner message, quoted here

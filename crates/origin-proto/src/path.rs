@@ -1,6 +1,6 @@
 //! The paths B may send (16 §7): absolute, UTF-8 (a JSON string is), at most
 //! [`MAX_PATH_BYTES`](crate::MAX_PATH_BYTES) bytes, no NUL, no control character (C0, DEL, C1), no
-//! bidi control of 11 §7's list, no `..` component, not `//` first (`B://host/x` reads as an
+//! bidi control of 16 §6.1's list, no `..` component, not `//` first (`B://host/x` reads as an
 //! address on A). And the label A gives itself, which B prints.
 
 use crate::MAX_PATH_BYTES;
@@ -36,8 +36,8 @@ impl fmt::Display for PathProblem {
     }
 }
 
-/// U+202A–U+202E, U+2066–U+2069, U+200E, U+200F and U+061C: the bidi controls of 11 §7
-/// (`.prd/11-origin.md`, the title rule O29), which 16 §7 refuses in a path.
+/// U+202A–U+202E, U+2066–U+2069, U+200E, U+200F and U+061C: the bidi controls of 16 §6.1's
+/// title rule, which 16 §7 refuses in a path.
 pub fn is_bidi_control(c: char) -> bool {
     matches!(
         c,

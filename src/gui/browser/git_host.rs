@@ -25,7 +25,7 @@ pub fn git_connect(
     connect: Connect,
 ) -> GitConnect {
     Arc::new(move || match (&destination, &label) {
-        // No git for a `--from-origin` run (16 §6, 11 D14): the panel is not offered.
+        // No git for a `--from-origin` run (16 §6, §6.1): the panel is not offered.
         _ if crate::origin::from_origin().is_some() => Err(Unavailable::NoGit),
         (Some(dest), Some(label)) => {
             let ssh = SshGit::new(dest, label, &state_dir)

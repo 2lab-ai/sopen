@@ -905,18 +905,24 @@ fn to_session(
     }
     rec.ext = kind::extension(remote::split_parent(source).1);
     // A file that is not there yet, in a folder that is (16 §4): the session carries only B's
-    // files that exist — the client's refusal, and `--here`, which makes a new one here (ED-new).
+    // files that exist — the client's refusal, and `--here`, which makes a new one here (ED-new),
+    // named only where `--here` would, by ED-new's own rule ([`new_text_run`]: a text name, no
+    // `--hex`, this run's terminals and hooks; `--app` is refused above).
     let folder = Path::new(source)
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if let Err(e) = std::fs::symlink_metadata(source) {
         if e.kind() == std::io::ErrorKind::NotFound && folder.is_dir() {
-            bail!(
-                "{}: {e} — {}",
-                client::printable(source),
-                origin_proto::session::NEW_FILE_HERE
-            );
+            let shown = client::printable(source);
+            let made_here = target::parse(source)
+                .ok()
+                .and_then(|target| new_text_run(&target, flags.hex))
+                .is_some();
+            if !made_here {
+                bail!("{shown}: {e}");
+            }
+            bail!("{shown}: {e} — {}", origin_proto::session::NEW_FILE_HERE);
         }
     }
     let line = match open::request(&[source.into()], flags) {
@@ -1097,7 +1103,9 @@ fn new_text(target: &Target, given: bool) -> Option<String> {
 }
 
 /// [`new_text`] where an empty text file's run would be xtools's on it ([`new_text_starts`]): its
-/// path and its start. Else `None`, the error it was.
+/// path and its start. Else `None`, the error it was. ED-new's whole rule, and the one both its
+/// open (`run_open`) and the session's `--here` hint (`to_session`) ask: it reads the path, this
+/// run's terminals and its hooks, and makes nothing.
 fn new_text_run(target: &Target, given: bool) -> Option<(String, TextStart)> {
     let abs = new_text(target, given)?;
     let start = text_start(0, true).ok()?;

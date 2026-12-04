@@ -6,7 +6,8 @@ tags: [sopen, spec, browser, directory-tree]
 
 # sopen — directory tree (05)
 
-Status: planned (2026-11-20)
+Status: shipped (2026-11-23) — 02 §8's slice S5 (S5-C, #77) is on main
+([`browser/loop.done.md`](browser/loop.done.md)).
 
 Owner message 16 (spec §1; [`browser/ssot.md`](browser/ssot.md) item 7): F10 shows a directory tree
 rooted at the home when the current folder is under it, else at `/`; device folders are never opened

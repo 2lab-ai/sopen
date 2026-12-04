@@ -98,7 +98,7 @@ pub fn printable(text: &str) -> String {
 }
 
 /// A window's title: in a `--from-origin` run, `[from <B>] ` first, and every control (C0, C1)
-/// or bidi control in what follows — B's file name and path among it — as U+FFFD (16 §6, 11 O29).
+/// or bidi control in what follows — B's file name and path among it — as U+FFFD (16 §6, §6.1).
 pub fn title(title: &str) -> String {
     match from_origin() {
         Some(dest) => from_title(dest, title),
@@ -112,7 +112,7 @@ pub fn from_title(dest: &str, title: &str) -> String {
 }
 
 /// `Err` in a `--from-origin` run: `what` (an editor, an app, the system browser) would take B's
-/// file off sopen (16 §6, 11 D11).
+/// file off sopen (16 §6, §6.1).
 pub fn refuse_hand_off(what: &str) -> Result<()> {
     match from_origin() {
         Some(dest) => bail!("{what} is not offered for a file opened from {dest}"),
@@ -124,7 +124,7 @@ pub fn refuse_hand_off(what: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// 11 O29: the prefix first; controls and bidi controls in what B chose become U+FFFD.
+    /// 16 §6.1's title: the prefix first; controls and bidi controls in what B chose become U+FFFD.
     #[test]
     fn the_title_starts_with_where_it_came_from() {
         assert_eq!(

@@ -6,7 +6,10 @@ tags: [sopen, spec, browser, keys, file-operations]
 
 # sopen — file keys and function keys (04)
 
-Status: planned (2026-11-20)
+Status: shipped (2026-11-24) on macOS and for the file keys — 02 §8's slices S1, S5, S6 and S7 are on
+main ([`browser/loop.done.md`](browser/loop.done.md)). Still open ([`browser/loop.md`](browser/loop.md)):
+K-F3 (§8, the owner's receipt of §6.2's key half on the Mac's own keyboard), K-L2 and §9's Linux units
+(KL-W); 08's VM-D0 brings §2 and K-R1 to the shipped code.
 
 Owner message 15 (spec §1; [`browser/ssot.md`](browser/ssot.md) items 5 and 6): F2 renames, F5 copies,
 F6 moves; the rest of the default keys follow the most common file-manager convention; and the
