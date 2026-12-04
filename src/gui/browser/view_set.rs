@@ -92,6 +92,11 @@ pub(super) struct Views {
     /// reload that lands between the two).
     #[cfg(test)]
     pub(super) between: Option<Box<dyn FnMut()>>,
+    /// Tests: the pass's look at a view being made waits for its worker's answer — a make that
+    /// has landed by the poll of the pass that started it, as on a loaded machine whose pass was
+    /// held up after the worker began (`vw_zoom` VZ-1c).
+    #[cfg(test)]
+    pub(super) make_lands_first: bool,
     /// `SOPEN_STATE` `view=N`: chosen once the first view is on screen and ready.
     wanted: Option<Slot>,
     /// The folder the browser was opened on, for a page view made later (09 §3.1's root).
@@ -111,6 +116,14 @@ pub(super) struct Views {
     giving: Option<prepare::Asked>,
     /// The view a switch chose that waits for what the view on screen runs (D2).
     waited: Option<Slot>,
+    /// This pass's view chosen after a key its input passed on to the view
+    /// ([`ViewKeySlot::after_pass`]): carried out in [`Browser::views_after`], once the view's
+    /// pass has had the key. One whose pass never got there (the view asked to close) is dropped
+    /// by the next pass's.
+    after_pass: Option<Command>,
+    /// That choice was carried out after the pass had drawn: what it shows is on screen from the
+    /// next pass (which it asked for), and the views are not settled until then.
+    late: bool,
 }
 
 /// The stream the views of a remote file share, and where it stood (its epoch, 06 §5) when
@@ -296,6 +309,7 @@ pub(super) fn open_paged(
         state: view_keys::State::Free,
         keys: ViewKeys::new(releases, down),
         commands: Vec::new(),
+        after_pass: None,
     }));
     crate::gui::set_view_keys(ctx, Some(slot.clone()));
     let shown = set.on_screen();
@@ -314,6 +328,8 @@ pub(super) fn open_paged(
         makes: 0,
         #[cfg(test)]
         between: None,
+        #[cfg(test)]
+        make_lands_first: false,
         wanted: wanted.and_then(Slot::from_number),
         opened_on: page.opened_on,
         source_line: None,
@@ -321,6 +337,8 @@ pub(super) fn open_paged(
         save,
         giving: None,
         waited: None,
+        after_pass: None,
+        late: false,
     }
 }
 
@@ -639,7 +657,7 @@ impl Views {
 
     /// Nothing is on its way: no view being made, `view=` chosen.
     pub(super) fn settled(&self) -> bool {
-        self.making.is_none() && self.wanted.is_none()
+        self.making.is_none() && self.wanted.is_none() && !self.late
     }
 
     /// The status row's line while the views have one: a view being made, the list of
@@ -718,15 +736,17 @@ impl Browser {
                 self.view_input(ctx, Input::Choose(slot));
             }
         }
-        let commands = match self.viewer.as_ref() {
-            Some(viewer) => std::mem::take(
-                &mut viewer
-                    .views
-                    .slot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .commands,
-            ),
+        let commands = match self.viewer.as_mut() {
+            Some(viewer) => {
+                let mut slot = (viewer.views.slot.lock()).unwrap_or_else(PoisonError::into_inner);
+                let commands = std::mem::take(&mut slot.commands);
+                // Waits for the view's pass (`views_after`): the key passed on before it first.
+                let after_pass = slot.after_pass.take();
+                drop(slot);
+                viewer.views.after_pass = after_pass;
+                viewer.views.late = false;
+                commands
+            }
             None => return,
         };
         for command in commands {
@@ -757,8 +777,16 @@ impl Browser {
         }
     }
 
-    /// After the view's pass: what the view declares to the view keys for the next input.
+    /// After the view's pass: a view chosen after a key the input passed on to the view, now
+    /// that the view has had it (08 §4: one input's keys act in order); then what the view
+    /// declares to the view keys for the next input.
     pub(super) fn views_after(&mut self, ctx: &egui::Context) {
+        if let Some(viewer) = self.viewer.as_mut() {
+            if let Some(command) = viewer.views.after_pass.take() {
+                viewer.views.late = true;
+                self.view_command(ctx, command);
+            }
+        }
         // The question before a switch to another machine (10 §7.4) is a question too: no view
         // digit and no hex view's Esc acts under it.
         let switch_asking = self.switch_asking();
@@ -1254,6 +1282,18 @@ impl Browser {
         let Some(making) = viewer.views.making.as_mut() else {
             return;
         };
+        // Tests: the worker has answered by this look (`Views::make_lands_first`).
+        #[cfg(test)]
+        if viewer.views.make_lands_first {
+            let began = std::time::Instant::now();
+            while making.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+                assert!(
+                    began.elapsed() < crate::gui::testkit::HANG,
+                    "the make never answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         let result = match making.rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,

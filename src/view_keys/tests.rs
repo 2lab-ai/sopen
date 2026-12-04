@@ -978,3 +978,99 @@ fn full_screen_keeps_esc_and_f3_leaves() {
         [Choose(2), DropText]
     );
 }
+
+/// §4, one input's keys in order: a view chosen after a key the input passes on to the view
+/// waits for the view's pass (`take_ordered`'s second half) — full screen's Esc then 2, the
+/// image's own key then 2 — and only then; Leave wins as before, and every other command stays
+/// before the view's pass.
+#[test]
+fn a_choice_after_a_passed_key_waits_for_the_views_pass() {
+    let take = |state: State, input: &[Event]| {
+        let mut left = input.to_vec();
+        let taken = gui().take_ordered(state, &mut left);
+        (taken, left)
+    };
+    let esc = cat(&[&tap(Key::Escape, None), &[up(Key::Escape)]]);
+    let two = cat(&[&digit(2), &[up(Key::Num2)]]);
+    // Full screen's Esc, then 2: the Esc goes on to the image, the choice after its pass.
+    let (taken, left) = take(State::FullScreen, &cat(&[&esc, &two]));
+    assert_eq!(taken, (vec![], Some(Choose(2))));
+    assert_eq!(left, esc);
+    // The image's own key, then 2: the same.
+    let x = cat(&[&tap(Key::X, Some("x")), &[up(Key::X)]]);
+    let (taken, left) = take(State::Free, &cat(&[&x, &two]));
+    assert_eq!(taken, (vec![], Some(Choose(2))));
+    assert_eq!(left, x);
+    // 2 alone, or first: chosen before the view's pass, as before.
+    assert_eq!(take(State::Free, &two).0, (vec![Choose(2)], None));
+    assert_eq!(
+        take(State::Free, &cat(&[&two, &x])).0,
+        (vec![Choose(2)], None)
+    );
+    // Leave wins: Esc, 2, Esc in full screen leaves, nothing chosen.
+    let again = tap(Key::Escape, None);
+    assert_eq!(
+        take(State::FullScreen, &cat(&[&esc, &two, &again])).0,
+        (vec![Leave], None)
+    );
+    // A modifier's own key passes nothing on to the view: 2 is chosen first.
+    let shift = Event::Key {
+        key: Key::ShiftLeft,
+        physical_key: Some(Key::ShiftLeft),
+        pressed: true,
+        repeat: false,
+        modifiers: NONE,
+    };
+    assert_eq!(
+        take(State::Free, &cat(&[&[shift], &two])).0,
+        (vec![Choose(2)], None)
+    );
+    // Any other command keeps its place: Enter then 4 in a hex view viewing.
+    assert_eq!(
+        take(VIEWING, &cat(&[&tap(Key::Enter, None), &digit(4)])).0,
+        (vec![StartEditing], None)
+    );
+}
+
+/// `take_ordered` against `take` over every state, armed or not, and every input of two or
+/// three presses (each let go): the same events left for the view, the same commands, a choice
+/// the only one ever held for after the view's pass — no key lost or doubled, Leave untouched.
+#[test]
+fn take_ordered_takes_what_take_takes() {
+    let mut inputs: Vec<Vec<Press>> = Vec::new();
+    for a in PRESSES {
+        for b in PRESSES {
+            inputs.push(vec![a, b]);
+            for c in PRESSES {
+                inputs.push(vec![a, b, c]);
+            }
+        }
+    }
+    for state in STATES {
+        for start in [gui(), armed()] {
+            for presses in &inputs {
+                let mut input = Vec::new();
+                for &press in presses {
+                    let (key, pressed) = events_of(press);
+                    input.extend(pressed);
+                    input.push(up(key));
+                }
+                let label = format!("{state:?} armed={} {presses:?}", start.armed());
+                let mut left = input.clone();
+                let all = start.clone().take(state, &mut left);
+                let mut ordered_left = input.clone();
+                let (now, after_pass) = start.clone().take_ordered(state, &mut ordered_left);
+                assert_eq!(ordered_left, left, "{label}: the view's events");
+                assert!(
+                    after_pass.is_none_or(|c| matches!(c, Choose(_))),
+                    "{label}: {after_pass:?}"
+                );
+                let mut ordered: Vec<Command> = now.into_iter().chain(after_pass).collect();
+                let mut all = all;
+                ordered.sort_by_key(|c| format!("{c:?}"));
+                all.sort_by_key(|c| format!("{c:?}"));
+                assert_eq!(ordered, all, "{label}: the commands");
+            }
+        }
+    }
+}

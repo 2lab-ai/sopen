@@ -473,6 +473,9 @@ window's.
   its text: *trace* §2.4) when it chooses a view; F9 likewise. A row matched after the pass would type
   and switch at once in an editing hex view, which reads typed text without consuming it
   (`hex.rs:3650-3659`), and would never see the image's `1`, which the image consumes (`image.rs:3267`).
+  A view chosen after a key the same input passes on to the view is carried out after the viewer's
+  pass, so the view on screen has that key first: full screen's Esc then 2 leaves full screen and shows
+  the hex view, never the hex view with the Esc (§4; `ViewKeys::take_ordered`, `Browser::views_after`).
 - **The hex view's two modes** (D35) are one new state of the hex window in the browser: viewing, typed
   text never reaches `type_char`; the status row says `viewing — Enter edits` or `editing — Esc ends`.
 - **Fields are `text_edit_focused`**; DigitsAreData is declared by the hex window while editing — never
