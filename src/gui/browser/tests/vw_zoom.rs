@@ -196,6 +196,38 @@ fn vz1d_the_images_0_then_2_in_one_input_fills_it_first() {
     assert!(window.kept().fill, "the image's 0 filled it");
 }
 
+/// VW-orient (08 §4, §5): `R` then 2 in one input, full screen or not, the hex view kept hidden:
+/// the image turns first — an edit — so the switch asks its close prompt over the turned image
+/// (`90°`) rather than showing the hex view. (Mutation: the switch carried out first — the hex
+/// view on screen, the R landing on it, no prompt — and this test fails.)
+#[test]
+fn vw_orient_r_then_2_in_one_input_turns_the_image_first() {
+    for full in [false, true] {
+        let mut fx = fixture();
+        hex_made(&mut fx);
+        if full {
+            full_screen_on(&mut fx);
+        }
+        one_input(&mut fx, &[(Key::R, "r"), (Key::Num2, "2")]);
+        fx.settle();
+        let texts: Vec<String> = (fx.drv.texts().into_iter()).map(|(_, _, t)| t).collect();
+        assert!(!hex_shown(&fx), "{full}: not switched yet");
+        assert!(
+            texts.iter().any(|t| t.contains("Save the changes to")),
+            "{full}: the image's close prompt: {texts:?}"
+        );
+        let window = &mut fx.b.viewer.as_mut().expect("a viewer").embedded.window;
+        assert!(
+            matches!(window.hold(), crate::views::Hold::Unsaved),
+            "{full}: an edit"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("· 90°")),
+            "{full}: said turned: {texts:?}"
+        );
+    }
+}
+
 /// VZ-1e (08 §4): the same the other way — the hex view's ↓ then 1 in one input, the image kept
 /// hidden: the cursor moves a row before the image shows, and shown again by 2 the hex view has
 /// it there.

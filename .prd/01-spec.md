@@ -100,7 +100,7 @@ its git panel changes repositories, every history rewrite or destructive action 
 |---|---|---|
 | A1 | `sopen host:/path`, scp syntax, any machine in `~/.ssh/config` | `sopen <alias>:/abs/file`, `sopen <alias>:rel/to/home`, `sopen user@host:/x` all open; aliases, ProxyJump, agent behave exactly as `ssh <alias>` does (system ssh is used). Local paths (`sopen ./x.png`) open too. |
 | A2 | Text edit, syntax highlight; VS Code first (msg 10; folders: msg 12, A11) | `sopen <text file>` with input and output terminals opens xtools's own editor on it, ending with it (message 21, `.prd/12-editor.md` §11: the window, or with no display this terminal; above 256 MiB the viewer); a pipe, a script or a launcher (input or output not a terminal), or `SOPEN_LIST` / `SOPEN_AUTOSAVE` / `SOPEN_AUTOEXPORT`, keeps the route that follows. Text file → VS Code when `code` is found; a remote one only when VS Code's Remote - SSH extension is installed (`code --folder-uri` / `--file-uri vscode-remote://ssh-remote+[user@]host/<percent-encoded abs>` by the kind sopen detected, since a bare `--remote` path's kind is guessed from its name; the extension is never installed by sopen), else Zed with `VS Code has no Remote - SSH extension; opening in Zed` on stderr. Without VS Code, Zed (`zed ssh://…` on macOS, `zeditor`/`zed` on Linux). A VS Code launch failure is reported, not followed by Zed. The editor owns Save. The file browser's F4 hands a folder to the same editor the same way, and Shift+F4 a folder or a file (A11); F4 on a text file is xtools's own editor (`.prd/12-editor.md`, message 21). On Linux under KDE Plasma (msg 11) the editor's window that asked for attention is brought to where the user is — the active window's desktop and screen — and activated (§3). |
-| A3 | Image: view + rectangle crop + rectangle pixelize + clipboard copy / cut / paste (msg 12) | Built-in window shows the image; drag draws a rectangle in image pixels; Crop and Pixelize act on it; Cmd/Ctrl+C copies it (the whole image without one) to the system clipboard as a picture, Cmd/Ctrl+X copies it and leaves it in the background colour, Cmd/Ctrl+V pastes the clipboard's picture (Stretch by default, Fit or 1:1) or text into it; Undo; Save writes back to the remote file. |
+| A3 | Image: view + rectangle crop + rectangle pixelize + clipboard copy / cut / paste (msg 12) | Built-in window shows the image; drag draws a rectangle in image pixels; Crop and Pixelize act on it; Cmd/Ctrl+C copies it (the whole image without one) to the system clipboard as a picture, Cmd/Ctrl+X copies it and leaves it in the background colour, Cmd/Ctrl+V pastes the clipboard's picture (Stretch by default, Fit or 1:1) or text into it; `R` / `L` turn it 90° (messages 35–38, §6); Undo; Save writes back to the remote file. |
 | A4 | Video: view + rectangle crop + time cut; cut / copy / paste on the timeline, previewed at once, rendered only on Save (msg 13) | Built-in window plays the video with sound; scrub timeline; a drag on it selects (`I`/`O` set the selection's edges at the playhead); Cmd/Ctrl+C / X / V, Delete, Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z edit the timeline and never start ffmpeg — playback and the paused frame show the edited timeline at once; drag a crop rectangle (Export crops its whole output by it); Save (Cmd/Ctrl+S, F5) renders the edit list with ffmpeg and writes it back over the original after a backup (§5: a local copy of a local file, a hard link beside a remote one) — the edit list only, never the rectangle; Export writes `<stem>.cut-<in>-<out>.<ext>` of the timeline, cropped, next to the original on the remote. |
 | A5 | Audio (mp3/wav): view + time cut; cut / copy / paste, both channels shown, Mono → Stereo (msg 13) | Same window: waveform (a stereo file in two lanes, L and R), play, the same selection and edits, `M` = Mono → Stereo on a mono file (left = right = its channel, heard in playback and written by Save), Save, Export. |
 | A6 | "아무 파일"; binary files open in a hex editor by default, after a dialog (msg 9) | Any other type (a zip, any binary) opens a small dialog before anything is downloaded — name, size, type when the extension says it: Enter = "Open in hex editor" (the default: sopen's hex window, §6a — a remote file is viewed as a stream, with nothing fetched first, [06](06-streaming.md) §7.1); "Save to…" downloads it to a path the owner picks (the download folder by default, never over an existing file); Esc or closing it downloads nothing. `sopen --hex SOURCE` opens any file straight in the hex window. `--app <App>` still opens it in a named local app and uploads it back when the user presses Enter in the terminal. With no display (Linux over ssh) the file is fetched and its path printed, and one line says why. |
@@ -1019,8 +1019,18 @@ prereleases) and, from the first `v*` release on, `sopen` (stable); both link `b
   Pixelize (block size, default 16 px), Undo/Redo (Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z), Cmd/Ctrl+S (F5) Save,
   Shift+Cmd/Ctrl+S Save copy, Alt+Cmd/Ctrl+S (F7) Save As (§5); Esc leaves full screen, else clears the
   rectangle.
+- `R` / `L` turn the picture 90° clockwise / counter-clockwise (messages 35–38, [08](08-viewer.md) §4a) —
+  an edit like the others; the status row says the turn from the file (`90°`, `180°`, `270°`). Turned back
+  (R then L, four R) the picture is the file's again: nothing unsaved, the journal goes. A read-only image
+  turns on screen only. Any picture back at the file's own — R then L, or an Undo back past every edit —
+  is not unsaved: Save is off, closing does not ask, and the journal goes (a Redo brings them back). Save
+  writes a turn alone the standard way ([`research/orientation.md`](research/orientation.md)):
+  a JPEG's or a TIFF's orientation tag (Exif IFD0 0x0112 patched, a minimal APP1 inserted, or IFD0 appended;
+  TIFF tag 274), nothing else of the file changed and nothing said lost — the bytes read back for the tag
+  before they are written, else the pixels are turned and the result says so; PNG, WebP, GIF and BMP the
+  pixels turned exactly. A turn with any other edit is re-encoded as that edit is, upright, its tag reset.
 - Edits are kept in the journal (§5) as operations on the file as last saved — `crop`, `pixelize`, `cut`,
-  `paste` with its picture kept by its hash, `text` — and Restore replays them on the decoded original once its
+  `paste` with its picture kept by its hash, `text`, `turn` with its quarters clockwise — and Restore replays them on the decoded original once its
   SHA-256 equals the journal's. An Undo back past a Save leaves a picture the journal cannot replay: the status
   bar says `unsaved — NOT kept on disk (undone past the last save, …)` until the next Save, and the close
   prompt still guards it ([07](07-streaming-edit.md) §8).
@@ -1437,8 +1447,8 @@ Local only, never sent anywhere. Exists for §10.
 A text editor beyond xtools's own (message 21, `.prd/12-editor.md`: F4 edits a text file of at most
 256 MiB in place; no projects, build, debugger or language servers, no new file, no word wrap while
 editing; VS Code or Zed stays one key away, Shift+F4),
-hex insert / delete or anything else that changes a binary file's size, image edits beyond crop, pixelize and
-clipboard copy / cut / paste (no drawing or text tool, no layers, no filters), media edits beyond the time cut,
+hex insert / delete or anything else that changes a binary file's size, image edits beyond crop, pixelize,
+clipboard copy / cut / paste and the quarter turn (messages 35–38; no drawing or text tool, no layers, no filters), media edits beyond the time cut,
 cut / copy / paste on the timeline, the video crop, (audio only) Mono → Stereo and `sopen stems`' voice / music
 split into new files (msg 13: no fades, gain, mixing, effects, transitions or separately edited audio and video),
 the system clipboard for media, frame-accurate copy without re-encode, directory sync / mounts, file watching,

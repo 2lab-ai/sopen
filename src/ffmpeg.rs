@@ -484,8 +484,9 @@ pub struct Probe {
     /// `(width, height)` of the first video stream that is not an attached picture (cover art),
     /// as coded.
     pub video: Option<(u32, u32)>,
-    /// That stream's display rotation (0, 90, 180 or 270 degrees, from the display matrix or
-    /// the legacy `rotate` tag).
+    /// That stream's display rotation, clockwise (0, 90, 180 or 270 degrees): the display
+    /// matrix's counter-clockwise `rotation` negated, else the legacy `rotate` tag, which was
+    /// clockwise (research A5) — one count for both.
     pub rotation: u32,
     /// `video` as shown: width and height swapped for 90/270. ffmpeg rotates frames before
     /// filters run, so crop rectangles are in these pixels.
@@ -797,7 +798,8 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
                     .into_iter()
                     .flatten()
                     .find_map(|d| d["rotation"].as_f64());
-                rotation = quarter_turns(matrix.or_else(|| num(&s["tags"]["rotate"])));
+                rotation =
+                    quarter_turns(matrix.map(|ccw| -ccw).or_else(|| num(&s["tags"]["rotate"])));
             }
             Some("audio") => {
                 let track = Track {

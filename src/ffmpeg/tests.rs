@@ -403,9 +403,12 @@ fn probe_json() {
     assert_eq!(cover.audio_codec.as_deref(), Some("mp3"));
 }
 
+/// One clockwise count from both conventions (VW-orient, research A5): the display matrix's
+/// `rotation` is counter-clockwise, the legacy `rotate` tag clockwise — a phone's portrait video,
+/// tag 90 or matrix −90, is a quarter clockwise either way.
 #[test]
 fn probe_rotation() {
-    // Display matrix (what ffmpeg 9 writes and reports), either sign.
+    // Display matrix (what ffmpeg 9 writes and reports), either sign: counter-clockwise.
     let matrix = |deg: &str| {
         format!(
             r#"{{"streams":[{{"codec_type":"video","width":640,"height":360,
@@ -413,11 +416,11 @@ fn probe_rotation() {
         )
     };
     for (deg, turns, display) in [
-        ("90", 90, (360, 640)),
-        ("-90", 270, (360, 640)),
+        ("90", 270, (360, 640)),
+        ("-90", 90, (360, 640)),
         ("180", 180, (640, 360)),
         ("-180", 180, (640, 360)),
-        ("270", 270, (360, 640)),
+        ("270", 90, (360, 640)),
         ("0", 0, (640, 360)),
     ] {
         let probe = parse_probe(&matrix(deg)).unwrap();
@@ -425,10 +428,16 @@ fn probe_rotation() {
         assert_eq!(probe.video, Some((640, 360)), "{deg}: coded size stays");
         assert_eq!(probe.display, Some(display), "{deg}");
     }
-    // The legacy tag (older muxers / ffprobe).
+    // The legacy tag (older muxers / ffprobe): clockwise — the same count as matrix −90.
     let tagged = r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,
         "tags":{"rotate":"90"}}]}"#;
-    assert_eq!(parse_probe(tagged).unwrap().display, Some((1080, 1920)));
+    let tagged = parse_probe(tagged).unwrap();
+    assert_eq!(tagged.display, Some((1080, 1920)));
+    assert_eq!(
+        tagged.rotation,
+        parse_probe(&matrix("-90")).unwrap().rotation
+    );
+    assert_eq!(tagged.rotation, 90);
 }
 
 #[test]

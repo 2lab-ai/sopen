@@ -28,6 +28,7 @@
 
 pub mod clip;
 mod file;
+mod orient;
 pub mod probe;
 pub mod walk;
 
@@ -89,8 +90,19 @@ pub struct Doc {
     /// Metadata that could not be read or would be rejected by the encoder, one sentence each
     /// (`ICC profile not kept: …`).
     pub lost: Vec<String>,
-    undo: Vec<DynamicImage>,
-    redo: Vec<DynamicImage>,
+    /// Each picture Undo and Redo bring back, with how it stands to the file.
+    undo: Vec<(DynamicImage, Shape)>,
+    redo: Vec<(DynamicImage, Shape)>,
+    /// How the picture on screen stands to the file (VW-orient).
+    shape: Shape,
+    /// The file's bytes as last written — as opened until a Save lands — for a JPEG or a TIFF:
+    /// what a picture that is the file turned, and nothing else, is saved as, by its orientation
+    /// tag alone ([`orient`]). `None` for other formats, and where a Save landed whose bytes this
+    /// picture does not know.
+    source: Option<Arc<Vec<u8>>>,
+    /// A read-only picture's turn, on screen only (owner message 36: a turn is always possible in
+    /// a viewer; nothing of a read-only picture is saved or kept).
+    shown_turn: u8,
     /// Bumped by every change; `saved_rev` is the revision in the original file, `copied_rev`
     /// the one last written by Save copy.
     rev: u64,
@@ -99,6 +111,23 @@ pub struct Doc {
     /// The operations that make the picture from the file as opened or last saved: what the
     /// journal keeps (07 §3).
     trail: Trail,
+}
+
+/// How a picture stands to the file (VW-orient): turned `turned` quarters clockwise from the
+/// file's picture, and — `pure` — nothing else; a crop, a pixelize, a cut or a paste on the way
+/// keeps the turn (none of them turns the frame) and makes it not pure. A pure picture turned 0
+/// is the file's own: nothing to save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    turned: u8,
+    pure: bool,
+}
+
+impl Shape {
+    const FILE: Shape = Shape {
+        turned: 0,
+        pure: true,
+    };
 }
 
 /// One edit as the journal keeps it (07 §3 `edits`, one line each): what it did, with every
@@ -129,6 +158,10 @@ pub enum Edit {
         colour: clip::Colour,
         size: clip::TextSize,
         text: String,
+    },
+    /// The picture turned `quarters` quarters clockwise (`R` 1, `L` 3; VW-orient).
+    Turn {
+        quarters: u8,
     },
 }
 
@@ -230,6 +263,9 @@ impl Edit {
     /// refused here first.
     fn fits(&self, (w, h): (u32, u32)) -> Result<(u32, u32)> {
         let rect = match self {
+            Edit::Turn { quarters: 1 | 3 } => return Ok((h, w)),
+            Edit::Turn { quarters: 2 } => return Ok((w, h)),
+            Edit::Turn { quarters } => bail!("a turn of {quarters} quarters"),
             Edit::Crop { rect }
             | Edit::Pixelize { rect, .. }
             | Edit::Cut { rect, .. }
@@ -260,6 +296,7 @@ impl Edit {
     pub fn line(&self) -> Result<String> {
         let at = |[x, y, w, h]: [u32; 4]| format!("{x},{y},{w},{h}");
         Ok(match self {
+            Edit::Turn { quarters } => format!("turn {quarters}"),
             Edit::Crop { rect } => format!("crop {}", at(*rect)),
             Edit::Pixelize { rect, block } => format!("pixelize {},{block}", at(*rect)),
             Edit::Cut { rect, fill } => format!("cut {},{}", at(*rect), colour_text(*fill)),
@@ -301,6 +338,14 @@ impl Edit {
         paste: &mut dyn FnMut(&journal::Sha) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let (word, rest) = line.split_once(' ').context("an edit with no fields")?;
+        if word == "turn" {
+            let quarters = rest
+                .parse()
+                .ok()
+                .filter(|q| (1..=3).contains(q))
+                .with_context(|| format!("'{rest}' is not a turn (1, 2 or 3 quarters)"))?;
+            return Ok(Edit::Turn { quarters });
+        }
         // The text is the last field and may hold commas.
         let fields: Vec<&str> = match word {
             "text" => rest.splitn(7, ',').collect(),
@@ -909,6 +954,9 @@ impl Doc {
         } else {
             None
         };
+        // A turn alone is written into these bytes' orientation tag (VW-orient).
+        let source = matches!(format, ImageFormat::Jpeg | ImageFormat::Tiff)
+            .then(|| Arc::new(bytes.to_vec()));
         Ok(Self {
             img,
             format,
@@ -919,6 +967,9 @@ impl Doc {
             lost,
             undo: Vec::new(),
             redo: Vec::new(),
+            shape: Shape::FILE,
+            source,
+            shown_turn: 0,
             rev: 0,
             saved_rev: 0,
             copied_rev: 0,
@@ -929,6 +980,10 @@ impl Doc {
     /// "Save will not keep: XMP, 2 text chunks; ICC profile not kept: …", or `None` when Save
     /// keeps everything sopen read. Shown when the image opens.
     pub fn not_kept_line(&self) -> Option<String> {
+        // A turn alone, written into the orientation tag, loses nothing.
+        if self.tag_route().is_some() {
+            return None;
+        }
         let mut parts = Vec::new();
         if !self.foreign.is_empty() {
             parts.push(format!("Save will not keep: {}", self.foreign.join(", ")));
@@ -940,6 +995,33 @@ impl Doc {
     /// An encoder for the current image that runs anywhere (the window runs it on a worker
     /// thread): same format and metadata, and the notes about what the result does not keep.
     pub fn encoder(&self) -> impl FnOnce() -> Result<Encoded> + Send + 'static {
+        self.save_encoder().0
+    }
+
+    /// The file's bytes and where their orientation tag is, when the picture is the file turned
+    /// and nothing else, and its format turns by the tag (JPEG, TIFF): what Save writes then —
+    /// those bytes with the tag turned, nothing re-encoded (VW-orient, research's B rows).
+    fn tag_route(&self) -> Option<(Arc<Vec<u8>>, orient::Tagged)> {
+        if !self.shape.pure || self.shape.turned == 0 || self.read_only.is_some() {
+            return None;
+        }
+        let source = self.source.clone()?;
+        let tagged = orient::tagged(&source, self.format)?;
+        Some((source, tagged))
+    }
+
+    /// [`Doc::encoder`], and where its output is left for [`Doc::landed`] (a JPEG's or a TIFF's:
+    /// the next turn alone is written into those bytes, once they are the file's).
+    pub(super) fn save_encoder(
+        &self,
+    ) -> (impl FnOnce() -> Result<Encoded> + Send + 'static, Landing) {
+        let landing = Landing::default();
+        let left = landing.clone();
+        let keeps = self.source.is_some();
+        let tag = self.tag_route().map(|(source, at)| {
+            let value = orient::turned(at.value, self.shape.turned);
+            (source, at, value)
+        });
         let (img, format) = (self.img.clone(), self.format);
         let (icc, exif) = (self.icc.clone(), self.exif.clone());
         let mut carried = Vec::new();
@@ -954,24 +1036,123 @@ impl Doc {
                 .cloned(),
         );
         let read_only = self.read_only.clone();
-        move || {
+        let encoder = move || {
             if let Some(reason) = read_only {
                 bail!("read-only — {reason}");
             }
+            let mut fell_back = None;
+            if let Some((source, at, value)) = tag {
+                // Read back before anything is written: the tag the crate reads is the one
+                // meant, on the file as it was too — else the pixels are turned, and said.
+                let tagged = orient::write(&source, at, value).filter(|bytes| {
+                    orientation_of(&source) == image::metadata::Orientation::from_exif(at.value)
+                        && orientation_of(bytes) == image::metadata::Orientation::from_exif(value)
+                });
+                match tagged {
+                    Some(bytes) => {
+                        if keeps {
+                            let _ = left.set(Arc::new(bytes.clone()));
+                        }
+                        return Ok(Encoded::plain(bytes));
+                    }
+                    None => {
+                        fell_back = Some(
+                            "the turn could not be written as the orientation tag: the pixels \
+                             were turned and re-encoded"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
             let mut out = encode(&img, format, icc, exif)?;
+            // The pixels as they are, upright: whatever orientation the file had is reset (an
+            // exit code is not proof — the bytes are read back).
+            let reads = orientation_of(&out.bytes);
+            if reads.is_some_and(|o| o != image::metadata::Orientation::NoTransforms) {
+                bail!(
+                    "the {} would show turned ({reads:?}): not written",
+                    format_name(format)
+                );
+            }
+            if keeps {
+                let _ = left.set(Arc::new(out.bytes.clone()));
+            }
+            carried.extend(fell_back);
             carried.append(&mut out.not_kept);
             out.not_kept = carried;
             Ok(out)
-        }
+        };
+        (encoder, landing)
     }
 
     pub fn size(&self) -> (u32, u32) {
         (self.img.width(), self.img.height())
     }
 
-    /// The state differs from the original file (what Save would write).
+    /// The state differs from the original file (what Save would write): not the file's own
+    /// picture — turned back to it (R then L, four R) is the file's again.
     pub fn dirty(&self) -> bool {
-        self.rev != self.saved_rev
+        self.rev != self.saved_rev && self.shape != Shape::FILE
+    }
+
+    /// The picture's turn from the file's, in quarters clockwise (0–3; VW-orient) — a read-only
+    /// picture's on screen too.
+    pub fn turned(&self) -> u8 {
+        (self.shape.turned + self.shown_turn) % 4
+    }
+
+    /// What the picture on screen is drawn from: a new value whenever its pixels change (an
+    /// edit, Undo, Redo, a read-only picture's turn).
+    pub fn look(&self) -> u64 {
+        self.rev.wrapping_mul(4) | u64::from(self.shown_turn)
+    }
+
+    /// The file is now the picture at the history step `here` says — the one on screen (`true`)
+    /// or one not known (`false`): how every step stands to it.
+    fn reshape(&mut self, here: bool) {
+        let now = self.shape;
+        for (_, shape) in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            match here {
+                true => {
+                    shape.turned = (shape.turned + 4 - now.turned) % 4;
+                    shape.pure &= now.pure;
+                }
+                false => shape.pure = false,
+            }
+        }
+        self.shape = match here {
+            true => Shape::FILE,
+            false => Shape { pure: false, ..now },
+        };
+        // The bytes written are not known here: [`Doc::landed`] gives them.
+        self.source = None;
+    }
+
+    /// A Save of the picture on screen landed, its encoder's output left in `landing`
+    /// ([`Doc::save_encoder`]): those bytes are the file's now — what the next turn alone is
+    /// written into.
+    pub(super) fn landed(&mut self, landing: &Landing) {
+        if self.shape == Shape::FILE {
+            self.source = landing.get().cloned();
+        }
+    }
+
+    /// The file's bytes are `original` (the window's [`ImageFile`] holds them): the copy the
+    /// decode kept for a turn's tag is let go for them, so they are in memory once.
+    pub(super) fn share_source(&mut self, original: &Arc<Vec<u8>>) {
+        if self.source.as_ref().is_some_and(|s| s == original) {
+            self.source = Some(original.clone());
+        }
+    }
+
+    /// A read-only picture's turn on screen taken back (it is editable again: a file at a
+    /// revision shown as itself).
+    pub fn unturn_shown(&mut self) {
+        let back = (4 - self.shown_turn) % 4;
+        if back != 0 {
+            self.img = turned_pixels(&self.img, back);
+        }
+        self.shown_turn = 0;
     }
 
     /// The state is written nowhere — neither the original nor a Save copy (the close prompt).
@@ -992,6 +1173,7 @@ impl Doc {
     /// leaves no edits the journal can write on the file.
     pub fn mark_saved(&mut self, rev: u64) {
         self.saved_rev = rev;
+        self.reshape(rev == self.rev);
         if rev == self.rev {
             self.trail.rebase();
         } else {
@@ -1003,6 +1185,7 @@ impl Doc {
     /// operations on it make the picture (the journal says `NOT kept` until the next Save).
     pub fn unbase(&mut self) {
         self.trail.base = None;
+        self.reshape(false);
     }
 
     /// Where the picture is on the line of its edits, for a Save to take ([`Doc::mark_saved_at`]).
@@ -1015,6 +1198,7 @@ impl Doc {
     /// the picture has moved on since.
     pub fn mark_saved_at(&mut self, rev: u64, spot: Spot) {
         self.saved_rev = rev;
+        self.reshape(rev == self.rev && spot == self.trail.spot());
         self.trail.rebase_to(spot);
     }
 
@@ -1082,6 +1266,7 @@ impl Doc {
             } => self
                 .text_sized(*rect, *size, text, *colour, hangul)
                 .map(drop),
+            Edit::Turn { quarters } => self.turn(*quarters).map(drop),
         }
     }
 
@@ -1109,15 +1294,48 @@ impl Doc {
     }
 
     fn commit(&mut self, next: DynamicImage, op: Edit) {
+        let shape = match op {
+            Edit::Turn { quarters } => Shape {
+                turned: (self.shape.turned + quarters) % 4,
+                ..self.shape
+            },
+            _ => Shape {
+                pure: false,
+                ..self.shape
+            },
+        };
         self.trail.commit(op);
         let prev = std::mem::replace(&mut self.img, next);
-        self.undo.push(prev);
+        self.undo
+            .push((prev, std::mem::replace(&mut self.shape, shape)));
         self.redo.clear();
-        let mut bytes: usize = self.undo.iter().map(|i| i.as_bytes().len()).sum();
+        let mut bytes: usize = self.undo.iter().map(|(i, _)| i.as_bytes().len()).sum();
         while self.undo.len() > HISTORY_STEPS || (bytes > HISTORY_BYTES && self.undo.len() > 1) {
-            bytes -= self.undo.remove(0).as_bytes().len();
+            bytes -= self.undo.remove(0).0.as_bytes().len();
         }
         self.rev += 1;
+    }
+
+    /// Turns the picture `quarters` quarters clockwise (`R` 1, `L` 3; VW-orient): exact, one
+    /// undo step. A read-only picture turns on screen only (owner message 36: a turn is always
+    /// possible in a viewer) — nothing of it saved.
+    pub fn turn(&mut self, quarters: u8) -> Result<String> {
+        let q = quarters % 4;
+        anyhow::ensure!(q != 0, "a turn of {quarters} quarters");
+        let next = turned_pixels(&self.img, q);
+        let words = match q {
+            1 => "turned 90° clockwise",
+            2 => "turned 180°",
+            _ => "turned 90° counter-clockwise",
+        };
+        if let Some(reason) = &self.read_only {
+            let line = format!("{words}, on screen only — read-only: {reason}");
+            self.img = next;
+            self.shown_turn = (self.shown_turn + q) % 4;
+            return Ok(line);
+        }
+        self.commit(next, Edit::Turn { quarters: q });
+        Ok(words.to_string())
     }
 
     pub fn crop(&mut self, rect: [u32; 4]) -> Result<String> {
@@ -1306,20 +1524,24 @@ impl Doc {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else {
+        let Some((prev, shape)) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(std::mem::replace(&mut self.img, prev));
+        let shape = std::mem::replace(&mut self.shape, shape);
+        self.redo
+            .push((std::mem::replace(&mut self.img, prev), shape));
         self.trail.undo();
         self.rev += 1;
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some((next, shape)) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(std::mem::replace(&mut self.img, next));
+        let shape = std::mem::replace(&mut self.shape, shape);
+        self.undo
+            .push((std::mem::replace(&mut self.img, next), shape));
         self.trail.redo();
         self.rev += 1;
         true
@@ -1331,6 +1553,30 @@ impl Doc {
         self.editable()?;
         self.encoder()()
     }
+}
+
+/// Where a finished Save's encoder left the bytes it made ([`Doc::save_encoder`]).
+pub(super) type Landing = Arc<std::sync::OnceLock<Arc<Vec<u8>>>>;
+
+/// The picture turned `quarters` quarters clockwise: exact, every pixel moved, none changed.
+fn turned_pixels(img: &DynamicImage, quarters: u8) -> DynamicImage {
+    match quarters % 4 {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img.clone(),
+    }
+}
+
+/// The orientation the image crate reads in `bytes` (`None`: a format with none, or bytes it
+/// does not read).
+fn orientation_of(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    decoder.orientation().ok()
 }
 
 /// The pixels converted to what `format`'s encoder accepts, keeping bit depth and alpha where
@@ -1543,6 +1789,16 @@ fn apply_state(doc: &mut Doc, sel: &mut Selection, block: &mut u32, hooks: &Hook
         sel.set(r);
     }
     for op in &state.ops {
+        let quarters = match op {
+            Op::TurnRight => Some(1),
+            Op::TurnLeft => Some(3),
+            Op::Crop | Op::Pixelize => None,
+        };
+        if let Some(quarters) = quarters {
+            doc.turn(quarters)?;
+            sel.clear();
+            continue;
+        }
         let (w, h) = doc.size();
         let rect = sel
             .pixels(Vec2::new(w as f32, h as f32))
@@ -1555,6 +1811,7 @@ fn apply_state(doc: &mut Doc, sel: &mut Selection, block: &mut u32, hooks: &Hook
             Op::Pixelize => {
                 doc.pixelize(rect, *block)?;
             }
+            Op::TurnRight | Op::TurnLeft => {}
         }
     }
     Ok(())
@@ -2131,6 +2388,8 @@ struct ImageWindow {
     /// the picture.
     saving: Arc<file::Saving>,
     save_spot: Spot,
+    /// Where the running Save's encoder leaves its bytes: the file's, once it landed.
+    save_landing: Landing,
     /// A Save whose outcome is unknown: its revision and place, for when the next Save finds
     /// it landed (07 §3.1).
     pending: Option<(u64, Spot)>,
@@ -2195,8 +2454,15 @@ impl ImageWindow {
     /// The window as `open` makes it. `notices` (where earlier copies' unsaved edits went)
     /// and what Save cannot do here are read whole, in the always-visible rows, for the whole
     /// session; the one-line status is for short news.
-    fn new(file: ImageFile, doc: Doc, sel: Selection, block: u32, notices: Vec<String>) -> Self {
+    fn new(
+        file: ImageFile,
+        mut doc: Doc,
+        sel: Selection,
+        block: u32,
+        notices: Vec<String>,
+    ) -> Self {
         let can_replace = file.can_replace();
+        doc.share_source(&file.original);
         // Looked up only when text is pasted, but enumerating the fonts takes a moment.
         fonts::prefetch();
         let has_alpha = doc.img.color().has_alpha();
@@ -2268,6 +2534,7 @@ impl ImageWindow {
             basis,
             saving: file::Saving::new(),
             save_spot: Spot { at: 0, era: 0 },
+            save_landing: Landing::default(),
             pending: None,
             scripted: false,
             script: Default::default(),
@@ -2869,8 +3136,39 @@ impl ImageWindow {
         if self.held_back() {
             return;
         }
+        let turned = self.doc.turned();
         if self.doc.undo() {
             self.status = Status::info("undone");
+            self.reframed(turned);
+        }
+    }
+
+    /// `R` / `L` (VW-orient): the picture turned `quarters` quarters clockwise — an edit, so not
+    /// while a Save holds them.
+    fn turn(&mut self, quarters: u8) {
+        if self.held_back() {
+            return;
+        }
+        let turned = self.doc.turned();
+        match self.doc.turn(quarters) {
+            Ok(line) => {
+                self.status = Status::info(line);
+                self.reframed(turned);
+            }
+            Err(e) => self.status = Status::error(format!("{e:#}")),
+        }
+    }
+
+    /// The picture's frame turned since it was `turned` (a turn, or Undo / Redo across one): a
+    /// rectangle drawn in the old frame means other pixels now, so it goes, and the zoom and the
+    /// pan start again — contain or fill as before, for the turned size.
+    fn reframed(&mut self, turned: u8) {
+        if self.doc.turned() != turned {
+            self.sel.clear();
+            self.view = View {
+                fill: self.view.fill,
+                ..View::default()
+            };
         }
     }
 
@@ -3006,8 +3304,10 @@ impl ImageWindow {
         if self.held_back() {
             return;
         }
+        let turned = self.doc.turned();
         if self.doc.redo() {
             self.status = Status::info("redone");
+            self.reframed(turned);
         }
     }
 
@@ -3072,7 +3372,8 @@ impl ImageWindow {
             return;
         }
         self.queued = None;
-        let encoder = self.doc.encoder();
+        let (encoder, landing) = self.doc.save_encoder();
+        self.save_landing = landing;
         let file = self.file.clone();
         let kept = self.kept_temp.take();
         let (copy, save_as) = match kind {
@@ -3168,6 +3469,7 @@ impl ImageWindow {
         let close_after = match &result {
             Ok(JobDone::Saved(Saved::Written { notes, .. })) => {
                 self.doc.mark_saved_at(job.rev, self.save_spot);
+                self.doc.landed(&self.save_landing);
                 self.landed();
                 self.pending = None;
                 matches!(job.kind, JobKind::Save { close_after: true }) && notes.is_empty()
@@ -3365,6 +3667,14 @@ impl ImageWindow {
         // size) has the typing.
         if !ctx.egui_wants_keyboard_input() && super::hex::bare_key(ctx, Key::F5) {
             self.start(ctx, JobKind::Save { close_after: false });
+        }
+        // `R` / `L` turn a quarter clockwise / counter-clockwise (VW-orient) — exactly these:
+        // Shift+L is the video's loop, and a held key turns once.
+        if zoom::pressed_once(ctx, Key::R, egui::Modifiers::NONE) {
+            self.turn(1);
+        }
+        if zoom::pressed_once(ctx, Key::L, egui::Modifiers::NONE) {
+            self.turn(3);
         }
         if plain_key(ctx, Key::C) {
             self.crop();
@@ -3626,9 +3936,10 @@ impl ImageWindow {
         let (w, h) = self.doc.size();
         ui.horizontal(|ui| {
             ui.monospace(format!(
-                "{w}×{h} {} · {}",
+                "{w}×{h} {} · {}{}",
                 format_name(self.doc.format),
-                self.view.said(zoom)
+                self.view.said(zoom),
+                turned_text(self.doc.turned())
             ));
             if let Some([x, y, rw, rh]) = self.rect() {
                 ui.separator();
@@ -3674,7 +3985,7 @@ impl ImageWindow {
         if self.tex_in != textures_of(ctx) {
             self.tex = None;
         }
-        if self.tex_rev != Some(self.doc.rev()) || self.tex.is_none() {
+        if self.tex_rev != Some(self.doc.look()) || self.tex.is_none() {
             let max = ctx.input(|i| i.max_texture_side) as u32;
             let (w, h) = self.doc.size();
             // A picture bigger than the GPU's texture limit is shown downscaled; edits still
@@ -3702,7 +4013,7 @@ impl ImageWindow {
                     self.tex_in = textures_of(ctx);
                 }
             }
-            self.tex_rev = Some(self.doc.rev());
+            self.tex_rev = Some(self.doc.look());
         }
         self.tex.as_ref().expect("just set").id()
     }
@@ -3715,7 +4026,7 @@ impl ImageWindow {
     /// pixels.
     fn terminal_picture(&mut self) -> super::cells::Picture {
         let fitted = self.preview && self.shown.is_some();
-        let rev = self.doc.rev();
+        let rev = self.doc.look();
         match &self.in_terminal {
             Some((r, f, picture)) if *r == rev && *f == fitted => return picture.clone(),
             _ => {}
@@ -3795,7 +4106,11 @@ impl ImageWindow {
     /// scales the picture to its region by its own cell's pixels, which the window does not know.
     fn status_cells(&mut self, ui: &mut egui::Ui) {
         let (w, h) = self.doc.size();
-        let mut parts = vec![format!("{w}×{h} {}", format_name(self.doc.format))];
+        let mut parts = vec![format!(
+            "{w}×{h} {}{}",
+            format_name(self.doc.format),
+            turned_text(self.doc.turned())
+        )];
         if let Some([x, y, rw, rh]) = self.rect() {
             parts.push(format!("rect {x},{y} {rw}×{rh}"));
         }
@@ -4224,7 +4539,14 @@ impl super::Window for ImageWindow {
                 }
             }
             (true, kept) => self.at_revision = kept,
-            (false, Some(own)) => self.doc.read_only = own,
+            (false, Some(own)) => {
+                // Its turn on screen was a read-only picture's: not an edit of this one, once it
+                // is editable again (an animated one stays read-only, and turned).
+                if own.is_none() {
+                    self.doc.unturn_shown();
+                }
+                self.doc.read_only = own;
+            }
             (false, None) => {}
         }
     }
@@ -4279,6 +4601,15 @@ impl super::Window for ImageWindow {
     }
 }
 
+/// The status row's word for the picture's turn from the file's (VW-orient): ` · 90°`, or
+/// nothing when it is not turned.
+fn turned_text(quarters: u8) -> String {
+    match quarters % 4 {
+        0 => String::new(),
+        q => format!(" · {}°", 90 * u32::from(q)),
+    }
+}
+
 /// The image window's keys that are not F-keys, for its key help (F1, 08 §4a): the view's,
 /// the folder's arrows, the rectangle's. `one`: a window of its own (1 is 100 % there).
 fn key_lines(one: bool) -> Vec<(String, String)> {
@@ -4291,6 +4622,10 @@ fn key_lines(one: bool) -> Vec<(String, String)> {
                 "A rectangle (handles resize it, its inside moves it)",
             ),
             ("C · P", "Crop · pixelize the rectangle"),
+            (
+                "R · L",
+                "Turn 90° clockwise · counter-clockwise (an edit; Save writes it)",
+            ),
             ("Esc", "Leave full screen; else clear the rectangle"),
         ]
         .map(|(k, w)| (k.to_string(), w.to_string())),
@@ -5057,6 +5392,8 @@ struct Streaming {
     /// The view the folder's image before this one had (08 §4a), for the image window it
     /// becomes; told only to an image a folder step opened ([`super::Window::keep`]).
     kept: super::Kept,
+    /// `R` / `L` taken while it loads, in quarters clockwise (VW-orient).
+    turns: u8,
     /// A folder step opened it: a file that does not decode says so in place and the arrows
     /// move on ([`Broken`]), rather than giving way to the hex window, where they move a cursor.
     stepped: bool,
@@ -5133,6 +5470,7 @@ impl Streaming {
             hex_opening: None,
             step: None,
             kept: super::Kept::default(),
+            turns: 0,
             stepped: false,
             broken: None,
             told: None,
@@ -5339,6 +5677,11 @@ impl Streaming {
         window.preview = self.preview;
         window.shown = loaded.shown.filter(|_| self.preview);
         super::Window::set_read_only(&mut window, self.read_only);
+        // `R` / `L` pressed while it loaded (VW-orient): as if pressed now — an edit, or on
+        // screen only for a read-only picture.
+        if self.turns != 0 {
+            window.turn(self.turns);
+        }
         // The view as it is now — a folder step's, or `F` / `0` pressed while it loaded.
         super::Window::keep(&mut window, self.kept);
         self.tex = None;
@@ -5428,6 +5771,13 @@ impl Streaming {
             // `0` while it loads: the image comes contained or filling as it says.
             if zoom::pressed_once(&ctx, Key::Num0, egui::Modifiers::NONE) {
                 self.kept.fill = !self.kept.fill;
+            }
+            // `R` / `L` while it loads: the image comes turned by them, as an edit (VW-orient).
+            if zoom::pressed_once(&ctx, Key::R, egui::Modifiers::NONE) {
+                self.turns = (self.turns + 1) % 4;
+            }
+            if zoom::pressed_once(&ctx, Key::L, egui::Modifiers::NONE) {
+                self.turns = (self.turns + 3) % 4;
             }
             if leave {
                 self.kept.full = !self.kept.full;
@@ -6063,6 +6413,9 @@ mod edit_tests;
 
 #[cfg(test)]
 mod trail_tests;
+
+#[cfg(test)]
+mod turn_tests;
 
 #[cfg(test)]
 mod save_tests;

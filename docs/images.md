@@ -20,6 +20,7 @@ it, dragging inside moves it), then:
 | `⌘C` (Ctrl+C on Linux) | copy the rectangle — or, with none, the whole image — to the clipboard as a picture |
 | `⌘X` | cut: copy the rectangle, then fill it with the background colour; the rest of the picture is untouched |
 | `⌘V` | paste into the rectangle: a picture as the toolbar's **Paste** choice says (**Stretch**, the default, to the rectangle's size; **Fit** keeps its aspect, centred, the rest in the background colour; **1:1** unscaled at the rectangle's top-left, cut off at its edges), text in the **Text** colour, wrapped to the rectangle's width and as large as fits. With no rectangle a picture goes 1:1 at the top-left, text at the top-left in letters a tenth of the image's height, and what was pasted becomes the rectangle |
+| `R` / `L` | turn the picture 90° clockwise / counter-clockwise — an edit (unsaved, undoable, kept); the status row says `90°`, `180°` or `270°`; turned back (`R` then `L`, four `R`) it is the file again. A rectangle drawn before goes |
 | `Esc` | clear the rectangle |
 | `⌘Z` / `⇧⌘Z` (Ctrl on Linux) | undo / redo |
 | `⌘S` or `F5` | Save: the original is first backed up locally (path printed), then overwritten in place in the same format (PNG, WebP, BMP, TIFF lossless; JPEG quality 95). A server without `posix-rename@openssh.com` cannot replace a file safely: Save is off there, Save copy works. While it runs nothing is edited; `Esc` stops it before the original is replaced |
@@ -43,7 +44,14 @@ a file over 512 MiB) first says how much it needs and what this machine has, and
 bytes in the hex editor.
 A file that does not decode opens in the hex editor, saying why.
 
-Animated GIF/PNG/WebP and multi-page TIFF open read-only (first frame / page; `⌘C` still copies).
+Save writes a turn the standard way, by what the turn alone needs: a JPEG or a TIFF keeps every
+byte of its picture and changes only its orientation tag (Exif `Orientation`, TIFF tag 274 — two
+bytes, or a small Exif block added where there was none), which every viewer applies; PNG, WebP,
+GIF and BMP are turned pixel for pixel (lossless). A turn with any other edit is saved as that edit
+is, the pixels turned and the tag reset, as before.
+
+Animated GIF/PNG/WebP and multi-page TIFF open read-only (first frame / page; `⌘C` still copies);
+`R` / `L` turn them on screen only.
 Closing with unsaved changes asks first. Save keeps the ICC profile and Exif where the format
 holds them; anything it cannot keep (XMP, text chunks, IPTC, comments) is named in the window when
 the image opens and again in the result line.

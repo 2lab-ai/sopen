@@ -158,6 +158,28 @@ fn drag_selects_image_pixels_at_fit_zoom_and_c_crops_there() {
     assert_eq!(fx.rect(), None, "the rectangle goes with the crop");
 }
 
+/// VW-orient: after `R` the picture's frame is the turned one — 80×120 contained afresh — and a
+/// rectangle drawn on it lands on the turned pixels: the crop's first pixel is the one the
+/// original had near its bottom-left (turned (10, 20) is original (20, 149)).
+#[test]
+fn after_r_a_drag_selects_the_turned_pixels() {
+    let mut fx = open();
+    fx.key(Key::R, Modifiers::NONE);
+    fx.settle();
+    assert_eq!(fx.win.doc.size(), (H, W));
+    let map = fx.win.map.unwrap();
+    assert!((map.disp.width() / map.disp.height() - H as f32 / W as f32).abs() < 0.01);
+    fx.select((10.0, 20.0), (40.0, 60.0));
+    assert_eq!(fx.rect(), Some([10, 20, 30, 40]));
+    fx.key(Key::C, Modifiers::NONE);
+    assert_eq!(fx.win.doc.size(), (30, 40));
+    assert_eq!(fx.win.doc.img.get_pixel(0, 0).0[..2], [20, 149]);
+    // The rectangle drawn before a turn means other pixels after it: it goes.
+    fx.select((0.0, 0.0), (10.0, 10.0));
+    fx.key(Key::L, Modifiers::NONE);
+    assert_eq!(fx.rect(), None);
+}
+
 #[test]
 fn drag_selects_image_pixels_after_zoom_and_pan() {
     let mut fx = open();
