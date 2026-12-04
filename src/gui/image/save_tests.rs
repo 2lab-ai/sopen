@@ -2921,3 +2921,77 @@ fn a_turn_found_landed_is_the_base_of_the_next_turns_tag() {
     let changed = now.iter().zip(&landed).filter(|(a, b)| a != b).count();
     assert!(changed <= 2, "the tag, not a re-encode: {changed} bytes");
 }
+
+/// Review round 2, M1 again: a Save cut off before anything landed (the temp's create got no
+/// reply), its outcome unknown, keeps the turn a turn — the next Save, which finds it did not
+/// land, writes the original's tag (two bytes), never a silent re-encode; on a multi-picture
+/// JPEG the other pictures stay.
+#[test]
+fn a_turn_after_a_save_of_unknown_outcome_is_still_written_as_its_tag() {
+    use super::orient::tests::{mp_pictures, mpo};
+    for (name, original) in [
+        ("shot.jpg", super::turn_tests::jpeg_tagged(1)),
+        ("mpo.jpg", mpo(None, false)),
+    ] {
+        let mut rig = rig_of(Side::Local, name, &original).unwrap();
+        rig.key(Key::R, Modifiers::NONE);
+        rig.cut(Cut::CreateNoReply);
+        rig.save();
+        assert!(rig.win.pending.is_some(), "{name}: the outcome is unknown");
+        assert_eq!(
+            std::fs::read(&rig.path).unwrap(),
+            original,
+            "{name}: not landed"
+        );
+        rig.cut(Cut::None);
+        rig.save();
+        let now = std::fs::read(&rig.path).unwrap();
+        assert_eq!(
+            super::orient::tests::orientation_of_bytes(&now),
+            image::metadata::Orientation::Rotate90,
+            "{name}: {}",
+            rig.win.status.text
+        );
+        if name == "shot.jpg" {
+            assert_eq!(now.len(), original.len(), "{name}: {}", rig.win.status.text);
+            let changed = now.iter().zip(&original).filter(|(a, b)| a != b).count();
+            assert!(
+                changed <= 2,
+                "{name}: the tag, not a re-encode: {changed} bytes"
+            );
+        } else {
+            assert_eq!(
+                mp_pictures(&now),
+                mp_pictures(&original),
+                "{name}: all kept"
+            );
+        }
+    }
+}
+
+/// Review round 2: a turn's Save found landed is a pure turn of the file from then on — Undo and
+/// Save write the original's bytes back (the tag back to 1), not a re-encode.
+#[test]
+fn undo_after_a_turn_found_landed_saves_the_original_bytes() {
+    let original = super::turn_tests::jpeg_tagged(1);
+    let mut rig = rig_of(Side::Local, "shot.jpg", &original).unwrap();
+    rig.key(Key::R, Modifiers::NONE);
+    rig.cut(Cut::RenameReplyLost);
+    rig.save();
+    rig.cut(Cut::None);
+    rig.save();
+    assert!(
+        rig.win.status.text.contains("landed (found now)"),
+        "{}",
+        rig.win.status.text
+    );
+    rig.key(Key::Z, command(false));
+    assert!(rig.win.doc.unsaved());
+    rig.save();
+    assert_eq!(
+        std::fs::read(&rig.path).unwrap(),
+        original,
+        "{}",
+        rig.win.status.text
+    );
+}

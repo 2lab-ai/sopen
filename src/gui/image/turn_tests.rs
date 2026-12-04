@@ -5,7 +5,7 @@
 //! exactly; a turn with any other edit re-encoded upright.
 
 use super::edit_tests::{current, journal_dirs, window_on};
-use super::orient::tests::{mpo, quadrants};
+use super::orient::tests::{mpo, mpo_of, quadrants, Layout};
 use super::*;
 use crate::gui::testkit::{command, Driver};
 use eframe::egui::{Event, Key, Modifiers};
@@ -615,4 +615,62 @@ fn a_multi_picture_jpegs_turn_is_its_tag_or_refused() {
     // A crop is today's re-encode, as before.
     doc.crop([0, 0, 10, 10]).unwrap();
     assert!(doc.encode().is_ok());
+}
+
+/// Review round 2 (gpt-6): a multi-picture JPEG whose Exif the tag cannot take (a LONG
+/// orientation) and whose APP2 has fill bytes before its marker is still known to hold more
+/// pictures — a turn's Save refuses, never turning the pixels; so does one whose MP entry array
+/// lies outside its APP2.
+#[test]
+fn a_multi_picture_jpeg_the_tag_cannot_take_is_refused_not_re_encoded() {
+    let mut long = b"MM\0*".to_vec();
+    long.extend_from_slice(&8u32.to_be_bytes());
+    long.extend_from_slice(&1u16.to_be_bytes());
+    long.extend_from_slice(&[0x01, 0x12, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1]);
+    long.extend_from_slice(&0u32.to_be_bytes());
+    for (case, layout) in [
+        (
+            "padded APP2, LONG orientation",
+            Layout {
+                exif: Some(long),
+                fill: 2,
+                ..Layout::default()
+            },
+        ),
+        (
+            "entry array outside the APP2",
+            Layout {
+                table_in_com: true,
+                ..Layout::default()
+            },
+        ),
+    ] {
+        let bytes = mpo_of(layout);
+        assert!(orient::multi_image(&bytes), "{case}");
+        let mut doc = Doc::decode(&bytes).unwrap();
+        doc.turn(1).unwrap();
+        let refused = doc.encode().expect_err(case).to_string();
+        assert!(
+            refused.contains("more images than the one shown"),
+            "{case}: {refused}"
+        );
+    }
+}
+
+/// Review round 2 (opus): opening a multi-picture JPEG says what a Save of any other edit does
+/// not keep — its other pictures — and a turn alone, which keeps them, says nothing.
+#[test]
+fn a_multi_picture_jpeg_says_its_other_pictures_are_not_kept_but_by_a_turn() {
+    let mut doc = Doc::decode(&mpo(None, false)).unwrap();
+    let line = doc.not_kept_line().unwrap_or_default();
+    assert!(line.contains("MPF"), "{line}");
+    doc.turn(1).unwrap();
+    assert_eq!(doc.not_kept_line(), None);
+    doc.crop([0, 0, 10, 10]).unwrap();
+    let out = doc.encode().unwrap();
+    assert!(
+        out.not_kept.iter().any(|n| n.contains("MPF")),
+        "{:?}",
+        out.not_kept
+    );
 }

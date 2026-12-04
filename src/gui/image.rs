@@ -103,6 +103,10 @@ pub struct Doc {
     /// A read-only picture's turn, on screen only (owner message 36: a turn is always possible in
     /// a viewer; nothing of a read-only picture is saved or kept).
     shown_turn: u8,
+    /// A Save whose outcome is unknown may have landed (07 §3.1): until it is found, or found
+    /// not to have, no picture is known to be the file's — the shapes and the file's bytes stay
+    /// what they were, so the next Save writes a turn the same way.
+    unknown: bool,
     /// Bumped by every change; `saved_rev` is the revision in the original file, `copied_rev`
     /// the one last written by Save copy.
     rev: u64,
@@ -737,7 +741,14 @@ fn webp_foreign(b: &[u8]) -> Vec<String> {
 pub fn foreign_metadata(bytes: &[u8], format: ImageFormat) -> Vec<String> {
     match format {
         ImageFormat::Png => png_foreign(bytes),
-        ImageFormat::Jpeg => jpeg_foreign(bytes),
+        ImageFormat::Jpeg => {
+            let mut out = jpeg_foreign(bytes);
+            // A Save of any edit but a turn alone writes the shown picture only (VW-orient).
+            if orient::multi_image(bytes) {
+                out.push("the other pictures (MPF — a gain map or a second picture)".to_string());
+            }
+            out
+        }
         ImageFormat::Tiff => tiff_foreign(bytes),
         ImageFormat::WebP => webp_foreign(bytes),
         _ => Vec::new(),
@@ -970,6 +981,7 @@ impl Doc {
             shape: Shape::FILE,
             source,
             shown_turn: 0,
+            unknown: false,
             rev: 0,
             saved_rev: 0,
             copied_rev: 0,
@@ -1104,7 +1116,7 @@ impl Doc {
     /// The state differs from the original file (what Save would write): not the file's own
     /// picture — turned back to it (R then L, four R) is the file's again.
     pub fn dirty(&self) -> bool {
-        self.rev != self.saved_rev && self.shape != Shape::FILE
+        self.rev != self.saved_rev && (self.shape != Shape::FILE || self.unknown)
     }
 
     /// The picture's turn from the file's, in quarters clockwise (0–3; VW-orient) — a read-only
@@ -1142,9 +1154,16 @@ impl Doc {
 
     /// A Save whose outcome is unknown may have landed (07 §3.1): no picture on the line is known
     /// to be the file's until it is found — Undo back to the opened picture is not clean. The
-    /// line of edits stays as it was: the journal keeps them against the file as before.
+    /// line of edits, the shapes and the file's bytes stay as they were: the journal keeps the
+    /// edits against the file as before, and the next Save — which reconciles that one first —
+    /// writes a turn into the tag as before.
     pub fn file_unknown(&mut self) {
-        self.reshape(false);
+        self.unknown = true;
+    }
+
+    /// That Save is known not to have landed (its record went): the file is what it was.
+    pub fn file_known(&mut self) {
+        self.unknown = false;
     }
 
     /// A Save of the picture on screen landed, its encoder's output left in `landing`
@@ -1182,6 +1201,7 @@ impl Doc {
     /// leaves no edits the journal can write on the file.
     pub fn mark_saved(&mut self, rev: u64) {
         self.saved_rev = rev;
+        self.unknown = false;
         self.reshape(rev == self.rev);
         if rev == self.rev {
             self.trail.rebase();
@@ -1194,6 +1214,7 @@ impl Doc {
     /// operations on it make the picture (the journal says `NOT kept` until the next Save).
     pub fn unbase(&mut self) {
         self.trail.base = None;
+        self.unknown = false;
         self.reshape(false);
     }
 
@@ -1207,6 +1228,7 @@ impl Doc {
     /// the picture has moved on since.
     pub fn mark_saved_at(&mut self, rev: u64, spot: Spot) {
         self.saved_rev = rev;
+        self.unknown = false;
         self.reshape(rev == self.rev && spot == self.trail.spot());
         self.trail.rebase_to(spot);
     }
@@ -3551,6 +3573,7 @@ impl ImageWindow {
                 } else {
                     self.pending = None;
                     self.pending_landing = None;
+                    self.doc.file_known();
                 }
                 false
             }
@@ -4584,7 +4607,12 @@ impl super::Window for ImageWindow {
                 }
             }
             (true, kept) => self.at_revision = kept,
-            (false, Some(own)) => self.doc.read_only = own,
+            (false, Some(own)) => {
+                // Never reached: nothing tells a file at a revision it is editable again. Were it,
+                // a turn on screen would have to be taken back first.
+                debug_assert_eq!(self.doc.shown_turn, 0, "a read-only turn on screen");
+                self.doc.read_only = own;
+            }
             (false, None) => {}
         }
     }

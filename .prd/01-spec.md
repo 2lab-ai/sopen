@@ -1031,7 +1031,9 @@ prereleases) and, from the first `v*` release on, `sopen` (stable); both link `b
   said lost — the bytes read back for the tag before they are written; where the tag cannot take it (a
   LONG entry, two of them, two Exif APP1s, BigTIFF) the pixels are turned and the result says so. A JPEG
   holding more images (an MPF APP2: an Ultra HDR gain map, an MPO's second picture) has its MP entries
-  mended for a write that changes its length and every image decoded back; where that cannot be proven
+  — read inside that APP2 alone, NumberOfImages and the entry array agreeing — mended for a write that
+  changes its length and every image decoded back; opening it names the other pictures as what a Save
+  of any other edit does not keep; where that cannot be proven
   Save refuses and says why — never its pixels, which would drop the others. PNG, WebP, GIF and BMP the
   pixels turned exactly. A turn with any other edit is re-encoded as that edit is, upright, its tag reset.
 - Edits are kept in the journal (§5) as operations on the file as last saved — `crop`, `pixelize`, `cut`,

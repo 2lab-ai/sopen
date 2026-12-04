@@ -23,6 +23,11 @@ fn cw(img: &DynamicImage, quarters: u8) -> DynamicImage {
     (0..quarters).fold(img.clone(), |i, _| i.rotate90())
 }
 
+/// The orientation the image crate reads in `bytes` (for the window's tests).
+pub(in crate::gui::image) fn orientation_of_bytes(bytes: &[u8]) -> Orientation {
+    orientation(bytes)
+}
+
 fn orientation(bytes: &[u8]) -> Orientation {
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -347,9 +352,11 @@ fn what_cannot_take_the_tag_losslessly_says_so() {
     assert_eq!(write(&bytes, at, 6), None);
 }
 
-/// A 16×8 picture of its own: the "gain map" or second image an MPF names.
-fn second() -> Vec<u8> {
-    let img = image::RgbImage::from_fn(16, 8, |x, y| image::Rgb([x as u8 * 15, y as u8 * 30, 99]));
+/// A 16×8 picture of its own, the `k`th: a "gain map" or another image an MPF names.
+fn picture(k: u8) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(16, 8, |x, y| {
+        image::Rgb([x as u8 * 15, y as u8 * 30, 40 * k])
+    });
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
         .write_image(img.as_raw(), 16, 8, image::ExtendedColorType::Rgb8)
@@ -357,36 +364,94 @@ fn second() -> Vec<u8> {
     out
 }
 
+/// How a multi-picture fixture is laid out ([`mpo_of`]).
+#[derive(Clone, Default)]
+pub(in crate::gui::image) struct Layout {
+    /// The APP1 Exif's TIFF block, if any.
+    pub exif: Option<Vec<u8>>,
+    /// The MPF APP2 before the APP1 (else after it).
+    pub app2_first: bool,
+    /// The MP directory little-endian (else big-endian).
+    pub little: bool,
+    /// Pictures after the shown one (at least 1).
+    pub more: u8,
+    /// The MP entry array in a COM segment after the APP2, outside it (refused).
+    pub table_in_com: bool,
+    /// Fill bytes (`FF`) before the APP2's marker.
+    pub fill: usize,
+}
+
 /// A multi-picture JPEG (MPF, CIPA DC-007; an Ultra HDR file's layout): the fixture with JFIF's
-/// APP0, `exif` as its APP1 and an MPF APP2 — after the APP1, or before it with `app2_first` —
-/// whose two entries name the shown image (offset 0, its size) and [`second`] appended after its
-/// EOI (offset from the MP header).
-pub(in crate::gui::image) fn mpo(exif: Option<Vec<u8>>, app2_first: bool) -> Vec<u8> {
+/// APP0, the layout's APP1 and an MPF APP2 whose entries name the shown image (offset 0, its
+/// size) and the [`picture`]s appended after its EOI (offsets from the MP header).
+pub(in crate::gui::image) fn mpo_of(layout: Layout) -> Vec<u8> {
+    let n = 1 + usize::from(layout.more.max(1));
+    let little = layout.little;
+    let long = |v: u32| {
+        if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
+    };
+    let word = |v: u16| {
+        if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
+    };
     let primary = jpeg(None);
     let app0_end = 4 + u16::from_be_bytes([primary[4], primary[5]]) as usize;
-    let app1 = exif.map(|t| {
+    let app1 = layout.exif.map(|t| {
         let mut seg = vec![0xFF, 0xE1];
         seg.extend_from_slice(&((t.len() + 8) as u16).to_be_bytes());
         seg.extend_from_slice(b"Exif\0\0");
         seg.extend_from_slice(&t);
         seg
     });
-    // MP header: byte order, IFD at 8 with three entries, the two MP entries after it.
-    let mut h = b"MM\0*".to_vec();
-    h.extend_from_slice(&8u32.to_be_bytes());
-    h.extend_from_slice(&3u16.to_be_bytes());
-    h.extend_from_slice(&[0xB0, 0x00, 0, 7, 0, 0, 0, 4]);
-    h.extend_from_slice(b"0100");
-    h.extend_from_slice(&[0xB0, 0x01, 0, 4, 0, 0, 0, 1, 0, 0, 0, 2]);
-    h.extend_from_slice(&[0xB0, 0x02, 0, 7, 0, 0, 0, 32, 0, 0, 0, 50]);
-    h.extend_from_slice(&0u32.to_be_bytes());
-    h.extend_from_slice(&[0; 32]);
-    let mut app2 = vec![0xFF, 0xE2];
+    // MP header: byte order, the IFD at 8 with three entries, the entry array after it (or in
+    // the COM after the APP2: past the header's 50 bytes, the APP2's end, the COM's 4).
+    let table = 16 * n as u32;
+    let at = if layout.table_in_com { 50 + 4 } else { 50 };
+    let mut h = if layout.little {
+        b"II*\0".to_vec()
+    } else {
+        b"MM\0*".to_vec()
+    };
+    h.extend_from_slice(&long(8));
+    h.extend_from_slice(&word(3));
+    for (tag, kind, count, value) in [
+        (0xB000u16, 7u16, 4u32, u32::from_be_bytes(*b"0100")),
+        (0xB001, 4, 1, n as u32),
+        (0xB002, 7, table, at),
+    ] {
+        h.extend_from_slice(&word(tag));
+        h.extend_from_slice(&word(kind));
+        h.extend_from_slice(&long(count));
+        match tag {
+            0xB000 => h.extend_from_slice(b"0100"),
+            _ => h.extend_from_slice(&long(value)),
+        }
+    }
+    h.extend_from_slice(&long(0));
+    let mut com = Vec::new();
+    match layout.table_in_com {
+        true => {
+            com.extend_from_slice(&[0xFF, 0xFE]);
+            com.extend_from_slice(&((table + 2) as u16).to_be_bytes());
+            com.extend(std::iter::repeat_n(0, table as usize));
+        }
+        false => h.extend(std::iter::repeat_n(0, table as usize)),
+    }
+    let mut app2 = vec![0xFF; layout.fill];
+    app2.extend_from_slice(&[0xFF, 0xE2]);
     app2.extend_from_slice(&((h.len() + 6) as u16).to_be_bytes());
     app2.extend_from_slice(b"MPF\0");
     app2.extend_from_slice(&h);
+    app2.extend_from_slice(&com);
     let mut out = primary[..app0_end].to_vec();
-    let segments = match (app1, app2_first) {
+    let segments = match (app1, layout.app2_first) {
         (Some(app1), false) => [app1, app2].concat(),
         (Some(app1), true) => [app2, app1].concat(),
         (None, _) => app2,
@@ -394,34 +459,48 @@ pub(in crate::gui::image) fn mpo(exif: Option<Vec<u8>>, app2_first: bool) -> Vec
     out.extend_from_slice(&segments);
     out.extend_from_slice(&primary[app0_end..]);
     let header = out.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
-    let (primary_len, second) = (out.len(), second());
-    let entry = |out: &mut Vec<u8>, i: usize, attr: u32, size: usize, offset: usize| {
-        let at = header + 50 + 16 * i;
-        out[at..at + 4].copy_from_slice(&attr.to_be_bytes());
-        out[at + 4..at + 8].copy_from_slice(&(size as u32).to_be_bytes());
-        out[at + 8..at + 12].copy_from_slice(&(offset as u32).to_be_bytes());
-    };
-    entry(&mut out, 0, 0x0003_0000, primary_len, 0);
-    entry(&mut out, 1, 0, second.len(), primary_len - header);
-    out.extend_from_slice(&second);
-    assert!(
-        mpf_holds(&out, header),
-        "the fixture's MPF says what it holds"
-    );
+    let more: Vec<Vec<u8>> = (1..n as u8).map(picture).collect();
+    let mut start = out.len();
+    let mut entries = vec![(0x0003_0000u32, out.len(), 0usize)];
+    for p in &more {
+        entries.push((0, p.len(), start - header));
+        start += p.len();
+    }
+    for (i, (attr, size, offset)) in entries.into_iter().enumerate() {
+        let e = header + at as usize + 16 * i;
+        out[e..e + 4].copy_from_slice(&long(attr));
+        out[e + 4..e + 8].copy_from_slice(&long(size as u32));
+        out[e + 8..e + 12].copy_from_slice(&long(offset as u32));
+    }
+    for p in more {
+        out.extend_from_slice(&p);
+    }
+    out
+}
+
+/// [`mpo_of`] big-endian, two pictures, the array in the APP2.
+pub(in crate::gui::image) fn mpo(exif: Option<Vec<u8>>, app2_first: bool) -> Vec<u8> {
+    let out = mpo_of(Layout {
+        exif,
+        app2_first,
+        ..Layout::default()
+    });
+    let mpf = jpeg_segments(&out).unwrap().mpf.unwrap();
+    assert!(mpf_holds(&out, mpf), "the fixture's MPF says what it holds");
     out
 }
 
 /// What an MPF names, read with the image crate: each entry's picture.
-fn mp_pictures(b: &[u8]) -> Vec<image::RgbaImage> {
-    let header = b.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
-    let (entries, big) = mp_entries(b, header).unwrap();
+pub(in crate::gui::image) fn mp_pictures(b: &[u8]) -> Vec<image::RgbaImage> {
+    let mpf = jpeg_segments(b).unwrap().mpf.unwrap();
+    let (entries, big) = mp_entries(b, mpf).unwrap();
     entries
         .iter()
         .map(|&e| {
             let size = u32_at(b, e + 4, big).unwrap();
             let start = match u32_at(b, e + 8, big).unwrap() {
                 0 => 0,
-                offset => header + offset,
+                offset => mpf.header + offset,
             };
             image::load_from_memory(&b[start..start + size])
                 .unwrap()
@@ -469,7 +548,58 @@ fn a_multi_picture_jpegs_tag_write_keeps_its_other_pictures() {
         }
         // Every picture the MPF names reads as before; the second is the same bytes.
         assert_eq!(mp_pictures(&after), pictures, "{case}");
-        assert!(after.ends_with(&second()), "{case}");
+        assert!(after.ends_with(&picture(1)), "{case}");
+    }
+    // Little-endian, three pictures and more, fill bytes before the APP2: the same.
+    let without = exif_block(&[(0x010E, 2, 4, u32::from_be_bytes(*b"hi!\0"))]);
+    for (case, layout) in [
+        (
+            "little-endian, inserted",
+            Layout {
+                little: true,
+                ..Layout::default()
+            },
+        ),
+        (
+            "little-endian, APP2 before the grown Exif",
+            Layout {
+                little: true,
+                app2_first: true,
+                exif: Some(without.clone()),
+                ..Layout::default()
+            },
+        ),
+        (
+            "four pictures, inserted",
+            Layout {
+                more: 3,
+                ..Layout::default()
+            },
+        ),
+        (
+            "three pictures, APP2 before the grown Exif",
+            Layout {
+                more: 2,
+                app2_first: true,
+                exif: Some(without.clone()),
+                ..Layout::default()
+            },
+        ),
+        (
+            "fill bytes before the APP2",
+            Layout {
+                fill: 3,
+                ..Layout::default()
+            },
+        ),
+    ] {
+        let before = mpo_of(layout);
+        let pictures = mp_pictures(&before);
+        let at = tagged(&before, ImageFormat::Jpeg).unwrap();
+        assert!(at.multi(), "{case}");
+        let after = write(&before, at, 6).unwrap_or_else(|| panic!("{case}: refused"));
+        assert_eq!(orientation(&after), Orientation::Rotate90, "{case}");
+        assert_eq!(mp_pictures(&after), pictures, "{case}");
     }
 }
 
@@ -485,6 +615,26 @@ fn a_multi_picture_jpeg_whose_entries_are_wrong_is_refused() {
     let at = tagged(&broken, ImageFormat::Jpeg).unwrap();
     assert!(at.multi());
     assert_eq!(write(&broken, at, 6), None);
+    // Round 2: the entry array outside the APP2 (in a COM after it) — refused, never mended.
+    let outside = mpo_of(Layout {
+        table_in_com: true,
+        ..Layout::default()
+    });
+    let at = tagged(&outside, ImageFormat::Jpeg).unwrap();
+    assert!(at.multi());
+    assert_eq!(write(&outside, at, 6), None, "the table outside the APP2");
+    // NumberOfImages (B001) disagreeing with the entry array's length: refused.
+    let mut disagree = mpo(None, false);
+    let header = disagree.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
+    let images = header + 8 + 2 + 12 + 8;
+    assert_eq!(disagree[images..images + 4], 2u32.to_be_bytes());
+    disagree[images..images + 4].copy_from_slice(&3u32.to_be_bytes());
+    let at = tagged(&disagree, ImageFormat::Jpeg).unwrap();
+    assert_eq!(
+        write(&disagree, at, 6),
+        None,
+        "B001 says 3, the array holds 2"
+    );
     // Two MPF APP2s: not read at all.
     let good = mpo(None, false);
     let app2 = good.windows(4).position(|w| w == b"MPF\0").unwrap() - 4;
