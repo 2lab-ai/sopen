@@ -1760,7 +1760,7 @@ impl std::fmt::Debug for NoMatrix {
 impl std::error::Error for NoMatrix {}
 
 /// A turn alone of an MKV / WebM (VW-orient's roll row): ffmpeg's stream copy of every stream
-/// (`-map 0 -c copy`) with the window's turn as `-display_rotation` — read through the
+/// (`-map 0 -c copy`, `-copyts`) with the window's turn as `-display_rotation` — read through the
 /// `render` URL of a streamed file, a stream cut short failing it as a render's does — then
 /// compared with the file by ffprobe: anything it would not carry refuses the Save.
 fn roll_copy(job: &Job<'_>, staged: &Path) -> Result<()> {
@@ -1769,7 +1769,11 @@ fn roll_copy(job: &Job<'_>, staged: &Path) -> Result<()> {
     let input = media.input.of_kind(Kind::Render);
     let ext = ext_of(media);
     let muxer = crate::ffmpeg::muxer_for(&ext).with_context(|| format!("no muxer for .{ext}"))?;
-    let mut args = input.args();
+    // `-copyts`: every packet at its own time. Without it ffmpeg 8 moves a file that starts
+    // before 0 (AAC's or Opus's priming) later as it copies — packets, chapters and all — which
+    // ffmpeg 9 does not (measured on 8.0.1 and 9.1); with it, both keep the file's times.
+    let mut args: Vec<std::ffi::OsString> = vec!["-copyts".into()];
+    args.extend(input.args());
     args.extend(["-map", "0", "-c", "copy", "-f", muxer].map(Into::into));
     args.push(staged.as_os_str().to_owned());
     let before = input.cuts();

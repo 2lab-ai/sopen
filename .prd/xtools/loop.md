@@ -88,6 +88,10 @@ HR-mergiraf → the rest of X-units. SC-matrix comes before every other SC unit 
   them needed test-only fixes (#101, #102, #103): ffmpeg 9.1 renders a short clip before its first
   progress report, and a dropped stream gives its slot back on a thread of its own. Keep at most
   three compiling units on one machine.
+- CI's Linux check runs on `ubuntu-latest`, which is Ubuntu 26.04 with ffmpeg 8.0.1 (2026-12-05); the Mac and the
+  Linux laptop run ffmpeg 9.x. ffmpeg 8 shifts a stream copy of a file that starts before 0 (audio priming) to
+  start at 0, and 9 does not: #235's Matroska roll copy failed CI only, and `-copyts` cured it. A change to an
+  ffmpeg remux path is checked on ffmpeg 8 before the push (an `ubuntu:26.04` container with apt's ffmpeg).
 - Start no gate with `&` in a shell. A runner started in the background of a non-interactive shell
   inherits SIGINT ignored, and sopen keeps an inherited ignored signal ignored, so the sopen under a
   test never sees its Ctrl-C (2026-11-29: five `tests/cli.rs` tests failed together that way).

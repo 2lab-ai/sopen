@@ -842,6 +842,10 @@ on the way wrote no part here; this part carries them.
     from the close prompt that made a note brought the prompt back with the crop-only text — both
     fixed with tests; one finding (the read-back refusing a cropped Save) was refuted: Save's render
     never crops (`media.rs` `edit_spec(…, None)` at each Save call).
+  - CI (Ubuntu 26.04, ffmpeg 8.0.1) refused the MKV roll test's Save: ffmpeg 8 shifts a stream copy of a
+    file that starts before 0 (AAC priming, −21 ms) to start at 0, chapters too, so the loss check named both
+    chapters; ffmpeg 9 does not shift. `-copyts` keeps every packet's pts, dts, size and data the source's on
+    both (checked in an `ubuntu:26.04` container); the roll tests now compare every packet.
 - **Seen on the way:** x2host's `a_running_git_action_would_be_lost` and x4state's two `enters_while_…_comes_back_run_nothing` under a loaded Mac gate (2026-12-04, x4state's second sighting; alone 5/5); `cut::edit_tests::every_audio_track_is_kept_each_at_its_rate` (a CodecDelay of 528116928224306 samples, `edit_tests.rs:84`; not confirmed: its byte scan for `0x56 0xAA` can match a random Matroska UID — a test bug, F-codecdelay-scan); media's `a_lost_reply_keeps_the_link_and_the_next_save_finds_it_landed` once in a full Linux run (`save_tests.rs:449`, alone 5/5); s5's `d8_esc_during_a_deep_scan_closes_at_once_and_lists_nothing_more` 1.083 s past its wall-clock bound (alone 0.61 s). F-timing's row records them.
 
 ### Closed rows

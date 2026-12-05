@@ -339,25 +339,19 @@ pub(super) fn first_frame(tools: &Tools, path: &Path) -> String {
     quarters_of(&out.stdout, size)
 }
 
-/// Every stream's packets, hashed (`-f streamhash`): the same before and after means not one
-/// packet of picture, sound or subtitles changed. The side data ffmpeg hands with a packet
-/// (`, S=…`: a display matrix read from the container is put on the first) is not the
-/// packet's.
+/// Every packet of every stream as ffprobe reads it from the file — its stream, pts, dts, size
+/// and an MD5 of its data, one line each, nothing remuxed on the way: the same before and after
+/// means not one packet of picture, sound or subtitles changed, nor moved in time (ffmpeg 8's
+/// stream copy moved a file that starts before 0 — AAC's or Opus's priming — later, chapters
+/// and all; PR #235's Ubuntu CI). The side data a demuxer hands with a packet (a display matrix
+/// read from the container, the priming's skip) is not the packet's, and not listed.
 pub(super) fn packets(tools: &Tools, path: &Path) -> String {
-    let out = std::process::Command::new(&tools.ffmpeg)
-        .args(["-v", "error", "-nostdin", "-i"])
+    let out = std::process::Command::new(&tools.ffprobe)
+        .args(["-v", "error", "-show_entries"])
+        .arg("packet=stream_index,pts,dts,size,data_hash")
+        .args(["-show_data_hash", "MD5", "-of", "csv"])
         .arg(path)
-        .args([
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-f",
-            "streamhash",
-            "-hash",
-            "sha256",
-            "-",
-        ])
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -365,13 +359,9 @@ pub(super) fn packets(tools: &Tools, path: &Path) -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| l.split(", S=").next().unwrap_or(l))
-        .filter(|l| !l.starts_with("#software"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let list = String::from_utf8(out.stdout).unwrap();
+    assert!(list.lines().count() > 10, "packets listed: {list}");
+    list
 }
 
 /// The byte offsets where `a` and `b` differ (both the same length).
@@ -670,7 +660,8 @@ fn export_crops_the_turned_picture() {
 
 /// VW-orient's WebM row: a turn alone is Matroska's roll (a stream copy keeps VP8 / VP9 and
 /// Opus), though Save cannot write a WebM's other edits back (H.264 does not go in it): the
-/// turn saves, a cut with it is refused as before.
+/// turn saves, a cut with it is refused as before. Its sound is Opus, whose priming starts the
+/// file before 0: every packet must keep its time through the copy.
 #[test]
 fn a_webm_turn_alone_saves_as_its_roll_though_its_edits_cannot() {
     let Some(tools) = tools_or_skip() else {
@@ -679,15 +670,13 @@ fn a_webm_turn_alone_saves_as_its_roll_though_its_edits_cannot() {
     if !turns_shown(&tools) {
         return;
     }
-    if !ffmpeg::available_encoders(&tools)
-        .unwrap()
-        .contains("libvpx")
-    {
+    let encoders = ffmpeg::available_encoders(&tools).unwrap();
+    if !(encoders.contains("libvpx") && encoders.contains("libopus")) {
         assert!(
             std::env::var_os("SOPEN_REQUIRE_FFMPEG").is_none(),
-            "ffmpeg has no libvpx"
+            "ffmpeg has no libvpx or no libopus"
         );
-        eprintln!("skipping: this ffmpeg has no libvpx (VP8)");
+        eprintln!("skipping: this ffmpeg has no libvpx (VP8) or no libopus");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -703,7 +692,8 @@ fn a_webm_turn_alone_saves_as_its_roll_though_its_edits_cannot() {
              drawbox=x=64:y=0:w=64:h=32:color=red:t=fill,\
              drawbox=x=0:y=32:w=64:h=32:color=green:t=fill",
         ])
-        .args(["-c:v", "libvpx", "-b:v", "1M", "-t", "2"])
+        .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"])
+        .args(["-c:v", "libvpx", "-b:v", "1M", "-c:a", "libopus", "-t", "2"])
         .arg(&path)
         .status()
         .unwrap()
