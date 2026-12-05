@@ -89,9 +89,8 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   remote where `SSH_CONNECTION` or else `SSH_TTY` is set, else local; `SOPEN_SCREEN=local|remote`
   or `screen` in the config says it instead (`remote` where a terminal here is looked at from
   another machine, as a herdr pane can be, which no ssh variable shows; any other value is an
-  error at start). F1's help says which and why on its last line, and the status row at the start
-  until a key. It is what video in the terminal will read: on a remote screen sound would play
-  here, not where you look.
+  error at start). F1's help says which and why on its last line. It is what video in the
+  terminal will read: on a remote screen sound would play here, not where you look.
 - The terminal is left as it was found however xtools ends — quit, a crash, SIGTERM, SIGHUP; when
   the terminal itself goes away, sopen ends too (exit 129). Messages written to the standard error
   while xtools holds the terminal are printed once it has let go.

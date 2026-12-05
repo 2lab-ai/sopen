@@ -287,7 +287,7 @@ or `TERM` (`xterm-kitty`: kitty's) decides, unless `HC_TERMINAL_ID` says herdr; 
 `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` chooses for it where an answer is not a drawing
 (herdr parses kitty's frames whether or not it draws them: `blocks` there), and F1's help says which
 and why. It also says whether the screen is this machine's or another's — another's where
-`SSH_CONNECTION` or `SSH_TTY` is set — and why, as the status row does at the start;
+`SSH_CONNECTION` or `SSH_TTY` is set — and why;
 `SOPEN_SCREEN=local|remote` (or `screen` in the config) says it instead, as `remote` must where a
 terminal here is looked at from elsewhere (a herdr pane). Video, sound and pages are drawn in the
 window:

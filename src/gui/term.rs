@@ -46,8 +46,8 @@
 //!   stand-in (a terminal that answers but does not draw shows the stand-in). F1's help names the
 //!   protocol in force and where it came from.
 //! - **The screen** ([`screen`], 10 §8, T12): this machine's or another's, read once a run at
-//!   start; F1's help names it after the pictures, the status row says it at the first start until
-//!   a key (not in a receipt), and the terminal's context keeps it while it is held.
+//!   start; F1's help names it after the pictures, and the terminal's context keeps it while it
+//!   is held — for what it changes (a video's, X7-video), whose own status row says so.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
@@ -2095,8 +2095,6 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     /// The screen in force (10 §8, T12), read once a run at start ([`screen::of_process`]): none
     /// in a test's backend unless the test gives one.
     pub screen_in_force: Option<screen::InForce>,
-    /// The screen was said on the status row this run (once: at the first start).
-    screen_said: bool,
     /// The kitty flag is pushed now.
     pushed: bool,
     /// The terminal is held (raw mode, the alternate screen, the modes).
@@ -2155,7 +2153,6 @@ impl<T: Tty, O: Write> Backend<T, O> {
             env: pictures::Env::default(),
             pick: None,
             screen_in_force: None,
-            screen_said: false,
             pushed: false,
             held: false,
             close_pending: false,
@@ -2226,14 +2223,6 @@ impl<T: Tty, O: Write> Backend<T, O> {
         let lines = [Some(pick.line()), screen.map(|s| s.line())];
         super::help::set_terminal_lines(&self.ctx, lines.into_iter().flatten().collect());
         screen::set(&self.ctx, screen);
-        // The screen on the status row once a run, at its first start — not in a receipt, which
-        // reads no key to put it away (its status row is the window's). A line told from outside
-        // meanwhile comes before it ([`joined`]).
-        if let Some(screen) = screen.filter(|_| self.receipt.is_none()) {
-            if !std::mem::replace(&mut self.screen_said, true) {
-                self.said = joined(self.said.take(), Some(screen.line()));
-            }
-        }
         let cell = self.picture_cell(pick.pictures, false);
         match self.term.pictures.as_mut() {
             Some(drawer) => drawer.set_cell(cell),

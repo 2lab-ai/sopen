@@ -1,12 +1,12 @@
 //! X7-screen (10 §8 "A remote screen", T12): the screen in force and where it came from — the
 //! whole table of `SOPEN_SCREEN`, the config's `screen` and the ssh variables; the help's lines;
-//! the status row at start through the backend's terminal (a key puts it away, a line told from
-//! outside comes first, a receipt run does not say it); the in-process switch and back (not said
-//! again, the help still naming it); kept in the terminal's context while it is held.
+//! kept in the terminal's context while it is held, and said nowhere at start (the start's
+//! screen is the same with a screen in force as without); the in-process switch and back (not
+//! read again, the help still naming it).
 
 use super::*;
 use crate::config::Screen::{Local, Remote};
-use screen::{From, InForce};
+use screen::{InForce, Source};
 
 /// `pick`'s line, or `error: …`: `variable` (`SOPEN_SCREEN`), the config's `screen` (`config`:
 /// its error, when it is one), `connection` (`SSH_CONNECTION`) and `tty` (`SSH_TTY`).
@@ -87,14 +87,14 @@ fn x7_screen_the_whole_table() {
         said(Some(""), wrong, c, None),
         "error: config.toml: line 1: unknown variant `far`"
     );
-    let remote = |from| InForce {
+    let remote = |source| InForce {
         screen: Remote,
-        from,
+        source,
     };
-    assert!(remote(From::SshTty).remote());
+    assert!(remote(Source::SshTty).remote());
     assert!(!InForce {
         screen: Local,
-        from: From::Nothing
+        source: Source::Nothing
     }
     .remote());
 }
@@ -140,19 +140,19 @@ fn x7_screen_from_the_file_wrong_elsewhere_starts() {
     }
 }
 
-/// The screen of `from` with its value.
-fn in_force(screen: crate::config::Screen, from: From) -> InForce {
-    InForce { screen, from }
+/// The screen of `source` with its value.
+fn in_force(screen: crate::config::Screen, source: Source) -> InForce {
+    InForce { screen, source }
 }
 
-/// Every source's line: the help's and the status row's words.
+/// Every source's line: the help's words.
 fn every_source() -> [(InForce, &'static str); 5] {
     [
-        (in_force(Remote, From::SshConnection), SSH_CONNECTION),
-        (in_force(Remote, From::SshTty), SSH_TTY),
-        (in_force(Local, From::Nothing), LOCAL),
-        (in_force(Remote, From::Variable), VARIABLE_REMOTE),
-        (in_force(Local, From::Config), CONFIG_LOCAL),
+        (in_force(Remote, Source::SshConnection), SSH_CONNECTION),
+        (in_force(Remote, Source::SshTty), SSH_TTY),
+        (in_force(Local, Source::Nothing), LOCAL),
+        (in_force(Remote, Source::Variable), VARIABLE_REMOTE),
+        (in_force(Local, Source::Config), CONFIG_LOCAL),
     ]
 }
 
@@ -208,101 +208,53 @@ fn x7_screen_the_helps_line_after_the_pictures_whole_in_80_columns() {
     }
 }
 
-/// The status row at start (10 §8): after the first pass the screen's line is on it — the row
-/// above the F-key row, where the backend's lines go — and kept in the terminal's context; a key
-/// puts the line away, as any line of the backend's; the context keeps the screen.
-#[test]
-fn x7_screen_the_status_row_at_start_until_a_key() {
-    for (screen, line) in every_source() {
-        let fx = fixture(0);
-        let (mut b, _tape, bytes) = backend(&fx, 100, 30, false);
-        b.screen_in_force = Some(screen);
-        let mut win = Shared(fx.b.clone());
-        assert_eq!(screen::of(&b.ctx), None, "not before the terminal is taken");
-        b.enter().unwrap();
+/// The start's screen once the browser is ready, `screen` in force: the backend taken, passes run
+/// until the browser has settled, the screen printed.
+fn started(fx: &Fx, screen: Option<InForce>) -> (Backend<Tape, Bytes>, Vt) {
+    let (mut b, _tape, bytes) = backend(fx, 100, 30, false);
+    b.screen_in_force = screen;
+    let mut win = Shared(fx.b.clone());
+    assert_eq!(screen::of(&b.ctx), None, "not before the terminal is taken");
+    b.enter().unwrap();
+    for _ in 0..2000 {
         b.pass(&mut win, vec![]).unwrap();
-        b.draw().unwrap();
-        let vt = bytes.vt(100, 30);
-        assert_eq!(vt.row(28).trim(), line, "{}", vt.text());
+        if fx.b.borrow().ready() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(fx.b.borrow().ready(), "the browser settles");
+    b.pass(&mut win, vec![]).unwrap();
+    b.draw().unwrap();
+    (b, bytes.vt(100, 30))
+}
+
+/// Nothing is said at start (10 §8): with any screen in force the start's screen is the one a
+/// backend with none prints — the status row the list's own, nothing over it — and the screen is
+/// kept in the terminal's context while it is held, none once it is let go.
+#[test]
+fn x7_screen_kept_while_held_and_said_nowhere_at_start() {
+    let fx = fixture(0);
+    let (b, none) = started(&fx, None);
+    assert_eq!(screen::of(&b.ctx), None, "a test's backend keeps none");
+    drop(b);
+    for (screen, _) in every_source() {
+        let (mut b, vt) = started(&fx, Some(screen));
+        assert_eq!(vt.text(), none.text(), "{screen:?}: nothing said");
+        assert!(vt.cells == none.cells, "{screen:?}: the same colours too");
         assert_eq!(screen::of(&b.ctx), Some(screen));
-        let (events, hand_off) = b.take(&plain(KeyCode::Down));
-        assert!(!hand_off);
-        b.pass(&mut win, events).unwrap();
-        b.draw().unwrap();
-        let vt = bytes.vt(100, 30);
-        assert!(!vt.row(28).contains("screen:"), "put away: {}", vt.text());
-        assert_eq!(screen::of(&b.ctx), Some(screen), "still the screen");
         b.leave();
         assert_eq!(screen::of(&b.ctx), None, "a terminal let go has none");
     }
-    // A test's backend has none: nothing said, nothing kept.
-    let fx = fixture(0);
-    let (mut b, _tape, bytes) = backend(&fx, 100, 30, false);
-    let mut win = Shared(fx.b.clone());
-    b.enter().unwrap();
-    b.pass(&mut win, vec![]).unwrap();
-    b.draw().unwrap();
-    assert!(!bytes.vt(100, 30).text().contains("screen:"));
-    assert_eq!(screen::of(&b.ctx), None);
-}
-
-/// A line told from outside the passes at start (a refused ssh master, the standard error not
-/// held) is not hidden by the screen's: it comes first on the row, the screen's after it.
-#[test]
-fn x7_screen_a_line_told_at_start_comes_first() {
-    let fx = fixture(0);
-    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
-    b.screen_in_force = Some(in_force(Remote, From::SshTty));
-    tape.0
-        .borrow_mut()
-        .told
-        .push_back("box: the ssh master asked for a password".to_string());
-    tape.0.borrow_mut().stop = Some(libc::SIGTERM);
-    let mut win = Shared(fx.b.clone());
-    let mut no_switch = |_: &mut Backend<Tape, Bytes>| -> io::Result<Option<String>> {
-        panic!("no switch in this test")
-    };
-    assert_eq!(
-        b.run(&mut win, &mut no_switch).unwrap(),
-        End::Signal(libc::SIGTERM)
-    );
-    let vt = bytes.last_screen(100, 30);
-    assert_eq!(
-        vt.row(28).trim(),
-        format!("box: the ssh master asked for a password · {SSH_TTY}"),
-        "{}",
-        vt.text()
-    );
-}
-
-/// A receipt run (`SOPEN_CELLS`) reads no key, so the start's line would never go: its status row
-/// is the window's — the screen is not said there; the help still names it.
-#[test]
-fn x7_screen_a_receipt_run_does_not_say_it_and_the_help_names_it() {
-    let fx = fixture(0);
-    let (mut b, _tape, bytes) = backend(&fx, 100, 30, false);
-    let tmp = tempfile::tempdir().unwrap();
-    b.receipt = Some(Receipt::new(tmp.path().join("cells"), HANG));
-    b.screen_in_force = Some(in_force(Remote, From::Variable));
-    let mut win = Shared(fx.b.clone());
-    b.enter().unwrap();
-    b.pass(&mut win, vec![]).unwrap();
-    b.draw().unwrap();
-    let vt = bytes.vt(100, 30);
-    assert!(!vt.text().contains("screen:"), "{}", vt.text());
-    crate::gui::help::open(&b.ctx, crate::gui::help::for_window(&[]));
-    let page = format!("{:?}", crate::gui::help::carried(&b.ctx));
-    assert!(page.contains(VARIABLE_REMOTE), "{page}");
 }
 
 /// The in-process switch and back (10 §7.2): the terminal let go has no screen while the window
-/// runs; taken again, the screen is the same — not read again, not said again — and the help
-/// names it.
+/// runs; taken again, the screen is the same — not read again — and the help names it.
 #[test]
-fn x7_screen_the_switch_and_back_neither_reads_nor_says_it_again() {
+fn x7_screen_the_switch_and_back_keeps_it_without_reading_it_again() {
     let fx = fixture(0);
-    let (mut b, tape, bytes) = backend(&fx, 100, 30, false);
-    let screen = in_force(Remote, From::SshConnection);
+    let (mut b, tape, _bytes) = backend(&fx, 100, 30, false);
+    let screen = in_force(Remote, Source::SshConnection);
     b.screen_in_force = Some(screen);
     tape.0.borrow_mut().events.push_back(plain(KeyCode::F(12)));
     tape.0.borrow_mut().stop = Some(libc::SIGTERM);
@@ -315,7 +267,6 @@ fn x7_screen_the_switch_and_back_neither_reads_nor_says_it_again() {
             assert_eq!(screen::of(&ctx), None, "no screen while the window runs");
             Ok(())
         });
-        assert_eq!(b.said, None, "not said again");
         assert_eq!(b.screen_in_force, Some(screen), "the same screen");
         assert_eq!(screen::of(&b.ctx), Some(screen), "kept again");
         // The help names it (opened and closed again here: the run's end lets the terminal go).
@@ -330,6 +281,4 @@ fn x7_screen_the_switch_and_back_neither_reads_nor_says_it_again() {
     assert_eq!(end, End::Signal(libc::SIGTERM));
     assert_eq!(switched, 1);
     assert_eq!(tape.0.borrow().probes, 1, "the terminal asked once");
-    let screen_text = bytes.last_screen(100, 30).text();
-    assert!(!screen_text.contains("screen:"), "{screen_text}");
 }

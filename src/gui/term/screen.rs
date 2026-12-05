@@ -10,8 +10,8 @@
 //!   machine whose pane is looked at from another — has no ssh variable: `screen = "remote"` is
 //!   the owner's setting there.
 //! - **Where it is said** ([`InForce::line`]): F1's help in the terminal, the line after the
-//!   pictures'; and the status row at start, once a run, until the next key or click — but in a
-//!   receipt run (`SOPEN_CELLS`), which reads no key, whose status row stays the window's.
+//!   pictures'. Nothing is said at start: where the screen changes what happens (a video on a
+//!   remote screen, X7-video), that window's own status row says it.
 //! - **Where it is kept** ([`set`], [`of`]): in the terminal's egui context while the backend holds
 //!   the terminal, so a window's pass in the terminal (X7-video's media window) reads it from its
 //!   `ui`'s context, as half blocks are read ([`super::pictures::blocks::of`]); a window's own
@@ -23,7 +23,7 @@ use eframe::egui;
 
 /// Where the screen in force came from (the help's words, [`InForce::line`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum From {
+pub(crate) enum Source {
     /// `SOPEN_SCREEN`.
     Variable,
     /// The config's `screen`.
@@ -40,7 +40,7 @@ pub(crate) enum From {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InForce {
     pub screen: Screen,
-    pub from: From,
+    pub source: Source,
 }
 
 impl InForce {
@@ -51,17 +51,17 @@ impl InForce {
         self.screen == Screen::Remote
     }
 
-    /// The help's line and the status row's at start: `screen: remote (SSH_CONNECTION)`,
+    /// The help's line: `screen: remote (SSH_CONNECTION)`,
     /// `screen: local (no SSH_CONNECTION, SSH_TTY)`, `screen: remote (SOPEN_SCREEN)`.
     pub fn line(&self) -> String {
-        let from = match self.from {
-            From::Variable => "SOPEN_SCREEN",
-            From::Config => "the config's screen",
-            From::SshConnection => "SSH_CONNECTION",
-            From::SshTty => "SSH_TTY",
-            From::Nothing => "no SSH_CONNECTION, SSH_TTY",
+        let source = match self.source {
+            Source::Variable => "SOPEN_SCREEN",
+            Source::Config => "the config's screen",
+            Source::SshConnection => "SSH_CONNECTION",
+            Source::SshTty => "SSH_TTY",
+            Source::Nothing => "no SSH_CONNECTION, SSH_TTY",
         };
-        format!("screen: {} ({from})", self.screen.word())
+        format!("screen: {} ({source})", self.screen.word())
     }
 }
 
@@ -79,20 +79,20 @@ pub(crate) fn pick(
         let Some(screen) = Screen::of_word(word) else {
             bail!("SOPEN_SCREEN must be local or remote (got '{word}')");
         };
-        let from = From::Variable;
-        return Ok(InForce { screen, from });
+        let source = Source::Variable;
+        return Ok(InForce { screen, source });
     }
     if let Some(screen) = config()? {
-        let from = From::Config;
-        return Ok(InForce { screen, from });
+        let source = Source::Config;
+        return Ok(InForce { screen, source });
     }
     let set = |v: Option<&str>| v.is_some_and(|v| !v.is_empty());
-    let (screen, from) = match () {
-        _ if set(ssh_connection) => (Screen::Remote, From::SshConnection),
-        _ if set(ssh_tty) => (Screen::Remote, From::SshTty),
-        _ => (Screen::Local, From::Nothing),
+    let (screen, source) = match () {
+        _ if set(ssh_connection) => (Screen::Remote, Source::SshConnection),
+        _ if set(ssh_tty) => (Screen::Remote, Source::SshTty),
+        _ => (Screen::Local, Source::Nothing),
     };
-    Ok(InForce { screen, from })
+    Ok(InForce { screen, source })
 }
 
 /// This process's screen ([`pick`]): its environment and its config file (none where it has no
