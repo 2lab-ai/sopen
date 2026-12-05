@@ -531,6 +531,117 @@ fn x7_video_a_click_on_play_is_space() {
     }
 }
 
+/// 6 s of `testsrc2` at 1280 × 720, 30 fps, H.264, with a silent AAC track: long enough that no
+/// playback of a test reaches its end.
+fn long_clip(dir: &Path) -> Option<PathBuf> {
+    let tools = fixtures::tools()?;
+    let path = dir.join("long.mp4");
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+        "-t",
+        "6",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+    ];
+    fixtures::make(&tools, &args, &path);
+    Some(path)
+}
+
+/// F12 from a terminal back to the window (10 §7.2: the same media window, now in a window's
+/// context): the size the terminal decoded at (320 × 180 for 1280 × 720 in 40 cells) is the
+/// window's own (1280 × 720, its fit) from the window's first passes — never a rest's wait with
+/// the terminal's frame stretched over the window. Paused, the frame on screen is decoded again
+/// at the window's size. Playing, the playback goes on with its frames at the window's size and
+/// its sound untouched: no playback started again, the audio output opened once — and so again
+/// on the way back to a terminal, at its size.
+#[test]
+fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = long_clip(tmp.path()) else {
+        return;
+    };
+    let window = (1280, 720);
+    for playing in [false, true] {
+        let output = Recorder::new();
+        let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+        let (mut b, _tape, _bytes) = video_backend(42, 20, Some(Screen::Local));
+        passes(
+            &mut b,
+            &mut win,
+            vec![],
+            Duration::from_millis(5),
+            |b, w| w.frame_ready() && video_region(b).is_some(),
+        );
+        assert_eq!(win.decode(), Some((320, 180)), "the terminal's");
+        if playing {
+            // The loop off, so the playback is this one until the clip's end.
+            let shift_l = b.take(&key(KeyCode::Char('L'), KeyModifiers::SHIFT)).0;
+            let space = pressed(&mut b, KeyCode::Char(' '));
+            let keys = shift_l.into_iter().chain(space).collect();
+            passes(&mut b, &mut win, keys, Duration::from_millis(5), |_, w| {
+                matches!(w.shown(), Some(((_, None), _)))
+            });
+            assert_eq!(win.plays(), 1);
+        }
+        let opens = output.opens.load(std::sync::atomic::Ordering::SeqCst);
+        // F12: the window's context from here on.
+        let mut drv = Driver::new(800.0, 600.0);
+        drv.idle(&mut win, 2);
+        assert_eq!(
+            win.decode(),
+            Some(window),
+            "playing {playing}: the window's size from its first passes, no rest's wait"
+        );
+        let frame = (window.0 * window.1 * 4) as usize;
+        drv.until(&mut win, 30, |w| {
+            w.shown()
+                .is_some_and(|((_, key), rgba)| rgba.len() == frame && key.is_none() == playing)
+        });
+        if playing {
+            assert!(win.player().is_some(), "the playback goes on");
+            assert_eq!(win.plays(), 1, "not started again");
+            assert_eq!(
+                output.opens.load(std::sync::atomic::Ordering::SeqCst),
+                opens,
+                "the audio output not opened again"
+            );
+            // F12 again, to a terminal: its own size at once, the sound going on there too.
+            let (mut b, _tape, _bytes) = video_backend(42, 20, Some(Screen::Local));
+            let small = 320 * 180 * 4;
+            passes(
+                &mut b,
+                &mut win,
+                vec![],
+                Duration::from_millis(5),
+                |_, w| {
+                    w.shown()
+                        .is_some_and(|((_, key), rgba)| rgba.len() == small && key.is_none())
+                },
+            );
+            assert_eq!(win.decode(), Some((320, 180)));
+            assert!(win.player().is_some(), "the playback goes on");
+            assert_eq!(win.plays(), 1, "not started again");
+            assert_eq!(
+                output.opens.load(std::sync::atomic::Ordering::SeqCst),
+                opens
+            );
+        }
+    }
+}
+
 /// The window — no screen in its context — paints its egui screen as before: no region, the frame
 /// drawn by egui (its map), decoded at the window's size, and Space plays there whatever the
 /// terminal's screen was.
@@ -893,10 +1004,18 @@ fn x7_video_playback_from_the_window_stops_back_on_a_remote_screen() {
     assert_eq!((win.player(), win.plays()), (None, 1));
 }
 
-/// A picture whose left half is white and right half black: 2 s of 160 × 90 at 30 fps (H.264).
+/// A picture whose left half is white and right half black: 2 s of 160 × 90 at 30 fps (H.264);
+/// `None` (the test skips) without ffmpeg, or with one older than 6 — a failure under
+/// `SOPEN_REQUIRE_FFMPEG`.
 fn halves(dir: &Path) -> Option<PathBuf> {
     let tools = fixtures::tools()?;
     if crate::ffmpeg::fixtures::ffmpeg_major(&tools).is_some_and(|m| m < 6) {
+        // A turn needs ffmpeg 6 (`-display_rotation`): a skip here, a failure where ffmpeg is
+        // required (CI).
+        assert!(
+            std::env::var_os("SOPEN_REQUIRE_FFMPEG").is_none(),
+            "SOPEN_REQUIRE_FFMPEG is set but this ffmpeg cannot show a turn (it needs 6)"
+        );
         eprintln!("skipping: this ffmpeg cannot show a turn");
         return None;
     }

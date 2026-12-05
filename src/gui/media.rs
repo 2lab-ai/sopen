@@ -2620,6 +2620,28 @@ impl MediaWindow {
         }
     }
 
+    /// What a playback from timeline tick `from` reads: the edit list's pieces of the source from
+    /// there, its picture at the decode size, its sound.
+    fn play_source(&self, from: Tick) -> playback::Source {
+        let (tl, media) = (&self.timeline, &self.media);
+        let pieces: Vec<Piece> = tl
+            .from(from)
+            .iter()
+            .map(|c| Piece {
+                start: media.origin() + tl.secs(c.start),
+                len: tl.secs(c.len()),
+            })
+            .collect();
+        playback::Source {
+            input: media.input.clone(),
+            duration: self.length(),
+            video: self.decode.map(|size| (size, media.fps)),
+            audio: media.has_audio,
+            pieces,
+            stereo: tl.stereo(),
+        }
+    }
+
     fn play(&mut self, ctx: &egui::Context) {
         // On a remote screen (10 §8, T22) nothing plays here — no frames at the protocol's rate,
         // no sound from this machine's device — whatever asked (Space, the transport, a loop, a
@@ -2632,31 +2654,15 @@ impl MediaWindow {
         {
             self.plays += 1;
         }
-        let tl = &self.timeline;
         let length = self.length();
         let from = if self.marks.t >= length - 0.05 {
             0
         } else {
-            tl.tick(self.marks.t)
+            self.timeline.tick(self.marks.t)
         };
-        let t0 = tl.secs(from);
+        let t0 = self.timeline.secs(from);
         let media = &self.media;
-        let pieces: Vec<Piece> = tl
-            .from(from)
-            .iter()
-            .map(|c| Piece {
-                start: media.origin() + tl.secs(c.start),
-                len: tl.secs(c.len()),
-            })
-            .collect();
-        let src = playback::Source {
-            input: media.input.clone(),
-            duration: length,
-            video: self.decode.map(|size| (size, media.fps)),
-            audio: media.has_audio,
-            pieces,
-            stereo: tl.stereo(),
-        };
+        let src = self.play_source(from);
         let waker = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.request_repaint());
         crate::debug!(
@@ -4607,18 +4613,31 @@ impl MediaWindow {
     /// frame is drawn in device pixels, never wider than the source; else at most 1280 wide, as
     /// ever. A new size waits for the view to rest ([`DECODE_REST`], no button down): the
     /// decoders start again at it, the playhead where it is, the frame on screen until the new
-    /// one comes.
+    /// one comes. A size a terminal chose (X7-video: the window after the switch back, 10 §7.2,
+    /// the same window) is never the window's: it is replaced at once — from the first pass, the
+    /// frame not drawn yet included — with no rest's wait, a playback's sound going on
+    /// ([`MediaWindow::redecode_keeping_sound`]).
     fn follow_decode(&mut self, ctx: &egui::Context) {
-        let (Some((w, h)), Some(map)) = (self.media.video, self.map) else {
+        let terminal = self.decode.is_some() && self.decode == self.terminal_decode;
+        let Some((w, h)) = self.media.video else {
             return;
         };
-        let wanted = match self.full || !self.view.fitted() {
-            true => playback::decode_shown(w, h, map.disp.width() * ctx.pixels_per_point()),
-            false => playback::decode_size(w, h),
+        let wanted = match (self.map, self.full || !self.view.fitted()) {
+            (Some(map), true) => {
+                playback::decode_shown(w, h, map.disp.width() * ctx.pixels_per_point())
+            }
+            (Some(_), false) => playback::decode_size(w, h),
+            (None, _) if terminal => playback::decode_size(w, h),
+            (None, _) => return,
         };
         if Some(wanted) == self.decode {
             self.decode_wish = None;
             return;
+        }
+        if terminal {
+            self.decode_wish = None;
+            self.terminal_decode = None;
+            return self.redecode_keeping_sound(ctx, wanted);
         }
         let now = Instant::now();
         let since = match self.decode_wish {
@@ -4662,10 +4681,46 @@ impl MediaWindow {
         }
     }
 
+    /// [`MediaWindow::redecode`] with a playback's sound going on (X7-video): its picture alone
+    /// decoded again at `size` from where its clock is ([`Player::restart_video`]), the audio
+    /// output not opened again — so the switch between a terminal and the window, and a
+    /// terminal's resize, leave no gap in the sound. Paused, as [`MediaWindow::redecode`]; a
+    /// picture that cannot be decoded again starts the playback again there.
+    fn redecode_keeping_sound(&mut self, ctx: &egui::Context, size: (u32, u32)) {
+        let length = self.length();
+        let Some(clock) = (self.player.as_ref()).map(|p| p.clock(Instant::now()).min(length))
+        else {
+            return self.redecode(ctx, size);
+        };
+        crate::debug!(
+            "decode size {:?} → {}×{}, the sound going on",
+            self.decode,
+            size.0,
+            size.1
+        );
+        self.decode = Some(size);
+        self.scrub = Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, None);
+        let from = self.timeline.tick(clock).clamp(0, self.timeline.len());
+        let (src, t0) = (self.play_source(from), self.timeline.secs(from));
+        let waker = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.request_repaint());
+        let restarted = match self.player.as_mut() {
+            Some(player) => player.restart_video(&self.media.tools, &src, t0, wake),
+            None => Ok(()),
+        };
+        if let Err(e) = restarted {
+            crate::debug!("the picture could not be decoded again ({e:#}): playback starts again");
+            self.player = None;
+            self.marks.t = clock;
+            self.play(ctx);
+        }
+    }
+
     /// [`MediaWindow::follow_decode`] in a terminal (X7-video): frames decoded at the region's
     /// pixels ([`decode_in`]), never at the window's — a size the terminal did not choose (the
     /// window's, before the switch back) is replaced at once; a resize's waits for the same rest
-    /// ([`DECODE_REST`]). A frame with no inside keeps what it decodes at.
+    /// ([`DECODE_REST`]); either way a playback's sound goes on
+    /// ([`MediaWindow::redecode_keeping_sound`]). A frame with no inside keeps what it decodes at.
     fn follow_decode_cells(&mut self, ctx: &egui::Context) {
         let (Some(shape), Some(room)) = (self.media.shape(), self.region_px) else {
             return;
@@ -4679,7 +4734,7 @@ impl MediaWindow {
         if self.decode != self.terminal_decode {
             self.decode_wish = None;
             self.terminal_decode = Some(wanted);
-            return self.redecode(ctx, wanted);
+            return self.redecode_keeping_sound(ctx, wanted);
         }
         let now = Instant::now();
         let since = match self.decode_wish {
@@ -4696,7 +4751,7 @@ impl MediaWindow {
         }
         self.decode_wish = None;
         self.terminal_decode = Some(wanted);
-        self.redecode(ctx, wanted);
+        self.redecode_keeping_sound(ctx, wanted);
     }
 
     /// A video's view in a terminal (X7-video; 10 §8 "Video"), as the image's (TP-kitty): from

@@ -28,8 +28,10 @@
 //!   erases it. A picture no longer drawn where it was — gone, moved, covered by any cell of a
 //!   layer, an egui dialog's box or a line — has its cells reprinted whatever they were
 //!   ([`Inline::plan`]'s `gone`: the printer forgets them); one another picture is written over at
-//!   the same cells — a video's next frame (X7-video) — is not: that picture is its delete. A
-//!   video's frame goes to iTerm2 never magnified ([`super::fitted_as`]). Leaving the terminal
+//!   the same cells — a video's next frame (X7-video) — is not: that picture is taken for its
+//!   delete [추정: a picture written over all of another's cells replacing it there is how a
+//!   sixel and an iTerm2 image are meant to behave; not measured on a terminal]. A video's frame
+//!   goes to iTerm2 never magnified ([`super::fitted_as`]). Leaving the terminal
 //!   erases the screen first ([`Inline::leave`]).
 
 use super::{fitted, fitted_as, Shown};
@@ -233,8 +235,8 @@ impl Inline {
     /// region whole, with cells, above the last row; and the cells of every picture drawn and
     /// not drawn again at the same cells. One whose cells a picture is drawn at in this frame —
     /// itself, or another written over all of them: a video's next frame (X7-video) — is not
-    /// gone: what is written there is its delete, and printing its cells first would show them
-    /// between two frames.
+    /// gone: what is written there is taken for its delete (not measured on a terminal: the
+    /// module's header), and printing its cells first would show them between two frames.
     pub fn plan(&self, shown: &[Shown], rows: u16) -> Plan {
         let draw: Vec<usize> = (shown.iter().enumerate())
             .filter(|(_, s)| s.whole && !s.at.is_empty() && s.at.bottom() < rows)
