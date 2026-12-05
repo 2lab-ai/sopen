@@ -219,7 +219,8 @@ impl Fixture {
 /// Owner messages 35–36: `R` turns the picture a quarter clockwise, `L` counter-clockwise, at
 /// once on screen — the frame decoded turned, its size the turned one — an edit: unsaved, an
 /// undo step, the status row's angle; turned back (R then L, four R) nothing is unsaved. A
-/// rectangle drawn before a turn goes (it named other pixels). Shift+L is still the loop.
+/// rectangle drawn before a turn turns with the picture (the rectangle test below). Shift+L is
+/// still the loop.
 #[test]
 fn r_and_l_turn_the_picture_on_screen_as_an_edit() {
     let Some(mut fx) = open_quarters("q.mp4", &[]) else {
@@ -234,9 +235,10 @@ fn r_and_l_turn_the_picture_on_screen_as_an_edit() {
     assert_eq!(fx.win.media.video, Some((64, 128)));
     assert_eq!(shown(&fx.win), "GBWR", "a quarter clockwise");
     assert!(fx.win.unsaved());
-    assert!(
-        fx.win.crop().is_none(),
-        "the rectangle went with the old frame"
+    assert_eq!(
+        fx.win.crop(),
+        Some([50, 4, 10, 20]),
+        "the rectangle turned with the picture"
     );
     assert_eq!(fx.win.status.text, "turned 90° clockwise");
     assert!(
@@ -988,4 +990,111 @@ fn a_phones_matrix_with_a_translation_takes_the_turn_in_place() {
         Some(180)
     );
     assert_eq!(first_frame(&tools, &path), "WGRB");
+}
+
+/// The colour at source pixel (`x`, `y`) of the picture on screen (decoded at its source size:
+/// the fixture is small).
+fn colour_at(win: &MediaWindow, x: u32, y: u32) -> char {
+    let (w, _) = win.decode.expect("a video");
+    assert_eq!(win.decode, win.media.video, "decoded at its own size");
+    let i = ((y * w + x) * 4) as usize;
+    let p = &win.shown_rgba;
+    letter([p[i], p[i + 1], p[i + 2]])
+}
+
+/// The colour in the middle of the drawn rectangle, on the picture on screen.
+fn crop_colour(win: &MediaWindow) -> char {
+    let [x, y, w, h] = win.crop().expect("a rectangle");
+    colour_at(win, x + w / 2, y + h / 2)
+}
+
+/// The rectangle is an edit (the journal keeps it, the close prompt counts it, Export crops by
+/// it): a turn turns it with the picture — the same pixels, in the turned frame — R, L, and
+/// Undo / Redo across a turn alike; Export of the turned picture crops exactly those pixels.
+#[test]
+fn the_rectangle_turns_with_the_picture() {
+    let Some(mut fx) = open_quarters("q.mp4", &[]) else {
+        return;
+    };
+    let tools = fx.win.media.tools.clone();
+    // The blue quarter (top left of 128 × 64).
+    fx.win.sel.set([0, 0, 64, 32]);
+    assert_eq!(crop_colour(&fx.win), 'B');
+    fx.key(Key::R, Modifiers::NONE);
+    assert_eq!(fx.win.crop(), Some([32, 0, 32, 64]), "a quarter clockwise");
+    assert_eq!(crop_colour(&fx.win), 'B');
+    fx.key(Key::L, Modifiers::NONE);
+    assert_eq!(fx.win.crop(), Some([0, 0, 64, 32]), "back where it was");
+    fx.key(Key::L, Modifiers::NONE);
+    assert_eq!(
+        fx.win.crop(),
+        Some([0, 64, 32, 64]),
+        "a quarter counter-clockwise"
+    );
+    assert_eq!(crop_colour(&fx.win), 'B');
+    fx.key(Key::L, Modifiers::NONE);
+    assert_eq!(fx.win.crop(), Some([64, 32, 64, 32]), "a half turn");
+    assert_eq!(crop_colour(&fx.win), 'B');
+    // Undo and Redo across the turns.
+    fx.key(Key::Z, crate::gui::testkit::command(false));
+    assert_eq!(fx.win.crop(), Some([0, 64, 32, 64]));
+    fx.key(Key::Z, crate::gui::testkit::command(false));
+    assert_eq!(fx.win.crop(), Some([0, 0, 64, 32]));
+    fx.key(Key::Z, crate::gui::testkit::command(true));
+    assert_eq!(fx.win.crop(), Some([0, 64, 32, 64]));
+    assert_eq!(crop_colour(&fx.win), 'B');
+    // Export crops the turned picture by it: all blue, 32 wide and 64 high.
+    fx.drv.key(&mut fx.win, Key::E, Modifiers::NONE);
+    fx.drv.until(&mut fx.win, 120, |w| w.job.is_none());
+    assert!(
+        fx.win.status.text.starts_with("exported "),
+        "{}",
+        fx.texts()
+    );
+    let cut = std::fs::read_dir(fx.path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains(".cut-"))
+        .expect("the export");
+    assert_eq!(Media::probe(&cut).unwrap().video, Some((32, 64)));
+    assert_eq!(first_frame(&tools, &cut), "BBBB");
+}
+
+/// Save from the close prompt of a Save that lands with a note (here Matroska's roll note):
+/// the Save landed, so the prompt never comes back — the window stays, the note said, nothing
+/// unsaved — and the next close closes without asking.
+#[test]
+fn a_save_from_the_close_prompt_that_lands_with_a_note_asks_nothing_again() {
+    let Some(mut fx) = open_quarters("q.mkv", &[]) else {
+        return;
+    };
+    fx.key(Key::R, Modifiers::NONE);
+    assert!(!crate::gui::Window::close_requested(&mut fx.win));
+    fx.drv.until(&mut fx.win, 60, |w| w.prompt);
+    fx.drv.idle(&mut fx.win, 2);
+    let save = fx
+        .drv
+        .texts()
+        .iter()
+        .filter(|(_, _, t)| t == "Save")
+        .map(|(r, _, _)| r.center())
+        .next_back()
+        .expect("the prompt's Save");
+    fx.drv.click(&mut fx.win, save);
+    fx.drv.until(&mut fx.win, 120, |w| w.save.is_none());
+    fx.drv.idle(&mut fx.win, 3);
+    assert!(fx.saved(), "{}", fx.texts());
+    assert!(
+        !fx.win.prompt,
+        "a Save that landed asks nothing: {}",
+        fx.texts()
+    );
+    assert!(!fx.win.close_ok, "it stays, for its note");
+    assert!(fx.texts().contains(file::ROLL_NOTE), "{}", fx.texts());
+    assert!(!fx.win.unsaved());
+    assert!(
+        crate::gui::Window::close_requested(&mut fx.win),
+        "the next close closes"
+    );
 }

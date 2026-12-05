@@ -205,8 +205,10 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   playback, the paused frame, Save's and Export's render — reads it with `-display_rotation:v:N` (the
   picture stream's index, counter-clockwise, absolute: it overrides the file's own matrix;
   `ffmpeg::Input::turned`, ffmpeg ≥ 6 — an older one refuses R / L with a line; so does a video whose
-  matrix mirrors it, whose mirror that absolute rotation would drop), the frame on screen and
-  the rectangle go, contain / fill stays and the zoom starts again for the turned size, the decoders
+  matrix mirrors it, whose mirror that absolute rotation would drop), the rectangle — an edit: the
+  journal keeps it, the close prompt counts it, Export crops by it — turns with the picture, on the
+  same pixels in the turned frame (R, L, Undo and Redo across a turn alike), the frame on screen
+  goes, contain / fill stays and the zoom starts again for the turned size, the decoders
   start again at the playhead. The status row says the turn from the file after the size (`64×128 · 90°`)
   besides the file's own rotation (`(rotated 270°)`); the crop is drawn on the turned picture and Export
   crops the turned picture by it. Save writes a turn alone by the same rule (01 §6): an MP4's, a MOV's or
@@ -218,7 +220,7 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   ffprobe; anything not carried refuses the Save), said once: `turn saved as metadata — VLC, Firefox and
   Safari ignore it in MKV/WebM; Export bakes it`; a container with no field for a turn (AVI, MPEG-TS) is
   re-encoded turned, said when it turns and after Save. With any other edit the render turns it (no
-  matrix in the result). Every Save's file is read back before it is sent and must show as meant — turned
+  matrix in the result). Every Save of a video reads its file back before it is sent: it must show as meant — turned
   so, at the size shown — else nothing is sent; Save As renders, so a turn there is re-encoded.
 - **← / → in the image viewer** are the folder's previous / next image, around the ends: the entries of
   kind Image (by extension, as Enter routes them) in the order the file list shows the folder (its sort:

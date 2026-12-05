@@ -33,7 +33,8 @@ audio open in a small xtools window with exactly these edits: rectangle crop, re
 copy / cut / paste (images: cut leaves the background colour; paste lays a picture — stretched, fitted or 1:1 — or
 text into the rectangle; `R` / `L` turn an image 90°, which Save writes into a JPEG's or TIFF's orientation tag
 alone and into the pixels of the other formats, `.prd/08-viewer.md` §4a), rectangle crop, time cut and cut / copy / paste on the timeline and
-the quarter turn (video: `R` / `L`, which Save writes into an MP4's or MOV's `tkhd` matrix or an MKV's or WebM's roll alone), time cut,
+the quarter turn (video: `R` / `L`; Save writes a turn alone into an MP4's or MOV's `tkhd` matrix or an MKV's or WebM's roll, nothing
+re-encoded, and re-encodes an AVI's or MPEG-TS's turn and a turn with other edits), time cut,
 cut / copy / paste and Mono → Stereo (audio), and — as a command, `sopen stems` — voice / music separation into
 two new files (spec §7a). Any other file (a zip, any binary) opens a dialog before
 anything is downloaded: the xtools hex window (the default; byte overwrite only) or "Save to…" a chosen path;

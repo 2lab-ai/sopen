@@ -1104,6 +1104,18 @@ impl ExportWork {
     }
 }
 
+/// `rect` (`[x, y, w, h]` in a picture `width` × `height`) on the same pixels once the picture is
+/// turned `quarters` quarters clockwise (VW-orient): a pixel (px, py) is then at
+/// (height − 1 − py, px), and so on round.
+fn turned_rect([x, y, w, h]: [u32; 4], (width, height): (u32, u32), quarters: u8) -> [u32; 4] {
+    match quarters % 4 {
+        0 => [x, y, w, h],
+        1 => [height - y - h, x, h, w],
+        2 => [width - x - w, height - y - h, w, h],
+        _ => [y, width - x - w, h, w],
+    }
+}
+
 /// Why the picture cannot be turned here, if it cannot (VW-orient) — `R` / `L` and the hook's
 /// `op=r|l` alike: an ffmpeg before 6 has no `-display_rotation` to show it with, and a matrix
 /// that mirrors the picture would lose its mirror to a turn's absolute rotation — refused,
@@ -2655,10 +2667,12 @@ impl MediaWindow {
 
     /// The picture shown as the edit list turns it (VW-orient) — a turn, Undo or Redo across
     /// one, a Restore, Discard — and a file at a revision's turn on screen: when that is not
-    /// the turn shown, the input turns ([`Media::set_turn`]), the frame on screen and the
-    /// rectangle go (they were of the old frame: a 180° turn keeps the size but not the
-    /// pixels), contain / fill stays but the zoom and the pan start again for the turned size,
-    /// and the decoders start again at it, the playhead where it is. True when it did.
+    /// the turn shown, the input turns ([`Media::set_turn`]); the rectangle — an edit: the
+    /// journal keeps it, the close prompt counts it, Export crops by it — turns with the
+    /// picture, on the same pixels in the turned frame ([`turned_rect`]); the frame on screen
+    /// goes (it was of the old frame: a 180° turn keeps the size but not the pixels), contain /
+    /// fill stays but the zoom and the pan start again for the turned size, and the decoders
+    /// start again at it, the playhead where it is. True when it did.
     fn sync_turn(&mut self, ctx: &egui::Context) -> bool {
         let want = (self.timeline.turn() + self.shown_turn) % 4;
         if self.audio_only() || self.media.turn() == want {
@@ -2667,8 +2681,16 @@ impl MediaWindow {
         if let Some(player) = &self.player {
             self.marks.t = player.clock(Instant::now()).min(self.length());
         }
+        let quarters = (want + 4 - self.media.turn()) % 4;
+        let rect = self.media.video.and_then(|(w, h)| {
+            let rect = self.sel.pixels(Vec2::new(w as f32, h as f32))?;
+            Some(turned_rect(rect, (w, h), quarters))
+        });
         Arc::make_mut(&mut self.media).set_turn(want);
-        self.sel.clear();
+        match rect {
+            Some(rect) => self.sel.set(rect),
+            None => self.sel.clear(),
+        }
         self.view = zoom::View {
             fill: self.view.fill,
             ..zoom::View::default()
@@ -4245,6 +4267,10 @@ impl MediaWindow {
         self.status = status;
         self.pending_notices = Some(shown);
         let mut landed_clean = false;
+        let landed = matches!(
+            result,
+            Ok(Saved::Written { .. } | Saved::FoundLanded { .. })
+        );
         // The worker is done with the file: what it learnt is the window's now.
         if let Ok(file) = self.file.try_lock() {
             self.save_off = file.save_off();
@@ -4296,6 +4322,10 @@ impl MediaWindow {
         if (job.close_after && landed_clean) || (waited && !self.unsaved()) {
             self.close_ok = true;
             super::request_close(ctx);
+        } else if job.close_after && landed {
+            // It landed with a note (a turn kept as Matroska's roll, the ends checked above 256
+            // MiB, …): the window stays for it to be read, the prompt never comes back, and the
+            // next close asks only about what is still unsaved (the image window's rule).
         } else if job.close_after || waited {
             // Closing was asked for, but the save did not land: ask what to do.
             self.prompt = true;

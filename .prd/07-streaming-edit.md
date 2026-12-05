@@ -102,7 +102,11 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
         the first is applied, so a journal that cannot be replayed whole applies nothing.
       - Media: the clip list in ticks, stereo, the crop, In/Out, and — when the picture is
         turned — `turn q` after Out (quarters clockwise, 1–3; VW-orient). A journal written
-        before it has none and reads as no turn; one with it is refused by an older sopen.
+        before it has none and reads as no turn. An older sopen (`main` ec75fd9 and before)
+        does not know the line: its `journal::edits_hold_none` has no `turn` arm, so a journal
+        whose only edit is a turn reads there as holding no edit and is removed on open as an
+        empty one (`media/file.rs`'s recovery) — that turn is lost to it; one with other edits
+        too fails its parse at the `turn` line and is offered as kept but not restorable.
   - **`CURRENT`**: the name of the current generation and its SHA-256, replaced atomically.
   - **`paste-<sha256>.png`** (image): each pasted picture, named by its own hash and never changed.
   - **`save`**: the save intent, present only while a Save runs or after one was cut off (§3.1).

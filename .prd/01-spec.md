@@ -1274,7 +1274,7 @@ once the primary button is up, and take rows off the grid's bottom.
   metadata — VLC, Firefox and Safari ignore it in MKV/WebM; Export bakes it` (the open trade between messages 3
   and 4: the owner may flip it to a re-encode); a container with no field for one (AVI, MPEG-TS) rendered turned,
   said when it turns and after. With any other edit the render turns it (input `-display_rotation`, no matrix in
-  the result). Every Save's file is read back before it is sent — its turn and its size as shown — and refused
+  the result). Every Save of a video reads its file back before it is sent — its turn and its size as shown — and is refused
   when it would not show as meant; Save As always renders.
 - Audio: waveform — min/max peaks per channel from one decode at 8 kHz, at most 100 per second and 2^19 per lane (an
   hour of stereo is a few MB; the PCM is never held), handed over as they fill; a stereo file shows two lanes, L and
