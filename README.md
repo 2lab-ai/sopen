@@ -286,7 +286,11 @@ two pixels a cell. Where none of that answers, `TERM_PROGRAM` (`iTerm.app`, `Wez
 or `TERM` (`xterm-kitty`: kitty's) decides, unless `HC_TERMINAL_ID` says herdr; else half blocks.
 `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` chooses for it where an answer is not a drawing
 (herdr parses kitty's frames whether or not it draws them: `blocks` there), and F1's help says which
-and why. Video, sound and pages are drawn in the window:
+and why. It also says whether the screen is this machine's or another's — another's where
+`SSH_CONNECTION` or `SSH_TTY` is set — and why;
+`SOPEN_SCREEN=local|remote` (or `screen` in the config) says it instead, as `remote` must where a
+terminal here is looked at from elsewhere (a herdr pane). Video, sound and pages are drawn in the
+window:
 `F12` (or `Alt+G`, or a click on `[GUI]`) moves xtools into a window and back with everything as it
 was — on this machine,
 or [with a target](#on-another-machines-screen---target) on that one's screen. Details:
