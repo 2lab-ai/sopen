@@ -374,6 +374,8 @@ fn probe_json() {
             display: Some((640, 360)),
             fps: Some(30000.0 / 1001.0),
             video_index: 0,
+            video_id: None,
+            mirrored: false,
             video_duration: None,
             video_start: None,
             pixel_aspect: None,
@@ -438,6 +440,65 @@ fn probe_rotation() {
         parse_probe(&matrix("-90")).unwrap().rotation
     );
     assert_eq!(tagged.rotation, 90);
+}
+
+/// VW-orient: the picture stream's track ID (ffprobe's `id`, `0x…` in an MP4 or a MOV) — what a
+/// turn's `tkhd` patch finds its track by; none where the container gives none (Matroska).
+#[test]
+fn probe_keeps_the_picture_streams_track_id() {
+    let json = r#"{"streams":[
+        {"codec_type":"audio","id":"0x1","channels":2},
+        {"codec_type":"video","id":"0x3","width":64,"height":32,
+         "disposition":{"attached_pic":1}},
+        {"codec_type":"video","id":"0x2","width":64,"height":32}]}"#;
+    let probe = parse_probe(json).unwrap();
+    assert_eq!(probe.video_index, 1);
+    assert_eq!(probe.video_id, Some(2));
+    let mkv = r#"{"streams":[{"codec_type":"video","width":64,"height":32}]}"#;
+    assert_eq!(parse_probe(mkv).unwrap().video_id, None);
+}
+
+/// VW-orient: a display matrix that mirrors the picture (its 2×2 part's determinant negative —
+/// ffprobe calls an `hflip` "rotation -180") is said so: a turn's absolute rotation would drop
+/// the mirror. A plain turn is no mirror.
+#[test]
+fn probe_says_a_mirrored_display_matrix() {
+    let side = |m: &str, rot: &str| {
+        format!(
+            r#"{{"streams":[{{"codec_type":"video","width":64,"height":32,
+                "side_data_list":[{{"side_data_type":"Display Matrix",
+                "displaymatrix":"{m}","rotation":{rot}}}]}}]}}"#
+        )
+    };
+    let hflip = r"\n00000000:       -65536           0           0\n00000001:            0       65536           0\n00000002:            0           0  1073741824\n";
+    let turn = r"\n00000000:            0       65536           0\n00000001:       -65536           0           0\n00000002:            0           0  1073741824\n";
+    assert!(parse_probe(&side(hflip, "-180")).unwrap().mirrored);
+    assert!(!parse_probe(&side(turn, "-90")).unwrap().mirrored);
+    assert!(
+        !parse_probe(r#"{"streams":[{"codec_type":"video","width":2,"height":2}]}"#)
+            .unwrap()
+            .mirrored
+    );
+}
+
+/// VW-orient: a turned input runs every ffmpeg on it with `-display_rotation:v:N` (the picture
+/// stream's index among the video streams, counter-clockwise and absolute) before its `-i` —
+/// never ffprobe, which has no such option — and keeps it through another reader kind.
+#[test]
+fn a_turned_input_carries_its_display_rotation_to_ffmpeg_only() {
+    let plain = Input::path(Path::new("/c/in.mp4"));
+    let turned = plain.turned(Some((1, -90)));
+    assert_eq!(
+        strs(&turned.args()),
+        ["-display_rotation:v:1", "-90", "-i", "/c/in.mp4"]
+    );
+    assert_eq!(strs(&turned.probed()), ["/c/in.mp4"]);
+    assert_eq!(turned.display(), Some((1, -90)));
+    assert_ne!(turned, plain);
+    let again = turned.of_kind(crate::stream::http::Kind::Render);
+    assert_eq!(again.display(), Some((1, -90)));
+    assert_eq!(turned.turned(None), plain);
+    assert_eq!(strs(&plain.args()), ["-i", "/c/in.mp4"]);
 }
 
 #[test]

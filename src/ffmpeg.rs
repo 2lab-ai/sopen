@@ -51,18 +51,23 @@ pub fn resolve() -> Result<Tools> {
 ///
 /// An input carries the options that must stand before its `-i` (ffprobe: before the input
 /// itself), and every command line takes it whole ([`Input::args`], [`Input::probed`]): a URL
-/// never reaches ffmpeg without its `-protocol_whitelist http,tcp` (06 §9).
+/// never reaches ffmpeg without its `-protocol_whitelist http,tcp` (06 §9). A turned picture
+/// (VW-orient, [`Input::turned`]) adds `-display_rotation:v:N` for ffmpeg alone.
 #[derive(Clone)]
 pub struct Input {
     arg: OsString,
     options: Vec<OsString>,
     /// The server a URL is read through, and its reader kind.
     served: Option<(Arc<Served>, Kind)>,
+    /// The picture turned (VW-orient): its stream's index among the video streams, and its
+    /// display rotation in degrees counter-clockwise, absolute — every ffmpeg run on the input
+    /// shows it so (`-display_rotation:v:N`, ffmpeg ≥ 6), whatever the file's own matrix says.
+    display: Option<(usize, i32)>,
 }
 
 impl PartialEq for Input {
     fn eq(&self, other: &Self) -> bool {
-        self.arg == other.arg && self.options == other.options
+        self.arg == other.arg && self.options == other.options && self.display == other.display
     }
 }
 
@@ -73,6 +78,7 @@ impl std::fmt::Debug for Input {
         f.debug_struct("Input")
             .field("arg", &self.arg)
             .field("options", &self.options)
+            .field("display", &self.display)
             .field("kind", &self.kind())
             .finish()
     }
@@ -84,13 +90,38 @@ impl Input {
             arg: path.as_os_str().to_owned(),
             options: Vec::new(),
             served: None,
+            display: None,
         }
     }
 
+    /// The same input shown turned (VW-orient): `Some((N, ccw))` puts
+    /// `-display_rotation:v:N ccw` before every ffmpeg run's `-i` — the picture stream's index
+    /// among the video streams, degrees counter-clockwise, overriding the file's own — and
+    /// `None` takes it away. ffprobe never gets it (it has no such option): a probe says the
+    /// file as it is.
+    pub fn turned(&self, display: Option<(usize, i32)>) -> Input {
+        Input {
+            display,
+            ..self.clone()
+        }
+    }
+
+    /// [`Input::turned`]'s rotation, if any.
+    pub fn display(&self) -> Option<(usize, i32)> {
+        self.display
+    }
+
     /// `options… -i <arg>`: the input as an ffmpeg command line takes it (an input option such
-    /// as `-ss` may stand before it).
+    /// as `-ss` may stand before it) — a turned one's `-display_rotation:v:N` first.
     pub fn args(&self) -> Vec<OsString> {
-        let mut args = self.options.clone();
+        let mut args = Vec::new();
+        if let Some((n, ccw)) = self.display {
+            args.extend([
+                format!("-display_rotation:v:{n}").into(),
+                ccw.to_string().into(),
+            ]);
+        }
+        args.extend(self.options.iter().cloned());
         args.extend(["-i".into(), self.arg.clone()]);
         args
     }
@@ -144,11 +175,11 @@ impl Input {
     }
 
     /// The same file through `kind`'s reader (06 §7.4: `play` for playback, the paused frame
-    /// and the probe; `bulk` for the waveform; `render` for Save and Export). A local file is
-    /// itself.
+    /// and the probe; `bulk` for the waveform; `render` for Save and Export), turned as this one
+    /// is. A local file is itself.
     pub fn of_kind(&self, kind: Kind) -> Input {
         match &self.served {
-            Some((served, _)) => served.input(kind),
+            Some((served, _)) => served.input(kind).turned(self.display),
             None => self.clone(),
         }
     }
@@ -276,6 +307,7 @@ impl Served {
             arg: self.server.url(kind, &self.name).into(),
             options,
             served: Some((self.clone(), kind)),
+            display: None,
         }
     }
 
@@ -495,6 +527,13 @@ pub struct Probe {
     pub fps: Option<f64>,
     /// That stream's index among the video streams (`-map 0:v:N`; cover art counts).
     pub video_index: usize,
+    /// That stream's track ID (ffprobe's `id`, `0x…`, in an MP4 or a MOV): what a turn's
+    /// `tkhd` patch finds its track by (VW-orient). `None` where the container gives none.
+    pub video_id: Option<u32>,
+    /// That stream's display matrix mirrors the picture (its 2×2 part's determinant is
+    /// negative): ffprobe counts a mirror as a half turn, and a turn's absolute
+    /// `-display_rotation` would drop it (VW-orient refuses to turn it).
+    pub mirrored: bool,
     /// That stream's own length (its `duration`, or Matroska's `DURATION` tag), when known: the
     /// container's can be longer (a longer sound track).
     pub video_duration: Option<f64>,
@@ -584,6 +623,31 @@ pub fn probe_timed(
     now: &dyn Fn() -> std::time::Instant,
     stop: &dyn Fn() -> bool,
 ) -> Result<Probe> {
+    parse_probe(&probe_json_timed(tools, input, shown, limit, now, stop)?)
+}
+
+/// What ffprobe prints for `input` (its JSON: format, streams, chapters), held to
+/// [`PROBE_LIMIT`] — what a turn's stream copy is compared by, before and after (VW-orient).
+pub fn probe_json(tools: &Tools, input: &Input, shown: &str) -> Result<String> {
+    probe_json_timed(
+        tools,
+        input,
+        shown,
+        PROBE_LIMIT,
+        &std::time::Instant::now,
+        &|| false,
+    )
+}
+
+/// [`probe_timed`]'s run, its JSON as printed.
+fn probe_json_timed(
+    tools: &Tools,
+    input: &Input,
+    shown: &str,
+    limit: std::time::Duration,
+    now: &dyn Fn() -> std::time::Instant,
+    stop: &dyn Fn() -> bool,
+) -> Result<String> {
     if stop() {
         bail!(crate::remote::Cancelled);
     }
@@ -642,7 +706,7 @@ pub fn probe_timed(
         let said = input.said(&said.last_line());
         bail!("{}", probe_refusal_shown(path, shown, &said));
     }
-    parse_probe(&String::from_utf8_lossy(&json))
+    Ok(String::from_utf8_lossy(&json).into_owned())
 }
 
 /// The ffprobe run [`probe`] makes on `input`, not started: a preview runs the same one where it
@@ -739,7 +803,8 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
     let (mut channels, mut sample_rate) = (None, None);
     let mut tracks = Vec::new();
     let mut has_audio = false;
-    let (mut video_index, mut videos_seen) = (0, 0);
+    let (mut video_index, mut videos_seen, mut video_id) = (0, 0, None);
+    let mut mirrored = false;
     let mut video_duration = None;
     let mut video_start_abs = None;
     let (mut pix_fmt, mut bits, mut color) = (None, None, Vec::new());
@@ -763,6 +828,9 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
                 let h = s["height"].as_u64().unwrap_or(0) as u32;
                 video = Some((w, h));
                 video_index = videos_seen - 1;
+                video_id = s["id"]
+                    .as_str()
+                    .and_then(|id| u32::from_str_radix(id.strip_prefix("0x")?, 16).ok());
                 video_start_abs = num(&s["start_time"]);
                 video_duration = num(&s["duration"])
                     .or_else(|| {
@@ -800,6 +868,21 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
                     .find_map(|d| d["rotation"].as_f64());
                 rotation =
                     quarter_turns(matrix.map(|ccw| -ccw).or_else(|| num(&s["tags"]["rotate"])));
+                // The matrix as printed: three rows `offset: a b u`, `c d v`, `x y w`.
+                mirrored = s["side_data_list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["displaymatrix"].as_str())
+                    .any(|m| {
+                        let n: Vec<i64> = m
+                            .lines()
+                            .filter_map(|row| row.split_once(':'))
+                            .flat_map(|(_, row)| row.split_whitespace())
+                            .filter_map(|v| v.parse().ok())
+                            .collect();
+                        n.len() == 9 && n[0] * n[4] - n[1] * n[3] < 0
+                    });
             }
             Some("audio") => {
                 let track = Track {
@@ -828,6 +911,8 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
         display,
         fps,
         video_index,
+        video_id,
+        mirrored,
         video_duration,
         video_start: video_start_abs
             .map(|t| (t - num(&v["format"]["start_time"]).unwrap_or(0.0)).max(0.0)),
@@ -2577,6 +2662,7 @@ pub fn cut_name(stem: &str, in_s: f64, out_s: f64, ext: &str) -> String {
 }
 
 pub mod mp3;
+pub mod tkhd;
 
 #[cfg(test)]
 pub(crate) mod fixtures;

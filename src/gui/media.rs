@@ -5,7 +5,10 @@
 //! Cmd/Ctrl+V pastes at the playhead or over the selection, `M` makes a mono file stereo,
 //! Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z undo and redo. Editing changes only the edit list
 //! ([`timeline`]) and plays it at once; only Save (Cmd/Ctrl+S, F5) and Export run ffmpeg to
-//! render it. Save writes back over the original ([`file`]: backup first, conflict-checked);
+//! render it. `R` / `L` turn a video's picture a quarter (VW-orient): an entry of the edit list,
+//! shown at once by every ffmpeg run's `-display_rotation`, which Save writes into an MP4's or
+//! MOV's matrix or an MKV's or WebM's roll without a render when it is the only edit
+//! ([`file::Route`]). Save writes back over the original ([`file`]: backup first, conflict-checked);
 //! Export (`E`) writes `<stem>.cut-<in>-<out>.<ext>` next to it — never over anything. On video
 //! a drag on the picture draws the crop rectangle in source pixels (rounded to even on export),
 //! applied to the whole output.
@@ -117,6 +120,13 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
         ]
         .map(|(k, w)| (k.to_string(), w.to_string())),
     );
+    if video {
+        lines.push((
+            "R · L".to_string(),
+            "Turn the picture 90° clockwise · counter-clockwise (an edit; Save writes it)"
+                .to_string(),
+        ));
+    }
     lines
 }
 
@@ -158,6 +168,9 @@ pub struct Media {
     pub plan: Option<(MediaKind, String, ExportPlan)>,
     /// The original's name (its extension is what Save must keep).
     pub name: String,
+    /// The picture turned this many quarters clockwise from the file's own (VW-orient,
+    /// [`Media::set_turn`]): `video`, `rotation` and `input` are the turned picture's.
+    turn: u8,
 }
 
 impl Media {
@@ -299,7 +312,38 @@ impl Media {
             plan: None,
             probe,
             name: name.to_string(),
+            turn: 0,
         })
+    }
+
+    /// The picture's turn from the file's own, in quarters clockwise (0–3).
+    pub fn turn(&self) -> u8 {
+        self.turn
+    }
+
+    /// The picture shown turned `quarters` clockwise from the file's own (VW-orient): its
+    /// rotation and its size as shown are the turned picture's, and every ffmpeg run on the
+    /// input — playback, the paused frame, Save's and Export's render — shows it so
+    /// (`-display_rotation`, absolute, overriding the file's own; [`Input::turned`]). Turned
+    /// back (0) the input is the file's again and its own matrix applies. The probe stays the
+    /// file's.
+    pub fn set_turn(&mut self, quarters: u8) {
+        let q = quarters % 4;
+        self.turn = q;
+        self.rotation = (self.probe.rotation + 90 * u32::from(q)) % 360;
+        self.video = self.probe.video.map(|(w, h)| match self.rotation % 180 {
+            90 => (h, w),
+            _ => (w, h),
+        });
+        let ccw = match self.rotation {
+            90 => -90,
+            180 => 180,
+            270 => 90,
+            _ => 0,
+        };
+        self.input = self
+            .input
+            .turned((q != 0).then_some((self.probe.video_index, ccw)));
     }
 
     /// Works out how Save and Export render the file, and what they do not keep. For a picture
@@ -1060,9 +1104,54 @@ impl ExportWork {
     }
 }
 
-/// The receipt hook's edits (`clips=`, `stereo=1`) on a fresh timeline.
+/// `rect` (`[x, y, w, h]` in a picture `width` × `height`) on the same pixels once the picture is
+/// turned `quarters` quarters clockwise (VW-orient): a pixel (px, py) is then at
+/// (height − 1 − py, px), and so on round.
+fn turned_rect([x, y, w, h]: [u32; 4], (width, height): (u32, u32), quarters: u8) -> [u32; 4] {
+    match quarters % 4 {
+        0 => [x, y, w, h],
+        1 => [height - y - h, x, h, w],
+        2 => [width - x - w, height - y - h, w, h],
+        _ => [y, width - x - w, h, w],
+    }
+}
+
+/// Why the picture cannot be turned here, if it cannot (VW-orient) — `R` / `L` and the hook's
+/// `op=r|l` alike: an ffmpeg before 6 has no `-display_rotation` to show it with, and a matrix
+/// that mirrors the picture would lose its mirror to a turn's absolute rotation — refused,
+/// never dropped.
+fn turn_refusal(media: &Media) -> Option<String> {
+    if let Some(major) = ffmpeg::major_version(&media.tools).filter(|m| *m < 6) {
+        return Some(format!(
+            "this ffmpeg ({major}) cannot show a turned picture — ffmpeg 6 or later can"
+        ));
+    }
+    media
+        .probe
+        .mirrored
+        .then(|| "this video's display matrix also mirrors it, which a turn would drop".into())
+}
+
+/// The receipt hook's edits (`clips=`, `stereo=1`, `op=r|l`) on a fresh timeline.
 fn apply_state(timeline: &mut Timeline, media: &Media, hooks: &Hooks) -> Result<()> {
     let state = &hooks.state;
+    // `op=r` / `op=l`: a turn, as `R` / `L` (VW-orient) — a video's picture only.
+    for op in &state.ops {
+        let quarters = match op {
+            super::Op::TurnRight => 1,
+            super::Op::TurnLeft => 3,
+            super::Op::Crop | super::Op::Pixelize => {
+                bail!("SOPEN_STATE op crop and pixelize apply to images; media turns (r, l)")
+            }
+        };
+        if media.video.is_none() {
+            bail!("SOPEN_STATE op r / l: the file has no picture to turn");
+        }
+        if let Some(why) = turn_refusal(media) {
+            bail!("SOPEN_STATE op r / l: {why}");
+        }
+        timeline.set_turn(timeline.turn() + quarters, View::default());
+    }
     if !state.clips.is_empty() {
         let clips = state
             .clips
@@ -1135,11 +1224,11 @@ fn open_media(
         media.plan();
     }
     let state = &hooks.state;
-    if !state.ops.is_empty() {
-        bail!("SOPEN_STATE op applies to images; media takes rect, t, in, out, clips and stereo");
-    }
     let mut timeline = Timeline::new(media.rate(), media.ticks());
     apply_state(&mut timeline, &media, hooks)?;
+    // The state's turn shown, saved and exported (VW-orient): its rectangle is in the turned
+    // picture's pixels.
+    media.set_turn(timeline.turn());
     let length = timeline.secs(timeline.len());
     let marks = Marks {
         t: state.t.unwrap_or(0.0).clamp(0.0, length),
@@ -1281,7 +1370,7 @@ fn autosave(
     hooks: &Hooks,
 ) -> Result<Outcome> {
     if timeline.is_identity() {
-        bail!("SOPEN_AUTOSAVE on media needs an edit (SOPEN_STATE clips= or stereo=1)");
+        bail!("SOPEN_AUTOSAVE on media needs an edit (SOPEN_STATE clips=, stereo=1 or op=r|l)");
     }
     if let Some(delay) = hooks.save_delay {
         eprintln!("waiting {} ms before saving", delay.as_millis());
@@ -1302,6 +1391,7 @@ fn autosave(
     let job = file::Job {
         media,
         spec: &spec,
+        only_turn: timeline.only_turn(),
         edits: edits_of(timeline, None, marks).text(),
         work_root,
         journal: &slot,
@@ -1336,7 +1426,7 @@ fn autosave(
             let mut line = format!(
                 "saved {remote} ({}, {})",
                 clock_text(spec.length()),
-                media.save_encodes()
+                file::save_words(media, timeline.only_turn())
             );
             if !matches!(backup, Backup::Local(_)) {
                 line.push_str(&format!(" · {}", backup_words(&backup, &host)));
@@ -1370,7 +1460,7 @@ fn autosave_as(
     folder: &Path,
 ) -> Result<Outcome> {
     if timeline.is_identity() {
-        bail!("SOPEN_SAVE_AS on media needs an edit (SOPEN_STATE clips= or stereo=1)");
+        bail!("SOPEN_SAVE_AS on media needs an edit (SOPEN_STATE clips=, stereo=1 or op=r|l)");
     }
     let spec = edit_spec(&media, timeline, (0, timeline.len()), None);
     let name = save_as_name(&media, &file.origin.parent().1);
@@ -1440,6 +1530,7 @@ fn edits_of(timeline: &Timeline, crop: Option<[u32; 4]>, marks: &Marks) -> Edits
             marks.in_s.map(|t| timeline.tick(t)),
             marks.out_s.map(|t| timeline.tick(t)),
         ),
+        turn: timeline.turn(),
     }
 }
 
@@ -1718,6 +1809,12 @@ enum Held {
     Paste,
 }
 
+/// An edit tried while a Save runs (07 §10).
+const SAVING: &str = "saving — editing resumes when the save is done";
+/// An edit tried while editing is off for another reason (a Save's outcome unknown, a Save that
+/// could not be read back, a question up).
+const EDITING_OFF: &str = "editing is off now: a turn is an edit";
+
 /// Restore refused (07 §3) while a write to the window's own journal is on its way, or while it
 /// keeps the record of a Save whose outcome is unknown.
 const BEING_KEPT: &str = "this window's edits are being kept: Restore once that is done";
@@ -1947,6 +2044,9 @@ struct MediaWindow {
     /// 1280 wide), and the size the view asks for, since when ([`DECODE_REST`]).
     decode: Option<(u32, u32)>,
     decode_wish: Option<((u32, u32), Instant)>,
+    /// A file at a revision's turn, on screen only (VW-orient, owner message 36: a turn is
+    /// always possible in a viewer; nothing of a read-only file is saved or kept).
+    shown_turn: u8,
 }
 
 /// A generation written in the background: the revision it holds, and the journal it kept them in
@@ -2011,6 +2111,7 @@ impl MediaWindow {
             transport_rect: None,
             decode,
             decode_wish: None,
+            shown_turn: 0,
             save_off,
             at_revision: false,
             write_soon: false,
@@ -2194,6 +2295,12 @@ impl MediaWindow {
     /// The window's edits as the journal keeps them.
     fn edits(&self) -> Edits {
         edits_of(&self.timeline, self.crop(), &self.marks)
+    }
+
+    /// Why Save cannot write the edit back here ([`file::save_block`]): a turn alone a copy
+    /// writes is not held to the render's limits (VW-orient).
+    fn save_block(&self) -> Option<String> {
+        file::save_block(&self.media, self.timeline.only_turn())
     }
 
     fn busy(&self) -> bool {
@@ -2553,7 +2660,110 @@ impl MediaWindow {
         {
             self.marks.clear();
         }
-        self.seek(ctx, self.marks.t);
+        if !self.sync_turn(ctx) {
+            self.seek(ctx, self.marks.t);
+        }
+    }
+
+    /// The picture shown as the edit list turns it (VW-orient) — a turn, Undo or Redo across
+    /// one, a Restore, Discard — and a file at a revision's turn on screen: when that is not
+    /// the turn shown, the input turns ([`Media::set_turn`]); the rectangle — an edit: the
+    /// journal keeps it, the close prompt counts it, Export crops by it — turns with the
+    /// picture, on the same pixels in the turned frame ([`turned_rect`]); the frame on screen
+    /// goes (it was of the old frame: a 180° turn keeps the size but not the pixels), contain /
+    /// fill stays but the zoom and the pan start again for the turned size, and the decoders
+    /// start again at it, the playhead where it is. True when it did.
+    fn sync_turn(&mut self, ctx: &egui::Context) -> bool {
+        let want = (self.timeline.turn() + self.shown_turn) % 4;
+        if self.audio_only() || self.media.turn() == want {
+            return false;
+        }
+        if let Some(player) = &self.player {
+            self.marks.t = player.clock(Instant::now()).min(self.length());
+        }
+        let quarters = (want + 4 - self.media.turn()) % 4;
+        let rect = self.media.video.and_then(|(w, h)| {
+            let rect = self.sel.pixels(Vec2::new(w as f32, h as f32))?;
+            Some(turned_rect(rect, (w, h), quarters))
+        });
+        Arc::make_mut(&mut self.media).set_turn(want);
+        match rect {
+            Some(rect) => self.sel.set(rect),
+            None => self.sel.clear(),
+        }
+        self.view = zoom::View {
+            fill: self.view.fill,
+            ..zoom::View::default()
+        };
+        (self.tex, self.frame, self.tex_at, self.map, self.want) = (None, None, None, None, None);
+        self.first = None;
+        self.frame_failed = None;
+        self.decode = self.media.decode_size();
+        self.decode_wish = None;
+        if !self.started {
+            return true;
+        }
+        self.scrub = self.decode.and_then(|size| {
+            Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, None)
+        });
+        match self.player.take() {
+            Some(_) => {
+                // What the row says (the turn's line) stays across the restart, as a loop's.
+                let said = std::mem::take(&mut self.status);
+                self.play(ctx);
+                if self.status.text.is_empty() {
+                    self.status = said;
+                }
+            }
+            None => self.seek(ctx, self.marks.t),
+        }
+        true
+    }
+
+    /// `R` / `L` (VW-orient, owner messages 35–38): the picture turned `quarters` quarters
+    /// clockwise — an edit, one undo step, shown at once; on a file at a revision, on screen
+    /// only. Not while editing is off (a Save holds the edits, or its outcome is unknown), and
+    /// not with an ffmpeg that cannot show it (`-display_rotation` came with ffmpeg 6).
+    fn turn(&mut self, ctx: &egui::Context, quarters: u8) {
+        if self.audio_only() {
+            return;
+        }
+        if let Some(why) = turn_refusal(&self.media) {
+            return self.status = Status::error(format!("cannot turn: {why}"));
+        }
+        let words = match quarters % 4 {
+            1 => "turned 90° clockwise",
+            2 => "turned 180°",
+            _ => "turned 90° counter-clockwise",
+        };
+        if self.at_revision {
+            self.shown_turn = (self.shown_turn + quarters) % 4;
+            self.status = Status::info(format!("{words}, on screen only — {AT_A_REVISION}"));
+            self.sync_turn(ctx);
+            return;
+        }
+        if !self.editable() {
+            return self.status = Status::info(if self.save.is_some() {
+                SAVING
+            } else {
+                EDITING_OFF
+            });
+        }
+        let view = self.view();
+        if self
+            .timeline
+            .set_turn(self.timeline.turn() + quarters, view)
+        {
+            // Said before Save, where the turn can only be written into the picture.
+            self.status = Status::info(match file::holds_a_turn(&self.media) {
+                true => words.to_string(),
+                false => format!(
+                    "{words} — .{} has no field for a turn: Save re-encodes it turned",
+                    cut::stem_ext(&self.media.name).1.to_ascii_lowercase()
+                ),
+            });
+            self.edited(ctx);
+        }
     }
 
     fn secs_text(&self, ticks: Tick) -> String {
@@ -2829,7 +3039,7 @@ impl MediaWindow {
         if let Some(why) = &self.save_off {
             return self.status = Status::error(why.clone());
         }
-        if let Some(why) = self.media.save_block() {
+        if let Some(why) = self.save_block() {
             return self.status = Status::error(why);
         }
         if self.left.is_some() {
@@ -2841,6 +3051,7 @@ impl MediaWindow {
             return self.status = Status::info("no changes to save");
         }
         let spec = edit_spec(&self.media, &self.timeline, (0, self.timeline.len()), None);
+        let only_turn = self.timeline.only_turn();
         let edits = self.edits().text();
         let progress = Arc::new(AtomicU32::new(0));
         let stage: Arc<Mutex<Option<Stage>>> = Arc::default();
@@ -2883,6 +3094,7 @@ impl MediaWindow {
             let job = file::Job {
                 media: &media,
                 spec: &spec,
+                only_turn,
                 edits,
                 work_root: &root,
                 journal: &journal,
@@ -3603,6 +3815,12 @@ impl MediaWindow {
             let view = self.view();
             self.timeline.set_stereo(true, view);
         }
+        if edits.turn != 0 && self.media.video.is_some() {
+            let view = self.view();
+            self.timeline.set_turn(edits.turn, view);
+        }
+        // The picture turned first: the rectangle is in the turned picture's pixels.
+        self.sync_turn(ctx);
         if let Some(rect) = edits.crop.filter(|_| self.media.video.is_some()) {
             self.sel.set(rect);
         }
@@ -4049,6 +4267,10 @@ impl MediaWindow {
         self.status = status;
         self.pending_notices = Some(shown);
         let mut landed_clean = false;
+        let landed = matches!(
+            result,
+            Ok(Saved::Written { .. } | Saved::FoundLanded { .. })
+        );
         // The worker is done with the file: what it learnt is the window's now.
         if let Ok(file) = self.file.try_lock() {
             self.save_off = file.save_off();
@@ -4100,6 +4322,10 @@ impl MediaWindow {
         if (job.close_after && landed_clean) || (waited && !self.unsaved()) {
             self.close_ok = true;
             super::request_close(ctx);
+        } else if job.close_after && landed {
+            // It landed with a note (a turn kept as Matroska's roll, the ends checked above 256
+            // MiB, …): the window stays for it to be read, the prompt never comes back, and the
+            // next close asks only about what is still unsaved (the image window's rule).
         } else if job.close_after || waited {
             // Closing was asked for, but the save did not land: ask what to do.
             self.prompt = true;
@@ -4289,6 +4515,15 @@ impl MediaWindow {
                 true => "loop on",
                 false => "loop off",
             });
+        }
+        // `R` / `L` turn the picture a quarter (VW-orient) — exactly these: Shift+L is the
+        // loop, Cmd/Ctrl or Alt with them another key, and a held key turns once. Where the
+        // picture is drawn (in a terminal it is a hand-off box, 10 §8).
+        if here && zoom::pressed_once(ctx, Key::R, egui::Modifiers::NONE) {
+            self.turn(ctx, 1);
+        }
+        if here && zoom::pressed_once(ctx, Key::L, egui::Modifiers::NONE) {
+            self.turn(ctx, 3);
         }
         // `0` contain ↔ fill, `A` 100 % — and 1 in a window of its own (08 D12, D24) — `+` / `-`
         // a step (08 §4a).
@@ -4679,7 +4914,7 @@ impl MediaWindow {
                 && self.can_replace
                 && self.save_off.is_none()
                 && self.left.is_none()
-                && self.media.save_block().is_none();
+                && self.save_block().is_none();
             let why = if !here {
                 AT_A_REVISION.to_string()
             } else if planning {
@@ -4688,7 +4923,7 @@ impl MediaWindow {
                 CANNOT_REPLACE.to_string()
             } else if let Some(why) = &self.save_off {
                 why.clone()
-            } else if let Some(why) = self.media.save_block() {
+            } else if let Some(why) = self.save_block() {
                 why
             } else if busy {
                 "a save or export is running".to_string()
@@ -4705,9 +4940,9 @@ impl MediaWindow {
             if ui
                 .add_enabled(save_ok, egui::Button::new("Save"))
                 .on_hover_text(format!(
-                    "⌘/Ctrl+S or F5 — renders the edit ({}) and overwrites the original {backup}; \
-                     the crop rectangle is Export's, not Save's",
-                    self.media.save_encodes()
+                    "⌘/Ctrl+S or F5 — writes the edit ({}) over the original {backup}; the crop \
+                     rectangle is Export's, not Save's",
+                    file::save_words(&self.media, self.timeline.only_turn())
                 ))
                 .on_disabled_hover_text(why)
                 .clicked()
@@ -4828,10 +5063,15 @@ impl MediaWindow {
                 let pieces = self.timeline.clips().len();
                 let text = if self.unsaved() {
                     format!(
-                        "unsaved: {pieces} piece{}{}",
+                        "unsaved: {pieces} piece{}{}{}",
                         if pieces == 1 { "" } else { "s" },
                         if self.timeline.stereo() {
                             ", stereo"
+                        } else {
+                            ""
+                        },
+                        if self.timeline.turn() != 0 {
+                            ", turned"
                         } else {
                             ""
                         }
@@ -4935,6 +5175,7 @@ impl MediaWindow {
         self.discard = true;
         self.timeline = Timeline::new(self.media.rate(), self.media.ticks());
         self.sel.clear();
+        // The picture as the file shows it again, from the next pass ([`Self::sync_turn`]).
     }
 
     fn close_prompt(&mut self, ctx: &egui::Context) {
@@ -4949,7 +5190,7 @@ impl MediaWindow {
         let can_save = self.can_replace
             && self.save_off.is_none()
             && self.left.is_none()
-            && self.media.save_block().is_none()
+            && self.save_block().is_none()
             && !self.stale;
         let can_save_as = self.media.plan.is_some() && !self.stale;
         // A crop alone: Save and Save As write the edit list only (01 A4) — nothing to write.
@@ -5052,11 +5293,16 @@ impl MediaWindow {
         let m = &self.media;
         match m.video {
             Some((w, h)) => format!(
-                "{w}×{h}{} · {:.2} fps · {}{}",
-                if m.rotation == 0 {
+                "{w}×{h}{}{} · {:.2} fps · {}{}",
+                if m.probe.rotation == 0 {
                     String::new()
                 } else {
-                    format!(" (rotated {}°)", m.rotation)
+                    format!(" (rotated {}°)", m.probe.rotation)
+                },
+                // The turn from the file (VW-orient), as the image window says it.
+                match m.turn() {
+                    0 => String::new(),
+                    q => format!(" · {}°", u32::from(q) * 90),
                 },
                 m.fps,
                 clock_text(m.duration),
@@ -5192,6 +5438,9 @@ impl super::Window for MediaWindow {
             return;
         }
         let ctx = ui.ctx().clone();
+        // The picture as the edit list turns it, whatever changed the list (Discard, a hook's
+        // state): before the decoders start, at that turn.
+        self.sync_turn(&ctx);
         if !self.started {
             self.started = true;
             self.start_planning(&ctx);
@@ -5715,6 +5964,9 @@ mod preview_tests;
 mod stream_tests;
 
 #[cfg(test)]
+mod turn_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote::{LocalFs, RemoteFs};
@@ -5785,6 +6037,7 @@ mod tests {
             probe: ffmpeg::parse_probe(r#"{"streams":[]}"#).unwrap(),
             plan: None,
             name: "v.mp4".to_string(),
+            turn: 0,
         }
     }
 

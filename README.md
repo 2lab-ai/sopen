@@ -242,7 +242,9 @@ sopen myserver:/tmp/a.mp3
 ![The xtools audio window on a 19-second mono 44100 Hz file: a green waveform with the stretch from In 0:06.35 to Out 0:10.94 (4.59 s) selected, and the buttons Play, In, Out, Undo, Redo, Mono → Stereo, Save, Save As… and Export](screenshots/audio-select.png)
 
 A video loops (`⇧L` turns it off) and has the image's view keys: `F` full screen, `0` fill, `A`
-100 %, `+` / `-`, the wheel. Drag on the timeline to select a stretch; `⌘X`, `⌘C` and `⌘V` cut,
+100 %, `+` / `-`, the wheel; `R` / `L` turn it 90° (Save writes a turn alone into an MP4's or MOV's
+display matrix or an MKV's or WebM's roll, nothing re-encoded; an AVI or MPEG-TS, and a turn with
+other edits, are re-encoded turned). Drag on the timeline to select a stretch; `⌘X`, `⌘C` and `⌘V` cut,
 copy and paste it, and playback shows the edit at once. ffmpeg renders only when you Save — over the original, which is kept first
 — or Export (`E`: `<stem>.cut-<in>-<out>.<ext>` next to it). `M` turns a mono sound into stereo; on
 video a rectangle crops what Export writes. A remote file plays without being downloaded. Details:

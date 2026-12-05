@@ -8,8 +8,8 @@ tags: [sopen, spec, xtools, viewer, encoding]
 
 Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on main
 ([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
-2026-12-02), and VW-orient's image turn (§4a). Still open ([`xtools/loop.md`](xtools/loop.md)): VM-9 (09's
-WV-F), VM-D0 and VW-orient's video turn.
+2026-12-02), and VW-orient's image and video turn (§4a). Still open ([`xtools/loop.md`](xtools/loop.md)):
+VM-9 (09's WV-F) and VM-D0.
 §2–§7 are the contract: the model of which views a file has, which key means what, what a switch
 keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
 terminal (VM-8, 10 T21): one screen of cells in both, the window's input its own.
@@ -128,9 +128,8 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
-browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line, ssot item 11) are VW-orient's:
-bound in the image viewer (below), still unbound in the video viewer; the displays and the player are
-PL-SPEC's (ssot item 12).
+browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line, ssot item 11) are VW-orient's,
+in the image and the video viewer (below); the displays and the player are PL-SPEC's (ssot item 12).
 
 - **Contain by default**: the whole picture, aspect kept, as large as its room allows — a small picture
   grows too ("가장 많이 나오는걸로", "최대한 비율유지하고 최대로"). **`0`** flips to **fill** — no black: the
@@ -192,9 +191,37 @@ PL-SPEC's (ssot item 12).
   01 §6): a JPEG's or a TIFF's orientation tag — the bytes read back before they are written, never a
   second tag, a multi-picture JPEG's (MPF) other images kept whole or the Save refused — and PNG, WebP,
   GIF and BMP pixels turned exactly; with any other edit, the pixels turned and re-encoded upright as
-  before. The video viewer's turn (the `tkhd` matrix, Matroska's roll) is still
-  open; the probe already counts a video's rotation clockwise from both the display matrix and the old
+  before. The probe counts a video's rotation clockwise from both the display matrix and the old
   `rotate` tag (`ffmpeg::Probe::rotation`).
+- **`R` / `L` turn the video** the same way, in the media window (a window of its own or the browser's
+  view 1, full screen or not; not a sound, and not in a terminal, where the picture is a hand-off box,
+  10 §8). Its keys do not collide: Space, I, O, E, M, Delete, ←/→, F, 0, A, 1, + / - and Shift+L are
+  others, and Shift+L (the loop) is never a turn. A turn is an entry of the edit list
+  (`timeline::Edit::turn`): its own undo step, kept by every other edit, the journal's `turn q` (07 §3),
+  Restore turning the picture before it draws the kept rectangle; turned back (R then L, four R) the
+  list is the file's again — nothing unsaved, Save off, the journal goes. While a Save holds the edits
+  or its outcome is unknown a turn is refused with them (the Tension below), so the edits stay those it
+  wrote; a file at a revision turns on screen only. Shown at once: every ffmpeg run on the file —
+  playback, the paused frame, Save's and Export's render — reads it with `-display_rotation:v:N` (the
+  picture stream's index, counter-clockwise, absolute: it overrides the file's own matrix;
+  `ffmpeg::Input::turned`, ffmpeg ≥ 6 — an older one refuses R / L with a line; so does a video whose
+  matrix mirrors it, whose mirror that absolute rotation would drop), the rectangle — an edit: the
+  journal keeps it, the close prompt counts it, Export crops by it — turns with the picture, on the
+  same pixels in the turned frame (R, L, Undo and Redo across a turn alike), the frame on screen
+  goes, contain / fill stays and the zoom starts again for the turned size, the decoders
+  start again at the playhead. The status row says the turn from the file after the size (`64×128 · 90°`)
+  besides the file's own rotation (`(rotated 270°)`); the crop is drawn on the turned picture and Export
+  crops the turned picture by it. Save writes a turn alone by the same rule (01 §6): an MP4's, a MOV's or
+  an M4V's picture-track `tkhd` matrix — the file copied byte for byte, checked against the file as
+  opened, those 36 bytes alone changed (`ffmpeg::tkhd`), found by track ID, written in ffmpeg's own form
+  (a phone's translation beside its turn becomes none); only where the file's matrix is a plain turn and
+  the one ffprobe reads, else the render, said — Matroska's roll for an MKV or a WebM
+  (ffmpeg's stream copy, every stream, title, chapter, tag and attachment compared before and after by
+  ffprobe; anything not carried refuses the Save), said once: `turn saved as metadata — VLC, Firefox and
+  Safari ignore it in MKV/WebM; Export bakes it`; a container with no field for a turn (AVI, MPEG-TS) is
+  re-encoded turned, said when it turns and after Save. With any other edit the render turns it (no
+  matrix in the result). Every Save of a video reads its file back before it is sent: it must show as meant — turned
+  so, at the size shown — else nothing is sent; Save As renders, so a turn there is re-encoded.
 - **← / → in the image viewer** are the folder's previous / next image, around the ends: the entries of
   kind Image (by extension, as Enter routes them) in the order the file list shows the folder (its sort:
   by name, `panel::sort`; there is no size sort yet, 04-file-keys.md:103). In the browser the list's bar
@@ -753,7 +780,10 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
 ## Tensions
 
 - **A turn while a Save runs** (VW-orient): `R` / `L` are refused with the other edits while a Save,
-  Save copy or Save As holds them (`saving — editing resumes when the save is done`, 07 §10), against
+  Save copy or Save As holds them (`saving — editing resumes when the save is done`, 07 §10) — in the
+  video viewer also while a Save's outcome is unknown (`editing is off now: a turn is an edit`), on a
+  video whose display matrix mirrors it and with an ffmpeg before 6 (a turn could not keep the mirror,
+  or be shown), against
   message 36's "회전은 뷰어 모드일때는 항상 가능" — a turn is an edit (ssot item 11's reading), and the
   picture being written must not change under the Save. The owner's call.
 - **"Raw text" for JSON.** D7/D8 make 3 the unhighlighted text, since JSON's 1 is already text; a

@@ -1641,6 +1641,7 @@ fn left_in_naming(side: Side) -> Option<(Ed, PathBuf)> {
         stereo: false,
         crop: None,
         marks: (None, None),
+        turn: 0,
     };
     let snap = journal::Snapshot {
         baseline: at.fingerprint(),
@@ -2810,6 +2811,7 @@ fn an_edit_list_with_only_a_crop_is_not_the_file_as_it_is() {
         stereo: false,
         crop: None,
         marks: (Some(10), Some(20)),
+        turn: 0,
     };
     assert!(none(&whole), "{}", whole.text());
     let cropped = file::Edits {
@@ -3501,4 +3503,216 @@ fn the_copy_into_part_stops_at_a_cancel_and_fails_on_a_failed_write() {
     );
     file::copy_in(&from, &mut part, &|| false).unwrap();
     assert_eq!(std::fs::read(&to).unwrap(), std::fs::read(&from).unwrap());
+}
+
+// ---- VW-orient: a turn saved on a remote, and kept by the journal ----
+
+use super::turn_tests::{first_frame, packets, quarters_of, quarters_video, turns_shown};
+
+impl Ed {
+    /// The window on a remote quarters video `r.mp4` (VW-orient's fixture), read as `read`
+    /// says, settled: its picture on screen, planned, what an earlier session left listed.
+    fn quarters(side: Side, read: Read, knobs: Knobs) -> Option<Ed> {
+        let tools = tools_or_skip()?;
+        if !turns_shown(&tools) {
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("remote");
+        std::fs::create_dir(&dir).unwrap();
+        let remote = dir.join("r.mp4");
+        quarters_video(&tools, &remote, &[]);
+        Some(Ed::quarters_on(side, read, knobs, tmp, remote))
+    }
+
+    fn quarters_on(
+        side: Side,
+        read: Read,
+        knobs: Knobs,
+        tmp: tempfile::TempDir,
+        remote: PathBuf,
+    ) -> Ed {
+        let mut ed = Ed::unsettled(side, read, knobs, tmp, remote);
+        ed.settle_picture();
+        ed
+    }
+
+    /// Passes until the picture asked for is on screen (of the turn shown now), the window
+    /// planned and what an earlier session left listed.
+    fn settle_picture(&mut self) {
+        self.drv.until(&mut self.win, 120, |w| {
+            w.map.is_some()
+                && w.frame_ready()
+                && w.shown_rgba.len() == w.decode.map_or(0, |(a, b)| (a * b * 4) as usize)
+                && w.save.is_none()
+                && w.planning.is_none()
+                && !w.unplanned
+                && w.recovering.is_none()
+                && w.recovery_started
+        });
+        self.drv.idle(&mut self.win, 2);
+    }
+
+    /// The picture on screen, as its quarters.
+    fn shown(&self) -> String {
+        quarters_of(&self.win.shown_rgba, self.win.decode.unwrap())
+    }
+
+    /// The backup links beside `r.mp4`.
+    fn mp4_links(&self) -> Vec<PathBuf> {
+        let dir = self.remote.parent().unwrap();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with(".r.mp4.sopen-backup-")
+            })
+            .collect()
+    }
+}
+
+/// VW-orient's MP4 row on a remote (07 §5.3): a turn alone is the file's bytes copied — read
+/// through its stream, or from the fetched copy — with the picture track's matrix alone
+/// changed, uploaded and renamed over the file as every Save is, after its backup link; the
+/// window then plays the saved file turned by its own matrix. On both servers.
+#[test]
+fn a_remote_turn_alone_uploads_the_copy_with_its_matrix_alone() {
+    for side in sides() {
+        for read in [Read::Stream, Read::Copy] {
+            let Some(mut ed) = Ed::quarters(side, read, Knobs::default()) else {
+                return;
+            };
+            let tools = ed.win.media.tools.clone();
+            let before = std::fs::read(&ed.remote).unwrap();
+            let hashes = packets(&tools, &ed.remote);
+            ed.drv.key(&mut ed.win, Key::R, Modifiers::NONE);
+            ed.settle_picture();
+            assert_eq!(ed.shown(), "GBWR", "{side:?} {read:?}");
+            ed.save();
+            ed.settle_picture();
+            let case = format!("{side:?} {read:?}: {}", ed.texts());
+            assert!(ed.win.status.text.starts_with("saved "), "{case}");
+            assert_eq!(
+                ed.mp4_links().len(),
+                1,
+                "{case}: the original kept beside it"
+            );
+            let after = std::fs::read(&ed.remote).unwrap();
+            assert_eq!(after.len(), before.len(), "{case}");
+            let id = ed.win.media.probe.video_id.unwrap();
+            let m = ffmpeg::tkhd::find(&mut std::io::Cursor::new(&after), after.len() as u64, id)
+                .unwrap();
+            assert!(
+                (0..before.len())
+                    .filter(|&i| before[i] != after[i])
+                    .all(|i| (m.at..m.at + 36).contains(&(i as u64))),
+                "{case}: bytes changed outside the matrix"
+            );
+            assert_eq!(
+                ffmpeg::fixtures::ffprobe_rotation(&tools, &ed.remote),
+                Some(-90),
+                "{case}"
+            );
+            assert_eq!(packets(&tools, &ed.remote), hashes, "{case}");
+            assert_eq!(first_frame(&tools, &ed.remote), "GBWR", "{case}");
+            assert!(!ed.win.unsaved() && ed.win.timeline.turn() == 0, "{case}");
+            assert_eq!(ed.shown(), "GBWR", "{case}: played turned by its matrix");
+            assert!(ed.journals().is_empty(), "{case}");
+        }
+    }
+}
+
+/// 07 §3.1 for a turn: a Save of a turn whose rename's reply was lost is an unknown outcome —
+/// no edit meanwhile — and the next Save finds it landed and writes nothing again: the file
+/// holds one quarter, not two, and the window shows it so, nothing unsaved.
+#[test]
+fn a_lost_reply_after_a_turn_is_found_landed_and_turns_once() {
+    for side in sides() {
+        let Some(mut ed) = Ed::quarters(side, Read::Stream, Knobs::default()) else {
+            return;
+        };
+        let tools = ed.win.media.tools.clone();
+        ed.knobs.lose_rename.store(true, SeqCst);
+        ed.drv.key(&mut ed.win, Key::R, Modifiers::NONE);
+        ed.settle_picture();
+        ed.save();
+        assert_eq!(
+            ed.win.status.text,
+            "save outcome unknown",
+            "{side:?}: {}",
+            ed.texts()
+        );
+        assert!(ed.win.unknown);
+        // No turn while the outcome is unknown: a turn is an edit.
+        ed.drv.key(&mut ed.win, Key::R, Modifiers::NONE);
+        assert_eq!(ed.win.timeline.turn(), 1, "{side:?}");
+        assert!(
+            ed.win.status.text.contains("editing is off"),
+            "{}",
+            ed.texts()
+        );
+        ed.save();
+        ed.settle_picture();
+        assert!(
+            ed.win.status.text.contains("landed (found now)"),
+            "{side:?}: {}",
+            ed.texts()
+        );
+        assert_eq!(
+            ffmpeg::fixtures::ffprobe_rotation(&tools, &ed.remote),
+            Some(-90),
+            "{side:?}: one quarter"
+        );
+        assert!(!ed.win.unknown && !ed.win.unsaved(), "{side:?}");
+        assert_eq!(ed.win.timeline.turn(), 0);
+        assert_eq!(ed.shown(), "GBWR", "{side:?}");
+    }
+}
+
+/// 07 §3: a turn is kept in the journal; a window killed then offers it on the next open, and
+/// Restore turns the picture again — unsaved, shown turned — for a Save to write.
+#[test]
+fn a_kept_turn_is_restored_after_a_crash() {
+    for side in sides() {
+        let Some(mut ed) = Ed::quarters(side, Read::Copy, Knobs::default()) else {
+            return;
+        };
+        ed.drv.key(&mut ed.win, Key::L, Modifiers::NONE);
+        ed.settle_picture();
+        ed.drv.until(&mut ed.win, 60, |w| {
+            w.journal_text.1 && w.schedule.status() == Keep::Kept
+        });
+        ed.drv.idle(&mut ed.win, 3);
+        assert!(kept_edits(&ed.journals()[0]).contains("\nturn 3\n"));
+        let Ed {
+            win, tmp, remote, ..
+        } = ed;
+        win.crash();
+        let mut again = Ed::quarters_on(side, Read::Copy, Knobs::default(), tmp, remote);
+        let line = again
+            .drv
+            .text_starting_with("unsaved edits from ")
+            .expect("the row");
+        assert!(line.contains("(1 piece, turned 270°)"), "{line}");
+        again.drv.click_text(&mut again.win, "Restore");
+        again
+            .drv
+            .until(&mut again.win, 60, |w| w.restoring.is_none() && w.unsaved());
+        again.settle_picture();
+        assert_eq!(again.win.timeline.turn(), 3, "{side:?}");
+        assert_eq!(again.shown(), "RWBG", "{side:?}");
+        again.save();
+        assert!(
+            again.win.status.text.starts_with("saved "),
+            "{}",
+            again.texts()
+        );
+        let tools = again.win.media.tools.clone();
+        assert_eq!(
+            ffmpeg::fixtures::ffprobe_rotation(&tools, &again.remote),
+            Some(90)
+        );
+    }
 }

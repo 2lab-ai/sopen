@@ -21,6 +21,7 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `←` / `→` | move the playhead 1 s (`⇧` 5 s; `⌥`/Alt one frame on video, 10 ms on audio) |
 | `Space` | play / pause the edited timeline |
 | `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame |
+| `R` / `L` | video: turn the picture 90° clockwise / counter-clockwise — an edit (undo, the unsaved mark); the status row says the turn (`· 90°`). Save writes a turn alone without re-encoding: an MP4's, MOV's or M4V's display matrix (36 bytes of the file, every player turns by it), an MKV's or WebM's roll (a stream copy; VLC, Firefox and Safari ignore it, Export bakes it); a format with no field for a turn (AVI, MPEG-TS) is re-encoded turned, and says so. With other edits the turn is rendered into the picture |
 | `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
 | `0` · `A` · `+` / `-` · wheel · right-drag | video: fill ↔ the whole frame, 100 %, zoom, move — as in the image window; a rectangle lands on the source's pixels at any zoom |
 | `⌘C` (Ctrl+C on Linux) | copy the selection (to this window only, not the system clipboard) |

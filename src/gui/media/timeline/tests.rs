@@ -92,6 +92,47 @@ fn mono_to_stereo_is_an_edit_with_its_own_undo_step() {
     assert!(t.stereo());
 }
 
+/// VW-orient: a turn is an edit of the list — its own undo step, kept by every other edit, the
+/// output the file's own again once turned back (R then L, four R): nothing to save then.
+#[test]
+fn a_turn_is_an_edit_and_turned_back_is_the_file() {
+    let v = View::default();
+    let mut t = Timeline::new(10.0, 100);
+    assert_eq!(t.turn(), 0);
+    assert!(!t.only_turn());
+    assert!(t.set_turn(1, v));
+    assert_eq!(t.turn(), 1);
+    assert!(!t.is_identity() && t.only_turn());
+    // A cut keeps the turn, and is no longer a turn alone; Mono → Stereo too.
+    t.cut(10, 20, v).unwrap();
+    assert_eq!(t.turn(), 1);
+    assert!(!t.only_turn());
+    assert!(t.set_stereo(true, v));
+    assert_eq!(t.turn(), 1);
+    // Each step comes back with its turn.
+    t.undo(v);
+    t.undo(v);
+    assert_eq!(t.turn(), 1);
+    assert!(t.only_turn());
+    t.undo(v);
+    assert_eq!(t.turn(), 0);
+    assert!(t.is_identity());
+    t.redo(v);
+    assert_eq!(t.turn(), 1);
+    // R then L: the file's own, one more step.
+    assert!(t.set_turn(0, v));
+    assert!(t.is_identity() && !t.only_turn());
+    assert!(t.can_undo());
+    // Four quarters are none: the same turn is no step.
+    assert!(!t.set_turn(4, v));
+    assert!(t.set_turn(2, v));
+    assert!(!t.set_turn(6, v));
+    assert_eq!(t.turn(), 2);
+    // The list set wholesale (the receipt hook, a Restore) keeps it.
+    assert!(t.set_clips(vec![clip(0, 50)], v));
+    assert_eq!(t.turn(), 2);
+}
+
 #[test]
 fn undo_and_redo_restore_the_list_and_the_view_it_was_made_from() {
     let mut t = Timeline::new(10.0, 100);

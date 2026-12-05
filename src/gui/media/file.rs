@@ -1,6 +1,8 @@
-//! The media window's writes (07 §5.3, §9): Save renders the edit list and writes it back over
-//! the original by the same rule as image and hex Save (01 §5: a backup of the original first,
-//! then the conflict-checked overwrite, never silent), Save As renders it into a new local file
+//! The media window's writes (07 §5.3, §9): Save renders the edit list — or, for a turn alone of
+//! an MP4 / MOV or an MKV / WebM, copies the file with the turn in its matrix or roll ([`Route`],
+//! VW-orient) — and writes it back over the original by the same rule as image and hex Save (01
+//! §5: a backup of the original first, then the conflict-checked overwrite, never silent), the
+//! file read back for its turn before it is sent; Save As renders it into a new local file
 //! ([`MediaProducer`], 07 §7), and Export publishes a new sibling.
 //!
 //! - **Backup.** A local file keeps PR #15's local copy of the original. A remote one — read
@@ -389,6 +391,167 @@ fn remove_link(fs: &mut dyn RemoteFs, link: &Link) -> std::result::Result<(), St
     }
 }
 
+/// What a Save of a turn alone into a Matroska file (MKV, WebM) says once (VW-orient): the roll
+/// costs nothing, but not every player turns by it (research finding 3).
+pub const ROLL_NOTE: &str = "turn saved as metadata — VLC, Firefox and Safari ignore it in \
+     MKV/WebM; Export bakes it";
+
+/// What a Save of a turn alone into a format with no field for one says (VW-orient): the turn
+/// is in the pixels, re-encoded as any other edit — never dropped, never silent.
+fn baked_note(ext: &str, encodes: &str) -> String {
+    format!("the turn was written into the picture: .{ext} has no field for a turn, so it was {encodes}")
+}
+
+/// How a Save writes the picture's turn (VW-orient, 01 §6: research's two-step rule — a turn
+/// never costs quality; among the ways that cost none, the one every player shows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The edit rendered, a turn with it (the input's `-display_rotation`): no matrix in the
+    /// result, its picture turned.
+    Render,
+    /// A turn alone of an MP4 / MOV / M4V: a byte-exact copy, the picture track's (this ID's)
+    /// `tkhd` matrix alone changed ([`crate::ffmpeg::tkhd`]).
+    Matrix(u32),
+    /// A turn alone of an MKV / WebM: ffmpeg's stream copy with `-display_rotation`, which writes
+    /// Matroska's `ProjectionPoseRoll` (ffmpeg ≥ 6.1), every stream checked kept.
+    Roll,
+}
+
+/// The original's extension, lowercase.
+fn ext_of(media: &Media) -> String {
+    cut::stem_ext(&media.name).1.to_ascii_lowercase()
+}
+
+/// The containers that hold a turn without a re-encode (VW-orient): ISO BMFF's matrix,
+/// Matroska's roll.
+pub fn holds_a_turn(media: &Media) -> bool {
+    matches!(
+        ext_of(media).as_str(),
+        "mp4" | "mov" | "m4v" | "mkv" | "webm"
+    )
+}
+
+/// How a Save of `media` writes its turn: `only_turn` — the edit list is the file turned and
+/// nothing else.
+pub fn route(media: &Media, only_turn: bool) -> Route {
+    if !only_turn || media.turn() == 0 || media.video.is_none() {
+        return Route::Render;
+    }
+    match (ext_of(media).as_str(), media.probe.video_id) {
+        ("mp4" | "mov" | "m4v", Some(id)) => Route::Matrix(id),
+        ("mkv" | "webm", _) => Route::Roll,
+        _ => Route::Render,
+    }
+}
+
+/// Why Save cannot write this edit back here, if it cannot: a render's limits
+/// ([`Media::save_block`]) — none for a turn alone a copy writes (a WebM's turn saves, though
+/// its other edits cannot).
+pub fn save_block(media: &Media, only_turn: bool) -> Option<String> {
+    match route(media, only_turn) {
+        Route::Render => media.save_block(),
+        Route::Matrix(_) | Route::Roll => None,
+    }
+}
+
+/// What Save writes, for its hover and the hook's line.
+pub fn save_words(media: &Media, only_turn: bool) -> String {
+    match route(media, only_turn) {
+        Route::Render => media.save_encodes(),
+        Route::Matrix(_) => "the turn written into its display matrix, nothing re-encoded".into(),
+        Route::Roll => "the turn written as Matroska's roll, nothing re-encoded".into(),
+    }
+}
+
+/// What a Save's step 4 made, beyond the staged file: what the owner must hear, what the file
+/// does not carry, and how it is meant to show (degrees clockwise, the size shown).
+struct Produced {
+    notes: Vec<String>,
+    not_kept: Vec<String>,
+    shows: (u32, Option<(u32, u32)>),
+}
+
+/// The streams, chapters and tags of a Matroska file as ffprobe prints them (its JSON), one line
+/// each, without what a remux writes anew: sizes and rates, the muxer's name, the statistics
+/// tags (`DURATION`, `BPS`, `NUMBER_OF_*`, `_STATISTICS_*`) and the display matrix itself.
+fn what_it_holds(json: &str) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(json).context("ffprobe printed bad JSON")?;
+    let volatile = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        let key = key.split('-').next().unwrap_or_default().to_string();
+        matches!(
+            key.as_str(),
+            "DURATION" | "ENCODER" | "BPS" | "NUMBER_OF_FRAMES" | "NUMBER_OF_BYTES"
+        ) || key.starts_with("_STATISTICS")
+    };
+    let tags = |t: &serde_json::Value| -> String {
+        let mut kept: Vec<String> = t
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !volatile(k))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        kept.sort();
+        kept.join(" ")
+    };
+    let mut out = Vec::new();
+    for st in v["streams"].as_array().into_iter().flatten() {
+        let field = |k: &str| match &st[k] {
+            serde_json::Value::Null => String::new(),
+            other => format!(" {k}={other}"),
+        };
+        out.push(format!(
+            "stream {} {}{}{}{}{}{}{}{} disposition={} tags: {}",
+            st["index"],
+            st["codec_type"].as_str().unwrap_or("?"),
+            field("codec_name"),
+            field("profile"),
+            field("width"),
+            field("height"),
+            field("pix_fmt"),
+            field("sample_rate"),
+            field("channels"),
+            st["disposition"],
+            tags(&st["tags"])
+        ));
+    }
+    let ms = |t: &serde_json::Value| {
+        t.as_str()
+            .and_then(|t| t.parse::<f64>().ok())
+            .map_or(-1, |t| (t * 1000.0).round() as i64)
+    };
+    for c in v["chapters"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "chapter {}–{} ms: {}",
+            ms(&c["start_time"]),
+            ms(&c["end_time"]),
+            tags(&c["tags"])
+        ));
+    }
+    out.push(format!("the file's tags: {}", tags(&v["format"]["tags"])));
+    Ok(out)
+}
+
+/// What the file `before` held that `after` does not ([`what_it_holds`]'s lines, each once).
+pub(super) fn not_carried(before: &str, after: &str) -> Result<Vec<String>> {
+    let mut left = what_it_holds(after)?;
+    let mut lost = Vec::new();
+    for line in what_it_holds(before)? {
+        match left.iter().position(|l| *l == line) {
+            Some(i) => {
+                left.remove(i);
+            }
+            None => lost.push(line),
+        }
+    }
+    Ok(lost)
+}
+
+/// A turn alone that the matrix cannot take (VW-orient): the reason, then the render with the
+/// turn and a note that says so.
+struct NoMatrix(String);
+
 /// What a Save does now, for the window's status row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stage {
@@ -409,8 +572,12 @@ pub type Stop = AtomicBool;
 
 /// What the window hands a Save.
 pub struct Job<'a> {
+    /// The file as the window shows it: turned as its edit list turns it ([`Media::set_turn`]).
     pub media: &'a Media,
     pub spec: &'a EditSpec,
+    /// The edit list is the file turned and nothing else ([`super::Timeline::only_turn`]):
+    /// what [`route`] writes without re-encoding, where the format can hold it.
+    pub only_turn: bool,
     /// The edits as the journal keeps them (07 §3 `edits`).
     pub edits: String,
     pub work_root: &'a Path,
@@ -721,8 +888,9 @@ impl MediaFile {
     ///    refused, the line naming what to check;
     /// 3. the baseline of the file as opened, waited for, and PR #15's check of the file against
     ///    it — content too — before anything is rendered;
-    /// 4. the render into a staged local file, after the room for it is checked; a stream cut
-    ///    short during it fails it;
+    /// 4. the render into a staged local file, after the room for it is checked — a turn alone
+    ///    the copy [`route`] says — a stream cut short during it failing it; then the staged
+    ///    file read back: a picture that would not show as meant is never sent;
     /// 5. the first remote Save's backup link, then `write_atomic`, its phases recorded in the
     ///    journal before the requests that need them.
     ///
@@ -735,12 +903,15 @@ impl MediaFile {
         if let Some(why) = self.save_off() {
             bail!("{shown} was not touched: {why}");
         }
-        if let Some(why) = media.save_block() {
+        let route = route(media, job.only_turn);
+        if let Some(why) = save_block(media, job.only_turn) {
             bail!("{shown} was not touched: {why}");
         }
-        let Some((kind, _, plan)) = media.plan.clone() else {
+        // A turn alone a copy writes needs no render plan (a WebM's has none for Save).
+        let plan = media.plan.clone().map(|(kind, _, plan)| (kind, plan));
+        if route == Route::Render && plan.is_none() {
             bail!("{shown} was not touched: not a file sopen can render");
-        };
+        }
         let stopped = || job.stop.load(SeqCst);
         let nothing_sent = || Saved::Stopped {
             message: "save cancelled: nothing was sent".to_string(),
@@ -965,15 +1136,12 @@ impl MediaFile {
                 return Err(e);
             }
         };
-        let rendered = cut::render_edit_stoppable(
-            &media.tools,
-            &media.input,
-            (&staged, None),
-            job.spec,
-            (kind, &plan),
-            &work,
-            &mut |f| (job.report)(Stage::Rendering(f)),
-            &stopped,
+        let rendered = self.produce(
+            job,
+            route,
+            plan.as_ref(),
+            (&staged, &work),
+            (evidence, at.size),
         );
         let _ = std::fs::remove_dir_all(&work);
         self.step("rendered");
@@ -989,7 +1157,14 @@ impl MediaFile {
             };
             return Err(e.context(format!("{shown} was not touched ({kept})")));
         }
-        let not_kept = cut::edit_notes(&plan, &media.probe, job.spec);
+        let Ok(Produced {
+            notes: produced_notes,
+            not_kept,
+            shows,
+        }) = rendered
+        else {
+            unreachable!("its error returned above")
+        };
         // What the output is, for the journal's post-save evidence and the next baseline.
         let output = match output_evidence(&staged) {
             Ok(output) => output,
@@ -1147,6 +1322,7 @@ impl MediaFile {
                         notes.push(journal::NOTE_ENDS.to_string());
                     }
                     notes.extend(retire_failed.clone());
+                    notes.extend(produced_notes.iter().cloned());
                     let next = match output {
                         (Some(sha), _) => Evidence::Whole(sha),
                         (None, Some(ends)) => Evidence::Ends(ends),
@@ -1170,6 +1346,12 @@ impl MediaFile {
                     let input = crate::ffmpeg::Input::path(&playing);
                     let media =
                         Box::new(Media::probe_as(&input, &name).map_err(|e| format!("{e:#}")));
+                    // Read back once more as it lies now (VW-orient): never claimed, measured.
+                    if let Ok(saved) = media.as_ref() {
+                        if let Some(why) = shows_wrong(saved.rotation, saved.video, shows) {
+                            notes.push(format!("saved, but the file read back {why}"));
+                        }
+                    }
                     Ok(Saved::Written {
                         remote: shown.clone(),
                         backup: backup.clone(),
@@ -1263,6 +1445,87 @@ impl MediaFile {
             }
             other => other,
         }
+    }
+
+    /// Step 4 of a Save: the staged file, by `route` — the render, the matrix-patched copy or
+    /// the roll's stream copy (VW-orient) — and then read back: a picture file must show as
+    /// meant (turned so, at the size shown), else nothing is sent. `evidence` and `size` are the
+    /// file as opened: a copy checks its bytes against them.
+    fn produce(
+        &mut self,
+        job: &Job<'_>,
+        route: Route,
+        plan: Option<&(crate::ffmpeg::MediaKind, crate::ffmpeg::ExportPlan)>,
+        (staged, work): (&Path, &Path),
+        (evidence, size): (Evidence, u64),
+    ) -> Result<Produced> {
+        let media = job.media;
+        let stopped = || job.stop.load(SeqCst);
+        let ext = ext_of(media);
+        let mut notes = Vec::new();
+        let copied = match route {
+            Route::Matrix(id) => match matrix_copy(job, id, staged, (evidence, size)) {
+                Ok(()) => true,
+                Err(e) => match e.downcast::<NoMatrix>() {
+                    // The matrix cannot take it: the render turns the pixels, and says so.
+                    Ok(NoMatrix(why)) => {
+                        notes.push(format!(
+                            "{why}: the turn was written into the picture ({})",
+                            media.save_encodes()
+                        ));
+                        false
+                    }
+                    Err(e) => return Err(e),
+                },
+            },
+            Route::Roll => {
+                roll_copy(job, staged)?;
+                notes.push(ROLL_NOTE.to_string());
+                true
+            }
+            Route::Render => false,
+        };
+        let not_kept = if copied {
+            Vec::new()
+        } else {
+            let Some((kind, plan)) = plan else {
+                bail!("not a file sopen can render");
+            };
+            cut::render_edit_stoppable(
+                &media.tools,
+                &media.input,
+                (staged, None),
+                job.spec,
+                (*kind, plan),
+                work,
+                &mut |f| (job.report)(Stage::Rendering(f)),
+                &stopped,
+            )?;
+            if media.turn() != 0 && !holds_a_turn(media) {
+                notes.push(baked_note(&ext, &media.save_encodes()));
+            }
+            cut::edit_notes(plan, &media.probe, job.spec)
+        };
+        // A copy keeps the turn as metadata; a render turns the pixels, its result upright.
+        let shows = match copied {
+            true => (media.rotation, media.video),
+            false => (0, media.video),
+        };
+        if media.video.is_some() {
+            let probed = Media::probe(staged).context("the file written cannot be read back")?;
+            if let Some(why) = shows_wrong(probed.rotation, probed.video, shows) {
+                let hint = match route {
+                    Route::Roll => " (ffmpeg 6.1 or later writes Matroska's roll)",
+                    _ => "",
+                };
+                bail!("the file written would show {why}{hint}; nothing was sent");
+            }
+        }
+        Ok(Produced {
+            notes,
+            not_kept,
+            shows,
+        })
     }
 
     /// The kept render of a Save whose upload got no reply goes (the file first, then its lock).
@@ -1366,6 +1629,188 @@ impl MediaFile {
             format!("kept {shown}; it will not be asked about again")
         })
     }
+}
+
+/// How a file read back differs from how it was meant to show (`(degrees clockwise, size)`),
+/// in words; `None` when it shows so.
+fn shows_wrong(
+    rotation: u32,
+    video: Option<(u32, u32)>,
+    (meant, size): (u32, Option<(u32, u32)>),
+) -> Option<String> {
+    let said = |r: u32, v: Option<(u32, u32)>| match v {
+        Some((w, h)) => format!("{w}×{h} turned {r}°"),
+        None => format!("turned {r}° with no picture"),
+    };
+    ((rotation, video) != (meant, size)).then(|| {
+        format!(
+            "as {}, not {} as meant",
+            said(rotation, video),
+            said(meant, size)
+        )
+    })
+}
+
+/// A turn alone of an MP4 / MOV (VW-orient's matrix row): the file as opened copied into
+/// `staged` — read through its stream, or from the local file or fetched copy the window plays —
+/// and checked against the baseline (its whole SHA-256, or above 256 MiB its size and first and
+/// last MiB) before anything is patched; then track `id`'s 36 matrix bytes set to the file's own
+/// turn plus the window's. [`NoMatrix`] where the matrix cannot take it: not a plain turn, or
+/// not the turn ffprobe reads (a rotation the codec carries, research's "not run").
+fn matrix_copy(
+    job: &Job<'_>,
+    id: u32,
+    staged: &Path,
+    (evidence, size): (Evidence, u64),
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read as _, Write as _};
+    let media = job.media;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(staged)
+        .with_context(|| format!("cannot write {}", staged.display()))?;
+    // Hashed whole only where the baseline is (at most 256 MiB); above, its ends are read back.
+    let whole = matches!(evidence, Evidence::Whole(_));
+    let mut hash = Sha256::new();
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut take = |bytes: &[u8], done: &mut u64| -> Result<()> {
+        out.write_all(bytes)
+            .with_context(|| format!("cannot write {}", staged.display()))?;
+        if whole {
+            hash.update(bytes);
+        }
+        *done += bytes.len() as u64;
+        (job.report)(Stage::Rendering(*done as f64 / size.max(1) as f64));
+        Ok(())
+    };
+    match (media.input.served(), media.input.local()) {
+        (Some(served), _) => {
+            let mut reader = served.source().reader(ReaderKind::Bulk);
+            while done < size {
+                let want = (size - done).min(buf.len() as u64) as usize;
+                let n = match reader.read_at(done, &mut buf[..want], job.stop) {
+                    Ok(n) => n,
+                    Err(ReadError::Cancelled) => bail!(remote::Cancelled),
+                    Err(e) => bail!("the file could not be read for the turn ({e})"),
+                };
+                if n == 0 {
+                    break;
+                }
+                take(&buf[..n], &mut done)?;
+            }
+        }
+        (None, Some(local)) => {
+            let mut from = std::fs::File::open(local)
+                .with_context(|| format!("cannot read {}", local.display()))?;
+            loop {
+                if job.stop.load(SeqCst) {
+                    bail!(remote::Cancelled);
+                }
+                let n = from
+                    .read(&mut buf)
+                    .with_context(|| format!("cannot read {}", local.display()))?;
+                if n == 0 {
+                    break;
+                }
+                take(&buf[..n], &mut done)?;
+            }
+        }
+        (None, None) => bail!("the file cannot be read for the turn"),
+    }
+    out.sync_all()?;
+    drop(out);
+    let same = done == size
+        && match evidence {
+            Evidence::Whole(sha) => <[u8; 32]>::from(hash.finalize()) == sha,
+            Evidence::Ends(ends) => output_evidence(staged)?.1 == Some(ends),
+        };
+    if !same {
+        bail!("its bytes read for the turn are not the file as opened (it changed since)");
+    }
+    let mut copy = std::fs::File::open(staged)?;
+    let file_q = match crate::ffmpeg::tkhd::find(&mut copy, size, id) {
+        Ok(m) => m.quarters(),
+        Err(e) => {
+            return Err(NoMatrix(format!("its track header could not be read ({e:#})")).into())
+        }
+    };
+    if file_q.map(|q| u32::from(q) * 90) != Some(media.probe.rotation) {
+        return Err(NoMatrix("its display matrix is not a plain turn".to_string()).into());
+    }
+    let q = (file_q.unwrap_or(0) + media.turn()) % 4;
+    crate::ffmpeg::tkhd::patch(staged, id, q)?;
+    Ok(())
+}
+
+impl std::fmt::Display for NoMatrix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for NoMatrix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoMatrix {}
+
+/// A turn alone of an MKV / WebM (VW-orient's roll row): ffmpeg's stream copy of every stream
+/// (`-map 0 -c copy`, `-copyts`) with the window's turn as `-display_rotation` — read through the
+/// `render` URL of a streamed file, a stream cut short failing it as a render's does — then
+/// compared with the file by ffprobe: anything it would not carry refuses the Save.
+fn roll_copy(job: &Job<'_>, staged: &Path) -> Result<()> {
+    use crate::stream::http::Kind;
+    let media = job.media;
+    let input = media.input.of_kind(Kind::Render);
+    let ext = ext_of(media);
+    let muxer = crate::ffmpeg::muxer_for(&ext).with_context(|| format!("no muxer for .{ext}"))?;
+    // `-copyts`: every packet at its own time. Without it ffmpeg 8 moves a file that starts
+    // before 0 (AAC's or Opus's priming) later as it copies — packets, chapters and all — which
+    // ffmpeg 9 does not (measured on 8.0.1 and 9.1); with it, both keep the file's times.
+    let mut args: Vec<std::ffi::OsString> = vec!["-copyts".into()];
+    args.extend(input.args());
+    args.extend(["-map", "0", "-c", "copy", "-f", muxer].map(Into::into));
+    args.push(staged.as_os_str().to_owned());
+    let before = input.cuts();
+    let ran = crate::ffmpeg::run_stoppable(
+        &media.tools,
+        &args,
+        media.duration,
+        &mut |f| (job.report)(Stage::Rendering(f)),
+        crate::ffmpeg::STALL_LIMIT,
+        crate::ffmpeg::Watched {
+            stopped: &|| job.stop.load(SeqCst),
+            fed: &|| input.fed(),
+            now: &std::time::Instant::now,
+        },
+    );
+    if let Some(why) = input.cut_since(before) {
+        bail!("{why}; the copy was stopped");
+    }
+    ran.map_err(|e| match remote::is_cancelled(&e) {
+        true => e,
+        false => anyhow!("{}", input.said(&format!("{e:#}"))),
+    })?;
+    let shown = media.input.show();
+    let was = crate::ffmpeg::probe_json(&media.tools, &input, &shown)?;
+    let now = crate::ffmpeg::probe_json(
+        &media.tools,
+        &crate::ffmpeg::Input::path(staged),
+        &staged.display().to_string(),
+    )?;
+    let lost = not_carried(&was, &now)?;
+    if !lost.is_empty() {
+        bail!(
+            "the stream copy that writes the turn would not keep: {}; nothing was sent",
+            lost.join("; ")
+        );
+    }
+    Ok(())
 }
 
 impl Drop for MediaFile {
@@ -1540,8 +1985,8 @@ impl Told {
 
 // ---------------------------------------------------------------------------------------------
 // The journal's text for media edits (07 §3 `edits`): the clip list in ticks, stereo, the crop,
-// In/Out — and the timeline's rate and length, so that edits are applied only to the file they
-// were made on.
+// In/Out, the picture's turn — and the timeline's rate and length, so that edits are applied
+// only to the file they were made on.
 
 /// The edits of one media window, as the journal keeps them.
 #[derive(Debug, Clone, PartialEq)]
@@ -1554,6 +1999,9 @@ pub struct Edits {
     pub crop: Option<[u32; 4]>,
     /// In and Out, in timeline ticks.
     pub marks: (Option<i64>, Option<i64>),
+    /// The picture turned this many quarters clockwise (0–3, VW-orient): `turn q` after Out,
+    /// only when not 0 — a journal written before the turn existed has none, and reads as 0.
+    pub turn: u8,
 }
 
 impl Edits {
@@ -1571,6 +2019,9 @@ impl Edits {
             mark(self.marks.0),
             mark(self.marks.1),
         );
+        if self.turn != 0 {
+            out.push_str(&format!("turn {}\n", self.turn));
+        }
         for (a, b) in &self.clips {
             out.push_str(&format!("clip {a} {b}\n"));
         }
@@ -1613,6 +2064,16 @@ impl Edits {
         };
         let marks = (mark(field("in")?)?, mark(field("out")?)?);
         let mut clips = Vec::new();
+        let mut turn = 0;
+        let mut lines = lines.peekable();
+        if let Some(rest) = lines.peek().and_then(|l| l.strip_prefix("turn ")) {
+            turn = rest
+                .parse()
+                .ok()
+                .filter(|q| (1..=3).contains(q))
+                .with_context(|| format!("'{rest}' is not a turn (1, 2 or 3 quarters)"))?;
+            lines.next();
+        }
         for line in lines {
             let rest = line
                 .strip_prefix("clip ")
@@ -1633,17 +2094,22 @@ impl Edits {
             stereo,
             crop,
             marks,
+            turn,
         })
     }
 
-    /// `3 pieces`, `1 piece, stereo`.
+    /// `3 pieces`, `1 piece, stereo`, `1 piece, turned 90°`.
     pub fn summary(&self) -> String {
         let n = self.clips.len();
         format!(
-            "{n} piece{}{}{}",
+            "{n} piece{}{}{}{}",
             if n == 1 { "" } else { "s" },
             if self.stereo { ", stereo" } else { "" },
-            if self.crop.is_some() { ", crop" } else { "" }
+            if self.crop.is_some() { ", crop" } else { "" },
+            match self.turn {
+                0 => String::new(),
+                q => format!(", turned {}°", u32::from(q) * 90),
+            }
         )
     }
 }

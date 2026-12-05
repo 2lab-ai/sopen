@@ -306,7 +306,8 @@ pub enum Op {
 /// viewer it opens (08 §8), `mode=dual|preview` and
 /// `bar=NAME` (02 §9), `edit=NAME`, `tab=git` and `exit=editor` (xtools's editor, 12 §15); the
 /// image, hex and media windows `close=ask`; the media window
-/// `clips=START-END[,START-END]` (its edit list, source seconds) and `stereo=1`; the image window
+/// `clips=START-END[,START-END]` (its edit list, source seconds), `stereo=1` and `op=r|l` (a
+/// video's turn); the image window
 /// `restore=1`; the hex window, and text, an image or a sound read through a stream, `loading=1`;
 /// every window `help=1`.
 #[derive(Debug, Clone, Default, PartialEq)]

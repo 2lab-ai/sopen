@@ -812,3 +812,45 @@ Brought in by the origin workstream's SS-docs PR (`../origin/loop.done.md` R1 pa
 | F-media-discard | ✅ done 2026-12-02 | sopen waits for a discarded journal's end before it exits (media and image windows); the race behind four sightings of the discard test. #225 | coder |
 | F-ts4 | ✅ done 2026-12-02 | The tree's stalled-scan watchdog test starts its clock at the scan; three ships it had blocked. #226 | coder |
 | VW-zoom | ✅ done 2026-12-02 | Scope item 10: `F` full screen, contain / fill, zoom and pan for images and video, ← / → through a folder's images, video loop; 08 written. #227 | coder |
+
+## R1 (part 22) — view keys in order, a turn for images and videos, 2026-12-03 to 12-06
+
+The drive went on from SS-units (`../origin/loop.done.md` R1 part 2) to VW-orient. Two PRs merged
+on the way wrote no part here; this part carries them.
+
+- **F-view-key-order** (#233 · e84d149 · preview-2026-12-04-0453-e84d1490a760, 2026-12-04): a view
+  chosen with a key (`2` hex, `1` text, …) while the keyboard was still the viewer's landed before
+  the viewer's own pass, so the same input's later keys reached the new view. `ViewKeys::take_ordered`
+  now holds the choice and `views_after` carries it out after the viewer's pass; F8's list, the help
+  and a question keep the keyboard and drop it. Found as the flake `vz1`, which was this product bug.
+- **VW-orient, image half** (#234 · ec75fd9 · preview-2026-12-04-1006-ec75fd937954, 2026-12-04):
+  scope item 11 for images. `R` / `L` turn a quarter as an edit (Undo, the journal's `turn N`,
+  Restore). Save: JPEG and TIFF write the orientation tag only — patched, inserted, or an IFD0 added —
+  with an MPF file's entries mended, bounded to its APP2, and every picture read back, else refused;
+  PNG, WebP, GIF and BMP turn the pixels. A file turned back to its own angle is clean; a Save whose
+  outcome is unknown keeps it unclean.
+- **VW-orient, video half** (#235, 2026-12-06; its merge and preview are recorded by the next part): `R` / `L` in the media window, the turn a
+  media edit (Undo, the journal's `turn q`, Restore, the close prompt, the status row's angle), shown
+  through `-display_rotation` on every ffmpeg run. Save: MP4/MOV/M4V patch the video track's `tkhd`
+  matrix in a copy checked against the file as opened (36 bytes, packets identical, local and
+  remote); MKV/WebM a stream copy with Matroska's roll, refused naming what a copy would drop;
+  AVI/TS and a turn with other edits re-encode with a note. Every video Save reads its file back
+  before it is sent and after it lands. A mirrored video refuses the turn. Export crops in the
+  turned frame; a drawn rectangle turns with the picture.
+  - Receipts (real binary, read back with ffprobe and ffmpeg): MP4 and MOV change 5 bytes, all inside the matrix, rotation −90, packets identical; a file already at 90° turned with `L` reads −180; MKV and WebM carry a roll of −90 with the same streams, chapters and attachment; AVI is re-encoded with its note; the same results on a Linux host over ssh; a 1 GB MP4 in 4.0 s locally; Chromium, Chrome and WebKit show MP4 and MOV turned, and Chromium and Chrome also apply the Matroska roll.
+  - Review round 1 (two engines, five reviews): the drawn rectangle was cleared by a turn, and a Save
+    from the close prompt that made a note brought the prompt back with the crop-only text — both
+    fixed with tests; one finding (the read-back refusing a cropped Save) was refuted: Save's render
+    never crops (`media.rs` `edit_spec(…, None)` at each Save call).
+  - CI (Ubuntu 26.04, ffmpeg 8.0.1) refused the MKV roll test's Save: ffmpeg 8 shifts a stream copy of a
+    file that starts before 0 (AAC priming, −21 ms) to start at 0, chapters too, so the loss check named both
+    chapters; ffmpeg 9 does not shift. `-copyts` keeps every packet's pts, dts, size and data the source's on
+    both (checked in an `ubuntu:26.04` container); the roll tests now compare every packet.
+- **Seen on the way:** x2host's `a_running_git_action_would_be_lost` and x4state's two `enters_while_…_comes_back_run_nothing` under a loaded Mac gate (2026-12-04, x4state's second sighting; alone 5/5); `cut::edit_tests::every_audio_track_is_kept_each_at_its_rate` (a CodecDelay of 528116928224306 samples, `edit_tests.rs:84`; not confirmed: its byte scan for `0x56 0xAA` can match a random Matroska UID — a test bug, F-codecdelay-scan); media's `a_lost_reply_keeps_the_link_and_the_next_save_finds_it_landed` once in a full Linux run (`save_tests.rs:449`, alone 5/5); s5's `d8_esc_during_a_deep_scan_closes_at_once_and_lists_nothing_more` 1.083 s past its wall-clock bound (alone 0.61 s). F-timing's row records them.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| F-view-key-order | ✅ done 2026-12-04 | A view chosen with a key lands after the viewer's own pass; F8's list, the help and a question drop it. #233 | coder |
+| VW-orient | ✅ done 2026-12-06 | Scope item 11: `R` / `L` turn a quarter in the image and media windows, as an edit; Save by the tag (JPEG, TIFF), the pixels (PNG, WebP, GIF, BMP), the `tkhd` matrix (MP4, MOV), Matroska's roll (MKV, WebM), else a re-encode with a note; read back after every Save. #234, #235 | coder |
