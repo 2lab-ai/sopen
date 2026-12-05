@@ -4630,13 +4630,16 @@ impl MediaWindow {
             (None, _) if terminal => playback::decode_size(w, h),
             (None, _) => return,
         };
+        if terminal {
+            // The window's from here on, whatever happens next: its own changes wait the rest.
+            self.terminal_decode = None;
+        }
         if Some(wanted) == self.decode {
             self.decode_wish = None;
             return;
         }
         if terminal {
             self.decode_wish = None;
-            self.terminal_decode = None;
             return self.redecode_keeping_sound(ctx, wanted);
         }
         let now = Instant::now();

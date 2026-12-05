@@ -564,9 +564,11 @@ fn long_clip(dir: &Path) -> Option<PathBuf> {
 /// context): the size the terminal decoded at (320 × 180 for 1280 × 720 in 40 cells) is the
 /// window's own (1280 × 720, its fit) from the window's first passes — never a rest's wait with
 /// the terminal's frame stretched over the window. Paused, the frame on screen is decoded again
-/// at the window's size. Playing, the playback goes on with its frames at the window's size and
-/// its sound untouched: no playback started again, the audio output opened once — and so again
-/// on the way back to a terminal, at its size.
+/// at the window's size. Playing (a second in), the playback goes on with its frames at the
+/// window's size — the first of them the clock's: of the time the switch came at or later, and
+/// less than 0.3 s behind the clock — and its sound
+/// untouched: no playback started again, the audio output opened once; and so again on the way
+/// back to a terminal, at its size.
 #[test]
 fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -591,12 +593,18 @@ fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
             let shift_l = b.take(&key(KeyCode::Char('L'), KeyModifiers::SHIFT)).0;
             let space = pressed(&mut b, KeyCode::Char(' '));
             let keys = shift_l.into_iter().chain(space).collect();
-            passes(&mut b, &mut win, keys, Duration::from_millis(5), |_, w| {
-                matches!(w.shown(), Some(((_, None), _)))
-            });
+            // A second in, so a picture decoded again from anywhere but the clock shows it.
+            passes(
+                &mut b,
+                &mut win,
+                keys,
+                Duration::from_millis(5),
+                |_, w| matches!(w.shown(), Some(((pts, None), _)) if pts >= 1.0),
+            );
             assert_eq!(win.plays(), 1);
         }
         let opens = output.opens.load(std::sync::atomic::Ordering::SeqCst);
+        let before = win.playhead();
         // F12: the window's context from here on.
         let mut drv = Driver::new(800.0, 600.0);
         drv.idle(&mut win, 2);
@@ -618,6 +626,21 @@ fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
                 opens,
                 "the audio output not opened again"
             );
+            // Its first frame at the window's size is the clock's: of the time the switch came
+            // at or later, and less than 0.3 s behind the clock now.
+            let pts = |w: &TestWindow| w.shown().unwrap().0 .0;
+            let behind = |w: &TestWindow| w.playhead() - pts(w);
+            assert!(
+                pts(&win) >= before - 0.05,
+                "the window's first frame is of {:.3} s, the switch came at {before:.3} s",
+                pts(&win)
+            );
+            assert!(
+                behind(&win) < 0.3,
+                "the window's first frame is the clock's: {:.3} s behind",
+                behind(&win)
+            );
+            let before = win.playhead();
             // F12 again, to a terminal: its own size at once, the sound going on there too.
             let (mut b, _tape, _bytes) = video_backend(42, 20, Some(Screen::Local));
             let small = 320 * 180 * 4;
@@ -632,6 +655,16 @@ fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
                 },
             );
             assert_eq!(win.decode(), Some((320, 180)));
+            assert!(
+                pts(&win) >= before - 0.05,
+                "the terminal's first frame is of {:.3} s, the switch came at {before:.3} s",
+                pts(&win)
+            );
+            assert!(
+                behind(&win) < 0.3,
+                "the terminal's first frame is the clock's: {:.3} s behind",
+                behind(&win)
+            );
             assert!(win.player().is_some(), "the playback goes on");
             assert_eq!(win.plays(), 1, "not started again");
             assert_eq!(
@@ -640,6 +673,46 @@ fn x7_video_back_in_the_window_its_own_decode_size_at_once() {
             );
         }
     }
+}
+
+/// A size the terminal chose that is the window's too — 640 × 360 decoded at its own size in an
+/// 80 × 23-cell region and fitted in a window — is the window's from the switch on: its next
+/// change (full screen in a smaller window) waits the window's rest, as any, never once more at
+/// once as the terminal's.
+#[test]
+fn x7_video_a_terminal_size_the_window_shares_is_the_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = indexed(tmp.path(), (640, 360), false) else {
+        return;
+    };
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Null);
+    let (mut b, _tape, _bytes) = video_backend(82, 29, Some(Screen::Local));
+    passes(
+        &mut b,
+        &mut win,
+        vec![],
+        Duration::from_millis(5),
+        |b, w| w.frame_ready() && video_region(b).is_some(),
+    );
+    assert_eq!(win.decode(), Some((640, 360)), "the terminal's");
+    // F12: the window's, the same size.
+    let mut drv = Driver::new(400.0, 300.0);
+    drv.until(&mut win, 30, |w| w.frame_ready() && w.mapped());
+    drv.idle(&mut win, 3);
+    assert_eq!(
+        win.decode(),
+        Some((640, 360)),
+        "the window's too: nothing decoded again"
+    );
+    // Full screen: its own size, once the view has rested.
+    let at = Instant::now();
+    drv.key(&mut win, Key::F, Modifiers::NONE);
+    drv.until(&mut win, 30, |w| w.decode() != Some((640, 360)));
+    assert!(
+        at.elapsed() >= Duration::from_millis(300),
+        "after the window's rest, not at once: {:?}",
+        at.elapsed()
+    );
 }
 
 /// The window — no screen in its context — paints its egui screen as before: no region, the frame
