@@ -479,7 +479,16 @@ pub fn render_and_publish(
     let probe = ffmpeg::probe_input(tools, &src, src_name)?;
     let (media, out_ext, plan) = plan(tools, &probe, src_name)?;
     let mut spec = spec.clone();
-    spec.crop = match (spec.crop, probe.display, media) {
+    // The crop is in the picture as shown: a turned input's (VW-orient) — its absolute
+    // rotation sets the shown size from the coded one — else the file's own.
+    let shown = match src.display() {
+        Some((_, ccw)) => probe.video.map(|(w, h)| match ccw.rem_euclid(180) {
+            90 => (h, w),
+            _ => (w, h),
+        }),
+        None => probe.display,
+    };
+    spec.crop = match (spec.crop, shown, media) {
         (Some(_), _, MediaKind::Audio) => bail!("--crop needs a video stream; {src_name} has none"),
         (Some(r), Some((w, h)), MediaKind::Video) => Some(ffmpeg::fit_crop(r, w, h)?),
         _ => None,

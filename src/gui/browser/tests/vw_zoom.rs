@@ -677,3 +677,60 @@ fn vz9_a_remote_image_in_the_terminal_is_full_screen_too() {
         "the browser's F-key row hidden"
     );
 }
+
+/// VW-orient in the browser's video view (08 §4a): `R` in view 1 turns the video — an edit the
+/// view holds (a switch asks), its status row says `· 90°` — and `L` turns it back, nothing
+/// held. Shift+L there is the loop, never a turn.
+#[test]
+fn vw_orient_r_turns_the_video_in_the_viewer() {
+    let Some(tools) = crate::gui::media::fixtures::tools() else {
+        return;
+    };
+    if crate::ffmpeg::fixtures::ffmpeg_major(&tools).is_some_and(|m| m < 6) {
+        eprintln!("skipping: this ffmpeg cannot show a turn");
+        return;
+    }
+    let mut fx = fixture();
+    let clip = format!("{}/clip.mp4", fx.root);
+    crate::gui::media::fixtures::make(
+        &tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x64:rate=25:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        Path::new(&clip),
+    );
+    let root = fx.root.clone();
+    fx.b.list(Some(0), root, None, None);
+    fx.settle();
+    fx.open("clip.mp4");
+    let held = |fx: &mut Fx| {
+        let window = &mut fx.b.viewer.as_mut().expect("a viewer").embedded.window;
+        window.hold()
+    };
+    fx.drv.press_typed(&mut fx.b, Key::R, "r");
+    fx.settle();
+    let texts: Vec<String> = (fx.drv.texts().into_iter()).map(|(_, _, t)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("64×128 · 90°")),
+        "said turned: {texts:?}"
+    );
+    assert!(matches!(held(&mut fx), crate::views::Hold::Unsaved));
+    fx.drv.key(&mut fx.b, Key::L, Modifiers::SHIFT);
+    fx.drv.press_typed(&mut fx.b, Key::L, "l");
+    fx.settle();
+    assert!(matches!(held(&mut fx), crate::views::Hold::Clean));
+    let texts: Vec<String> = (fx.drv.texts().into_iter()).map(|(_, _, t)| t).collect();
+    // Upright again, its size line without a turn; Shift+L turned the loop off.
+    assert!(
+        texts.iter().any(|t| t.starts_with("128×64 · 25.00 fps")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "loop off"), "{texts:?}");
+}

@@ -4126,6 +4126,8 @@ pub fn edits_hold_none(kind: Kind, edits: &str) -> bool {
                     Some(("clip", clip)) => clips.push(clip),
                     Some(("stereo", on)) => edited |= on != "0",
                     Some(("crop", crop)) => edited |= crop != "none",
+                    // The picture's turn (VW-orient): written only when not 0.
+                    Some(("turn", q)) => edited |= q != "0",
                     _ => {}
                 }
             }

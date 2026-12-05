@@ -1,6 +1,7 @@
 //! The media window's edit list (spec §7, message 13): the output is a list of clips, each a
 //! range of the source, played and rendered in order. Cut, copy, paste, delete, Mono → Stereo,
-//! undo and redo change only this list — never a file, never ffmpeg; Save and Export render it.
+//! the picture's quarter turn (VW-orient, `R` / `L`), undo and redo change only this list —
+//! never a file, never ffmpeg; Save and Export render it.
 //!
 //! Times are whole ticks: the video's frames (so every cut point is a frame time and the audio
 //! cut with it cannot drift), or the audio's samples. The list is kept normal: no empty clip, and
@@ -26,12 +27,14 @@ impl Clip {
     }
 }
 
-/// What an undo step restores: the clips and the channel mapping.
+/// What an undo step restores: the clips, the channel mapping and the picture's turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub clips: Vec<Clip>,
     /// The output's left and right are both the (mono) source's one channel.
     pub stereo: bool,
+    /// The picture turned this many quarters clockwise from the file's own (0–3, VW-orient).
+    pub turn: u8,
 }
 
 /// Where the playhead and the selection were, in timeline ticks — restored with an undo step.
@@ -133,6 +136,7 @@ impl Timeline {
                     end: source,
                 }],
                 stereo: false,
+                turn: 0,
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -146,6 +150,29 @@ impl Timeline {
 
     pub fn stereo(&self) -> bool {
         self.edit.stereo
+    }
+
+    /// The picture's turn from the file's own, in quarters clockwise (0–3; VW-orient).
+    pub fn turn(&self) -> u8 {
+        self.edit.turn
+    }
+
+    /// The output is the file turned, and nothing else: the whole source, as it is, turned —
+    /// what Save writes without re-encoding (an MP4's matrix, Matroska's roll).
+    pub fn only_turn(&self) -> bool {
+        self.edit.turn != 0 && self.whole()
+    }
+
+    /// Turns the picture to `quarters` clockwise from the file's own (taken modulo 4), as one
+    /// undo step; false when it is turned so already.
+    pub fn set_turn(&mut self, quarters: u8, view: View) -> bool {
+        self.commit(
+            Edit {
+                turn: quarters % 4,
+                ..self.edit.clone()
+            },
+            view,
+        )
     }
 
     pub fn len(&self) -> Tick {
@@ -171,8 +198,14 @@ impl Timeline {
         ticks as f64 / self.rate
     }
 
-    /// The output is the source as it is: nothing to save.
+    /// The output is the source as it is: nothing to save — turned back to the file's own
+    /// included (R then L, four R).
     pub fn is_identity(&self) -> bool {
+        self.edit.turn == 0 && self.whole()
+    }
+
+    /// Every tick of the source in order, its sound as it is: nothing edited but the turn.
+    fn whole(&self) -> bool {
         !self.edit.stereo
             && self.edit.clips
                 == [Clip {
@@ -230,7 +263,7 @@ impl Timeline {
         self.commit(
             Edit {
                 clips: kept,
-                stereo: self.edit.stereo,
+                ..self.edit.clone()
             },
             view,
         )
@@ -259,7 +292,7 @@ impl Timeline {
         self.commit(
             Edit {
                 clips,
-                stereo: self.edit.stereo,
+                ..self.edit.clone()
             },
             view,
         )
@@ -281,7 +314,7 @@ impl Timeline {
         self.commit(
             Edit {
                 clips,
-                stereo: self.edit.stereo,
+                ..self.edit.clone()
             },
             view,
         )
@@ -291,8 +324,8 @@ impl Timeline {
     pub fn set_stereo(&mut self, on: bool, view: View) -> bool {
         self.commit(
             Edit {
-                clips: self.edit.clips.clone(),
                 stereo: on,
+                ..self.edit.clone()
             },
             view,
         )
@@ -337,7 +370,7 @@ impl Timeline {
         self.commit(
             Edit {
                 clips,
-                stereo: self.edit.stereo,
+                ..self.edit.clone()
             },
             view,
         )

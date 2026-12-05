@@ -100,7 +100,9 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
         picture turned q quarters clockwise, 1–3: `R` is 1, `L` 3; VW-orient). Colours are
         `RRGGBBAA`. Every edit is checked against the picture the ones before it leave before
         the first is applied, so a journal that cannot be replayed whole applies nothing.
-      - Media: the clip list in ticks, stereo, the crop, In/Out.
+      - Media: the clip list in ticks, stereo, the crop, In/Out, and — when the picture is
+        turned — `turn q` after Out (quarters clockwise, 1–3; VW-orient). A journal written
+        before it has none and reads as no turn; one with it is refused by an older sopen.
   - **`CURRENT`**: the name of the current generation and its SHA-256, replaced atomically.
   - **`paste-<sha256>.png`** (image): each pasted picture, named by its own hash and never changed.
   - **`save`**: the save intent, present only while a Save runs or after one was cut off (§3.1).
@@ -402,7 +404,10 @@ offered:
   the same two.
 - **Image Save** replaces every byte with a re-encode. So it uploads the encoded file through
   `write_atomic`, as today, with the content check of §4.5 (§8).
-- **Media Save** renders a new file and uploads it the same way (§9).
+- **Media Save** renders a new file and uploads it the same way (§9) — a turn alone of an MP4 / MOV
+  / M4V or an MKV / WebM is the file copied instead (read through the stream, checked against the
+  baseline, its `tkhd` matrix patched; or ffmpeg's stream copy with the roll) and uploaded the same
+  way (VW-orient, 08 §4a).
 - **A local file keeps 01 §6a's Save**: one pass writing the full local backup and the staged copy,
   `write_atomic`, and the re-bind. Message 17 is about streamed files, and a local file has no
   Source to reload. The journal (§3), Save As (§7) and the close prompt (§10) apply to it as to a
@@ -805,7 +810,8 @@ size rule. Image and media upload their output, as today.
 - **The render reads the remote source through the window's range server** (06 §7.4): only what its
   spans need, plus the container index and the 0.2 s preroll. It renders into a local temp under
   `<cache>/.exports/<random>/`, after checking local free space against bitrate × output length.
-- **Save** runs PR #15's pre-render check and renders. It then makes the hard-link backup (§5.3,
+- **Save** runs PR #15's pre-render check and renders (a turn alone: the copy above, read back
+  for its turn before anything is sent). It then makes the hard-link backup (§5.3,
   first Save only) and writes over the original by `write_atomic` (01 §5, unchanged). The upload is
   the output's size; the content is new, so that cannot be avoided.
 - **What ED6 changed in PR #15.**
