@@ -6721,6 +6721,168 @@ fn x7_screen_a_wrong_value_is_an_error_before_the_terminal_is_taken() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// X7-video (`.prd/10-tui.md` §8 "Video", T8, T22): a video's view in the terminal, its frame drawn
+// by kitty's protocol (`SOPEN_PICTURES=kitty`: the pty answers nothing), played on a local screen
+// and shown still on a remote one (`SOPEN_SCREEN`). The local run's clip has no sound track, so
+// its playback opens no audio output on the machine the tests run on.
+
+/// A folder `videos` in `home` holding `clip.mkv`: 2 s of 160 × 90 at 30 fps, frame `n` grey
+/// `4n` (FFV1, lossless) — with a silent sound track (`sound`) or none. `None` where ffmpeg cannot
+/// make it (a failure under `SOPEN_REQUIRE_FFMPEG`).
+fn x7_clip(home: &Path, sound: bool) -> Option<PathBuf> {
+    let dir = home.join("videos");
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.mkv");
+    let ffmpeg = std::env::var("SOPEN_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let picture = "color=black:s=160x90:r=30:d=2,format=rgb24,geq=r='4*N':g='4*N':b='4*N'";
+    let mut args = vec!["-f", "lavfi", "-i", picture];
+    if sound {
+        args.extend(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+        args.extend(["-t", "2", "-c:a", "pcm_s16le"]);
+    }
+    args.extend(["-c:v", "ffv1", "-pix_fmt", "bgr0", clip.to_str().unwrap()]);
+    let required = std::env::var_os("SOPEN_REQUIRE_FFMPEG").is_some();
+    fixture_with(&ffmpeg, &args, "a video clip", required).then_some(dir)
+}
+
+/// `sopen --tui --here <videos>` on a pty with `SOPEN_PICTURES=kitty`, `SOPEN_SCREEN=<screen>`,
+/// the clip opened (`open=clip.mkv`), `keys` played and its screen written once settled
+/// (`SOPEN_CELLS`), `SOPEN_LOG=debug`: the exit status, the stream and the grid.
+fn x7_video_run(
+    home: &Path,
+    dir: &Path,
+    screen: &str,
+    keys: &str,
+) -> (std::process::ExitStatus, String, String) {
+    let config = home.join("empty-config.toml");
+    std::fs::write(&config, "").unwrap();
+    let cells = home.join("cells.txt");
+    let _ = std::fs::remove_file(&cells);
+    let mut cmd = sopen_command(home);
+    cmd.args(["--tui", "--here"])
+        .arg(dir)
+        .env("SOPEN_CONFIG", &config)
+        .env("SOPEN_PICTURES", "kitty")
+        .env("SOPEN_SCREEN", screen)
+        .env("SOPEN_STATE", "open=clip.mkv")
+        .env("SOPEN_KEYS", keys)
+        .env("SOPEN_CELLS", &cells)
+        .env("SOPEN_LOG", "debug");
+    let what = format!("sopen --tui on a video ({screen}, {keys})");
+    let (status, shown) = on_a_terminal(cmd, true, &what);
+    let grid = std::fs::read_to_string(&cells).unwrap_or_default();
+    (status, shown, grid)
+}
+
+/// Kitty's images alive at once at most over `g` (a transmit adds its id, a delete of an image
+/// takes it, `d=A` all); and whether each frame after the first is sent, placed and only then
+/// frees the one before it (`a=t` i, `a=p` i, `a=d,d=I` of the last one, in that order): one
+/// image alive between two frames.
+fn alive_in(g: &[Graphic]) -> (usize, bool) {
+    let acts: Vec<&Graphic> = g.iter().filter(|c| c.get("a").is_some()).collect();
+    let mut alive = std::collections::BTreeSet::new();
+    let mut most = 0;
+    for c in &acts {
+        match (c.get("a"), c.get("d")) {
+            (Some("t"), _) => {
+                alive.insert(c.get("i").unwrap_or("").to_string());
+            }
+            (Some("d"), Some("I")) => {
+                alive.remove(c.get("i").unwrap_or(""));
+            }
+            (Some("d"), Some("A")) => alive.clear(),
+            _ => {}
+        }
+        most = most.max(alive.len());
+    }
+    let sent: Vec<usize> = (0..acts.len())
+        .filter(|&k| acts[k].get("a") == Some("t"))
+        .collect();
+    let ordered = sent.windows(2).all(|w| {
+        let (last, k) = (acts[w[0]].get("i"), acts[w[1]].get("i"));
+        let (place, free) = (acts.get(w[1] + 1), acts.get(w[1] + 2));
+        place.is_some_and(|p| p.get("a") == Some("p") && p.get("i") == k)
+            && free.is_some_and(|f| f.get("d") == Some("I") && f.get("i") == last)
+    });
+    (most, ordered)
+}
+
+/// X7-video under a pty, a local screen (T8): Shift+L (the loop off) and Space play the clip to
+/// its end, then the screen settles and is written — a new image transmitted for each frame (at
+/// least 10 distinct in its 2 s, a debug build's rate on a loaded machine among them), each
+/// placed inside the view's frame and only then the last one freed — never more than two alive
+/// at once, one between two frames — and all deleted before the main screen is back. The view in cells: its transport and `crop and cut` rows, no screen named.
+#[test]
+fn x7_video_a_local_screen_plays_the_clip_in_kitty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(dir) = x7_clip(tmp.path(), false) else {
+        return;
+    };
+    let (status, shown, grid) = x7_video_run(tmp.path(), &dir, "local", "Shift+L,Space");
+    assert!(status.success(), "{shown:?}");
+    let g = graphics(&shown);
+    let sent: Vec<&Graphic> = g.iter().filter(|g| g.get("a") == Some("t")).collect();
+    let ids: std::collections::BTreeSet<&str> = sent.iter().filter_map(|t| t.get("i")).collect();
+    assert!(ids.len() >= 10, "{} frames transmitted", ids.len());
+    assert!(
+        (g.iter())
+            .filter(|g| g.get("a") == Some("p"))
+            .all(|p| p.at.0 > 2 && p.at.1 == 2),
+        "placed inside the view's frame: {g:?}"
+    );
+    let (most, ordered) = alive_in(&g);
+    assert!(
+        most <= 2 && ordered,
+        "alive at most {most}, ordered {ordered}: {g:?}"
+    );
+    let leave = shown.rfind("\x1b[?1049l").expect("the terminal left");
+    assert!(
+        shown[..leave].contains("\x1b_Ga=d,d=A,q=2\x1b\\"),
+        "all deleted first"
+    );
+    assert!(grid.contains("crop and cut: F12 in the window"), "{grid}");
+    // Played to its end: the clock where the last frame was shown, its last 2 frame times.
+    assert!(
+        ["0:01.9", "0:02.00 / 0:02.00"]
+            .iter()
+            .any(|t| grid.contains(t)),
+        "played to its end:\n{grid}"
+    );
+    assert!(!grid.contains("screen:"), "{grid}");
+    assert!(
+        shown.contains("playback starts"),
+        "the playback's debug line"
+    );
+}
+
+/// X7-video under a pty, a remote screen (T12, T22): the first frame is transmitted, once, and
+/// nothing more — Space starts no playback (no `playback starts` debug line, no `audio off`: no
+/// audio output is asked for; the clip has a silent track one would open) and says `F12 plays it
+/// in the window` on the view's status row, after the screen's line.
+#[test]
+fn x7_video_a_remote_screen_shows_one_frame_and_the_f12_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(dir) = x7_clip(tmp.path(), true) else {
+        return;
+    };
+    let (status, shown, grid) = x7_video_run(tmp.path(), &dir, "remote", "Space");
+    assert!(status.success(), "{shown:?}");
+    let g = graphics(&shown);
+    let sent = g.iter().filter(|g| g.get("a") == Some("t")).count();
+    assert_eq!(sent, 1, "the first frame only: {g:?}");
+    // No playback, so no audio output asked for (where none can be opened, a playback says
+    // `audio off` instead: 1120409 did, once a loop).
+    assert!(
+        !shown.contains("playback starts") && !shown.contains("audio off"),
+        "{shown:?}"
+    );
+    assert!(
+        grid.contains("screen: remote (SOPEN_SCREEN) · F12 plays it in the window · 160×90"),
+        "{grid}"
+    );
+}
+
 /// The built app holds its marker in one piece (`sopen::remote_clients::APP_MARKER`): the B-side
 /// client takes it for a real sopen by it, though the app also holds the clients' marker.
 #[test]

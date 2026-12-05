@@ -619,7 +619,8 @@ pub struct Layer {
 pub enum Kind {
     /// A picture (in the window a texture painted once: X6-image).
     Picture,
-    /// A video's frame (in the window a texture painted each pass: X6-media).
+    /// A video's frame (in the window a texture painted each pass: X6-media; in a terminal the
+    /// frame on screen, drawn as a picture is: X7-video).
     Video,
     /// A page: in the window the web view kept at the region's rect (09 §2.2).
     Web,
@@ -627,7 +628,8 @@ pub enum Kind {
 
 /// What one [`region`] declared: where its grid's cell (0, 0) is, the egui layer and the clip it
 /// was declared under, its cells and its kind, and its place in the order of the calls — after
-/// the first `after` layers of the record; a picture's pixels when it carries them ([`picture`]).
+/// the first `after` layers of the record; a picture's pixels when it carries them ([`picture`]),
+/// or a video's frame ([`video`]).
 #[derive(Debug, Clone)]
 pub struct Region {
     pub origin: Pos2,
@@ -706,6 +708,12 @@ pub fn region(painter: &egui::Painter, origin: Pos2, cells: Cells, kind: Kind) -
 /// pictures draws them there, at the region's cells.
 pub fn picture(painter: &egui::Painter, origin: Pos2, cells: Cells, picture: Picture) -> Rect {
     declare(painter, origin, cells, Kind::Picture, Some(picture))
+}
+
+/// [`region`] of a [`Kind::Video`] that carries the frame on screen (X7-video): a terminal that
+/// draws pictures draws it there as it draws a picture, each new frame under a key of its own.
+pub fn video(painter: &egui::Painter, origin: Pos2, cells: Cells, frame: Picture) -> Rect {
+    declare(painter, origin, cells, Kind::Video, Some(frame))
 }
 
 fn declare(

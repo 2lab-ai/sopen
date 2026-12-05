@@ -26,7 +26,8 @@
 //!   on it is the switch. The text viewer (X3-text), the hex view (X3-hex), the preview side
 //!   around them (X3-preview) and the directory tree (X4-tree) are cells, so they are drawn here
 //!   as in the window. An image's preview side and its view's frame and rows are cells here only
-//!   (TP-kitty): the window keeps its egui for them (10 §17's TP-kitty row).
+//!   (TP-kitty), and so is a video's view — its frame, transport and status rows (X7-video): the
+//!   window keeps its egui for them (10 §17's TP-kitty and X7-video rows).
 //! - **Regions** (10 §4, §8): the cells a screen declared pixels ([`cells::region`]) have a
 //!   stand-in here ([`region_stand_in`]), laid at its place in the painting order — a cell layer
 //!   above it covers it as it covers cells — and are no hand-off box: a page (`Web`) is §8's
@@ -44,10 +45,14 @@
 //!   when the terminal is left, however the run ends. Half blocks are the stand-in itself: the
 //!   picture as cells ([`pictures::blocks`]). A click on a picture is the switch, as on its
 //!   stand-in (a terminal that answers but does not draw shows the stand-in). F1's help names the
-//!   protocol in force and where it came from.
+//!   protocol in force and where it came from. A video region that carries its frame
+//!   ([`cells::video`], X7-video) is drawn as a picture is, each new frame under a key of its
+//!   own; the terminal's context keeps the cell's size ([`pictures::set_cell`]), which a video
+//!   decodes at.
 //! - **The screen** ([`screen`], 10 §8, T12): this machine's or another's, read once a run at
 //!   start; F1's help names it after the pictures, and the terminal's context keeps it while it
-//!   is held — for what it changes (a video's, X7-video), whose own status row says so.
+//!   is held — for what it changes (a video plays on a local one only, X7-video), whose own
+//!   status row says so.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
@@ -833,7 +838,13 @@ pub(crate) fn compose(ctx: &egui::Context, layers: &[Arc<Layer>], cols: u16, row
                     (at.left()..at.right())
                         .all(|x| s[usize::from(y) * usize::from(cols) + usize::from(x)])
                 });
-            Some(pictures::Shown { picture, at, whole })
+            let kind = r.kind;
+            Some(pictures::Shown {
+                picture,
+                at,
+                whole,
+                kind,
+            })
         })
         .collect();
     // As rectangles, from a mask of the cells each does not show in.
@@ -1050,7 +1061,8 @@ fn hand_off(buf: &mut Buffer, r: Cells, title: &str, wide: bool) {
 /// egui layer and clip, laid as the pass's layers are ([`compose`]). A page is §8's one-row
 /// hand-off — [`PAGE_HAND_OFF`] on its first row from its first cell, cut by the cells that
 /// terminal lays it in as the status row's line is ([`say`]), the rest blank; a picture or a
-/// video is a hand-off box titled with its kind ([`hand_off`]).
+/// video is a hand-off box titled with its kind ([`hand_off`]) — under the picture or the frame
+/// a protocol draws over it, where the region carries one.
 fn region_stand_in(r: &Region, wide: bool) -> Layer {
     let p = chrome::PALETTE;
     let pen = Pen::new(p.text, p.back);
@@ -2224,6 +2236,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
         super::help::set_terminal_lines(&self.ctx, lines.into_iter().flatten().collect());
         screen::set(&self.ctx, screen);
         let cell = self.picture_cell(pick.pictures, false);
+        pictures::set_cell(&self.ctx, Some(cell));
         match self.term.pictures.as_mut() {
             Some(drawer) => drawer.set_cell(cell),
             None => self.term.pictures = pictures::Drawer::of(pick.pictures, cell),
@@ -2261,6 +2274,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
         self.term.forget();
         super::help::set_terminal_lines(&self.ctx, vec![]);
         screen::set(&self.ctx, None);
+        pictures::set_cell(&self.ctx, None);
     }
 
     fn now(&self) -> f64 {
@@ -2405,6 +2419,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
                 // too, and the start's answer is stale then.
                 if let Some(pick) = self.pick {
                     let cell = self.picture_cell(pick.pictures, true);
+                    pictures::set_cell(&self.ctx, Some(cell));
                     if let Some(drawer) = self.term.pictures.as_mut() {
                         drawer.set_cell(cell);
                     }

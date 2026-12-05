@@ -1367,6 +1367,28 @@ impl Player {
         self.video.is_none() || self.picker.next_pts().is_some() || self.picker.done
     }
 
+    /// The picture decoded again — at `src`'s size, from timeline time `t0` (`src`'s pieces are
+    /// the source from there) — while the sound and the clock go on: the old decoders stopped,
+    /// the frames from here on the new ones' (X7-video: the switch between a terminal and the
+    /// window changes the decode size, and the output is not opened again for it). Late frames of
+    /// the new decoders are dropped as any are. A playback with no picture is left as it is.
+    pub fn restart_video(
+        &mut self,
+        tools: &Tools,
+        src: &Source,
+        t0: f64,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<()> {
+        let (Some(_), Some((size, fps))) = (&self.video, src.video) else {
+            return Ok(());
+        };
+        let video = Video::start(tools, &src.input, src.pieces_from(t0), t0, fps, size, wake)?;
+        // The old one dropped: its decoders killed.
+        self.video = Some(video);
+        self.picker = Picker::default();
+        Ok(())
+    }
+
     pub fn pump(&mut self, now: Instant) -> Pump {
         if self.started_at.is_none() {
             let video_ready = match &self.video {

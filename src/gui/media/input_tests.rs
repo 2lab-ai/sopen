@@ -878,34 +878,63 @@ fn the_decode_size_follows_the_shown_size() {
     assert_eq!(decoded(&fx.win), Some((1280, 720)));
 }
 
-/// 10 §8: in a terminal a video is a hand-off box, so `F` there is no full screen (it would be
-/// the box alone, the status row gone).
-#[test]
-fn f_in_a_terminal_is_no_full_screen_for_a_video() {
-    let Some(mut fx) = fixture() else { return };
-    crate::gui::mark_terminal(&fx.drv.ctx);
-    fx.drv.idle(&mut fx.win, 2);
-    fx.key(Key::F);
-    assert!(!fx.win.full && fx.drv.full_screen.is_none());
+/// The video regions of `drv`'s last pass: their cells (X7-video).
+fn video_regions(drv: &Driver) -> Vec<crate::gui::cells::Cells> {
+    let regions = crate::gui::cells::regions(&drv.ctx);
+    (regions.iter())
+        .filter(|r| r.kind == crate::gui::cells::Kind::Video)
+        .map(|r| r.cells)
+        .collect()
 }
 
-/// 10 §8, 08 §4a: a video full screen in the window, then F12 to the terminal — the same window
-/// drawn in the terminal's context (10 §7.2) — is full screen no more: no full screen is asked
-/// for there and `F` does nothing; back in a window it is as F left it there (not full screen).
+/// 10 §8, X7-video: in a terminal a video's view is cells, so `F` there is full screen as an
+/// image's is — the frame's region all of the grid but its status row (here 100 × 43 cells of the
+/// window's 900 × 700) — and `F` again gives the frame back.
 #[test]
-fn a_full_screen_video_switched_to_the_terminal_leaves_full_screen() {
+fn f_in_a_terminal_is_full_screen_for_a_video() {
+    let Some(mut fx) = fixture() else { return };
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.until(&mut fx.win, 20, |w| w.frame_ready());
+    fx.drv.idle(&mut fx.win, 2);
+    let framed = video_regions(&fx.drv);
+    assert!(
+        framed.len() == 1 && framed[0].x == 1 && framed[0].y == 1,
+        "inside its frame: {framed:?}"
+    );
+    fx.key(Key::F);
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(fx.win.full && crate::gui::Window::full_screen(&fx.win));
+    let (cols, rows) = ((900.0 / 8.0) as u16, (700.0 / 16.0) as u16);
+    let full = crate::gui::cells::Cells::new(0, 0, cols, rows - 1);
+    assert_eq!(video_regions(&fx.drv), [full]);
+    fx.key(Key::F);
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(!fx.win.full);
+    assert_eq!(video_regions(&fx.drv), framed, "the frame back");
+}
+
+/// 10 §8, 08 §4a, X7-video: a video full screen in the window, then F12 to the terminal — the
+/// same window drawn in the terminal's context (10 §7.2) — stays full screen there, its frame's
+/// region all of the grid but its status row, as an image's does; `F` leaves it there.
+#[test]
+fn a_full_screen_video_switched_to_the_terminal_stays_full_screen() {
     let Some(mut fx) = fixture() else { return };
     fx.key(Key::F);
     assert!(fx.win.full && fx.drv.full_screen.is_some());
     // F12: the terminal's context from now on.
     fx.drv = Driver::new(800.0, 480.0);
     crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.until(&mut fx.win, 20, |w| w.frame_ready());
     fx.drv.idle(&mut fx.win, 2);
-    assert!(!fx.win.full, "not full screen in a terminal");
-    assert!(!crate::gui::Window::full_screen(&fx.win));
-    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.win.full, "full screen in the terminal too");
+    assert!(crate::gui::Window::full_screen(&fx.win));
+    assert_eq!(
+        video_regions(&fx.drv),
+        [crate::gui::cells::Cells::new(0, 0, 100, 29)]
+    );
     fx.key(Key::F);
-    assert!(!fx.win.full, "F does nothing there");
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(!fx.win.full, "F leaves it there");
 }
 
 /// 08 §4a: in full screen the transport is drawn over the picture, never beside it — a pointer

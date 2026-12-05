@@ -3920,7 +3920,7 @@ impl Window for Browser {
         let stepping_full = self.viewer.is_none()
             && self.opening.is_some()
             && self.step_kept.is_some_and(|k| k.full);
-        // (A video has no full screen in a terminal: the media window drops its own there.)
+        // (A video's too, in a terminal as in a window: X7-video.)
         let full = stepping_full
             || (self.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen());
         if stepping_full {

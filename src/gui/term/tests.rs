@@ -4889,6 +4889,7 @@ mod regions;
 mod remote_screen;
 mod save_lines;
 mod text;
+mod video;
 mod wide_rest;
 
 /// EW-1 (12 §14) through the terminal's own switch (10 §7.2, one process): F4 and an edit in the
