@@ -324,6 +324,7 @@ fn shown(key: u64, at: Cells, whole: bool) -> Shown {
         },
         at,
         whole,
+        kind: Kind::Picture,
     }
 }
 

@@ -473,6 +473,7 @@ fn shown(key: u64, at: Cells, whole: bool) -> Shown {
         picture: picture(key),
         at,
         whole,
+        kind: Kind::Picture,
     }
 }
 
@@ -600,6 +601,7 @@ fn rendered(own: (u32, u32), at: Cells, cell: (u16, u16)) -> (f64, f64, f64, f64
         picture,
         at,
         whole: true,
+        kind: Kind::Picture,
     }]);
     let first = after.split("\x1b_G").nth(1).expect("a transmit");
     let keys = first.split(';').next().unwrap();
@@ -702,6 +704,7 @@ fn tp_kitty_a_small_picture_is_sent_nearest_upscaled_by_its_whole_factor() {
         picture,
         at,
         whole: true,
+        kind: Kind::Picture,
     }]);
     let keys = after
         .split("\x1b_G")
@@ -751,4 +754,150 @@ fn tp_kitty_a_small_picture_is_sent_nearest_upscaled_by_its_whole_factor() {
         (1.0..2.0).contains(&rest),
         "the terminal scales the rest: {rest}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// X7-video: a video's frames through the drawers.
+
+/// A video region's frame `key` at cells `at` (a 4 × 2 frame).
+fn frame_at(key: u64, at: Cells, whole: bool) -> Shown {
+    Shown {
+        picture: Picture {
+            key,
+            pixels: std::sync::Arc::new(RgbaImage::from_pixel(4, 2, image::Rgba([9, 9, 9, 255]))),
+        },
+        at,
+        whole,
+        kind: Kind::Video,
+    }
+}
+
+/// X7-video (10 §8, T8): a played minute — 1800 frames at 30 fps, each a new key on the same
+/// cells — through `Kitty::frame` keeps one image alive after every frame (none left behind, so
+/// none leaks), and each frame places the new one before it frees the last: nothing is freed
+/// before the cells, the place comes before the free, so the terminal is never left with
+/// neither (the stand-in between two frames). A frame covered by a cell layer has the last one
+/// freed, the next not sent until it shows; leaving deletes it all.
+#[test]
+fn x7_video_a_played_minute_keeps_one_image_a_region_alive_and_places_before_it_frees() {
+    let mut k = Kitty::new((8, 16));
+    let at = Cells::new(1, 1, 20, 10);
+    let mut alive = std::collections::BTreeSet::new();
+    for n in 0..1800u64 {
+        let (before, after) = k.frame(&[frame_at(n, at, true)]);
+        assert_eq!(before, "", "frame {n}: nothing freed before its cells");
+        let acts = actions(&after);
+        let id = format!("{}", n + 1);
+        let want: Vec<String> = match n {
+            0 => vec![format!("t{id}"), format!("p{id}")],
+            _ => vec![format!("t{id}"), format!("p{id}"), format!("D{n}")],
+        };
+        assert_eq!(
+            acts, want,
+            "frame {n}: sent, placed, then the last one freed"
+        );
+        for a in &acts {
+            let (what, id) = a.split_at(1);
+            match what {
+                "t" => alive.insert(id.to_string()),
+                "D" => alive.remove(id),
+                _ => false,
+            };
+        }
+        assert_eq!(alive.len(), 1, "frame {n}: one image alive: {alive:?}");
+    }
+    // Covered by a cell layer while it plays: the last frame's image freed before the cells (no
+    // placement takes its cells), the covered one not sent; uncovered, the next one sent and
+    // placed.
+    let (before, after) = k.frame(&[frame_at(1800, at, false)]);
+    assert_eq!(
+        (actions(&before), actions(&after)),
+        (vec!["D1800".into()], vec![])
+    );
+    let (before, after) = k.frame(&[frame_at(1801, at, true)]);
+    assert_eq!(
+        (actions(&before), actions(&after)),
+        (vec![], vec!["t1801".into(), "p1801".into()])
+    );
+    assert_eq!(actions(&k.leave()), ["D1801", "A"]);
+}
+
+/// X7-video: a frame's free waits for the new placement only where that placement is at the very
+/// same cells — a frame that moves (a resize, full screen) frees the last one before the cells,
+/// as any picture that goes ([`tp_kitty_a_picture_is_sent_once_placed_when_it_moves_and_deleted_when_covered_or_gone`]).
+#[test]
+fn x7_video_a_frame_at_other_cells_frees_the_last_before_its_cells() {
+    let mut k = Kitty::new((8, 16));
+    let (at, full) = (Cells::new(1, 1, 20, 10), Cells::new(0, 0, 22, 12));
+    k.frame(&[frame_at(1, at, true)]);
+    let (before, after) = k.frame(&[frame_at(2, full, true)]);
+    assert_eq!(
+        (actions(&before), actions(&after)),
+        (vec!["D1".into()], vec!["t2".into(), "p2".into()])
+    );
+}
+
+/// X7-video: a video's frame is never magnified here — sent on a canvas of its region's shape at
+/// its own scale, the terminal stretching it over the cells — and at zlib's fast level; a
+/// picture's is magnified by its whole factor at the default level, as TP-kitty built it. A
+/// 64 × 36 frame for 200 × 200 pixels of cells: 64 × 64, its rows 14–49 the frame; the picture
+/// 192 × 192 (its factor 3). The pixels unpack to the frame.
+#[test]
+fn x7_video_a_frame_is_sent_unmagnified_at_zlibs_fast_level() {
+    let frame = RgbaImage::from_pixel(64, 36, image::Rgba([200, 10, 30, 255]));
+    let at = Cells::new(0, 0, 20, 10);
+    let sent = |kind: Kind| {
+        let mut k = Kitty::new((10, 20));
+        let shown = Shown {
+            picture: Picture {
+                key: 1,
+                pixels: std::sync::Arc::new(frame.clone()),
+            },
+            at,
+            whole: true,
+            kind,
+        };
+        k.frame(&[shown]).1
+    };
+    let video = sent(Kind::Video);
+    assert!(video.contains("s=64,v=64,"), "{}", &video[..80]);
+    let raw = unpacked(&video[..video.find("\x1b[").unwrap()]);
+    let px = |x: usize, y: usize| raw[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
+    assert_eq!(px(10, 13), [0, 0, 0, 255], "black above it");
+    assert_eq!(px(10, 14), [200, 10, 30, 255], "the frame");
+    assert_eq!(px(10, 49), [200, 10, 30, 255], "the frame");
+    assert_eq!(px(10, 50), [0, 0, 0, 255], "black below it");
+    let picture = sent(Kind::Picture);
+    assert!(picture.contains("s=192,v=192,"), "{}", &picture[..80]);
+    // zlib's header: its FLG byte's top two bits are the level (RFC 1950: 0 fastest, 2 default).
+    let level = |bytes: &str| {
+        let first = bytes.split("\x1b_G").nth(1).unwrap();
+        let payload = first.split_once(';').unwrap().1;
+        unbase64(&payload[..8])[1] >> 6
+    };
+    assert_eq!((level(&video), level(&picture)), (0, 2));
+}
+
+/// X7-video, iTerm2 and sixel: a video's next frame written at the same cells is the last one's
+/// delete — its cells are not printed first (that would show them between two frames); one at
+/// other cells, or a frame gone, still has its cells printed again.
+#[test]
+fn x7_video_an_inline_frame_over_the_last_one_prints_nothing_under_it() {
+    for protocol in [inline::Protocol::Iterm2, inline::Protocol::Sixel] {
+        let mut d = inline::Inline::new(protocol, (8, 16));
+        let at = Cells::new(1, 1, 6, 3);
+        let first = [frame_at(1, at, true)];
+        let plan = d.plan(&first, 30);
+        assert!(!d.send(&first, &plan, &[], false).is_empty());
+        let next = [frame_at(2, at, true)];
+        let plan = d.plan(&next, 30);
+        assert_eq!((plan.draw.clone(), plan.gone.clone()), (vec![0], vec![]));
+        assert!(
+            !d.send(&next, &plan, &[], false).is_empty(),
+            "{protocol:?}: the next frame written"
+        );
+        let moved = [frame_at(3, Cells::new(2, 1, 6, 3), true)];
+        assert_eq!(d.plan(&moved, 30).gone, [at], "{protocol:?}: moved");
+        assert_eq!(d.plan(&[], 30).gone, [at], "{protocol:?}: gone");
+    }
 }

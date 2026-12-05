@@ -22,9 +22,10 @@ oldest ask still unmet on the installed build — message 23's pictures in the t
 **TP-kitty** (closed, part 20), then **X7-draw2** (closed, part 21). Then the
 viewer asks of messages 33–39 and the origin workstream's message 32, in the order the owner was told
 on 2026-12-01: **VW-zoom** (closed, part 21) → **SS-units** (closed, `../origin/loop.done.md` R1 part 2)
-→ **VW-orient** (closed, part 22) → next: **X7-screen** (the screen, T12, which X7-video
-reads) → **X7-video** (message 23, the oldest still open after these; X6-media's window half
-stays its own later row) → **PL-SPEC** → **PL-units**. Then message 29's four asks, each
+→ **VW-orient** (closed, part 22) → **X7-screen** (closed: the screen, T12, which X7-video
+reads) → **X7-video** (message 23's video in the terminal, a terminal-only cut of X6-media:
+shipped with its 10 §17 row; X6-media's window half and its sound stay their own later rows) →
+next: **PL-SPEC** → **PL-units**. Then message 29's four asks, each
 core first — VE-look → UH-tree → UH-ask → HR-chain → HR-uncommit →
 SC-matrix → SC-view → SC-diff → SC-hunks → UH-view → UH-keep → HR-edit → HR-model → SC-gutter →
 SC-merge → SC-remote → SC-more → ED-units (VW-syntax, ED-find-wrap, ED-comment, ED-bracket) →
@@ -41,7 +42,7 @@ HR-mergiraf → the rest of X-units. SC-matrix comes before every other SC unit 
 | SC-units | 🔴 open | 14 §10's units, in the drive order: SC-matrix (first: the index of the git and merge-conflict manifests and the core workbench list), SC-view, SC-diff, SC-hunks, SC-gutter (it takes 12's ED-git, EG-1 and the border's status letter), SC-merge, SC-remote, SC-more. Each rewrites the 03, 04 and 12 rows its 14 §10 row names (owner message 29, item 3) | coder |
 | VM-D0 | 🔴 open | 08 §13: 04 §2 and K-R1 brought to the shipped code | orchestrator |
 | WV-rest | 🔴 open | 09 §12's WV-C2 and WV-F, in its order (X-W1, WV-0, WV-E1, WV-C, WV-A, WV-B and WV-E2 are closed) | coder |
-| X-units | 🔴 open | 10 §17's units after X1–X5, which are closed (X4 with X4-state2, #190; X5 with 12's ED-layout, ED-stream, ED-recover and ED-progress, #196, #198, #200, #203; X6-regions, #211; TP-kitty, a cut of X6-preview, X6-image, X7-pick and X7-draw, this ledger's part 20): X6-image, X6-image2, X6-media, X6-timeline, X6-media2, X6-preview; X7-pick, X7-draw, X7-video; XF. X7-draw2 (#224, part 21) cut the rest of X7-pick and X7-draw: X7-pick keeps the screen (T12), which X7-screen ships, leaving X7-pick nothing; X7-draw kitty by temp file (10 §17's rows). X4 has merged whole, so X6, X7 and XF are cut again from their code first (10 §17) | coder |
+| X-units | 🔴 open | 10 §17's units after X1–X5, which are closed (X4 with X4-state2, #190; X5 with 12's ED-layout, ED-stream, ED-recover and ED-progress, #196, #198, #200, #203; X6-regions, #211; TP-kitty, a cut of X6-preview, X6-image, X7-pick and X7-draw, this ledger's part 20): X6-image, X6-image2, X6-media, X6-timeline, X6-media2, X6-preview; X7-pick, X7-draw, X7-video; XF. X7-draw2 (#224, part 21) cut the rest of X7-pick and X7-draw: X7-pick keeps the screen (T12), which X7-screen ships, leaving X7-pick nothing; X7-draw kitty by temp file (10 §17's rows). X7-video ships a video's view in the terminal (a cut of X6-media, 10 §17's rows): X6-media keeps the window's frame and transport in cells and a sound's window. X4 has merged whole, so X6, X7 and XF are cut again from their code first (10 §17) | coder |
 | ED-units | 🔴 open | 12 §16's units after ED-buf, ED-enc, ED-ops, ED-save, ED-screen, ED-dialogs, ED-layout, ED-stream, ED-recover, ED-progress, ED-sel, ED-route and ED-new (closed), in the order a review of the editor the owner asked for set on 2026-11-30 ("일반적인 코드 에디터로 사용할수 있는지"): VW-syntax (E18: TOML, TypeScript, TSX, Dockerfile), ED-find-wrap (E45), ED-comment (E43 and §4's delete to line end), ED-bracket (E44) (ED-git is SC-gutter's, 14 §4.4). Each unit's PR writes its own rows of 12 | coder |
 
 ## Follow-ups found on the way (not units yet)

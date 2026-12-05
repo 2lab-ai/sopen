@@ -46,7 +46,6 @@ pub(crate) struct InForce {
 impl InForce {
     /// Whether it is another machine's screen: no sound plays to it, no video at the protocol's
     /// rate (T8, T22).
-    #[cfg_attr(not(test), allow(dead_code))] // X7-video reads it; only the tests until then.
     pub fn remote(&self) -> bool {
         self.screen == Screen::Remote
     }
@@ -135,7 +134,6 @@ pub(crate) fn set(ctx: &egui::Context, screen: Option<InForce>) {
 }
 
 /// The screen `ctx`'s passes are shown on: a terminal's, none in a window.
-#[cfg_attr(not(test), allow(dead_code))] // X7-video reads it; only the tests until then.
 pub(crate) fn of(ctx: &egui::Context) -> Option<InForce> {
     ctx.data(|d| d.get_temp::<Kept>(id()))
         .and_then(|Kept(screen)| screen)

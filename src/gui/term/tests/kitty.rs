@@ -446,7 +446,7 @@ fn animated_fixture() -> Fx {
 }
 
 /// The browser on `root`, inside `tmp`.
-fn browser_on(tmp: tempfile::TempDir, root: std::path::PathBuf) -> Fx {
+pub(super) fn browser_on(tmp: tempfile::TempDir, root: std::path::PathBuf) -> Fx {
     let root = root.to_str().unwrap().to_string();
     let connect: Connect = Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
     let launch: Launch = Arc::new(|abs: &str, _| Ok(format!("opened {abs}")));
@@ -470,12 +470,12 @@ fn browser_on(tmp: tempfile::TempDir, root: std::path::PathBuf) -> Fx {
 
 /// [`backend`] on `fx` in a 100 × 30 terminal that answers kitty's graphics query `OK`, its cell
 /// 8 × 16: the run ends by SIGTERM once `events` are played, each once the browser has settled.
-fn picture_run(fx: &Fx, events: Vec<CEvent>) -> (Backend<Tape, Bytes>, Tape, Bytes) {
+pub(super) fn picture_run(fx: &Fx, events: Vec<CEvent>) -> (Backend<Tape, Bytes>, Tape, Bytes) {
     picture_run_at(fx, (100, 30), events)
 }
 
 /// [`picture_run`] in a terminal of `cols` × `rows`.
-fn picture_run_at(
+pub(super) fn picture_run_at(
     fx: &Fx,
     (cols, rows): (u16, u16),
     events: Vec<CEvent>,

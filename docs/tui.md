@@ -56,6 +56,7 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   - xtools's text editor (F4 on a text file: the column with its Dir and Git tabs, the edit window, its title row's menus, status row, F-key row, menus, Find, Go to, prompts and the recovery row of a journal an earlier session left);
   - the preview of a text or hex file beside the list (its frame titled with the file, its rows, its `reading … %`, `…` and failure lines; a page file's as its source);
   - a picture's preview beside the list and its viewer (Enter: its frame, the row `crop and pixelize: F12 in the window`, its status row and the lines to read whole; `F` there fills the terminal with the picture, its status row kept, and `F` or Esc gives the frame back — 08 §4a), the picture itself drawn in every terminal — by kitty's graphics protocol where the terminal answers kitty's query, by iTerm2's inline images where it answers iTerm2's (`ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm), by sixel where its attributes say `4` and the cell's size is known (else half blocks), never past a multiplexer (XTVERSION's tmux, `TMUX`, a `TERM` of `tmux…` / `screen…`: it answers for itself), which is half blocks; where none of that answers, by `TERM_PROGRAM` `iTerm.app` / `WezTerm` (iTerm2's) or `TERM` `xterm-kitty` (kitty's), unless `HC_TERMINAL_ID` is set; else as half blocks, `▀` cells two pixels each — or as `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` or `pictures` in the config says (herdr parses kitty's frames whether or not it draws them: `blocks` there; `none`: a box inside the frame); F1's help says which and why on its last line but one;
+  - a video's viewer (Enter: its frame titled `Video Edit`, the frame on screen drawn in it as a picture is — by the same protocol, half blocks at worst — its transport row with Play / Pause and the clock, the row `crop and cut: F12 in the window`, its status row and the lines to read whole; `F` there fills the terminal with the frame, its status row kept, and `F` or Esc gives the frame back; `R` / `L` turn it as in the window). On a local screen Space plays it, with sound from this machine; on a remote screen nothing plays and no sound comes out here: its first frame shows (and the frame where a seek stops), Space says `F12 plays it in the window` on its status row, which names the screen first (`screen: remote (SSH_CONNECTION)`);
   - the directory tree (F10: its rows, sizes, info line, bar and scroll bar; clicks and the wheel act on it);
   - the git panel's graph (its frame, heads, rows, lanes, labels, bar, scroll bar, rule and paging line; clicks, the right click and the wheel act on it);
   - the git panel's details pane and its banner (a click on a step's button is the step's key);
@@ -72,7 +73,7 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   file's viewer; it opens on its source, 3) is one row in its frame, `the page is drawn in the
   window — F12`, the rest of it blank (a click on it is F12 too):
   - the preview of a video or a sound, and the info card;
-  - the other viewers (a video's is a box), and a picture's toolbar — crop, pixelize and the clipboard are the window's — and its loading screen while it streams in or asks about memory;
+  - the other viewers (a sound's is a box), a picture's toolbar — crop, pixelize and the clipboard are the window's — and its loading screen while it streams in or asks about memory, and a video's timeline, crop rectangle and the rows of an earlier session's edits;
   - the viewers' dialogs.
 - **Keys**: where the terminal offers the kitty keyboard protocol sopen turns it on and every key
   arrives as in the window. Elsewhere Ctrl+digits and some Ctrl+Shift chords cannot arrive, so
@@ -89,8 +90,9 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   remote where `SSH_CONNECTION` or else `SSH_TTY` is set, else local; `SOPEN_SCREEN=local|remote`
   or `screen` in the config says it instead (`remote` where a terminal here is looked at from
   another machine, as a herdr pane can be, which no ssh variable shows; any other value is an
-  error at start). F1's help says which and why on its last line. It is what video in the
-  terminal will read: on a remote screen sound would play here, not where you look.
+  error at start). F1's help says which and why on its last line, and a video's status row on a
+  remote screen: a video plays on a local screen only — on a remote one its sound would come
+  out of this machine, not where you look.
 - The terminal is left as it was found however xtools ends — quit, a crash, SIGTERM, SIGHUP; when
   the terminal itself goes away, sopen ends too (exit 129). Messages written to the standard error
   while xtools holds the terminal are printed once it has let go.
