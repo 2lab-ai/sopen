@@ -14,7 +14,7 @@
 //!   not it draws them, and its `TERM_PROGRAM` says ghostty — there the environment is not read,
 //!   only the answers, and the help says when the variable was seen. With none every picture
 //!   region is its hand-off box, as before. The temp-file fast path is a later unit (10 §17's
-//!   X7-video).
+//!   X7-draw, its rest).
 //! - **The cell's size** in pixels ([`cell_size`]): at start the terminal's answer to `CSI 16 t`,
 //!   else the window size's pixel fields over its cells (`TIOCGWINSZ`) when they are not zero,
 //!   else 8×16; after a resize the window size's first ([`resized_cell_size`]: a font size
@@ -38,11 +38,19 @@
 //!   ([`Kitty::leave`]): a switch, the end, a panic or a signal. iTerm2's and sixel's lifecycle is
 //!   the same, their delete the cells printed over them ([`inline`]'s header); half blocks are
 //!   cells and need none.
+//! - **A video** (X7-video): its region carries the frame on screen (`cells::video`), each frame
+//!   a key of its own, and is drawn as a picture is, under the same lifecycle — but never
+//!   magnified here ([`fitted_as`]: the terminal stretches it, as the window draws its texture
+//!   smoothly) and sent at zlib's fast level; its next frame on the same cells is placed before
+//!   the last one is freed ([`Kitty::frame`]), so one image a region is alive between frames.
+//!   The cell's size is in the terminal's context too ([`set_cell`]), whatever draws: a video
+//!   decodes at its region's pixels.
 
 use crate::config::Pictures;
-use crate::gui::cells::{Cells, Picture};
+use crate::gui::cells::{Cells, Kind, Picture};
 use crate::gui::chrome;
 use anyhow::{bail, Result};
+use eframe::egui;
 use image::imageops::FilterType;
 use image::RgbaImage;
 use std::io::Write;
@@ -456,6 +464,36 @@ pub(crate) fn of_winsize(winsize: Option<[u16; 4]>) -> Option<(u16, u16)> {
     }
 }
 
+/// The cell's size in pixels kept in a terminal's context ([`set_cell`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Cell((u16, u16));
+
+fn cell_id() -> egui::Id {
+    egui::Id::unique("sopen-term-cell")
+}
+
+/// Says that `ctx`'s passes are shown in a terminal whose cell is `cell` pixels, whatever draws
+/// its pictures — the backend, as it takes the terminal and after a resize (the drawer's cell,
+/// [`Drawer::set_cell`]) — or in none (`None`: it let the terminal go). A video decodes its
+/// frames at its region's cells × this (X7-video), never at the window's size.
+pub(crate) fn set_cell(ctx: &egui::Context, cell: Option<(u16, u16)>) {
+    ctx.data_mut(|d| match cell {
+        Some(cell) => {
+            d.insert_temp(cell_id(), Cell(cell));
+        }
+        None => {
+            d.remove_temp::<Cell>(cell_id());
+        }
+    });
+}
+
+/// The cell's size in pixels of the terminal `ctx`'s passes are shown in ([`set_cell`]); none
+/// in a window.
+pub(crate) fn cell_of(ctx: &egui::Context) -> Option<(u16, u16)> {
+    ctx.data(|d| d.get_temp::<Cell>(cell_id()))
+        .map(|Cell(cell)| cell)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Kitty's graphics protocol.
 
@@ -474,8 +512,15 @@ fn command(keys: &str, payload: &str) -> String {
 /// with only `m` (`m=1` while more follow, `m=0` the last) and `q` — `q=2` on every chunk: the
 /// terminal answers none of them, not even an error (an answer would reach the input as keys).
 pub(crate) fn transmit(id: u32, picture: &RgbaImage) -> String {
+    transmit_at(id, picture, flate2::Compression::default())
+}
+
+/// [`transmit`] at zlib's `level`: a video's frame goes at the fast level (X7-video) — it is
+/// never magnified, and the default level took 18 ms of a frame's 33 against 5 for 640 × 360 of
+/// ffmpeg's `mandelbrot`, 245 against 25 for one under noise (10 §8 "Video" [M]).
+fn transmit_at(id: u32, picture: &RgbaImage, level: flate2::Compression) -> String {
     let (w, h) = picture.dimensions();
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), level);
     // A write into memory does not fail.
     let _ = z.write_all(picture.as_raw());
     let packed = z.finish().unwrap_or_default();
@@ -534,6 +579,21 @@ pub(crate) const DELETE_ALL: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 ///   rest of the factor, rounded to whole pixels: less than one in error, so the aspect is kept
 ///   within two of the region's pixels.
 pub(crate) fn fitted(picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    fit_into(picture, w, h, true)
+}
+
+/// `picture` as a region of `kind` sends it for `w` × `h` pixels: a picture [`fitted`]; a video's
+/// frame (X7-video) fitted the same way but never magnified here — on a canvas of the region's
+/// shape at the frame's own scale, which the terminal stretches over the cells by all of the fit,
+/// as the window's texture is drawn smoothly — so a 640 × 360 frame in a 2170 × 1100 view goes
+/// as 706 × 360, not as 2116 × 1080 magnified by 3 (48 ms a frame against 5, 10 §8 "Video"
+/// [M]).
+pub(crate) fn fitted_as(kind: Kind, picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    fit_into(picture, w, h, kind != Kind::Video)
+}
+
+/// [`fitted`], magnified by its whole factor (`magnify`) or not.
+fn fit_into(picture: &RgbaImage, w: u32, h: u32, magnify: bool) -> RgbaImage {
     let back = chrome::PALETTE.picture_back;
     let back = image::Rgba([back.r(), back.g(), back.b(), 255]);
     let (pw, ph) = picture.dimensions();
@@ -543,7 +603,10 @@ pub(crate) fn fitted(picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let fit = (f64::from(w) / f64::from(pw)).min(f64::from(h) / f64::from(ph));
     let scaled;
     let (canvas, shown) = if fit >= 1.0 {
-        let k = (fit.floor() as u32).max(1);
+        let k = match magnify {
+            true => (fit.floor() as u32).max(1),
+            false => 1,
+        };
         let rest = fit / f64::from(k);
         let (sw, sh) = (pw * k, ph * k);
         // Half of the canvas's room around the picture, whole pixels: even margins.
@@ -575,13 +638,14 @@ pub(crate) fn fitted(picture: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 }
 
 /// A picture region of a screen, as the terminal lays it (`term::compose`): its pixels, its
-/// cells, and whether all of them show — no cell layer above it, no dialog's box, no status line
-/// over any of them.
+/// cells, whether all of them show — no cell layer above it, no dialog's box, no status line
+/// over any of them — and its kind (a video's frame is sent as [`fitted_as`] says).
 #[derive(Debug, Clone)]
 pub(crate) struct Shown {
     pub picture: Picture,
     pub at: Cells,
     pub whole: bool,
+    pub kind: Kind,
 }
 
 /// A picture sent: its key, the pixels it was scaled to, its image id.
@@ -635,23 +699,16 @@ impl Kitty {
     /// One frame's pictures (`shown`, every picture region of the screen): the bytes before its
     /// cells are printed — placements no longer wanted deleted, pictures no region declares any
     /// more freed — and after them — what is new sent, what is new or moved placed. A region
-    /// with no cells is nothing.
+    /// with no cells is nothing. A picture freed whose placement is at the very cells a whole
+    /// region is placed at in this frame — a video's next frame, another key on the same cells
+    /// (X7-video) — is freed after that placement instead: the new one is over its cells before
+    /// the old one goes, so the terminal has no moment with neither, which would show the
+    /// stand-in between two frames.
     pub fn frame(&mut self, shown: &[Shown]) -> (String, String) {
         let shown: Vec<&Shown> = shown.iter().filter(|s| !s.at.is_empty()).collect();
         let declared: Vec<AtSize> = (shown.iter())
             .map(|s| (s.picture.key, self.size_of(s.at)))
             .collect();
-        let mut before = String::new();
-        let mut freed = vec![];
-        self.sent.retain(|s| {
-            let keep = declared.contains(&(s.key, s.size));
-            if !keep {
-                before.push_str(&free(s.id));
-                freed.push(s.id);
-            }
-            keep
-        });
-        self.placed.retain(|p| !freed.contains(&p.id));
         // The placements this frame wants — a whole region's each — numbered among those of one
         // picture at one size.
         let mut wanted: Vec<(&Shown, AtSize, u32)> = vec![];
@@ -661,6 +718,24 @@ impl Kitty {
                 wanted.push((s, want, n as u32 + 1));
             }
         }
+        let mut before = String::new();
+        let mut replaced = String::new();
+        let mut freed = vec![];
+        let placed = self.placed.clone();
+        self.sent.retain(|s| {
+            let keep = declared.contains(&(s.key, s.size));
+            if !keep {
+                let under = (placed.iter())
+                    .any(|p| p.id == s.id && wanted.iter().any(|(w, ..)| w.at == p.at));
+                match under {
+                    true => replaced.push_str(&free(s.id)),
+                    false => before.push_str(&free(s.id)),
+                }
+                freed.push(s.id);
+            }
+            keep
+        });
+        self.placed.retain(|p| !freed.contains(&p.id));
         let id_of = |sent: &[Sent], (key, size): AtSize| {
             (sent.iter())
                 .find(|s| s.key == key && s.size == size)
@@ -683,7 +758,11 @@ impl Kitty {
                     let id = self.next;
                     self.next = self.next.checked_add(1).unwrap_or(1);
                     let (w, h) = want.1;
-                    after.push_str(&transmit(id, &fitted(&s.picture.pixels, w, h)));
+                    let sent = fitted_as(s.kind, &s.picture.pixels, w, h);
+                    after.push_str(&match s.kind {
+                        Kind::Video => transmit_at(id, &sent, flate2::Compression::fast()),
+                        _ => transmit(id, &sent),
+                    });
                     self.sent.push(Sent {
                         key: want.0,
                         size: want.1,
@@ -704,6 +783,7 @@ impl Kitty {
                 }
             }
         }
+        after.push_str(&replaced);
         (before, after)
     }
 

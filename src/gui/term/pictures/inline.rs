@@ -27,10 +27,12 @@
 //!   printed (an ambiguous-wide terminal's row printed whole), or after a whole reprint, which
 //!   erases it. A picture no longer drawn where it was — gone, moved, covered by any cell of a
 //!   layer, an egui dialog's box or a line — has its cells reprinted whatever they were
-//!   ([`Inline::plan`]'s `gone`: the printer forgets them). Leaving the terminal erases the
-//!   screen first ([`Inline::leave`]).
+//!   ([`Inline::plan`]'s `gone`: the printer forgets them); one another picture is written over at
+//!   the same cells — a video's next frame (X7-video) — is not: that picture is its delete. A
+//!   video's frame goes to iTerm2 never magnified ([`super::fitted_as`]). Leaving the terminal
+//!   erases the screen first ([`Inline::leave`]).
 
-use super::{fitted, Shown};
+use super::{fitted, fitted_as, Shown};
 use crate::gui::cells::Cells;
 use image::imageops::FilterType;
 use image::{ImageEncoder as _, RgbaImage};
@@ -229,16 +231,17 @@ impl Inline {
 
     /// What a frame of `shown` (every picture region of a screen of `rows` rows) draws: each
     /// region whole, with cells, above the last row; and the cells of every picture drawn and
-    /// not drawn again at the same cells.
+    /// not drawn again at the same cells. One whose cells a picture is drawn at in this frame —
+    /// itself, or another written over all of them: a video's next frame (X7-video) — is not
+    /// gone: what is written there is its delete, and printing its cells first would show them
+    /// between two frames.
     pub fn plan(&self, shown: &[Shown], rows: u16) -> Plan {
         let draw: Vec<usize> = (shown.iter().enumerate())
             .filter(|(_, s)| s.whole && !s.at.is_empty() && s.at.bottom() < rows)
             .map(|(k, _)| k)
             .collect();
         let gone = (self.drawn.iter())
-            .filter(|d| {
-                !(draw.iter()).any(|&k| shown[k].picture.key == d.key && shown[k].at == d.at)
-            })
+            .filter(|d| !(draw.iter()).any(|&k| shown[k].at == d.at))
             .map(|d| d.at)
             .collect();
         Plan { draw, gone }
@@ -285,7 +288,7 @@ impl Inline {
         let w = u32::from(s.at.width) * u32::from(self.cell.0);
         let h = u32::from(s.at.height) * u32::from(self.cell.1);
         match self.protocol {
-            Protocol::Iterm2 => iterm2(&fitted(&s.picture.pixels, w, h), s.at),
+            Protocol::Iterm2 => iterm2(&fitted_as(s.kind, &s.picture.pixels, w, h), s.at),
             Protocol::Sixel => {
                 let bands = match h >= 6 {
                     true => h - h % 6,

@@ -103,8 +103,16 @@ const READING: &str = "reading the file up to the place asked for";
 
 /// The window's title in its frame, in the manner of PC Shell's `File Edit`: a video, a sound.
 const VIDEO_TITLE: &str = "Video Edit";
+/// A video's view in a terminal (X7-video), under its transport row, as the image's
+/// `crop and pixelize` row: the rectangle and the timeline's cut are drawn in the window.
+pub(crate) const CROP_AND_CUT_IN_THE_WINDOW: &str = "crop and cut: F12 in the window";
+/// Space on a remote screen (10 §8, T22): nothing plays here, no sound comes out of this
+/// machine; the window plays it.
+pub(crate) const PLAYS_IN_THE_WINDOW: &str = "F12 plays it in the window";
 /// The media window's keys that are not F-keys, for its key help (F1, 08 §4a): a video's view
-/// keys first, then playback's. `one`: a window of its own (1 is 100 % there).
+/// keys first, then playback's. `one`: a window of its own (1 is 100 % there). One text in both
+/// backends (T27): Space's two meanings, a terminal's on a remote screen [`PLAYS_IN_THE_WINDOW`]
+/// (X7-video).
 fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
     let mut lines = match video {
         true => zoom::key_lines(one),
@@ -112,7 +120,10 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
     };
     lines.extend(
         [
-            ("Space", "Play, pause"),
+            (
+                "Space",
+                "Play, pause (in a terminal on a remote screen: F12 plays it in the window)",
+            ),
             ("Shift+L", "Loop on, off (a video loops by default)"),
             ("← → · Shift · Alt", "Back, on 1 s · 5 s · a frame"),
             ("I · O", "The selection starts, ends at the playhead"),
@@ -139,6 +150,35 @@ const AUDIO_TITLE: &str = "Audio Edit";
 /// Decoded frames a paused video keeps for its playhead (bytes), so the frame an edit brings
 /// under the playhead is usually on screen at once.
 const FRAME_CACHE_BYTES: usize = 64 << 20;
+
+/// Media windows made, and files a window read again (a Save landed): [`MediaWindow::made`].
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// A number no media window of this process had before ([`MADE`]).
+fn made() -> u64 {
+    MADE.fetch_add(1, SeqCst) + 1
+}
+
+/// Whether `ctx`'s passes are shown on another machine's screen: a terminal's whose screen is
+/// remote (10 §8, T12) — never a window's, which has no screen.
+fn on_a_remote_screen(ctx: &egui::Context) -> bool {
+    super::term::screen::of(ctx).is_some_and(|s| s.remote())
+}
+
+/// The size a video shaped `shape` (its picture's shape on screen, [`Media::shape`]) is decoded
+/// at in a terminal (X7-video): fitted into its region's pixels `room` (its cells × the cell's),
+/// its aspect kept — square pixels, the terminal draws them as they are — never larger than its
+/// shape nor wider than [`playback::MAX_DECODE_WIDTH`] (the terminal stretches it past that, as
+/// the window's fit does), both sides even and at least 2.
+fn decode_in(shape: Vec2, (w, h): (u32, u32)) -> (u32, u32) {
+    let widest = playback::MAX_DECODE_WIDTH as f32;
+    let fit = (w as f32 / shape.x)
+        .min(h as f32 / shape.y)
+        .min(widest / shape.x)
+        .min(1.0);
+    let side = |v: f32| (((v * fit).floor() as u32) & !1).max(2);
+    (side(shape.x), side(shape.y))
+}
 
 /// The probed file.
 #[derive(Debug, Clone)]
@@ -540,6 +580,44 @@ fn transport_text(marks: &Marks, duration: f64) -> String {
         clock_text(out_s),
         (out_s - in_s).max(0.0)
     )
+}
+
+/// One row of cells over `ui`'s room holding `parts` in order, `·` between them, each in its
+/// colour on the body's (X7-video's status row): as much as fits from the start, the part that
+/// does not cut with "…" — as one status line is cut (`chrome::status_cells`).
+fn parts_row(ui: &mut egui::Ui, parts: &[(String, Color32)]) {
+    use super::cells::{self, Buffer, Grid, Pen};
+    let p = super::chrome::PALETTE;
+    let wide = cells::ambiguous_wide(ui.ctx());
+    let grid = Grid::over(ui.max_rect());
+    let mut buf = Buffer::empty(grid.all());
+    cells::fill(&mut buf, grid.all(), Pen::new(p.text, p.back));
+    let (mut x, mut left) = (1u16, usize::from(grid.cols).saturating_sub(2));
+    'parts: for (k, (text, colour)) in parts.iter().enumerate() {
+        // A line break or a tab is a blank: the row is one line.
+        let text: String = (text.chars())
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let between = if k == 0 { "" } else { " · " };
+        for (piece, ink) in [(between, p.text), (text.as_str(), *colour)] {
+            let piece = cells::shown_in(piece, wide);
+            if piece.is_empty() {
+                continue;
+            }
+            let shown = cells::fit_start_in(&piece, left, wide);
+            let took = cells::put_in(&mut buf, x, 0, &shown, left, Pen::new(ink, p.back), wide);
+            (x, left) = (x + took as u16, left - took.min(left));
+            if shown != piece || left == 0 {
+                break 'parts;
+            }
+        }
+    }
+    cells::paint(
+        &ui.painter_at(grid.rect(grid.all())),
+        grid.origin,
+        &buf,
+        None,
+    );
 }
 
 /// How long one paused frame may take to find — the seek, the look past its slot, the read
@@ -2047,6 +2125,19 @@ struct MediaWindow {
     /// A file at a revision's turn, on screen only (VW-orient, owner message 36: a turn is
     /// always possible in a viewer; nothing of a read-only file is saved or kept).
     shown_turn: u8,
+    /// This window's number, new again when it reads its file again ([`made`]): where the keys
+    /// of the frames it hands a terminal start, so no other window's frame — another file, or
+    /// this one before a Save — is ever taken for one of its own (X7-video).
+    made: u64,
+    /// The key of the frame on screen as a terminal draws it ([`MediaWindow::key_of_frame`]), and
+    /// that frame as a picture, made once a frame ([`MediaWindow::terminal_frame`]).
+    frame_key: u64,
+    term_frame: Option<super::cells::Picture>,
+    /// In a terminal (X7-video): the region's pixels — its cells × the cell's — as the last
+    /// pass laid it out (none: it has no inside), and the decode size the terminal chose last; a
+    /// decode not of its choosing (the window's, before the switch back) is replaced at once.
+    region_px: Option<(u32, u32)>,
+    terminal_decode: Option<(u32, u32)>,
 }
 
 /// A generation written in the background: the revision it holds, and the journal it kept them in
@@ -2112,6 +2203,11 @@ impl MediaWindow {
             decode,
             decode_wish: None,
             shown_turn: 0,
+            made: made(),
+            frame_key: 0,
+            term_frame: None,
+            region_px: None,
+            terminal_decode: None,
             save_off,
             at_revision: false,
             write_soon: false,
@@ -2358,6 +2454,8 @@ impl MediaWindow {
         }
         self.frame = Some(image);
         self.tex_at = Some((t, key));
+        self.frame_key = self.key_of_frame(t, key);
+        self.term_frame = None;
         self.frame_failed = None;
         #[cfg(test)]
         {
@@ -2367,6 +2465,44 @@ impl MediaWindow {
         if key.is_none() || self.frame_ready() {
             self.shown();
         }
+    }
+
+    /// The key a terminal draws the frame of timeline time `t` (source frame `key`, when known)
+    /// under (X7-video): this window's number, the timeline's revision, the decode size and the
+    /// turn — what else gives other pixels at the same time — and the frame's time and source
+    /// frame. The same frame shown again is not sent again; any other one is.
+    fn key_of_frame(&self, t: f64, key: Option<Tick>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        let of = (
+            self.made,
+            self.timeline.rev(),
+            self.decode,
+            self.media.turn(),
+        );
+        (of, t.to_bits(), key).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The frame on screen as a terminal draws it (X7-video): its pixels, under its key
+    /// ([`MediaWindow::key_of_frame`]) — made once a frame, from the frame whichever backend put it
+    /// up (a frame of the window's playback, after the switch back, too).
+    fn terminal_frame(&mut self) -> Option<super::cells::Picture> {
+        let frame = self.frame.as_ref()?;
+        if let Some(made) = self.term_frame.as_ref().filter(|p| p.key == self.frame_key) {
+            return Some(made.clone());
+        }
+        let [w, h] = frame.size;
+        let rgba: Vec<u8> = (frame.pixels.iter())
+            .flat_map(|p| p.to_srgba_unmultiplied())
+            .collect();
+        let pixels = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+        let picture = super::cells::Picture {
+            key: self.frame_key,
+            pixels: Arc::new(pixels),
+        };
+        self.term_frame = Some(picture.clone());
+        Some(picture)
     }
 
     /// The file's stream, whose stats line has the window's events (06 §11); `None` for a
@@ -2485,6 +2621,13 @@ impl MediaWindow {
     }
 
     fn play(&mut self, ctx: &egui::Context) {
+        // On a remote screen (10 §8, T22) nothing plays here — no frames at the protocol's rate,
+        // no sound from this machine's device — whatever asked (Space, the transport, a loop, a
+        // seek, a turn or a new decode size restarting it): the window plays it.
+        if on_a_remote_screen(ctx) {
+            self.status = Status::info(PLAYS_IN_THE_WINDOW);
+            return;
+        }
         #[cfg(test)]
         {
             self.plays += 1;
@@ -2516,6 +2659,11 @@ impl MediaWindow {
         };
         let waker = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.request_repaint());
+        crate::debug!(
+            "playback starts at {t0:.3} s, frames at {:?}, sound {}",
+            src.video.map(|(size, _)| size),
+            if src.audio { "to the output" } else { "none" }
+        );
         match Player::start(&media.tools, &src, t0, 1.0, self.sink, wake) {
             Ok(player) => {
                 self.player = Some(player);
@@ -2665,6 +2813,26 @@ impl MediaWindow {
         }
     }
 
+    /// Whether this window's screen is cells in `ctx`'s backend (X7-video): a video's view in a
+    /// terminal — its frame, rows and status row cells, the frame a region. A sound's window and
+    /// a preview are egui's still (X6-timeline, X6-preview).
+    fn in_cells(&self, ctx: &egui::Context) -> bool {
+        super::in_terminal(ctx) && !self.audio_only() && !self.preview
+    }
+
+    /// The size frames are decoded at as the view is now: in a terminal (X7-video) the region's
+    /// pixels ([`decode_in`]; none laid out yet, or no inside: the least, 2 × 2) — never the
+    /// window's; else as ever ([`Media::decode_size`]).
+    fn decode_here(&mut self, ctx: &egui::Context) -> Option<(u32, u32)> {
+        let shape = self.media.shape().filter(|_| self.in_cells(ctx));
+        let Some(shape) = shape else {
+            return self.media.decode_size();
+        };
+        let size = decode_in(shape, self.region_px.unwrap_or((2, 2)));
+        self.terminal_decode = Some(size);
+        Some(size)
+    }
+
     /// The picture shown as the edit list turns it (VW-orient) — a turn, Undo or Redo across
     /// one, a Restore, Discard — and a file at a revision's turn on screen: when that is not
     /// the turn shown, the input turns ([`Media::set_turn`]); the rectangle — an edit: the
@@ -2698,7 +2866,7 @@ impl MediaWindow {
         (self.tex, self.frame, self.tex_at, self.map, self.want) = (None, None, None, None, None);
         self.first = None;
         self.frame_failed = None;
-        self.decode = self.media.decode_size();
+        self.decode = self.decode_here(ctx);
         self.decode_wish = None;
         if !self.started {
             return true;
@@ -4245,6 +4413,8 @@ impl MediaWindow {
         self.clipboard.clear();
         self.marks = Marks::default();
         self.media = Arc::new(media);
+        // Another file's frames from here: no key of the one before is theirs (X7-video).
+        self.made = made();
         self.start_decoders(ctx);
         self.seek(ctx, t);
     }
@@ -4492,6 +4662,263 @@ impl MediaWindow {
         }
     }
 
+    /// [`MediaWindow::follow_decode`] in a terminal (X7-video): frames decoded at the region's
+    /// pixels ([`decode_in`]), never at the window's — a size the terminal did not choose (the
+    /// window's, before the switch back) is replaced at once; a resize's waits for the same rest
+    /// ([`DECODE_REST`]). A frame with no inside keeps what it decodes at.
+    fn follow_decode_cells(&mut self, ctx: &egui::Context) {
+        let (Some(shape), Some(room)) = (self.media.shape(), self.region_px) else {
+            return;
+        };
+        let wanted = decode_in(shape, room);
+        if Some(wanted) == self.decode {
+            self.decode_wish = None;
+            self.terminal_decode = self.decode;
+            return;
+        }
+        if self.decode != self.terminal_decode {
+            self.decode_wish = None;
+            self.terminal_decode = Some(wanted);
+            return self.redecode(ctx, wanted);
+        }
+        let now = Instant::now();
+        let since = match self.decode_wish {
+            Some((size, since)) if size == wanted => since,
+            _ => {
+                self.decode_wish = Some((wanted, now));
+                now
+            }
+        };
+        let rested = now.saturating_duration_since(since);
+        if rested < DECODE_REST || ctx.input(|i| i.pointer.any_down()) {
+            ctx.request_repaint_after(DECODE_REST.saturating_sub(rested));
+            return;
+        }
+        self.decode_wish = None;
+        self.terminal_decode = Some(wanted);
+        self.redecode(ctx, wanted);
+    }
+
+    /// A video's view in a terminal (X7-video; 10 §8 "Video"), as the image's (TP-kitty): from
+    /// the bottom its F-key row (none while hosted), its status row, the rows to read whole, the
+    /// row [`CROP_AND_CUT_IN_THE_WINDOW`] and the transport row in cells; an earlier session's
+    /// rows as the window has them (egui's, X6-media2); over them the frame titled `Video Edit`,
+    /// black inside, the frame on screen a region of its pixels ([`MediaWindow::frame_cells`]).
+    /// Full screen (`F`, 08 §4a): the frame's region the whole room but the status row. The
+    /// first pass starts the decoders once the region's size is known: never at the window's.
+    fn cells_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, full: bool) {
+        let screen = super::term::screen::of(ctx);
+        super::own_keys_with(
+            ui,
+            super::chrome::MEDIA_KEYS,
+            || key_lines(true, true),
+            !full,
+        );
+        self.status_cells(ui, screen);
+        if !full {
+            let (warn, error) = (ui.visuals().warn_fg_color, ui.visuals().error_fg_color);
+            let notes = (!self.media.notes.is_empty())
+                .then(|| format!("Save / Export: {}", self.media.notes.join("; ")));
+            let lines: Vec<(String, Color32)> = (notes.into_iter().map(|n| (n, warn)))
+                .chain((self.opened.iter().chain(&self.notices)).map(|n| (n.clone(), error)))
+                .collect();
+            if !lines.is_empty() {
+                super::image::disclosure_cells(ui, &lines);
+            }
+            egui::Panel::bottom("crop-and-cut")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .resizable(false)
+                .exact_size(super::chrome::CELL.y)
+                .show(ui, |ui| {
+                    super::chrome::status_cells(ui, &Status::info(CROP_AND_CUT_IN_THE_WINDOW))
+                });
+            self.transport_cells(ui, ctx);
+            if !self.rows.is_empty() || self.left.is_some() {
+                egui::Panel::top("recovery").show(ui, |ui| {
+                    self.recovery_ui(ui);
+                    ui.add_space(2.0);
+                });
+            }
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.frame_cells(ui, full));
+        if !self.started {
+            self.started = true;
+            self.decode = self.decode_here(ctx);
+            self.start_planning(ctx);
+            self.start_decoders(ctx);
+            self.seek(ctx, self.marks.t);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The frame in cells (X7-video): `Video Edit` around a black inside — none full screen — and
+    /// the frame on screen a [`super::cells::video`] region filling the inside, which the
+    /// terminal fits with its aspect kept; where there is no frame to show, why (in the error
+    /// colour) or `decoding…`, centred. Keeps the region's pixels, the decode size.
+    fn frame_cells(&mut self, ui: &mut egui::Ui, full: bool) {
+        use super::cells::{self, Buffer, Cells, Grid, Pen};
+        let p = super::chrome::PALETTE;
+        let grid = Grid::over(ui.max_rect());
+        let all = grid.all();
+        let mut buf = Buffer::empty(all);
+        let inner = match full {
+            true => all,
+            false => cells::frame(&mut buf, all, VIDEO_TITLE, true),
+        };
+        cells::fill(&mut buf, inner, Pen::new(p.text, p.picture_back));
+        let said = match (&self.frame_failed, &self.frame) {
+            (Some(why), _) => Some((why.clone(), p.error)),
+            (None, None) => Some(("decoding…".to_string(), p.dim)),
+            (None, Some(_)) => None,
+        };
+        if let Some((text, colour)) = said.as_ref().filter(|_| !inner.is_empty()) {
+            let room = usize::from(inner.width);
+            let rows = super::browser::ops::dialog::wrap(text, room);
+            let shown = rows.len().min(usize::from(inner.height));
+            let top = inner.y + (inner.height - shown as u16) / 2;
+            for (y, row) in (top..).zip(rows.iter().take(shown)) {
+                let w = cells::width(row).min(room) as u16;
+                let x = inner.x + (inner.width - w) / 2;
+                cells::put(&mut buf, x, y, row, room, Pen::new(*colour, p.picture_back));
+            }
+        }
+        let painter = ui.painter_at(grid.rect(all));
+        cells::paint(&painter, grid.origin, &buf, None);
+        let cell =
+            super::term::pictures::cell_of(ui.ctx()).unwrap_or(super::term::pictures::CELL_PX);
+        let px = |n: u16, c: u16| u32::from(n) * u32::from(c);
+        self.region_px =
+            (!inner.is_empty()).then(|| (px(inner.width, cell.0), px(inner.height, cell.1)));
+        if said.is_none() && !inner.is_empty() {
+            if let Some(frame) = self.terminal_frame() {
+                let at = Cells::new(inner.x, inner.y, inner.width, inner.height);
+                cells::video(&painter, grid.origin, at, frame);
+            }
+        }
+        if self.frame.is_some() || self.frame_failed.is_some() {
+            self.painted = true;
+        }
+    }
+
+    /// The transport row in cells (X7-video): `Play` or `Pause` as a key's label (a click is
+    /// Space), the clock line ([`transport_text`]) after it, and a running export's or save's
+    /// progress at the row's end.
+    fn transport_cells(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use super::cells::{self, Buffer, Grid, Pen};
+        let p = super::chrome::PALETTE;
+        let playing = self.player.is_some();
+        let progress = match (&self.job, &self.save) {
+            (Some(job), _) => Some(format!(
+                "exporting {:.0} %",
+                job.progress.load(SeqCst) as f32 / 10.0
+            )),
+            (_, Some(save)) => Some(save_stage_text(
+                *save.stage.lock().unwrap_or_else(|p| p.into_inner()),
+                save.progress.load(SeqCst),
+            )),
+            _ => None,
+        };
+        let line = transport_text(&self.marks, self.length());
+        let clicked = egui::Panel::bottom("transport")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(super::chrome::CELL.y)
+            .show(ui, |ui| {
+                let wide = cells::ambiguous_wide(ui.ctx());
+                let grid = Grid::over(ui.max_rect());
+                let mut buf = Buffer::empty(grid.all());
+                cells::fill(&mut buf, grid.all(), Pen::new(p.text, p.back));
+                // Fixed width: Play ↔ Pause must not move the clock line.
+                let label = if playing { " Pause " } else { " Play  " };
+                let key = Pen::new(p.key_text, p.key_back);
+                let taken = cells::put(&mut buf, 1, 0, label, usize::from(grid.cols), key) as u16;
+                let end = match &progress {
+                    Some(text) => {
+                        let w = cells::width_in(text, wide) as u16;
+                        let at = grid.cols.saturating_sub(w + 1);
+                        cells::put_in(
+                            &mut buf,
+                            at,
+                            0,
+                            text,
+                            usize::from(w),
+                            Pen::new(p.text, p.back),
+                            wide,
+                        );
+                        at.saturating_sub(1)
+                    }
+                    None => grid.cols.saturating_sub(1),
+                };
+                let from = 1 + taken + 2;
+                let room = usize::from(end.saturating_sub(from));
+                let shown = cells::fit_start_in(&line, room, wide);
+                cells::put_in(
+                    &mut buf,
+                    from,
+                    0,
+                    &shown,
+                    room,
+                    Pen::new(p.text, p.back),
+                    wide,
+                );
+                cells::paint(
+                    &ui.painter_at(grid.rect(grid.all())),
+                    grid.origin,
+                    &buf,
+                    None,
+                );
+                let button = grid.rect(cells::Cells::new(1, 0, taken, 1));
+                ui.interact(button, ui.scope_id().with("play"), Sense::click())
+                    .clicked()
+            })
+            .inner;
+        if clicked && self.started {
+            match playing {
+                true => self.pause(ctx),
+                false => self.play(ctx),
+            }
+        }
+    }
+
+    /// The status row in cells (X7-video), as the image's (TP-kitty): one line of parts, `·`
+    /// between — on a remote screen the screen's line first ([`super::term::screen::InForce::
+    /// line`]: nothing else says it, 10 §8), then the status text (the audio note, a Save's
+    /// result, [`PLAYS_IN_THE_WINDOW`]), what the file is ([`MediaWindow::about`]), the
+    /// rectangle and the unsaved edits with where they are kept — each part in its own colour:
+    /// the screen's line in the text's, never the error's; a local screen's is not named.
+    fn status_cells(&self, ui: &mut egui::Ui, screen: Option<super::term::screen::InForce>) {
+        let p = super::chrome::PALETTE;
+        let mut parts: Vec<(String, Color32)> = vec![];
+        if let Some(screen) = screen.filter(|s| s.remote()) {
+            parts.push((screen.line(), p.text));
+        }
+        if !self.status.text.is_empty() {
+            let colour = if self.status.error { p.error } else { p.text };
+            parts.push((self.status.text.clone(), colour));
+        }
+        parts.push((self.about(), p.text));
+        if let Some([x, y, w, h]) = self.crop() {
+            parts.push((format!("crop {x},{y} {w}×{h}"), p.text));
+        }
+        if self.has_edits() {
+            parts.push((self.unsaved_words(), p.text));
+            let (kept, bad) = self.kept_line();
+            if !kept.is_empty() {
+                parts.push((kept, if bad { p.error } else { p.text }));
+            }
+        }
+        egui::Panel::bottom("status")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(super::chrome::CELL.y)
+            .show(ui, |ui| parts_row(ui, &parts));
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
         use super::{command_key, plain_key};
         // The Save As modal has the keys while it is up (its Esc, its Enter).
@@ -4499,9 +4926,9 @@ impl MediaWindow {
             return;
         }
         // `F` and Esc leave full screen before any other Esc meaning (08 §4a): an export or a
-        // Save goes on, the rectangle and the selection stay. Not in a terminal, where the video is
-        // a hand-off box (10 §8): full screen there would be that box alone.
-        let here = !self.audio_only() && !super::in_terminal(ctx);
+        // Save goes on, the rectangle and the selection stay. A video's, in a terminal too
+        // (X7-video: its frame the whole terminal but its status row).
+        let here = !self.audio_only();
         if here && zoom::pressed_once(ctx, Key::F, egui::Modifiers::NONE) {
             self.set_full(!self.full);
         } else if self.full && plain_key(ctx, Key::Escape) {
@@ -4517,8 +4944,8 @@ impl MediaWindow {
             });
         }
         // `R` / `L` turn the picture a quarter (VW-orient) — exactly these: Shift+L is the
-        // loop, Cmd/Ctrl or Alt with them another key, and a held key turns once. Where the
-        // picture is drawn (in a terminal it is a hand-off box, 10 §8).
+        // loop, Cmd/Ctrl or Alt with them another key, and a held key turns once. A video's, in
+        // a terminal too (X7-video: its frame decoded turned, as in the window).
         if here && zoom::pressed_once(ctx, Key::R, egui::Modifiers::NONE) {
             self.turn(ctx, 1);
         }
@@ -5031,6 +5458,30 @@ impl MediaWindow {
         });
     }
 
+    /// What is unsaved, in the info row's words: the pieces, stereo, the turn — or the crop
+    /// alone.
+    fn unsaved_words(&self) -> String {
+        let pieces = self.timeline.clips().len();
+        if self.unsaved() {
+            format!(
+                "unsaved: {pieces} piece{}{}{}",
+                if pieces == 1 { "" } else { "s" },
+                if self.timeline.stereo() {
+                    ", stereo"
+                } else {
+                    ""
+                },
+                if self.timeline.turn() != 0 {
+                    ", turned"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            "unsaved: the crop".to_string()
+        }
+    }
+
     /// One line whatever it says (see [`super::one_line`]): the frame below must not move.
     fn info(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -5060,25 +5511,7 @@ impl MediaWindow {
             }
             if self.has_edits() {
                 ui.separator();
-                let pieces = self.timeline.clips().len();
-                let text = if self.unsaved() {
-                    format!(
-                        "unsaved: {pieces} piece{}{}{}",
-                        if pieces == 1 { "" } else { "s" },
-                        if self.timeline.stereo() {
-                            ", stereo"
-                        } else {
-                            ""
-                        },
-                        if self.timeline.turn() != 0 {
-                            ", turned"
-                        } else {
-                            ""
-                        }
-                    )
-                } else {
-                    "unsaved: the crop".to_string()
-                };
+                let text = self.unsaved_words();
                 ui.add(egui::Label::new(egui::RichText::new(text)).truncate());
                 // 07 §3: whether the edits are on the local disk yet (the path whole on hover).
                 let (kept, bad) = self.kept_line();
@@ -5438,10 +5871,19 @@ impl super::Window for MediaWindow {
             return;
         }
         let ctx = ui.ctx().clone();
+        // A video's view in a terminal is cells, its frame a region (X7-video).
+        let cells = self.in_cells(&ctx);
+        // On a remote screen nothing plays here (10 §8, T22): a playback the window started
+        // before the switch back stops where it is.
+        if on_a_remote_screen(&ctx) && self.player.is_some() {
+            self.pause(&ctx);
+        }
         // The picture as the edit list turns it, whatever changed the list (Discard, a hook's
         // state): before the decoders start, at that turn.
         self.sync_turn(&ctx);
-        if !self.started {
+        // In a terminal the decoders start once the pass has laid out the region they decode
+        // for ([`MediaWindow::cells_screen`]).
+        if !self.started && !cells {
             self.started = true;
             self.start_planning(&ctx);
             self.start_decoders(&ctx);
@@ -5476,8 +5918,11 @@ impl super::Window for MediaWindow {
         }
         self.poll_export(&ctx);
         self.poll_save(&ctx);
-        self.keys(&ctx);
-        self.clipboard(&ctx);
+        // (Nothing to act on before the decoders start.)
+        if self.started {
+            self.keys(&ctx);
+            self.clipboard(&ctx);
+        }
         self.pump(&ctx);
         self.reading(&ctx);
         // A sound's first peaks are its first content on screen.
@@ -5539,10 +5984,9 @@ impl super::Window for MediaWindow {
             }
         }
         // A row that asks something came up (an interrupted Save's file, an earlier session's
-        // journal): full screen gives way to it, as `F` does not go full screen over one. Nor is
-        // there a full screen in a terminal (a switch, 10 §7.2), where the video is a hand-off
-        // box (10 §8).
-        if self.full && (!self.rows_free_of_questions() || super::in_terminal(&ctx)) {
+        // journal): full screen gives way to it, as `F` does not go full screen over one. (A
+        // video's is a terminal's too, X7-video.)
+        if self.full && !self.rows_free_of_questions() {
             self.full = false;
         }
         // Full screen (08 §4a): asked for again in every pass that keeps it.
@@ -5552,6 +5996,16 @@ impl super::Window for MediaWindow {
             if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
                 self.pointer_moved = Some(Instant::now());
             }
+        }
+        if cells {
+            // A video's view in a terminal: its screen in cells (X7-video).
+            self.cells_screen(ui, &ctx, full);
+            self.follow_decode_cells(&ctx);
+            self.tick_journal(&ctx);
+            self.save_as_receipt(&ctx);
+            self.close_prompt(&ctx);
+            self.show_save_as(&ctx);
+            return;
         }
         if full {
             // One status row: the info row, at the bottom.
@@ -5790,6 +6244,12 @@ impl super::Window for MediaWindow {
         key_lines(!self.audio_only(), false)
     }
 
+    /// In a terminal a video's view is cells, its frame a region (X7-video); a sound's window,
+    /// a preview and the window are egui's.
+    fn paints_cells_in(&self, ctx: &egui::Context) -> bool {
+        self.in_cells(ctx)
+    }
+
     fn saves_landed(&self) -> u64 {
         self.saves_landed
     }
@@ -5932,6 +6392,114 @@ impl super::Window for MediaWindow {
         next.push(CLOSE_AGAIN.to_string());
         self.pending_notices = Some(next);
         false
+    }
+}
+
+/// A media window as `open` makes it, for other modules' tests (the terminal's, X7-video): its
+/// sound to `sink`, and what they read of it.
+#[cfg(test)]
+pub(crate) struct TestWindow(MediaWindow);
+
+/// A frame's timeline time and its source frame, when known ([`TestWindow::shown`]).
+#[cfg(test)]
+pub(crate) type FrameAt = (f64, Option<Tick>);
+
+#[cfg(test)]
+impl TestWindow {
+    /// The window on the local file `path`, its cache and work folders under `dir`.
+    pub(crate) fn open(path: &Path, dir: &Path, sink: Sink) -> TestWindow {
+        use crate::remote::RemoteFs as _;
+        let media = Media::probe(path).unwrap();
+        let abs = path.to_str().unwrap().to_string();
+        let mut fs = crate::remote::LocalFs::new();
+        let at = fs.stat(&abs).unwrap();
+        let origin = Origin::new(Box::new(fs), None, None, abs, at);
+        let file = MediaFile::new(origin, &dir.join("cache"));
+        let mut win = MediaWindow::new(
+            media,
+            file,
+            dir.join("work"),
+            Marks::default(),
+            Selection::default(),
+            Vec::new(),
+        );
+        win.sink = sink;
+        TestWindow(win)
+    }
+
+    /// How often playback was started (the audio output is opened there).
+    pub(crate) fn plays(&self) -> usize {
+        self.0.plays
+    }
+
+    /// Playback runs: its frames shown and dropped so far.
+    pub(crate) fn player(&self) -> Option<(u64, u64)> {
+        self.0.player.as_ref().map(Player::stats)
+    }
+
+    /// The playhead (timeline seconds).
+    pub(crate) fn playhead(&self) -> f64 {
+        self.0.marks.t
+    }
+
+    /// The size frames are decoded at.
+    pub(crate) fn decode(&self) -> Option<(u32, u32)> {
+        self.0.decode
+    }
+
+    /// The frame on screen: its time and source frame, and its pixels as they were put up.
+    pub(crate) fn shown(&self) -> Option<(FrameAt, &[u8])> {
+        Some((self.0.tex_at?, &self.0.shown_rgba))
+    }
+
+    /// The status text and whether it is an error.
+    pub(crate) fn status(&self) -> (String, bool) {
+        (self.0.status.text.clone(), self.0.status.error)
+    }
+
+    /// Where the window's own (egui) pass drew the frame: none in a terminal.
+    pub(crate) fn mapped(&self) -> bool {
+        self.0.map.is_some()
+    }
+
+    /// The frame asked for is on screen.
+    pub(crate) fn frame_ready(&self) -> bool {
+        self.0.frame_ready()
+    }
+}
+
+#[cfg(test)]
+impl super::Window for TestWindow {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        super::Window::ui(&mut self.0, ui);
+    }
+
+    fn ready(&self) -> bool {
+        super::Window::ready(&self.0)
+    }
+
+    fn close_requested(&mut self) -> bool {
+        super::Window::close_requested(&mut self.0)
+    }
+
+    fn keys(&self) -> &'static [super::chrome::FKey] {
+        super::Window::keys(&self.0)
+    }
+
+    fn view_state(&mut self) -> crate::view_keys::State {
+        super::Window::view_state(&mut self.0)
+    }
+
+    fn full_screen(&self) -> bool {
+        super::Window::full_screen(&self.0)
+    }
+
+    fn key_lines(&self) -> Vec<(String, String)> {
+        super::Window::key_lines(&self.0)
+    }
+
+    fn paints_cells_in(&self, ctx: &egui::Context) -> bool {
+        super::Window::paints_cells_in(&self.0, ctx)
     }
 }
 

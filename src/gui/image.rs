@@ -4211,42 +4211,6 @@ impl ImageWindow {
             });
     }
 
-    /// The rows the window must have read whole (read-only, what Save will not keep, notices), in
-    /// a terminal (TP-kitty): rows of cells at the bottom, wrapped by cells at the row's width,
-    /// each line in its colour.
-    fn disclosure_cells(ui: &mut egui::Ui, lines: &[(String, Color32)]) {
-        use super::cells::{self, Buffer, Grid, Pen};
-        let p = super::chrome::PALETTE;
-        let cols = Grid::over(ui.max_rect()).cols;
-        let room = usize::from(cols.saturating_sub(2)).max(1);
-        let rows: Vec<(String, Color32)> = (lines.iter())
-            .flat_map(|(line, colour)| {
-                let wrapped = super::browser::ops::dialog::wrap(line, room);
-                wrapped.into_iter().map(|row| (row, *colour))
-            })
-            .collect();
-        let height = rows.len() as f32 * super::chrome::CELL.y;
-        egui::Panel::bottom("disclosures")
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .resizable(false)
-            .exact_size(height)
-            .show(ui, |ui| {
-                let grid = Grid::over(ui.max_rect());
-                let mut buf = Buffer::empty(grid.all());
-                cells::fill(&mut buf, grid.all(), Pen::new(p.text, p.back));
-                for (y, (row, colour)) in (0..grid.rows).zip(&rows) {
-                    cells::put(&mut buf, 1, y, row, room, Pen::new(*colour, p.back));
-                }
-                cells::paint(
-                    &ui.painter_at(grid.rect(grid.all())),
-                    grid.origin,
-                    &buf,
-                    None,
-                );
-            });
-    }
-
     fn central(&mut self, ui: &mut egui::Ui) -> f32 {
         let ctx = ui.ctx().clone();
         // The window's frame; the picture on black inside it — full screen, on black over all of
@@ -4344,6 +4308,42 @@ impl ImageWindow {
             self.prompt = false;
         }
     }
+}
+
+/// The rows the window must have read whole (read-only, what Save will not keep, notices), in
+/// a terminal (TP-kitty; the media window's too, X7-video): rows of cells at the bottom, wrapped
+/// by cells at the row's width, each line in its colour.
+pub(super) fn disclosure_cells(ui: &mut egui::Ui, lines: &[(String, Color32)]) {
+    use super::cells::{self, Buffer, Grid, Pen};
+    let p = super::chrome::PALETTE;
+    let cols = Grid::over(ui.max_rect()).cols;
+    let room = usize::from(cols.saturating_sub(2)).max(1);
+    let rows: Vec<(String, Color32)> = (lines.iter())
+        .flat_map(|(line, colour)| {
+            let wrapped = super::browser::ops::dialog::wrap(line, room);
+            wrapped.into_iter().map(|row| (row, *colour))
+        })
+        .collect();
+    let height = rows.len() as f32 * super::chrome::CELL.y;
+    egui::Panel::bottom("disclosures")
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .resizable(false)
+        .exact_size(height)
+        .show(ui, |ui| {
+            let grid = Grid::over(ui.max_rect());
+            let mut buf = Buffer::empty(grid.all());
+            cells::fill(&mut buf, grid.all(), Pen::new(p.text, p.back));
+            for (y, (row, colour)) in (0..grid.rows).zip(&rows) {
+                cells::put(&mut buf, 1, y, row, room, Pen::new(*colour, p.back));
+            }
+            cells::paint(
+                &ui.painter_at(grid.rect(grid.all())),
+                grid.origin,
+                &buf,
+                None,
+            );
+        });
 }
 
 impl ImageWindow {
@@ -4461,7 +4461,7 @@ impl super::Window for ImageWindow {
         if full {
             // Full screen: the rows that must be read whole wait for its end.
         } else if !lines.is_empty() && terminal {
-            Self::disclosure_cells(ui, &lines);
+            disclosure_cells(ui, &lines);
         } else if !lines.is_empty() {
             egui::Panel::bottom("disclosures").show(ui, |ui| {
                 ui.add_space(2.0);
