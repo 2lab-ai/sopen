@@ -774,10 +774,14 @@ travel to HOST; settings that name local paths (`SOPEN_CODE`, `SOPEN_ZED`, `SOPE
 `SOPEN_STATE_DIR`, `SOPEN_CONFIG`) do not.
 
 The config file is `$SOPEN_CONFIG` if set, else `$XDG_CONFIG_HOME/sopen/config.toml`, else
-`~/.config/sopen/config.toml`, on macOS as on Linux. It is TOML with three keys, `target = "<host>"`,
-`fkeys = "function" | "system"` and `pictures = "kitty" | "iterm2" | "sixel" | "blocks" | "none"` (how
+`~/.config/sopen/config.toml`, on macOS as on Linux. It is TOML with four keys, `target = "<host>"`,
+`fkeys = "function" | "system"`, `pictures = "kitty" | "iterm2" | "sixel" | "blocks" | "none"` (how
 `sopen --tui` draws a picture, in place of its pick at start; `SOPEN_PICTURES` overrides it:
-[10](10-tui.md) §8). A key sopen does
+[10](10-tui.md) §8) and `screen = "local" | "remote"` (whether the screen `sopen --tui` is looked at
+on is this machine's, in place of what `SSH_CONNECTION` / `SSH_TTY` say; `SOPEN_SCREEN` overrides it:
+10 §8, T12). At `sopen --tui`'s start the file is read for `pictures` or `screen` only where its
+variable is unset: then that key's wrong value is an error, while a file wrong only elsewhere starts
+as before (the switch says its error). A key sopen does
 not know, a value it cannot use or text that is not TOML is an error naming the file and the line. `sopen config`
 prints the file's path and its target (or `target is not set`), and `fkeys = <function|system>` when the file sets it.
 `sopen config target HOST` checks HOST, creates the

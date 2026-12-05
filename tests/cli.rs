@@ -35,6 +35,10 @@ fn isolated(mut cmd: Command, home: &Path) -> Command {
     for key in ["SOPEN_PICTURES", "TERM_PROGRAM", "TMUX", "HC_TERMINAL_ID"] {
         cmd.env_remove(key);
     }
+    // …and what it takes the screen for (10 §8, X7-screen): not how the tests were started.
+    for key in ["SOPEN_SCREEN", "SSH_CONNECTION", "SSH_TTY"] {
+        cmd.env_remove(key);
+    }
     for key in sopen::forward::FORWARDED_ENV {
         cmd.env_remove(key);
     }
@@ -6598,6 +6602,96 @@ fn x7_draw2_half_blocks_in_the_preview_and_with_no_answer() {
             "{pictures:?}: only in the preview side:\n{grid}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// X7-screen (`.prd/10-tui.md` §8 "A remote screen", T12): the screen in force and where it came
+// from, on the status row at start and in F1's help. [`isolated`] takes the caller's
+// `SSH_CONNECTION`, `SSH_TTY` and `SOPEN_SCREEN` away, so how the gate was started never counts.
+
+/// `sopen --tui --here <notes.txt>` on a pty, its config file holding `config`, `env` set and
+/// `SOPEN_KEYS=Esc`: the editor opens, Esc closes it and xtools ends — no receipt, so what the
+/// start said on the status row is drawn. The exit status and the stream.
+fn screen_run(
+    home: &Path,
+    config: &str,
+    env: &[(&str, &str)],
+) -> (std::process::ExitStatus, String) {
+    let file = home.join("project/notes.txt");
+    if !file.exists() {
+        er_notes(home);
+    }
+    let path = home.join("screen-config.toml");
+    std::fs::write(&path, config).unwrap();
+    let mut cmd = sopen_command(home);
+    cmd.args(["--tui", "--here"])
+        .arg(&file)
+        .env("SOPEN_CONFIG", &path)
+        .env("SOPEN_KEYS", "Esc");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    on_a_terminal(cmd, true, &format!("sopen --tui ({config:?}, {env:?})"))
+}
+
+/// X7-screen under a pty (10 §8, T12): the status row at start says the screen and where it came
+/// from — `SOPEN_SCREEN`; `SSH_CONNECTION` in the child's environment; the config's `screen`;
+/// none of them, local — and says nothing of the other value.
+#[test]
+fn x7_screen_the_status_row_at_start_says_the_screen_and_where_it_came_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let variable = ("SOPEN_SCREEN", "remote");
+    let ssh = ("SSH_CONNECTION", "client 50000 server 22");
+    let cases = [
+        ("", Some(variable), "screen: remote (SOPEN_SCREEN)"),
+        ("", Some(ssh), "screen: remote (SSH_CONNECTION)"),
+        (
+            "screen = \"remote\"\n",
+            None,
+            "screen: remote (the config's screen)",
+        ),
+        ("", None, "screen: local (no SSH_CONNECTION, SSH_TTY)"),
+    ];
+    for (config, env, line) in cases {
+        let (status, shown) = screen_run(tmp.path(), config, env.as_slice());
+        assert_eq!(status.code(), Some(0), "{line}: {shown:?}");
+        assert!(shown.contains(line), "{line}: {shown:?}");
+        let other = match line.contains("remote") {
+            true => "screen: local",
+            false => "screen: remote",
+        };
+        assert!(!shown.contains(other), "{line}: {shown:?}");
+    }
+}
+
+/// X7-screen in a `SOPEN_CELLS` receipt (10 §15): a receipt reads no key, so the start's line
+/// would stay on its status row for good and the terminal's grid would differ from the window's
+/// there — it is not said: the status row is the list's own (F1's help names the screen: the
+/// backend's tests, `gui::term::tests::remote_screen`).
+#[test]
+fn x7_screen_a_receipt_keeps_the_lists_status_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = er_notes(tmp.path()).parent().unwrap().to_path_buf();
+    let config = tmp.path().join("empty-config.toml");
+    std::fs::write(&config, "").unwrap();
+    let cells = tmp.path().join("cells.txt");
+    let mut cmd = sopen_command(tmp.path());
+    cmd.args(["--tui", "--here"])
+        .arg(&dir)
+        .env("SOPEN_CONFIG", &config)
+        .env("SOPEN_SCREEN", "remote")
+        .env("SOPEN_CELLS", &cells);
+    let (status, shown) = on_a_terminal(cmd, true, "sopen --tui (a receipt)");
+    assert!(status.success(), "{shown:?}");
+    assert!(!shown.contains("screen: remote"), "{shown:?}");
+    let grid = std::fs::read_to_string(&cells).expect("its receipt");
+    let status_row = grid.lines().nth(1 + 28).expect("the status row");
+    assert!(
+        status_row
+            .trim_start()
+            .starts_with("Enter open · Tab other panel"),
+        "{status_row:?}\n{grid}"
+    );
 }
 
 /// The built app holds its marker in one piece (`sopen::remote_clients::APP_MARKER`): the B-side

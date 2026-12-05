@@ -4886,6 +4886,7 @@ pub(super) mod draw2;
 pub(super) mod kitty;
 mod questions;
 mod regions;
+mod remote_screen;
 mod save_lines;
 mod text;
 mod wide_rest;

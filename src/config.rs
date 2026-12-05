@@ -1,12 +1,14 @@
 //! The config file (spec §4a): `$SOPEN_CONFIG`, else `$XDG_CONFIG_HOME/sopen/config.toml`, else
-//! `~/.config/sopen/config.toml` — the same rule on macOS and Linux. TOML with three keys:
+//! `~/.config/sopen/config.toml` — the same rule on macOS and Linux. TOML with four keys:
 //! `target = "<host>"`, the machine `sopen SOURCE` opens on when neither `--here`, `--target` nor
 //! `SOPEN_TARGET` says; `fkeys = "function" | "system"`, whether the Mac's top row sends
 //! F1…F12 without fn while sopen is in front (`"function"`, the default when the key is absent)
 //! or sopen never touches that setting (`"system"`; `.prd/04-file-keys.md` §6.2, [`crate::fnkeys`]);
-//! and `pictures = "kitty" | "iterm2" | "sixel" | "blocks" | "none"`, which protocol `sopen --tui`
+//! `pictures = "kitty" | "iterm2" | "sixel" | "blocks" | "none"`, which protocol `sopen --tui`
 //! draws pictures with in place of its pick at start (`.prd/10-tui.md` §8, T20; `SOPEN_PICTURES`
-//! overrides it in turn).
+//! overrides it in turn); and `screen = "local" | "remote"`, whether the screen `sopen --tui` is
+//! looked at on is this machine's, in place of what `SSH_CONNECTION` / `SSH_TTY` say (10 §8, T12;
+//! `SOPEN_SCREEN` overrides it in turn).
 //! A key sopen does not know, a value it cannot use or a file that is not TOML is an error naming
 //! the file — never ignored.
 
@@ -29,6 +31,36 @@ pub struct Config {
     /// The terminal's pictures (10 §8, T20): absent = the pick at start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<Pictures>,
+    /// The terminal's screen (10 §8, T12): absent = what the ssh variables say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
+}
+
+/// `screen` (10 §8, T12): whether the screen `sopen --tui` is looked at on is this machine's
+/// (`local`: a video plays, its sound here) or another's (`remote`: its first frame and F12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Screen {
+    Local,
+    Remote,
+}
+
+impl Screen {
+    /// Every value, in the order the errors name them.
+    pub const ALL: [Screen; 2] = [Screen::Local, Screen::Remote];
+
+    /// The word in the file, in `SOPEN_SCREEN` and in the help.
+    pub fn word(self) -> &'static str {
+        match self {
+            Screen::Local => "local",
+            Screen::Remote => "remote",
+        }
+    }
+
+    /// The value a word names, exactly ([`Screen::word`]'s).
+    pub fn of_word(word: &str) -> Option<Screen> {
+        Screen::ALL.into_iter().find(|s| s.word() == word)
+    }
 }
 
 /// `pictures` (10 §8): the protocol `sopen --tui` draws a picture with — kitty's graphics
@@ -161,17 +193,33 @@ pub fn parse(text: &str) -> std::result::Result<Config, String> {
 /// start going as before `pictures` existed (the error is the switch's to say, when F12 reads
 /// the target): its `pictures`, if that key reads, else none; so does a file that cannot be read.
 pub fn pictures_at(path: &Path) -> Result<Option<Pictures>> {
+    key_at(path, "pictures", |c| c.pictures, Pictures::of_word)
+}
+
+/// `screen` as `sopen --tui` reads it at start (10 §8, T12), by [`pictures_at`]'s rule: an error
+/// only where `screen`'s own value is wrong.
+pub fn screen_at(path: &Path) -> Result<Option<Screen>> {
+    key_at(path, "screen", |c| c.screen, Screen::of_word)
+}
+
+/// The value of `key` at `path` ([`pictures_at`]'s rule): `of` the file read whole, else the key
+/// read alone as `word` reads it; no key, or a file not read, is none.
+fn key_at<T>(
+    path: &Path,
+    key: &str,
+    of: impl FnOnce(&Config) -> Option<T>,
+    word: impl FnOnce(&str) -> Option<T>,
+) -> Result<Option<T>> {
     let err = match load(path) {
-        Ok(config) => return Ok(config.pictures),
+        Ok(config) => return Ok(of(&config)),
         Err(e) => e,
     };
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let Some(value) = (text.parse::<toml::Table>().ok()).and_then(|t| t.get("pictures").cloned())
-    else {
+    let Some(value) = (text.parse::<toml::Table>().ok()).and_then(|t| t.get(key).cloned()) else {
         return Ok(None);
     };
-    match value.as_str().and_then(Pictures::of_word) {
-        Some(pictures) => Ok(Some(pictures)),
+    match value.as_str().and_then(word) {
+        Some(value) => Ok(Some(value)),
         None => Err(err),
     }
 }
@@ -465,6 +513,67 @@ mod tests {
                 "{bad:?}: {e}"
             );
         }
+    }
+
+    /// X7-screen's config half (10 §8, T12): `screen = "local" | "remote"`; absent until set; any
+    /// other value is an error naming its line, as every key's.
+    #[test]
+    fn x7_screen_is_local_or_remote() {
+        assert_eq!(parse("").unwrap().screen, None);
+        for s in Screen::ALL {
+            let text = format!("target = \"box\"\nscreen = \"{}\"\n", s.word());
+            assert_eq!(parse(&text).unwrap().screen, Some(s), "{text}");
+            assert_eq!(Screen::of_word(s.word()), Some(s));
+        }
+        let words: Vec<&str> = Screen::ALL.iter().map(|s| s.word()).collect();
+        assert_eq!(words, ["local", "remote"]);
+        for bad in [
+            "screen = \"far\"\n",
+            "screen = true\n",
+            "screen = \"Remote\"\n",
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.starts_with("line 1: "), "{bad}: {e}");
+        }
+        assert_eq!(Screen::of_word("LOCAL"), None);
+    }
+
+    /// At start (10 §8): `screen`'s wrong value is the file's error; a file wrong elsewhere starts,
+    /// its readable `screen` kept; `pictures` and `screen` each read alone, so one's wrong value
+    /// is never the other's error.
+    #[test]
+    fn x7_screen_at_start_errs_only_on_its_own_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        assert_eq!(screen_at(&file).unwrap(), None, "no file");
+        let cases = [
+            ("screen = \"remote\"\n", Some(Screen::Remote)),
+            ("colour = \"red\"\n", None),
+            (
+                "colour = \"red\"\nscreen = \"local\"\n",
+                Some(Screen::Local),
+            ),
+            (
+                "pictures = \"tmux\"\nscreen = \"remote\"\n",
+                Some(Screen::Remote),
+            ),
+            ("target = \n", None),
+        ];
+        for (text, want) in cases {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(screen_at(&file).unwrap(), want, "{text:?}");
+        }
+        for bad in ["screen = \"far\"\n", "colour = \"red\"\nscreen = 2\n"] {
+            std::fs::write(&file, bad).unwrap();
+            let e = format!("{:#}", screen_at(&file).unwrap_err());
+            assert!(
+                e.starts_with(&format!("{}: line ", file.display())),
+                "{bad:?}: {e}"
+            );
+        }
+        std::fs::write(&file, "pictures = \"kitty\"\nscreen = \"far\"\n").unwrap();
+        assert_eq!(pictures_at(&file).unwrap(), Some(Pictures::Kitty));
+        assert!(screen_at(&file).is_err());
     }
 
     #[test]

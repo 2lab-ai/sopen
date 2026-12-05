@@ -45,6 +45,9 @@
 //!   picture as cells ([`pictures::blocks`]). A click on a picture is the switch, as on its
 //!   stand-in (a terminal that answers but does not draw shows the stand-in). F1's help names the
 //!   protocol in force and where it came from.
+//! - **The screen** ([`screen`], 10 §8, T12): this machine's or another's, read once a run at
+//!   start; F1's help names it after the pictures, the status row says it at the first start until
+//!   a key (not in a receipt), and the terminal's context keeps it while it is held.
 //! - **Colours** are sent as RGB when `COLORTERM` says `truecolor` or `24bit`, else through
 //!   [`cells::index256`]; never the 16 indexes a theme repaints (T15).
 //! - **Ambiguous width** (10 §10, TS-6): the first time the terminal is taken, `─` is written at
@@ -71,6 +74,7 @@
 
 pub(crate) mod pictures;
 mod remote;
+pub(crate) mod screen;
 
 use super::browser::{self, Browser};
 use super::cells::{self, Buffer, Cells, Kind, Layer, Pen, Position, Region};
@@ -2088,6 +2092,11 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     pub env: pictures::Env,
     /// The pictures in force, picked once the probe has answered ([`pictures::pick`]).
     pub pick: Option<pictures::Pick>,
+    /// The screen in force (10 §8, T12), read once a run at start ([`screen::of_process`]): none
+    /// in a test's backend unless the test gives one.
+    pub screen_in_force: Option<screen::InForce>,
+    /// The screen was said on the status row this run (once: at the first start).
+    screen_said: bool,
     /// The kitty flag is pushed now.
     pushed: bool,
     /// The terminal is held (raw mode, the alternate screen, the modes).
@@ -2145,6 +2154,8 @@ impl<T: Tty, O: Write> Backend<T, O> {
             pictures_set: None,
             env: pictures::Env::default(),
             pick: None,
+            screen_in_force: None,
+            screen_said: false,
             pushed: false,
             held: false,
             close_pending: false,
@@ -2211,7 +2222,18 @@ impl<T: Tty, O: Write> Backend<T, O> {
         let pick = *self
             .pick
             .get_or_insert_with(|| pictures::pick(answers, env, set));
-        super::help::set_terminal_line(&self.ctx, Some(pick.line()));
+        let screen = self.screen_in_force;
+        let lines = [Some(pick.line()), screen.map(|s| s.line())];
+        super::help::set_terminal_lines(&self.ctx, lines.into_iter().flatten().collect());
+        screen::set(&self.ctx, screen);
+        // The screen on the status row once a run, at its first start — not in a receipt, which
+        // reads no key to put it away (its status row is the window's). A line told from outside
+        // meanwhile comes before it ([`joined`]).
+        if let Some(screen) = screen.filter(|_| self.receipt.is_none()) {
+            if !std::mem::replace(&mut self.screen_said, true) {
+                self.said = joined(self.said.take(), Some(screen.line()));
+            }
+        }
         let cell = self.picture_cell(pick.pictures, false);
         match self.term.pictures.as_mut() {
             Some(drawer) => drawer.set_cell(cell),
@@ -2248,7 +2270,8 @@ impl<T: Tty, O: Write> Backend<T, O> {
         let _ = self.term.out.flush();
         let _ = self.tty.raw(false);
         self.term.forget();
-        super::help::set_terminal_line(&self.ctx, None);
+        super::help::set_terminal_lines(&self.ctx, vec![]);
+        screen::set(&self.ctx, None);
     }
 
     fn now(&self) -> f64 {
@@ -2841,10 +2864,12 @@ fn keep_panics() {
 /// Alt+G or a hand-off box; then waits for what is still writing, as the window's
 /// [`browser::open`] does — in every browser a switch to HOST made too. A signal that ended it
 /// is the error ([`Signalled`]). The owner's pictures (`SOPEN_PICTURES`, else the config's
-/// `pictures`) are read first: a value of theirs sopen does not know is an error before anything
-/// is shown (a config wrong elsewhere is not: the switch says so, as before).
+/// `pictures`) and the screen ([`screen::of_process`]) are read first: a value of theirs sopen
+/// does not know is an error before anything is shown (a config wrong elsewhere is not: the
+/// switch says so, as before).
 pub fn open(start: browser::Start, hooks: &Hooks, to: Destination) -> Result<Outcome> {
     let set = pictures_setting()?;
+    let screen = screen::of_process()?;
     let mut signal = None;
     let shot = hooks.screenshot.clone();
     let limit = Duration::from_secs(super::watchdog_secs());
@@ -2859,7 +2884,14 @@ pub fn open(start: browser::Start, hooks: &Hooks, to: Destination) -> Result<Out
         }),
     );
     let ran = browser::open_on(start, hooks, |title, browser| {
-        signal = here(title, browser, &to, &remote, (shot, receipt, help), set)?;
+        signal = here(
+            title,
+            browser,
+            &to,
+            &remote,
+            (shot, receipt, help),
+            (set, screen),
+        )?;
         Ok(())
     });
     let outcome = finish_made(&remote, ran)?;
@@ -2900,14 +2932,15 @@ fn finish_made(remote: &remote::Remote, ran: Result<Outcome>) -> Result<Outcome>
 /// (`SOPEN_CELLS`): the terminal's screen is written once it has settled, the run ends, and the
 /// receipt's line is printed once the terminal is back. `help` (`SOPEN_STATE`'s `help=1`): F1 is
 /// pressed once the screen is ready, as in the window. `remote`: the switch to a HOST (§7.3).
-/// `set`: the owner's pictures ([`pictures_setting`]).
+/// `set`: the owner's pictures ([`pictures_setting`]); `screen`: the screen in force
+/// ([`screen::of_process`]).
 fn here(
     title: &str,
     browser: Browser,
     to: &Destination,
     remote: &remote::Remote,
     (shot, receipt, help): (Option<std::path::PathBuf>, Option<Receipt>, bool),
-    set: Option<pictures::Pick>,
+    (set, screen): (Option<pictures::Pick>, screen::InForce),
 ) -> Result<Option<i32>> {
     let ctx = egui::Context::default();
     chrome::install(&ctx);
@@ -2919,6 +2952,7 @@ fn here(
     backend.help_first = help;
     backend.pictures_set = set;
     backend.env = pictures::Env::of_process();
+    backend.screen_in_force = Some(screen);
     let due = shared.clone();
     backend.switch_due = Some(Box::new(move || due.borrow_mut().switch_due()));
     let mut switch = |b: &mut Backend<Real, _>| {

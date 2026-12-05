@@ -55,7 +55,7 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   - the hex editor (`2` in a viewer: its rows, cursor, Go to field, buttons and status row);
   - xtools's text editor (F4 on a text file: the column with its Dir and Git tabs, the edit window, its title row's menus, status row, F-key row, menus, Find, Go to, prompts and the recovery row of a journal an earlier session left);
   - the preview of a text or hex file beside the list (its frame titled with the file, its rows, its `reading … %`, `…` and failure lines; a page file's as its source);
-  - a picture's preview beside the list and its viewer (Enter: its frame, the row `crop and pixelize: F12 in the window`, its status row and the lines to read whole; `F` there fills the terminal with the picture, its status row kept, and `F` or Esc gives the frame back — 08 §4a), the picture itself drawn in every terminal — by kitty's graphics protocol where the terminal answers kitty's query, by iTerm2's inline images where it answers iTerm2's (`ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm), by sixel where its attributes say `4` and the cell's size is known (else half blocks), never past a multiplexer (XTVERSION's tmux, `TMUX`, a `TERM` of `tmux…` / `screen…`: it answers for itself), which is half blocks; where none of that answers, by `TERM_PROGRAM` `iTerm.app` / `WezTerm` (iTerm2's) or `TERM` `xterm-kitty` (kitty's), unless `HC_TERMINAL_ID` is set; else as half blocks, `▀` cells two pixels each — or as `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` or `pictures` in the config says (herdr parses kitty's frames whether or not it draws them: `blocks` there; `none`: a box inside the frame); F1's help says which and why on its last line;
+  - a picture's preview beside the list and its viewer (Enter: its frame, the row `crop and pixelize: F12 in the window`, its status row and the lines to read whole; `F` there fills the terminal with the picture, its status row kept, and `F` or Esc gives the frame back — 08 §4a), the picture itself drawn in every terminal — by kitty's graphics protocol where the terminal answers kitty's query, by iTerm2's inline images where it answers iTerm2's (`ReportCellSize`, or XTVERSION naming iTerm2 or WezTerm), by sixel where its attributes say `4` and the cell's size is known (else half blocks), never past a multiplexer (XTVERSION's tmux, `TMUX`, a `TERM` of `tmux…` / `screen…`: it answers for itself), which is half blocks; where none of that answers, by `TERM_PROGRAM` `iTerm.app` / `WezTerm` (iTerm2's) or `TERM` `xterm-kitty` (kitty's), unless `HC_TERMINAL_ID` is set; else as half blocks, `▀` cells two pixels each — or as `SOPEN_PICTURES=kitty|iterm2|sixel|blocks|none` or `pictures` in the config says (herdr parses kitty's frames whether or not it draws them: `blocks` there; `none`: a box inside the frame); F1's help says which and why on its last line but one;
   - the directory tree (F10: its rows, sizes, info line, bar and scroll bar; clicks and the wheel act on it);
   - the git panel's graph (its frame, heads, rows, lanes, labels, bar, scroll bar, rule and paging line; clicks, the right click and the wheel act on it);
   - the git panel's details pane and its banner (a click on a step's button is the step's key);
@@ -85,6 +85,13 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   terminal's own paste.
 - **Colours** are 24-bit where `COLORTERM` says `truecolor` or `24bit`, else the nearest of the
   256-colour palette.
+- **The screen** is this machine's (local) or another's (remote: xtools reached over ssh) —
+  remote where `SSH_CONNECTION` or else `SSH_TTY` is set, else local; `SOPEN_SCREEN=local|remote`
+  or `screen` in the config says it instead (`remote` where a terminal here is looked at from
+  another machine, as a herdr pane can be, which no ssh variable shows; any other value is an
+  error at start). F1's help says which and why on its last line, and the status row at the start
+  until a key. It is what video in the terminal will read: on a remote screen sound would play
+  here, not where you look.
 - The terminal is left as it was found however xtools ends — quit, a crash, SIGTERM, SIGHUP; when
   the terminal itself goes away, sopen ends too (exit 129). Messages written to the standard error
   while xtools holds the terminal are printed once it has let go.
