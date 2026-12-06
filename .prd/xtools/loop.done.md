@@ -891,7 +891,9 @@ on the way wrote no part here; this part carries them.
   - Fix-check: one APPROVE; the other found bitmap subtitles wrongly excluded — the first count searched
     the codec names, the decoders are dvdsub/pgssub/dvbsub/xsub and every build has them and `overlay`,
     so `J` burns bitmap tracks in — and PL-span's merge receipt needing a span on one display (PL-span
-    merges on A1 alone, the owner's look after).
+    merges on A1 alone, the owner's look after). Second fix-check APPROVE; its measurement notes for
+    bitmap tracks (a cue in progress at a seek, a late first cue, a turned picture, the CPU of a 4K
+    PGS track) are PL-tracks-subs' first measurements in 17 §5.
 - **Seen on the way:** `s7::el2_the_git_panels_keys_wait_for_the_read` (3rd sighting, Linux full run on
   X7-video's c8063a3; the same suite green an hour before).
 
