@@ -498,7 +498,12 @@ terminal — an image's or a video's view alike — and the help, one text in bo
   the region; a resize decodes again after the window's 300 ms rest; a size the terminal did not
   choose (the window's, after the switch back) is replaced at once. On a local screen Space plays
   as in the window — sound from this machine's device, the clock the sound's (the wall's without
-  one), late frames dropped, never queued, the loop. On a remote screen (`term::screen::of`)
+  one), late frames dropped, never queued — while passes come less than 0.2 s apart: the decoder's
+  queue holds 6 frames and its decoder waits while it is full, so a pass moves the picture on by
+  0.2 s at most, and with passes further apart the picture falls behind the clock by the rest
+  every pass [M: 0.8 s behind after 12 passes 0.27 s apart, 2.4 s after 12 passes 0.42 s apart;
+  `x7_video_slow_passes_…` with its sleep raised, 2026-12-06 — a follow-up of its own] — the
+  loop. On a remote screen (`term::screen::of`)
   nothing plays and no sound comes out here, whatever asks (`play`: Space, the transport, a loop, a
   seek, a turn, a new decode size); a playback the window started stops in the terminal's first
   pass; the first frame shows, and the paused frame after a seek; Space says `F12 plays it in the
