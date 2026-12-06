@@ -143,7 +143,7 @@ browser's viewer rows (`browser/keys.rs:616-624`) and the view keys; the only ot
 | A-B loop | (none) | with the loop on (Shift+L, on by default for video) and a selection (I/O), a playback **started inside the selection** loops the selection; started outside it, the whole plays as today — so a selection made for a cut does not change Space from elsewhere (08 gets the line, with a test) | window, terminal, sound |
 | Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, by 08 §4a's step rules (the list's bar follows, unsaved edits ask first: `08-viewer.md:228-237`), in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen, volume, mute and speed kept; the subtitle choice and the audio track start again from the new file's defaults | window, terminal, sound |
 | Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days; not kept for a file shown at a git revision | window, terminal, sound |
-| Audio track | `#` (typed) | the next audio stream in file order (`-map 0:a:N`). sopen picks the first one itself — the stream ffprobe marks `default`, else the first — and maps it explicitly in playback and the waveform (today neither passes `-map`, `playback.rs:900-929`, so ffmpeg's own rule picks; a file whose default is not ffmpeg's pick changes which track plays first, a test says so); status `audio 2/3 — kor`; the waveform shows the track playing | window, terminal (local), sound |
+| Audio track | `#` (typed) | the next audio stream in file order (`-map 0:a:N`). sopen picks the first one itself — the first stream ffprobe marks `default` (Matroska marks every track default unless the file says otherwise), else the first — and maps it explicitly in playback and the waveform (today neither passes `-map`, `playback.rs:900-929`, so ffmpeg's own rule picks; a file whose default is not ffmpeg's pick changes which track plays first, a test says so); status `audio 2/3 — kor`; the waveform stays on that first pick (another track's waveform would re-read the whole file, remotely too) | window, terminal (local), sound |
 | Subtitles | J | off → each subtitle (embedded streams in file order, then sibling `.srt`/`.vtt` with the video's stem) → off; a bitmap track (DVD, PGS, DVB) is burned into the decoded picture (`[0:v][0:s:N]overlay`, before `scale`) for playback and the paused frame; a text track is drawn at the picture's foot in the window with a size and colour that are `chrome.rs` tokens the unit adds (AGENTS.md:185-190; larger in full screen), one cells row under the frame in a terminal; status names the track. Cue times are read with the input's start time kept (`-copyts`) so they match chapters and the timeline | window, terminal |
 | Deinterlace | D | `bwdif=mode=send_frame` (one frame out per frame in, before `fps`) on / off for playback and the paused frame; status `deinterlace` | window, terminal |
 | Screenshot | S | the frame at the playhead at the source's size, turned as shown, not cropped, as PNG next to the video: `<stem> 0-12-34.567.png`, a new name if it exists (`write_new_sibling`, `remote/mod.rs:937`, returns the name it used); status names it. Not on a file shown at a git revision, which refuses Save and Export already (`media.rs:30-32`): S says so | window, terminal |
@@ -161,6 +161,16 @@ Notes:
 - Embedded subtitles of a remote file are read through the byte server; extracting a track may read
   much of the file [추정] — PL-tracks-subs measures it on a remote MKV and says so on the status row
   while it reads.
+- Bitmap tracks, measured first by PL-tracks-subs (each restart is a fresh input seek: `media.rs:2592-2597`,
+  `:643`, `playback.rs:966`): (1) a cue already on screen at a seek point may never be read [추정] —
+  measured on MKV and m2ts with a play start and a paused frame inside a cue that began more than a
+  keyframe interval earlier; if it is lost, the stated limit is "a bitmap cue in progress at a seek shows
+  from its next update" (a preroll — a second input of the same file for the subtitle stream, seeked
+  earlier — is a later row); (2) a track whose first cue is after the seek point must not stall the
+  overlay (a fixture with a late first cue, ffmpeg 8 and 9); (3) on a turned picture the subtitle canvas
+  keeps the source's size, so it is scaled to the turned frame's width and laid at its foot: subtitles
+  stay upright, as text ones do; (4) overlay before `scale` composites at source size — the CPU cost of a
+  4K PGS track is measured. The speed's `setpts` applies to the subtitle input too.
 
 ## 6. The terminal (10 §8)
 
