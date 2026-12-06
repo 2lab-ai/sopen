@@ -14,6 +14,7 @@ pub mod binary;
 pub mod browser;
 pub mod cells;
 pub mod chrome;
+pub mod display;
 pub mod edit;
 pub mod fonts;
 mod help;
@@ -1504,8 +1505,10 @@ pub struct Kept {
     pub fill: bool,
 }
 
-/// The display a full screen is on (xtools ssot item 10, 08 §4a). Today the one the window is
-/// on; the player's units add the next and previous display and the span (ssot item 12).
+/// The display a full screen is on (xtools ssot item 10, 08 §4a): the one the window is on. A move
+/// to the next or previous display (`N` / `Shift+N`, 17 §4) is asked for on its own
+/// ([`display::Move`]) and leaves this as it is — the window is then on that display; PL-span adds
+/// the span here (ssot item 12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
     /// The display the window is on now.
@@ -1603,6 +1606,207 @@ fn frames(window: &winit::window::Window) -> String {
         "outer {}x{}@{at} monitor {monitor}",
         size.width, size.height
     )
+}
+
+/// A display as winit lists it, as [`display`] keeps it.
+fn monitor_of(m: &winit::monitor::MonitorHandle) -> display::Monitor {
+    let (size, at) = (m.size(), m.position());
+    display::Monitor {
+        name: m.name(),
+        size: [size.width, size.height],
+        position: [at.x, at.y],
+        scale: m.scale_factor(),
+    }
+}
+
+/// The displays winit lists for `window`, in display order ([`display::listed`]: by origin in the
+/// platform's space, [`display::space`]; with the window's `current_monitor()`), and their handles
+/// in the same order. A window can be placed where it has a position (Wayland has none,
+/// `wayland/window/mod.rs:263-265`).
+fn displays_of(
+    window: &winit::window::Window,
+) -> (Vec<winit::monitor::MonitorHandle>, display::Displays) {
+    let monitors = (window.available_monitors())
+        .map(|m| {
+            let said = monitor_of(&m);
+            (m, said)
+        })
+        .collect();
+    let current = window.current_monitor();
+    let placeable = window.outer_position().is_ok();
+    let space = display::space(cfg!(target_os = "macos"), placeable);
+    display::listed(monitors, current.as_ref(), placeable, space)
+}
+
+/// The window's frame and its content in logical points.
+fn frame_of(window: &winit::window::Window) -> display::Frame {
+    let scale = window.scale_factor();
+    let outer = window.outer_size().to_logical::<f64>(scale);
+    let inner = window.inner_size().to_logical::<f64>(scale);
+    ((outer.width, outer.height), (inner.width, inner.height))
+}
+
+/// winit's half of a move ([`display::Mover`]): the window, the displays' handles in display
+/// order, what it did (for the log) and whether full screen is on after it.
+struct Winit<'a> {
+    window: &'a winit::window::Window,
+    handles: &'a [winit::monitor::MonitorHandle],
+    said: String,
+    full: bool,
+}
+
+impl display::Mover for Winit<'_> {
+    fn frame(&self) -> display::Frame {
+        frame_of(self.window)
+    }
+
+    fn hop(&mut self, to: usize, on: &display::Monitor) {
+        match self.handles.get(to) {
+            Some(handle) => (self.said, self.full) = hop(self.window, handle, on),
+            None => self.said = "(no such display)".to_string(),
+        }
+    }
+
+    fn place(&mut self, _to: usize, on: &display::Monitor, placed: display::Placed) {
+        self.said = put(self.window, on, placed);
+    }
+}
+
+/// A move to another display (`N` / `Shift+N`, 17 §4) applied to `window`, its full screen `full`
+/// as the shell applied it, through the seam the test kit goes through too ([`display::apply`]):
+/// full screen goes to the display — on macOS left (which puts the window's frame back at once,
+/// `window_delegate.rs:1785-1795`), the window centred there, entered again on the screen it is
+/// then on; elsewhere borderless on that monitor — or the window is placed on it as planned. Never
+/// in a scripted run but under `SOPEN_FULLSCREEN_LOG`, as [`apply_full_screen`]. Says what it did
+/// in one line — `moved`, what, the display as listed, the platform's state, then the frames after
+/// ([`frames`]) — whether full screen is on after it, and the plan.
+fn apply_move(
+    window: &winit::window::Window,
+    handles: &[winit::monitor::MonitorHandle],
+    asked: &display::Move,
+    full: bool,
+) -> (String, bool, display::Plan) {
+    let m = &asked.monitor;
+    let target = format!(
+        "display {}/{} {} {}x{}@{},{}",
+        asked.to + 1,
+        asked.of,
+        m.name.as_deref().unwrap_or("?"),
+        m.size[0],
+        m.size[1],
+        m.position[0],
+        m.position[1]
+    );
+    let said = String::new();
+    let mut winit = Winit {
+        window,
+        handles,
+        said,
+        full,
+    };
+    let planned = display::apply(&mut winit, asked, full);
+    let what = match planned {
+        display::Plan::FullScreen { .. } => "full screen",
+        display::Plan::Window { .. } => "the window",
+    };
+    let line = format!("moved {what} to {target} {} {}", winit.said, frames(window));
+    (line, winit.full, planned)
+}
+
+/// The window put as `placed` on `on`: its content asked smaller where it is shrunk, then its frame
+/// moved — macOS places by logical points, in one space for every display (CoreGraphics',
+/// `macos/monitor.rs:401-409`), X11 by physical pixels ([`display::Monitor::physical`]). What it
+/// asked for, in logical points.
+fn put(window: &winit::window::Window, on: &display::Monitor, placed: display::Placed) -> String {
+    if let Some((w, h)) = placed.inner {
+        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(w, h));
+    }
+    let (x, y) = placed.at;
+    #[cfg(target_os = "macos")]
+    {
+        // Points, in one space for every display: `on`'s pixels are not needed.
+        let _ = on;
+        window.set_outer_position(winit::dpi::LogicalPosition::new(x, y));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (x, y) = on.physical((x, y));
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+    }
+    match placed.inner {
+        Some((w, h)) => format!("at {x:.0},{y:.0} shrunk to {w:.0}x{h:.0}"),
+        None => format!("at {x:.0},{y:.0} size kept"),
+    }
+}
+
+/// Full screen to `to` (`on` as listed) on macOS: simple full screen left, the window centred
+/// there ([`display::centred`] of the frame leaving put back), entered again — entering takes the
+/// screen the window is on and expects one (`window_delegate.rs:1775`), so it is entered only where
+/// the window has one. Whether that screen is `to` is said (`on the display` or `on another
+/// display`): the owner's log of a hop is decisive. The state, and whether full screen is on after
+/// it.
+#[cfg(target_os = "macos")]
+fn hop(
+    window: &winit::window::Window,
+    to: &winit::monitor::MonitorHandle,
+    on: &display::Monitor,
+) -> (String, bool) {
+    use winit::platform::macos::WindowExtMacOS as _;
+    let ok = |done: bool| if done { "ok" } else { "refused" };
+    let before = window.simple_fullscreen();
+    let left = window.set_simple_fullscreen(false);
+    let (outer, inner) = frame_of(window);
+    let placed = put(window, on, display::centred(outer, inner, on));
+    let screen = window.current_monitor();
+    let there = match &screen {
+        Some(m) if m == to => "on the display".to_string(),
+        Some(m) => format!(
+            "on another display ({})",
+            m.name().as_deref().unwrap_or("?")
+        ),
+        None => "on no display".to_string(),
+    };
+    let entered = screen.is_some() && window.set_simple_fullscreen(true);
+    let after = window.simple_fullscreen();
+    let state = format!(
+        "simple_fullscreen {before} -> {after} (leave {}, enter {}) {placed} {there}",
+        ok(left),
+        ok(entered)
+    );
+    (state, after)
+}
+
+/// Full screen to `to` elsewhere: borderless on that monitor (X11 moves the window there and fills
+/// it; on Wayland the compositor is given the output, `wayland/window/mod.rs:486-498`). Still full
+/// screen after it, as asked — Wayland says its state only once the compositor answers. X11 keeps
+/// the full frame's corner on the display left as where leaving puts the window: the shell puts it
+/// back on the display it is on when full screen is left ([`display::rehome`], [`rehome`]).
+#[cfg(not(target_os = "macos"))]
+fn hop(
+    window: &winit::window::Window,
+    to: &winit::monitor::MonitorHandle,
+    _on: &display::Monitor,
+) -> (String, bool) {
+    use winit::window::Fullscreen;
+    let before = window.fullscreen().is_some();
+    window.set_fullscreen(Some(Fullscreen::Borderless(Some(to.clone()))));
+    let state = format!("fullscreen {before} -> {}", window.fullscreen().is_some());
+    (state, true)
+}
+
+/// A full screen moved to another display, then left (X11, [`display::Hops::left`]): the window
+/// centred on `home` — the display that full screen was on — at `frame`, its frame and content as
+/// full screen was entered. One line: `rehomed the window on <name> …` with where it was put and the
+/// frames after.
+fn rehome(
+    window: &winit::window::Window,
+    home: &winit::monitor::MonitorHandle,
+    (outer, inner): display::Frame,
+) -> String {
+    let on = monitor_of(home);
+    let placed = put(window, &on, display::centred(outer, inner, &on));
+    let name = on.name.as_deref().unwrap_or("?");
+    format!("rehomed the window on {name} {placed} {}", frames(window))
 }
 
 /// Whether a change of full screen can be applied to a window `visible` as winit says: leaving
@@ -1844,6 +2048,19 @@ struct Shell<W: Window> {
     web: Option<web::WindowKey>,
     /// The full screen the shell last applied ([`full_screen`]).
     full: Option<Display>,
+    /// Moving between displays (17 §4).
+    moves: Moves,
+}
+
+/// The shell's part of moving between displays (17 §4, [`display`]).
+#[derive(Debug, Default)]
+struct Moves {
+    /// The displays are read for every pass: a run a hook drives or that plays `SOPEN_KEYS`
+    /// ([`fnkeys::scripted_run`]), whose keys are played inside the window's pass, after the shell
+    /// asks [`display::wanted`].
+    every_pass: bool,
+    /// Whether the full screen on now was moved, and the window's frame as it was entered.
+    hops: display::Hops,
 }
 
 /// The `help=1` receipt: F1 pressed once what the state asked for is on screen, then the
@@ -2090,7 +2307,17 @@ impl<W: Window> eframe::App for Shell<W> {
             // may still draw them; they do nothing more.
             web::teardown(&ctx);
         }
+        // The displays for a pass that may move the window (`N` / `Shift+N`, 17 §4): read before
+        // the window's pass, gone after it. A run that plays keys (`SOPEN_KEYS`, a hook's) plays
+        // them inside that pass, so every pass of one reads them.
+        let displays = match self.moves.every_pass || display::wanted(&ctx) {
+            true => frame.winit_window().map(|window| displays_of(window)),
+            false => None,
+        };
+        display::set(&ctx, displays.as_ref().map(|(_, listed)| listed.clone()));
         self.inner.ui(ui);
+        display::set(&ctx, None);
+        let moving = display::take_move(&ctx).filter(|_| !closing_now);
         // Full screen as the pass asked for it (08 §4a), left as the window closes; a scripted
         // run shows its layout in the window as it is and never takes the screen — but for
         // `SOPEN_FULLSCREEN_LOG`, the receipt of the platform's call, which it logs.
@@ -2105,9 +2332,31 @@ impl<W: Window> eframe::App for Shell<W> {
                 // picture left full screen) goes so once it is shown.
                 applied = may_apply(full.is_some(), window.is_visible());
                 if applied {
+                    // Entering: the window's frame as it is, where a full screen moved to another
+                    // display and left puts it back (17 §4).
+                    let hops = &mut self.moves.hops;
+                    if full.is_some() && self.full.is_none() {
+                        hops.entered(frame_of(window));
+                    }
+                    // Leaving one so moved where winit would put the window back on the display
+                    // full screen came from (X11, [`display::Hops::left`]): the display it is on,
+                    // read before it leaves.
+                    let (placeable, macos) =
+                        (window.outer_position().is_ok(), cfg!(target_os = "macos"));
+                    let back = match full {
+                        None => hops.left(placeable, macos).filter(|_| !closing_now),
+                        Some(_) => None,
+                    };
+                    let home = back.and_then(|_| window.current_monitor());
                     let said = apply_full_screen(window, full);
-                    if let Some(log) = log {
-                        log_full_screen(&log, &said);
+                    if let Some(log) = &log {
+                        log_full_screen(log, &said);
+                    }
+                    if let (Some(frame), Some(home)) = (back, home) {
+                        let said = rehome(window, &home, frame);
+                        if let Some(log) = &log {
+                            log_full_screen(log, &said);
+                        }
                     }
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(16));
@@ -2116,6 +2365,26 @@ impl<W: Window> eframe::App for Shell<W> {
         }
         if applied {
             self.full = full;
+        }
+        // A move the pass asked for (17 §4), once full screen is as it asked: by the same rule,
+        // through the same log, its full screen the one applied.
+        if let (Some(asked), Some((handles, _))) = (&moving, &displays) {
+            if let Some(window) = frame
+                .winit_window()
+                .filter(|_| !self.scripted || log.is_some())
+            {
+                let (said, on, planned) = apply_move(window, handles, asked, self.full.is_some());
+                self.moves.hops.moved(&planned);
+                // An enter refused or skipped: the next pass enters again where the window has a
+                // screen to fill (with none, full screen stays the shell's word until `F`), its
+                // frame then taken anew.
+                if self.full.is_some() && !on && window.current_monitor().is_some() {
+                    self.full = None;
+                }
+                if let Some(log) = &log {
+                    log_full_screen(log, &said);
+                }
+            }
         }
         if self.press == Press::Waiting && self.inner.ready() {
             self.press = Press::Now;
@@ -2533,6 +2802,10 @@ pub fn run_window_sized<W: Window + 'static>(
         closed: closed.clone(),
         web: None,
         full: None,
+        moves: Moves {
+            every_pass: hooks.scripted() || fnkeys::scripted_run(|name| std::env::var_os(name)),
+            ..Moves::default()
+        },
     };
     // The app moves into whichever renderer starts. A renderer that fails before creating the
     // app leaves it here for the next one.
@@ -4023,6 +4296,7 @@ mod tests {
             closed: Arc::default(),
             web: None,
             full: None,
+            moves: Moves::default(),
         }
     }
 

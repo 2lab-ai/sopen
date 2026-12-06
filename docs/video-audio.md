@@ -23,6 +23,7 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame |
 | `R` / `L` | video: turn the picture 90° clockwise / counter-clockwise — an edit (undo, the unsaved mark); the status row says the turn (`· 90°`). Save writes a turn alone without re-encoding: an MP4's, MOV's or M4V's display matrix (36 bytes of the file, every player turns by it), an MKV's or WebM's roll (a stream copy; VLC, Firefox and Safari ignore it, Export bakes it); a format with no field for a turn (AVI, MPEG-TS) is re-encoded turned, and says so. With other edits the turn is rendered into the picture |
 | `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
+| `N` / `⇧N` | the window — a video's full screen, when it is full screen — to the next / previous display, centred there (shrunk to fit if it is larger); the status row names it for 3 s (`display 2/3 — <name> 3840×2160 ×1.5`). One display: `one display`; on Wayland the desktop moves a window that is not full screen (KDE: Meta+Shift+→); not in a terminal |
 | `0` · `A` · `+` / `-` · wheel · right-drag | video: fill ↔ the whole frame, 100 %, zoom, move — as in the image window; a rectangle lands on the source's pixels at any zoom |
 | `⌘C` (Ctrl+C on Linux) | copy the selection (to this window only, not the system clipboard) |
 | `⌘X` | cut: the selection goes, the gap closes, and it can be pasted |

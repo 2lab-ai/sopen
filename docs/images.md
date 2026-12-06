@@ -9,7 +9,11 @@ instead — no black, the longer side cut — and back. The mouse wheel or a pin
 pointer, `+` / `-` (`⌘=` / `⌘-`) about the middle, a trackpad scroll or a right-drag moves the
 picture, and `A` is 100 % — `1` too in a window of its own; in the browser's viewer `1` is view 1.
 `F` shows the picture full screen with its status row (a plain drag moves it there); `F` or `Esc`
-leaves it. `←` / `→` open the folder's previous / next image in the file list's order, around the
+leaves it. `N` / `⇧N` move the window — full screen, the full screen — to the next / previous display,
+centred there (shrunk to fit if it is larger), and the status row names it for 3 s
+(`display 2/3 — <name> 3840×2160 ×1.5`); with one display they say `one display`, on Wayland the desktop
+moves a window that is not full screen (KDE: Meta+Shift+→), and in a terminal they do nothing.
+`←` / `→` open the folder's previous / next image in the file list's order, around the
 ends, keeping full screen and the fill (unsaved edits ask first). Drag a rectangle (handles adjust
 it, dragging inside moves it), then:
 

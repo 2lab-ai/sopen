@@ -58,6 +58,10 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
   image window's 5 Save — 1 is Help everywhere, and 2, 7, 9, 10 are empty. With VM-7 (08 §8): 9 View
   in every view, 8 Encode in Text and Raw. The git panel's row is 03 §9.1's; the tree's is
   05 §7's. A mis-press of 5 or 6 in the list costs a dialog, never a write (§5.1).
+- **A viewer's own letters are its window's**, not this table's: the image and media windows match
+  them in their own pass, exact modifiers, a held toggle once (08 §4a: `F`, `0`, `A`, `R` / `L`,
+  `Shift+L`; PL-display's `N` / `Shift+N`, the window or its full screen to the next / previous display,
+  window-only, 17 §4). The table has no viewer row for a letter (`keys.rs:616-624`), so none collides.
 
 ## 3. Matching keys
 

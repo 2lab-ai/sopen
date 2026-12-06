@@ -343,7 +343,9 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
 ## 8. Pictures, video and pages in a terminal (T8)
 
 A video's view also takes the player's keys that 17 §5 marks "terminal" ([`17-player.md`](17-player.md),
-planned); display keys stay window-only.
+planned). The display keys are window-only: `N` / `Shift+N` (PL-display, 17 §4) do nothing in a
+terminal — an image's or a video's view alike — and the help, one text in both backends (T27), says
+`(in the window)` on their line.
 
 - **Which protocol**, at start: (1) queries — kitty `a=q`, DA1's sixel attribute `4`, XTVERSION and
   iTerm2's `ReportCellSize`; (2) `TERM` / `TERM_PROGRAM`; (3) else half blocks (two pixels a cell).

@@ -997,3 +997,76 @@ fn the_full_screen_transport_is_under_the_close_prompt() {
         "the click did not reach the transport"
     );
 }
+
+/// 17 §4 (PL-display, A1): the media window takes `N` / `Shift+N` as the image window does — a
+/// video's window moved to the next display and named on its info row, then its full screen moved
+/// to the previous one, the request carrying its target, full screen still asked.
+#[test]
+fn pl_display_n_moves_a_videos_window_and_its_full_screen() {
+    use crate::gui::display::{tests::three, Plan};
+    let Some(mut fx) = fixture() else { return };
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::N);
+    assert!(
+        matches!(fx.drv.moves[..], [Plan::Window { to: 2, .. }]),
+        "{:?}",
+        fx.drv.moves
+    );
+    let right = "display 3/3 — Right 3840×2160 ×1.5";
+    assert_eq!(fx.win.status.text, right);
+    assert!(fx.drv.find_text(right).is_some(), "on the info row");
+    fx.key(Key::F);
+    fx.settle();
+    fx.drv.key(&mut fx.win, Key::N, Modifiers::SHIFT);
+    assert_eq!(fx.drv.moves[1..], [Plan::FullScreen { to: 1 }]);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    let middle = "display 2/3 — Middle 2560×1440 ×1";
+    assert!(fx.drv.find_text(middle).is_some(), "full screen's one row");
+    assert!(fx.drv.find_text("Exit   ").is_none(), "still full screen");
+}
+
+/// 17 §4: a sound's window moves between displays too — it has no full screen — and its help
+/// says so; in a terminal (X7-video's view) the keys do nothing.
+#[test]
+fn pl_display_a_sounds_window_moves_and_a_terminal_does_not() {
+    use crate::gui::display::{key_line, tests::three, Plan};
+    let Some(tools) = tools_or_skip() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("tone.wav");
+    fixtures::tone(&tools, &path, 2);
+    let media = Media::probe(&path).unwrap();
+    let abs = path.to_str().unwrap().to_string();
+    let mut fs = LocalFs::new();
+    let at = fs.stat(&abs).unwrap();
+    let origin = Origin::new(Box::new(fs), None, None, abs, at);
+    let file = MediaFile::new(origin, &tmp.path().join("cache"));
+    let (work, marks) = (tmp.path().join("work"), Marks::default());
+    let mut win = MediaWindow::new(media, file, work, marks, Selection::default(), vec![]);
+    win.sink = Sink::Null;
+    assert!(win.audio_only());
+    let mut drv = Driver::new(900.0, 500.0);
+    drv.displays = Some(three(true));
+    drv.until(&mut win, 20, |w| w.started);
+    drv.key(&mut win, Key::N, Modifiers::NONE);
+    assert!(
+        matches!(drv.moves[..], [Plan::Window { to: 2, .. }]),
+        "{:?}",
+        drv.moves
+    );
+    assert_eq!(win.status.text, "display 3/3 — Right 3840×2160 ×1.5");
+    assert!(
+        key_lines(false, true).contains(&key_line()),
+        "a sound's help"
+    );
+    assert!(key_lines(true, false).contains(&key_line()), "a video's");
+    // A video's view in a terminal: nothing moves, nothing is said.
+    let Some(mut fx) = fixture() else { return };
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.displays = Some(three(true));
+    fx.drv.until(&mut fx.win, 20, |w| w.frame_ready());
+    fx.win.status = Status::info("before");
+    fx.key(Key::N);
+    fx.drv.key(&mut fx.win, Key::N, Modifiers::SHIFT);
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+    assert_eq!(fx.win.status.text, "before");
+}

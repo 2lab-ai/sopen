@@ -228,8 +228,8 @@ pub fn keys(ctx: &egui::Context, view: &mut View, room: Vec2, shape: Vec2, one: 
     *view != before
 }
 
-/// The view's lines of the key help (F1) in both windows (08 §4a); `one`: 1 is 100 % too (a
-/// window of its own).
+/// The view's lines of the key help (F1) in both windows (08 §4a), the displays' after full
+/// screen's (17 §4); `one`: 1 is 100 % too (a window of its own).
 pub fn key_lines(one: bool) -> Vec<(String, String)> {
     let cmd = super::browser::keys::Mods::Command.prefix();
     let actual = match one {
@@ -241,6 +241,7 @@ pub fn key_lines(one: bool) -> Vec<(String, String)> {
             "F".to_string(),
             "Full screen: the picture over the whole screen (F or Esc back)".to_string(),
         ),
+        super::display::key_line(),
         (
             "0".to_string(),
             "Contain ↔ fill: the whole picture, or the screen filled, the longer side cut"

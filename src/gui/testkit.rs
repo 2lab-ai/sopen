@@ -70,6 +70,44 @@ pub struct Driver {
     /// none in a pass a close went through — in shell mode, [`Driver::as_shell`]), as the shell
     /// applies it; each change is recorded among the viewport commands as egui's `Fullscreen`.
     pub full_screen: Option<super::Display>,
+    /// The displays every pass is given (17 §4), a test's fake list — none: none, as a pass the
+    /// shell reads none for. A move a pass asks for goes through the shell's seam
+    /// ([`super::display::apply`], the window's size its frame and its content alike) into a
+    /// mover that records what it is asked to do ([`Driver::moves`]), and its display becomes the
+    /// current one, as the next pass's `current_monitor()` would say.
+    pub displays: Option<super::display::Displays>,
+    /// What the seam asked of the platform, oldest first: a full screen moved
+    /// ([`super::display::Plan::FullScreen`]) or the window placed ([`super::display::Plan::Window`]).
+    pub moves: Vec<super::display::Plan>,
+    /// The platform the kit stands for besides [`Driver::displays`]' `placeable` (Wayland: none):
+    /// macOS, or else X11 — what leaving a moved full screen does ([`super::display::rehome`]).
+    pub macos: bool,
+    /// What is kept of a full screen across moves, as the shell keeps it.
+    hops: super::display::Hops,
+    /// Where leaving a moved full screen put the window back ([`super::display::Hops::left`]),
+    /// centred on the display it was on, oldest first.
+    pub rehomed: Vec<super::display::Placed>,
+}
+
+/// The test kit's mover ([`super::display::Mover`]): the window `size` its frame and content, and
+/// what it is asked to do recorded as it is asked.
+struct Recorded<'a> {
+    size: (f64, f64),
+    done: &'a mut Vec<super::display::Plan>,
+}
+
+impl super::display::Mover for Recorded<'_> {
+    fn frame(&self) -> super::display::Frame {
+        (self.size, self.size)
+    }
+
+    fn hop(&mut self, to: usize, _on: &super::display::Monitor) {
+        self.done.push(super::display::Plan::FullScreen { to });
+    }
+
+    fn place(&mut self, to: usize, _on: &super::display::Monitor, placed: super::display::Placed) {
+        self.done.push(super::display::Plan::Window { to, placed });
+    }
 }
 
 /// The last pass's cell layers as they reached the screen.
@@ -187,7 +225,18 @@ impl Driver {
             layers: Vec::new(),
             ime: None,
             full_screen: None,
+            displays: None,
+            moves: Vec::new(),
+            macos: false,
+            hops: super::display::Hops::default(),
+            rehomed: Vec::new(),
         }
+    }
+
+    /// The display the window is on, of the fake list ([`Driver::displays`]).
+    fn display_on(&self) -> Option<super::display::Monitor> {
+        let displays = self.displays.as_ref()?;
+        displays.list.get(displays.current?).cloned()
     }
 
     /// From now on each pass is run as the shell runs a window of its own: a close asked for in
@@ -231,6 +280,7 @@ impl Driver {
         }
         let (shell, gone) = (self.shell, self.window_closed);
         let mut closed_now = false;
+        super::display::set(&self.ctx, self.displays.clone());
         let mut out = self.ctx.run_ui(raw, |ui| {
             // Only the cells of the pass whose shapes come out: egui runs this again after a
             // pass it discards.
@@ -263,10 +313,40 @@ impl Driver {
         // A window gone before this pass asks nothing of the platform any more (the kit runs
         // passes after it, the shell does not).
         let full = super::full_screen_after(&self.ctx, closed_now).filter(|_| !gone);
+        let size = (f64::from(self.size.x), f64::from(self.size.y));
         if full != self.full_screen {
+            // What is kept of it across moves, as the shell keeps it ([`super::display::Hops`]).
+            let placeable = self.displays.as_ref().is_some_and(|d| d.placeable);
+            match full {
+                Some(_) => self.hops.entered((size, size)),
+                None => {
+                    let back = self
+                        .hops
+                        .left(placeable, self.macos)
+                        .filter(|_| !closed_now);
+                    if let Some(((outer, inner), on)) = back.zip(self.display_on()) {
+                        let placed = super::display::centred(outer, inner, &on);
+                        self.rehomed.push(placed);
+                    }
+                }
+            }
             self.viewport
                 .push(egui::ViewportCommand::Fullscreen(full.is_some()));
             self.full_screen = full;
+        }
+        // A move, after full screen, through the shell's seam ([`super::display::apply`]).
+        super::display::set(&self.ctx, None);
+        let moving = super::display::take_move(&self.ctx).filter(|_| !gone && !closed_now);
+        if let Some(asked) = moving {
+            let mut mover = Recorded {
+                size,
+                done: &mut self.moves,
+            };
+            let planned = super::display::apply(&mut mover, &asked, self.full_screen.is_some());
+            self.hops.moved(&planned);
+            if let Some(displays) = &mut self.displays {
+                displays.current = Some(asked.to);
+            }
         }
         // No renderer: the texture uploads are dropped on purpose.
         out.textures_delta.clear();

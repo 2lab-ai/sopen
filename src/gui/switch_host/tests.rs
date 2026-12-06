@@ -671,6 +671,7 @@ fn shelled(w: Switched) -> Shelled {
         closed: Arc::default(),
         web: None,
         full: None,
+        moves: Default::default(),
     }
 }
 
