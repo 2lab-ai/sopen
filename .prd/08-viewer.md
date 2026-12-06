@@ -218,7 +218,9 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   with the loop on, Space (or Play) with the playhead between In and Out — or the playhead moved there
   while it plays — plays In → Out and from In again; started outside it, the whole plays as before, so
   a selection made for a cut never changes Space from elsewhere, and a restart inside it (a speed, a
-  turn) keeps a whole playback whole. `Shift+L` off while it loops the selection plays on past Out.
+  turn) keeps a whole playback whole. A selection shorter than half a second is never looped (it
+  plays as from outside it). `Shift+L` off while it loops the selection, or the selection cleared
+  (Esc), plays on from the playhead past Out, as Delete does.
 - **The player's keys** (PL-transport, 17 §5, scope item 12) in the media window — a video's and a
   sound's, a window of its own or the browser's view 1, and a video's view in a terminal (10 §8) — each
   with exactly its modifiers: **↑ / ↓** the volume 5 % a press (a held key steps on), 0–100 %, heard at

@@ -83,9 +83,8 @@ fn shown(win: &MediaWindow) -> i64 {
 
 /// 17 §5's A-B loop (08 §4a): with the loop on (a video's default) and a selection, a playback
 /// started inside it plays In → Out and loops there — from In again, never from 0: every frame
-/// shown is one of the selection's, and the second pass starts at In. The selection cleared
-/// while it loops: the wrap after it is the whole file's, from 0, looping no selection made later.
-/// (The clip is 8 s: no wait here can reach its end.)
+/// shown is one of the selection's, and the second pass starts at In. (The clip is 8 s: no wait
+/// here can reach its end.)
 #[test]
 fn pl_loop_a_playback_started_inside_the_selection_loops_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -117,15 +116,6 @@ fn pl_loop_a_playback_started_inside_the_selection_loops_it() {
             "pass {plays}: frame {index} at {t} s is out of the selection"
         );
     }
-    // Esc clears the selection while it loops: its pass ends at Out, and the wrap is the whole's.
-    drv.key(&mut win, Key::Escape, Modifiers::NONE);
-    assert!(!win.marks.selected());
-    drv.until(&mut win, 30, |w| w.plays >= 3);
-    assert_eq!(
-        (win.played_from, win.looped),
-        (0.0, false),
-        "the whole, from 0"
-    );
 }
 
 /// Space from outside the selection does not loop it (17 §5: a selection made for a cut does
@@ -151,9 +141,11 @@ fn pl_loop_space_from_outside_the_selection_plays_on_past_it() {
     assert!(shown(&win) > 66, "a frame past Out: {}", shown(&win));
 }
 
-/// A whole playback stays whole through a restart inside the selection: a speed key pressed
-/// while the playhead is in it starts the playback again there (17 §3 rule 3) — which then
-/// plays on past Out. (The clip is 8 s: no wait here can reach its end.)
+/// A whole playback stays whole through a restart inside the selection: started before In
+/// (0.2 s, the selection from 0.3 s to the end), a speed key once the playhead is inside it
+/// starts the playback again there (17 §3 rule 3) — inside, whatever the pace, as the selection
+/// runs to the end — and that playback still loops nothing: at the end it wraps to 0, the whole
+/// file's start, not to In. (8 s at 1.1×: no lag bound, only the hang's ceiling.)
 #[test]
 fn pl_loop_a_restart_inside_the_selection_keeps_a_whole_playback_whole() {
     let tmp = tempfile::tempdir().unwrap();
@@ -163,11 +155,12 @@ fn pl_loop_a_restart_inside_the_selection_keeps_a_whole_playback_whole() {
     let (mut win, mut drv) = window(&path, tmp.path(), Sink::Null);
     win.marks = Marks {
         t: 0.2,
-        in_s: Some(1.0),
-        out_s: Some(3.0),
+        in_s: Some(0.3),
+        out_s: None,
     };
     drv.key(&mut win, Key::Space, Modifiers::NONE);
-    drv.until(&mut win, 30, |w| w.marks.t > 1.2);
+    assert!(!win.looped, "started before In: whole");
+    drv.until(&mut win, 30, |w| w.marks.t > 0.4);
     // `]`, as the window sends it.
     let event = |pressed| Event::Key {
         key: Key::CloseBracket,
@@ -183,14 +176,122 @@ fn pl_loop_a_restart_inside_the_selection_keeps_a_whole_playback_whole() {
     );
     drv.frame(&mut win, vec![event(false)], Modifiers::NONE);
     assert_eq!(win.plays, 2, "the speed started it again");
-    assert!(
-        win.played_from > 1.0,
-        "at the playhead: {}",
-        win.played_from
-    );
+    let (from, end) = (win.played_from, win.length());
+    assert!((0.3..end).contains(&from), "inside the selection: {from}");
     assert!(!win.looped, "the restart keeps it whole");
-    drv.until(&mut win, 30, |w| w.marks.t > 3.3);
-    assert_eq!(win.plays, 2, "on past Out, not back to In");
+    drv.until(&mut win, 30, |w| w.plays == 3);
+    assert_eq!(
+        (win.played_from, win.looped),
+        (0.0, false),
+        "the whole's wrap"
+    );
+}
+
+/// Esc clears the selection while a playback loops it (17 §5): the playback goes on from the
+/// playhead as a whole one — started again there through `play()`, as Delete leaves it — and
+/// plays on past the old Out.
+#[test]
+fn pl_loop_esc_while_it_loops_plays_on_from_the_playhead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(path) = indexed(tmp.path(), "eight.mkv", 8) else {
+        return;
+    };
+    let (mut win, mut drv) = window(&path, tmp.path(), Sink::Null);
+    win.marks = Marks {
+        t: 1.2,
+        in_s: Some(1.0),
+        out_s: Some(2.0),
+    };
+    drv.key(&mut win, Key::Space, Modifiers::NONE);
+    assert!(win.looped);
+    drv.until(&mut win, 30, |w| w.marks.t > 1.3);
+    drv.key(&mut win, Key::Escape, Modifiers::NONE);
+    assert!(!win.marks.selected(), "cleared");
+    assert_eq!(win.plays, 2, "started again at the playhead");
+    let from = win.played_from;
+    assert!((1.0..=2.0).contains(&from), "from the playhead: {from}");
+    assert!(!win.looped && win.loop_span().is_none(), "whole");
+    drv.until(&mut win, 30, |w| w.marks.t > 2.5);
+    assert_eq!(win.plays, 2, "on past the old Out");
+}
+
+/// A selection made again while the whole playback Esc left goes on is not looped by it: at the
+/// end it wraps to the start, not to the new In — only a playback started inside it loops it.
+#[test]
+fn pl_loop_a_selection_made_again_is_not_looped_by_the_playback_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(path) = indexed(tmp.path(), "three.mkv", 3) else {
+        return;
+    };
+    let (mut win, mut drv) = window(&path, tmp.path(), Sink::Null);
+    win.marks = Marks {
+        t: 1.2,
+        in_s: Some(1.0),
+        out_s: Some(2.0),
+    };
+    drv.key(&mut win, Key::Space, Modifiers::NONE);
+    drv.until(&mut win, 30, |w| w.marks.t > 1.3);
+    drv.key(&mut win, Key::Escape, Modifiers::NONE);
+    // The same selection again, as I and O make it.
+    (win.marks.in_s, win.marks.out_s) = (Some(1.0), Some(2.0));
+    let plays = win.plays;
+    drv.until(&mut win, 30, |w| w.plays == plays + 1);
+    assert_eq!(
+        (win.played_from, win.looped),
+        (0.0, false),
+        "the whole's wrap"
+    );
+}
+
+/// Delete while a playback loops the selection (17 §5): the edit starts the playback again at
+/// the playhead through `play()`, which drops the loop there — once: it is not started again a
+/// pass later for the selection gone.
+#[test]
+fn pl_loop_delete_while_it_loops_starts_it_again_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(path) = indexed(tmp.path(), "eight.mkv", 8) else {
+        return;
+    };
+    let (mut win, mut drv) = window(&path, tmp.path(), Sink::Null);
+    win.marks = Marks {
+        t: 1.2,
+        in_s: Some(1.0),
+        out_s: Some(2.0),
+    };
+    drv.key(&mut win, Key::Space, Modifiers::NONE);
+    drv.until(&mut win, 30, |w| w.marks.t > 1.3);
+    drv.key(&mut win, Key::Delete, Modifiers::NONE);
+    assert!(
+        win.unsaved() && !win.marks.selected(),
+        "the selection removed"
+    );
+    assert_eq!((win.plays, win.looped), (2, false), "started again, whole");
+    drv.idle(&mut win, 3);
+    assert_eq!(win.plays, 2, "once");
+}
+
+/// A selection shorter than half a second is not looped (17 §5, [`SHORTEST_LOOP`]): a playback
+/// started inside one plays on past its Out, as one started outside does; half a second loops.
+#[test]
+fn pl_loop_a_selection_shorter_than_half_a_second_plays_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(path) = indexed(tmp.path(), "eight.mkv", 8) else {
+        return;
+    };
+    let (mut win, mut drv) = window(&path, tmp.path(), Sink::Null);
+    win.marks = Marks {
+        t: 1.1,
+        in_s: Some(1.0),
+        out_s: Some(1.4),
+    };
+    assert!(!win.loops_at(1.1), "0.4 s");
+    win.marks.out_s = Some(1.5);
+    assert!(win.loops_at(1.1), "0.5 s");
+    win.marks.out_s = Some(1.4);
+    drv.key(&mut win, Key::Space, Modifiers::NONE);
+    assert!(!win.looped);
+    drv.until(&mut win, 30, |w| w.marks.t > 1.8);
+    assert_eq!(win.plays, 1, "on past Out");
 }
 
 /// The whole file's own wrap to 0 lands inside a selection that starts at 0 and stays whole: the
@@ -318,8 +419,15 @@ fn pl_resume_a_file_opened_again_starts_where_it_was_left() {
         kept.contains(path.to_str().unwrap()) && kept.contains("\"at\":6.0"),
         "{kept}"
     );
-    let files: Vec<_> = std::fs::read_dir(&state).unwrap().collect();
-    assert_eq!(files.len(), 1, "the state file alone");
+    let mut files: Vec<String> = (std::fs::read_dir(&state).unwrap())
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [resume::FILE, resume::LOCK],
+        "the state file and its lock alone"
+    );
     let (win, _drv) = resuming(&path, tmp.path(), &state);
     assert_eq!(win.marks.t, 6.0, "where it was left");
     assert_eq!(win.status.text, "resumed at 0:06 · Home: from the start");

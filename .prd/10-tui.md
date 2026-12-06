@@ -578,7 +578,7 @@ alike — and the help, one text in both backends (T27), says `in the window` on
   paused frame where it was left and says `resumed at …`, on a remote screen too, where nothing plays
   and no audio output is opened (17 §7 A5). `<` / `>` arrive as their characters (`term_input`'s
   text) and step the browser's view to the folder's previous / next video or sound, on a remote screen
-  too (its first frame, nothing played). Dropping a file is window-only: a terminal is sent none; F1's
+  too (its paused frame — the first, or where resume puts it — nothing played). Dropping a file is window-only: a terminal is sent none; F1's
   `Drop a file` line says `in the window; not on Wayland` (T27).
 
 ## 9. Keys in a terminal (T7, T9, T25, T26, T33)

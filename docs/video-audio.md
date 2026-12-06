@@ -60,7 +60,7 @@ A video's view in a terminal (`sopen --tui`) takes the playing keys too — `Hom
 the sound while they are not the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote
 screen nothing plays: the volume, the mute and the speed keys say `F12 plays it in the window` and
 change nothing, while `Home` / `End`, `PgUp` / `PgDn` and a resumed place move the paused frame
-there, and `<` / `>` show the next file's first frame.
+there, and `<` / `>` show the next file paused (at its start, or where you left it).
 
 On video, drag a rectangle on the picture to crop what Export writes (Save writes the edit only,
 never a crop over the original). Cuts land on frame times, so

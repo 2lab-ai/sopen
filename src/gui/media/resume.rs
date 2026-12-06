@@ -7,8 +7,10 @@
 //! the start. Entries older than [`KEPT_FOR`] are dropped at every write and never read. Written
 //! when a window closes or its file is replaced (`<` / `>`, a drop), never every pass: in one
 //! step — a new file in the folder, renamed over the old one — so a reader never sees half of
-//! one. What a window of the file browser is offered comes through its context ([`offer`]); a
-//! window of its own is told by its opener; none (a test's) reads and writes nothing.
+//! one; and one write at a time, under the folder's `resume.lock` ([`LOCK`]), so two sopens
+//! closing at once both keep their place. What a window of the file browser is offered comes
+//! through its context ([`offer`]); a window of its own is told by its opener; none (a test's)
+//! reads and writes nothing.
 
 use anyhow::{Context as _, Result};
 use eframe::egui;
@@ -19,6 +21,10 @@ use std::time::{Duration, SystemTime};
 
 /// The state folder's file of places.
 pub const FILE: &str = "resume.json";
+/// The state folder's lock of [`FILE`]: held by a write from its read to its rename.
+pub const LOCK: &str = "resume.lock";
+/// How long a write waits for another sopen's before it keeps nothing (said in the debug log).
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// How far into a file, and how far before its end, a place must be to be kept (seconds).
 pub const MARGIN: f64 = 5.0;
 /// How long an entry is kept since it was last written.
@@ -91,10 +97,20 @@ pub fn read(dir: &Path, key: &Key, length: f64, now: SystemTime) -> Option<f64> 
 /// `key`'s place is `at` from now on (`None`: forgotten), written at `now`; entries older than
 /// [`KEPT_FOR`] and the file's earlier one (any size and time) go.
 pub fn write(dir: &Path, key: &Key, at: Option<f64>, now: SystemTime) -> Result<()> {
+    // Nothing to forget where nothing was ever kept.
+    if at.is_none() && !dir.join(FILE).exists() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("cannot make {}", dir.display()))?;
+    let _held = locked(dir)?;
     let mut kept = entries(dir, now);
     let before = kept.len();
     kept.retain(|e| !key.same_file(e));
-    if at.is_none() && kept.len() == before && dir.join(FILE).exists() {
+    if at.is_none() && kept.len() == before {
         return Ok(());
     }
     if let Some(at) = at {
@@ -110,11 +126,6 @@ pub fn write(dir: &Path, key: &Key, at: Option<f64>, now: SystemTime) -> Result<
             "saved": saved.as_secs(),
         }));
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("cannot make {}", dir.display()))?;
     let temp = dir.join(format!(".{FILE}.{}", std::process::id()));
     let text = serde_json::to_string(&Value::Array(kept))?;
     let written = std::fs::OpenOptions::new()
@@ -129,6 +140,31 @@ pub fn write(dir: &Path, key: &Key, at: Option<f64>, now: SystemTime) -> Result<
         let _ = std::fs::remove_file(&temp);
     }
     renamed.with_context(|| format!("cannot write {}", dir.join(FILE).display()))
+}
+
+/// The folder's [`LOCK`], taken: waited for up to [`LOCK_WAIT`] while another sopen writes.
+fn locked(dir: &Path) -> Result<crate::cache::Locked> {
+    let path = dir.join(LOCK);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let began = std::time::Instant::now();
+    loop {
+        let tried = crate::cache::Locked::try_take(file.try_clone()?);
+        if let Some(held) = tried.with_context(|| format!("cannot lock {}", path.display()))? {
+            return Ok(held);
+        }
+        anyhow::ensure!(
+            began.elapsed() < LOCK_WAIT,
+            "{} is held by another sopen",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The status row's words for a place (`12:34`, `1:02:03`): whole seconds.
@@ -215,8 +251,61 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
-        assert_eq!(names.len(), 1, "no temp left");
+        let mut names: Vec<String> = (std::fs::read_dir(&dir).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, [FILE, LOCK], "no temp left");
+    }
+
+    /// One write at a time (the folder's `resume.lock`): a write while another sopen holds it
+    /// waits, then keeps nothing past a second; once it is let go, writes go on — and writers at
+    /// once keep every place.
+    #[test]
+    fn a_write_waits_for_the_folders_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::UNIX_EPOCH + NOW;
+        let (a, b) = (key("/v/a.mkv", 1, 1), key("/v/b.mkv", 1, 1));
+        write(tmp.path(), &a, Some(10.0), now).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(tmp.path().join(LOCK))
+            .unwrap();
+        let held = crate::cache::Locked::take(file).unwrap();
+        let refused = write(tmp.path(), &b, Some(20.0), now).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("held by another sopen"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            read(tmp.path(), &b, 60.0, now),
+            None,
+            "nothing written meanwhile"
+        );
+        drop(held);
+        write(tmp.path(), &b, Some(20.0), now).unwrap();
+        let dir = tmp.path().to_path_buf();
+        let writers: Vec<_> = (0..4)
+            .map(|n| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let k = key(&format!("/v/{n}-{i}.mkv"), 1, 1);
+                        write(&dir, &k, Some(30.0), now).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        for n in 0..4 {
+            for i in 0..10 {
+                let k = key(&format!("/v/{n}-{i}.mkv"), 1, 1);
+                assert_eq!(read(tmp.path(), &k, 60.0, now), Some(30.0), "{n}-{i}");
+            }
+        }
+        assert_eq!(read(tmp.path(), &a, 60.0, now), Some(10.0));
     }
 
     /// The 5 s guards: a place at most 5 s in, or at most 5 s before the end, is not one to

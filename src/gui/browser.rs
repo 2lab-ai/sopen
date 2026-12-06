@@ -156,7 +156,7 @@ pub(crate) fn open_on(
     };
     let mut browser = Browser::new(start);
     browser.scripted(&hooks.state);
-    browser.places_kept = !hooks.scripted();
+    browser.keep_places(!hooks.scripted());
     browser.whole_sizes = hooks.cells.is_some();
     browser.script = script.into();
     let leftover = browser.leftover.clone();
@@ -3548,6 +3548,18 @@ impl Browser {
         }
         let git = self.git.panels.iter().any(|p| !p.running.is_empty());
         git.then(|| "the git action".to_string())
+    }
+
+    /// Whether its media viewers write the places their files were left (17 §5's resume): not
+    /// in a scripted run.
+    pub(crate) fn keeps_places(&self) -> bool {
+        self.places_kept
+    }
+
+    /// Its media viewers write their places (`true`) or only read them, as the run is scripted
+    /// or not: told by whoever makes a browser for a run ([`open_on`], the terminal's hand-back).
+    pub(crate) fn keep_places(&mut self, on: bool) {
+        self.places_kept = on;
     }
 
     /// The window's [`Leftover`]: the terminal's switch finishes it for a browser it replaced or

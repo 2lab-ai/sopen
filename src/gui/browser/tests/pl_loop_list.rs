@@ -300,3 +300,41 @@ fn pl_resume_in_the_browsers_viewer() {
     let after = std::fs::read_to_string(state.join(crate::gui::media::resume::FILE)).unwrap();
     assert_eq!(after, kept, "nothing written");
 }
+
+/// A file dropped on the browser over a viewer with unsaved edits (17 §5's bar: no edit lost by
+/// a drop): the viewer's close prompt asks first — Cancel keeps the file on screen with its
+/// edits and drops the drop; Discard goes on to the dropped file.
+#[test]
+fn pl_drop_over_unsaved_edits_asks_first() {
+    let mut fx = fixture();
+    let Some(dir) = clips(&mut fx) else {
+        return;
+    };
+    fx.open("a.mkv");
+    for key in [Key::I, Key::ArrowRight, Key::O, Key::Delete] {
+        fx.key(key);
+    }
+    let hold = |fx: &mut Fx| (fx.b.viewer.as_mut()).map(|v| v.embedded.window.hold());
+    assert_eq!(hold(&mut fx), Some(crate::views::Hold::Unsaved), "an edit");
+    let dropped = format!("{dir}/d.mkv");
+    fx.drv.drop_file(&mut fx.b, Path::new(&dropped));
+    fx.settle();
+    assert_eq!(shown(&fx), "a.mkv", "not yet");
+    assert!(fx.drv.find_text("Discard").is_some(), "the close prompt");
+    fx.drv.click_text(&mut fx.b, "Cancel");
+    fx.settle();
+    assert_eq!(shown(&fx), "a.mkv", "Cancel stays");
+    assert_eq!(
+        hold(&mut fx),
+        Some(crate::views::Hold::Unsaved),
+        "its edits kept"
+    );
+    assert!(fx.b.step_after.is_none(), "the drop dropped");
+    fx.drv.drop_file(&mut fx.b, Path::new(&dropped));
+    fx.settle();
+    fx.drv.click_text(&mut fx.b, "Discard");
+    fx.drv.until(&mut fx.b, 30, |b| {
+        b.ready() && b.viewer.as_ref().is_some_and(|v| v.abs == dropped)
+    });
+    assert_eq!(fx.current(), "d.mkv", "the bar on it");
+}

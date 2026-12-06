@@ -284,6 +284,10 @@ pub struct Walking {
     settles: Settles,
     /// The window's title, to follow the image at the next pass.
     title_due: Option<String>,
+    /// What the file on screen is called, when a step or a drop opened it (none: the file the
+    /// window opened on): a media walk's video or sound of it that cannot be shown after all is
+    /// said in place (08 §4a), where the first file's failure ends the window as before.
+    stepped: Option<String>,
     /// The window's context, as its last pass had it: what a worker wakes.
     ctx: Option<egui::Context>,
 }
@@ -306,6 +310,7 @@ impl Walking {
             after: None,
             settles: settles.clone(),
             title_due: None,
+            stepped: None,
             ctx: None,
         };
         (walking, settles)
@@ -446,6 +451,7 @@ impl Walking {
                     self.walk.media.as_ref(),
                 );
                 window.keep(self.current.kept());
+                self.stepped = Some(title.clone());
                 self.title_due = Some(title);
                 self.settles.borrow_mut().push(settle);
                 self.current = window;
@@ -556,8 +562,21 @@ impl super::super::Window for Walking {
     }
 
     /// The image's prompt answered (Save landed, Discard): a step waiting on it goes on, and the
-    /// window stays; else the image is asked as ever.
+    /// window stays; else the image is asked as ever. A file a step or a drop opened that asked
+    /// to close because it cannot be shown after all (a video none of whose frames decode) stays,
+    /// its reason said in place ([`Broken`]), `<` / `>` still stepping (08 §4a).
     fn close_requested(&mut self) -> bool {
+        let failed = self.current.failure().filter(|_| self.walk.media.is_some());
+        if let (Some(title), Some(why)) = (&self.stepped, failed) {
+            let why = why
+                .strip_prefix(&format!("cannot show {title}: "))
+                .unwrap_or(&why);
+            let mut broken = Broken::typed(title.clone(), why.to_string());
+            super::super::Window::keep(&mut broken, self.current.kept());
+            self.current = Box::new(broken);
+            self.after = None;
+            return false;
+        }
         let agreed = self.current.close_requested();
         match (agreed, self.after.take()) {
             (true, Some((abs, dropped))) => {
@@ -1040,7 +1059,11 @@ mod tests {
         drv.idle(&mut w, 2);
         assert_eq!(name(&w), "a.mkv", "Cancel stays");
         assert!(w.after.is_none(), "the drop dropped");
-        assert!(w.listed.is_none(), "its walk as it was");
+        assert_eq!(
+            w.current.hold(),
+            crate::views::Hold::Unsaved,
+            "its edits kept"
+        );
         drv.drop_file(&mut w, Path::new(&format!("{dir}/e.wav")));
         drv.idle(&mut w, 1);
         drv.click_text(&mut w, "Discard");
@@ -1084,5 +1107,156 @@ mod tests {
         media_step(&mut drv, &mut w, ">");
         assert_eq!(name(&w), "e.wav");
         assert_eq!(dials.load(SeqCst), 0, "nothing asked of the host");
+    }
+
+    /// A folder of a good video, `b.mkv` that does not probe (its bytes are text), `c.mkv` that
+    /// probes but none of whose frames decode (cut short after its header) and a good `d.mkv`:
+    /// its path, canonical. `None` without ffmpeg.
+    fn with_bad_ones() -> Option<(tempfile::TempDir, String)> {
+        let tools = fixtures::tools()?;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap().join("clips");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        clip(&tools, &format!("{dir}/a.mkv"), (160, 90));
+        std::fs::write(format!("{dir}/b.mkv"), "not a video at all\n").unwrap();
+        clip(&tools, &format!("{dir}/c.mkv"), (128, 72));
+        // The header alone: ffprobe reads a 128×72 video of 2 s, no frame decodes.
+        let whole = std::fs::read(format!("{dir}/c.mkv")).unwrap();
+        std::fs::write(format!("{dir}/c.mkv"), &whole[..1500]).unwrap();
+        clip(&tools, &format!("{dir}/d.mkv"), (96, 54));
+        Some((tmp, dir))
+    }
+
+    /// Passes until `said` is on screen or the window has closed.
+    fn until_said(drv: &mut Driver, w: &mut Walking, said: &str) {
+        let began = std::time::Instant::now();
+        while !says(drv, said) && !drv.window_closed {
+            assert!(
+                began.elapsed() < crate::gui::testkit::HANG,
+                "{said} never said"
+            );
+            drv.idle(w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// 08 §4a, 17 §5: a file a step reached that probes but cannot be shown after all (none of
+    /// its frames decode) says why in place — the window stays, `<` / `>` step on from it, and its
+    /// failure is not the run's — where the file the window opened on ends the window as before.
+    #[test]
+    fn a_stepped_file_that_does_not_decode_is_said_in_place() {
+        let Some((tmp, dir)) = with_bad_ones() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default());
+        let (mut w, settles) = media_walking(&format!("{dir}/d.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        // d → a → b (no probe: said in place) → c.
+        media_step(&mut drv, &mut w, ">");
+        media_step(&mut drv, &mut w, ">");
+        assert_eq!(name(&w), "b.mkv");
+        typed(&mut drv, &mut w, ">");
+        drv.until(&mut w, 30, |w| w.pending.is_none() && name(w) == "c.mkv");
+        until_said(&mut drv, &mut w, "/clips/c.mkv: ");
+        assert!(!drv.window_closed, "the window stays");
+        assert_eq!(name(&w), "c.mkv");
+        assert_eq!(
+            drv.refused_closes, 1,
+            "it probed, its window asked to close: the walk kept the window"
+        );
+        assert!(w.current.failure().is_none(), "said in place");
+        media_step(&mut drv, &mut w, ">");
+        assert_eq!(name(&w), "d.mkv", "and > steps on");
+        assert!(drv.text_starting_with("96×54").is_some(), "d.mkv on screen");
+        assert!(!drv.window_closed);
+        drop(w);
+        let outcome = settle_all(&settles, true);
+        assert_eq!(outcome.failed, None, "not the run's failure");
+        // The file the window opened on: as before, its failure ends the window (`open` makes
+        // that one with a settle of its own, which keeps the failure for the run).
+        let walk = Walk::local_media(cache.clone(), Hooks::default());
+        let (mut w, _settles) = media_walking(&format!("{dir}/c.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        let began = std::time::Instant::now();
+        while !drv.window_closed {
+            assert!(began.elapsed() < crate::gui::testkit::HANG, "never closed");
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The speed and the mute carry across a file that cannot be shown (17 §5): muted and at 2×,
+    /// `>` to a file that does not probe, then to one that does not decode, then to a good one —
+    /// still muted, still 2×.
+    #[test]
+    fn the_speed_and_the_mute_carry_across_a_broken_file() {
+        let Some((tmp, dir)) = with_bad_ones() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default());
+        let (mut w, _settles) = media_walking(&format!("{dir}/a.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        typed(&mut drv, &mut w, "}");
+        drv.key(&mut w, Key::M, Modifiers::SHIFT);
+        let played = Some(crate::gui::Played {
+            speed: 2.0,
+            muted: true,
+        });
+        media_step(&mut drv, &mut w, ">");
+        assert_eq!((name(&w), w.current.kept().played), ("b.mkv", played));
+        typed(&mut drv, &mut w, ">");
+        drv.until(&mut w, 30, |w| w.pending.is_none() && name(w) == "c.mkv");
+        until_said(&mut drv, &mut w, "/clips/c.mkv: ");
+        assert_eq!(w.current.kept().played, played, "across the late failure");
+        media_step(&mut drv, &mut w, ">");
+        assert_eq!((name(&w), w.current.kept().played), ("d.mkv", played));
+        assert!(!drv.window_closed);
+    }
+
+    /// A drop answered Cancel is not carried out later (17 §5): with the edit undone, the next
+    /// close the window is asked for closes it on the file it shows — it does not open the
+    /// dropped one.
+    #[test]
+    fn a_drop_cancelled_is_not_carried_out_by_a_later_close() {
+        let Some((tmp, dir)) = clips() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default());
+        let (mut w, _settles) = media_walking(&format!("{dir}/a.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        for key in [Key::I, Key::ArrowRight, Key::O, Key::Delete] {
+            drv.key(&mut w, key, Modifiers::NONE);
+        }
+        drv.drop_file(&mut w, Path::new(&format!("{dir}/e.wav")));
+        drv.idle(&mut w, 1);
+        drv.click_text(&mut w, "Cancel");
+        drv.idle(&mut w, 2);
+        drv.key(&mut w, Key::Z, crate::gui::testkit::command(false));
+        assert_eq!(w.current.hold(), crate::views::Hold::Clean, "undone");
+        drv.key(&mut w, Key::W, crate::gui::testkit::command(false));
+        // (Its journal is written first: the close waits for it.)
+        let began = std::time::Instant::now();
+        while !drv.window_closed && w.pending.is_none() {
+            assert!(began.elapsed() < crate::gui::testkit::HANG, "never closed");
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(drv.window_closed, "closed");
+        assert_eq!(name(&w), "a.mkv", "never the dropped file");
+        assert!(w.pending.is_none());
     }
 }

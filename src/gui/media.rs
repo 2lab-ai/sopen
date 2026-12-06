@@ -191,6 +191,9 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 static VOLUME: AtomicU32 = AtomicU32::new(100);
 /// What one press of ↑ or ↓ changes the volume by, in percent.
 const VOLUME_STEP: i64 = 5;
+/// The shortest selection a playback loops (seconds, 17 §5): a shorter one plays as from
+/// outside it — looping it would start the decoders again every few frames.
+const SHORTEST_LOOP: f64 = 0.5;
 /// PgUp / PgDn on a file without chapters: back and on by this much (seconds).
 const NO_CHAPTERS_STEP: f64 = 60.0;
 /// PgUp more than this far (seconds) into a chapter goes back to its start; within it, to the
@@ -1477,7 +1480,15 @@ pub(crate) fn walked(
     let mut window = hosted_window(origin, media, cache, Vec::new());
     window.unplanned = true;
     fresh.give(&mut window);
-    let settle = window.settle_after();
+    let mut settle = window.settle_after();
+    // A file a step reached that cannot be shown after all is said in place (08 §4a,
+    // `walk::Walking`): its failure is not the run's.
+    let settle = Box::new(move |wait| {
+        settle(wait).map(|outcome| Outcome {
+            failed: None,
+            ..outcome
+        })
+    });
     super::image::walk::Opened {
         window: Box::new(window),
         title,
@@ -2875,16 +2886,37 @@ impl MediaWindow {
         }
     }
 
+    /// The selection a playback may loop (17 §5's A-B loop): one at least [`SHORTEST_LOOP`]
+    /// long — a shorter one would start the decoders again every few frames.
+    fn loopable(&self) -> Option<(Tick, Tick)> {
+        let tl = &self.timeline;
+        (self.selection()).filter(|(a, b)| tl.secs(b - a) >= SHORTEST_LOOP - 1e-9)
+    }
+
     /// Whether a playback the owner starts at `t` loops the selection (17 §5's A-B loop): the
-    /// loop on and `t` inside a selection that is not empty.
+    /// loop on and `t` inside a selection that may be looped ([`MediaWindow::loopable`]).
     fn loops_at(&self, t: f64) -> bool {
         let tick = self.timeline.tick(t);
-        self.looping && (self.selection()).is_some_and(|(a, b)| (a..b).contains(&tick))
+        self.looping && (self.loopable()).is_some_and(|(a, b)| (a..b).contains(&tick))
     }
 
     /// The selection the running playback plays to and loops (17 §5), while it loops one.
     fn loop_span(&self) -> Option<(Tick, Tick)> {
-        self.selection().filter(|_| self.looped && self.looping)
+        self.loopable().filter(|_| self.looped && self.looping)
+    }
+
+    /// The selection was cleared (Esc) or made too short (I / O) while a playback loops it (17
+    /// §5): it plays on from the playhead as a whole playback, through `play()` (17 §3 rule 3) —
+    /// as Delete leaves it — and no selection made later is looped by it.
+    fn unloop(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.looped) {
+            return;
+        }
+        if let Some(player) = self.player.take() {
+            self.marks.t = player.clock(Instant::now()).min(self.length());
+            drop(player);
+            self.play(ctx);
+        }
     }
 
     /// Space, or the transport's Play: a playback the owner starts, which loops the selection
@@ -2946,6 +2978,9 @@ impl MediaWindow {
         {
             self.plays += 1;
         }
+        // A playback that loops a selection gone (cleared, made short, an edit's undo): whole
+        // from here on, so a selection made later is looped only by one started inside it.
+        self.looped &= self.loop_span().is_some();
         let length = self.length();
         let mut from = if self.marks.t >= length - 0.05 {
             0
@@ -3034,11 +3069,8 @@ impl MediaWindow {
             // from its In.
             let went_on = pump.position > self.played_from + 1e-3;
             if self.looping && pump.error.is_none() && went_on {
-                let start = self.loop_span().map(|(a, _)| a);
-                // No selection to loop any more (cleared while it played): the whole from here,
-                // so a selection made later is looped only by a playback started inside it.
-                self.looped &= start.is_some();
-                self.marks.t = self.timeline.secs(start.unwrap_or(0));
+                let start = self.loop_span().map_or(0, |(a, _)| a);
+                self.marks.t = self.timeline.secs(start);
                 // What the row says (a Save's or an Export's result) stays across the restart.
                 let said = std::mem::take(&mut self.status);
                 self.play(ctx);
@@ -5430,6 +5462,12 @@ impl MediaWindow {
             self.seek(ctx, t);
         }
         self.player_keys(ctx);
+        // The selection a playback loops cleared (Esc) or made too short (I / O) by this pass's
+        // keys: it plays on from the playhead (17 §5). (A key that started it again — Delete, an
+        // undo — went through `play()`, which dropped the loop already.)
+        if self.looped && self.loop_span().is_none() {
+            self.unloop(ctx);
+        }
     }
 
     /// The player's keys (17 §5, PL-transport), each with exactly its modifiers: ↑ / ↓ the volume

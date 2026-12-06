@@ -4757,6 +4757,8 @@ pub struct Broken {
     step: Option<i8>,
     /// A video or a sound of a media walk's (17 §5): `<` / `>` step on, typed, not ← / →.
     typed: bool,
+    /// What the video or sound before it played at (17 §5): given on to the next one.
+    played: Option<super::Played>,
     /// What its host told it ([`super::Window::tell`]), after the reason on the status row.
     told: Option<String>,
     /// What `N` / `Shift+N` said (17 §4), after that.
@@ -4772,6 +4774,7 @@ impl Broken {
             fill: false,
             step: None,
             typed: false,
+            played: None,
             told: None,
             said: Status::default(),
         }
@@ -4868,13 +4871,14 @@ impl super::Window for Broken {
         super::Kept {
             full: self.full,
             fill: self.fill,
-            played: None,
+            played: self.played,
         }
     }
 
     fn keep(&mut self, kept: super::Kept) {
         self.full = kept.full;
         self.fill = kept.fill;
+        self.played = kept.played;
     }
 
     fn tell(&mut self, line: Status) {
