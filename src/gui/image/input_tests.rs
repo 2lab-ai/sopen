@@ -1804,3 +1804,179 @@ fn a_broken_image_shows_what_it_is_told() {
         "{row}"
     );
 }
+
+/// 17 §4 (PL-display, A1): `N` moves the window to the next display — centred on it, its size kept
+/// where it fits — and names it on the status row for 3 s; around the ends; `Shift+N` the
+/// previous one. Full screen is not asked.
+#[test]
+fn pl_display_n_moves_the_window_to_the_next_display_around_the_ends() {
+    use crate::gui::display::{tests::three, Placed, Plan};
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::N, Modifiers::NONE);
+    // Middle (2/3) → Right (3/3): 2560×1440 points from 2560, the 1000×700 window in the middle.
+    let placed = Placed {
+        at: (2560.0 + 780.0, 370.0),
+        inner: None,
+    };
+    assert_eq!(fx.drv.moves, [Plan::Window { to: 2, placed }]);
+    let right = "display 3/3 — Right 3840×2160 ×1.5";
+    assert_eq!(fx.win.status.text, right);
+    assert!(fx.drv.find_text(right).is_some(), "on the status row");
+    // Around the end: Right → Left; Shift+N back to Right.
+    fx.key(Key::N, Modifiers::NONE);
+    assert_eq!(fx.win.status.text, "display 1/3 — Left 1920×1080 ×1");
+    fx.key(Key::N, Modifiers::SHIFT);
+    assert_eq!(fx.win.status.text, right);
+    let to: Vec<_> = (fx.drv.moves.iter())
+        .map(|p| match p {
+            Plan::Window { to, .. } => *to,
+            Plan::FullScreen { .. } => panic!("full screen: {p:?}"),
+        })
+        .collect();
+    assert_eq!(to, [2, 0, 2]);
+    assert_eq!(fx.drv.full_screen, None, "no full screen asked");
+    // Said for 3 s by egui's clock (the kit's passes are 1/60 s apart), then gone.
+    fx.drv.idle(&mut fx.win, 170);
+    assert_eq!(fx.win.status.text, right, "still said before 3 s");
+    fx.drv.idle(&mut fx.win, 20);
+    assert_eq!(fx.win.status.text, "", "gone after 3 s");
+}
+
+/// 17 §4 (A1): `N` / `Shift+N` full screen move the full screen, the request carrying its target
+/// display — one hop, full screen neither left nor entered again on the way; `F` stays as it is
+/// and, out of full screen, `N` moves the window from the display the hop went to.
+#[test]
+fn pl_display_n_in_full_screen_moves_the_full_screen_to_its_target() {
+    use crate::gui::display::{tests::three, Plan};
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    fx.drv.take_viewport_commands();
+    fx.key(Key::N, Modifiers::SHIFT);
+    // Middle → Left.
+    assert_eq!(fx.drv.moves, [Plan::FullScreen { to: 0 }]);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    let commands = fx.drv.take_viewport_commands();
+    assert!(
+        !(commands.iter()).any(|c| matches!(c, egui::ViewportCommand::Fullscreen(_))),
+        "{commands:?}"
+    );
+    assert_eq!(fx.win.status.text, "display 1/3 — Left 1920×1080 ×1");
+    assert!(fx.drv.find_text("Crop  C").is_none(), "still full screen");
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None, "F leaves it as before");
+    fx.key(Key::N, Modifiers::NONE);
+    assert!(
+        matches!(fx.drv.moves[..], [_, Plan::Window { to: 1, .. }]),
+        "{:?}",
+        fx.drv.moves
+    );
+}
+
+/// 17 §4: on Wayland (no window position) a window not full screen says how the desktop moves it
+/// and asks nothing; full screen still goes (the compositor is given the output).
+#[test]
+fn pl_display_wayland_says_how_and_still_moves_a_full_screen() {
+    use crate::gui::display::{tests::three, Plan, THE_DESKTOP_MOVES_IT};
+    let mut fx = open();
+    fx.drv.displays = Some(three(false));
+    fx.key(Key::N, Modifiers::NONE);
+    assert_eq!(fx.win.status.text, THE_DESKTOP_MOVES_IT);
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::N, Modifiers::NONE);
+    assert_eq!(fx.drv.moves, [Plan::FullScreen { to: 2 }]);
+}
+
+/// 17 §4: with one display `N` and `Shift+N` say `one display` and ask nothing, full screen or not
+/// (Mutation: the one-display guard off — a move to the display it is on — this test fails). An
+/// empty list (winit may give none) and a pass the shell read none for: nothing, no panic.
+#[test]
+fn pl_display_one_display_says_so_and_moves_nothing() {
+    use crate::gui::display::{tests::one, Displays, ONE_DISPLAY};
+    let mut fx = open();
+    fx.drv.displays = Some(one());
+    for full in [false, true] {
+        if full {
+            fx.key(Key::F, Modifiers::NONE);
+        }
+        for mods in [Modifiers::NONE, Modifiers::SHIFT] {
+            fx.win.status = Status::info("before");
+            fx.key(Key::N, mods);
+            assert_eq!(fx.win.status.text, ONE_DISPLAY, "full {full}, {mods:?}");
+        }
+    }
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Current));
+    for displays in [Some(Displays::default()), None] {
+        fx.drv.displays = displays;
+        fx.win.status = Status::info("before");
+        fx.key(Key::N, Modifiers::NONE);
+        fx.key(Key::N, Modifiers::SHIFT);
+        assert_eq!(fx.win.status.text, "before");
+    }
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+}
+
+/// 17 §3 rule 5: exactly `N` and `Shift+N` — with Cmd/Ctrl or Alt it is another key — and a held
+/// key moves once: its auto-repeat is not a press.
+#[test]
+fn pl_display_only_the_exact_keys_and_a_held_one_once() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    for mods in [
+        Modifiers::COMMAND,
+        Modifiers::ALT,
+        Modifiers::SHIFT | Modifiers::ALT,
+        Modifiers::SHIFT | Modifiers::COMMAND,
+    ] {
+        fx.key(Key::N, mods);
+    }
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+    let held = |repeat| egui::Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    fx.drv
+        .frame(&mut fx.win, vec![held(false)], Modifiers::NONE);
+    for _ in 0..5 {
+        fx.drv.frame(&mut fx.win, vec![held(true)], Modifiers::NONE);
+    }
+    fx.drv
+        .frame(&mut fx.win, vec![key_up(Key::N)], Modifiers::NONE);
+    assert_eq!(fx.drv.moves.len(), 1, "{:?}", fx.drv.moves);
+}
+
+/// 17 §7 A8: the key help says `N` / `Shift+N` and that they are the window's, in a window of its
+/// own and hosted — one text, the terminal's the same (T27).
+#[test]
+fn pl_display_the_help_says_the_display_keys() {
+    let line = crate::gui::display::key_line();
+    for one in [true, false] {
+        let lines = key_lines(one);
+        let at = lines.iter().position(|l| *l == line).expect("the line");
+        assert_eq!(lines[at - 1].0, "F", "after full screen's");
+    }
+    assert!(line.1.ends_with("(in the window)"));
+}
+
+/// 17 §4: an image that does not decode, reached by ← / →, takes the keys too — full screen or
+/// not — its status row naming the display after its reason.
+#[test]
+fn pl_display_a_broken_image_moves_too() {
+    use crate::gui::display::{tests::three, Plan};
+    let mut win = Broken::new("host:/b.png".into(), "not a picture".into());
+    let mut drv = Driver::new(800.0, 500.0);
+    drv.displays = Some(three(true));
+    drv.key(&mut win, Key::F, Modifiers::NONE);
+    drv.key(&mut win, Key::N, Modifiers::NONE);
+    assert_eq!(drv.moves, [Plan::FullScreen { to: 2 }]);
+    let row = drv.text_starting_with("host:/b.png").unwrap_or_default();
+    assert!(row.contains("not a picture · display 3/3 — Right"), "{row}");
+}

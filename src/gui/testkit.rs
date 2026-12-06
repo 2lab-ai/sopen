@@ -70,6 +70,14 @@ pub struct Driver {
     /// none in a pass a close went through — in shell mode, [`Driver::as_shell`]), as the shell
     /// applies it; each change is recorded among the viewport commands as egui's `Fullscreen`.
     pub full_screen: Option<super::Display>,
+    /// The displays every pass is given (17 §4), a test's fake list — none: none, as a pass the
+    /// shell reads none for. A move a pass asks for is planned as the shell plans it
+    /// ([`super::display::plan`], the window's size its frame and its content alike), recorded
+    /// ([`Driver::moves`]), and its display becomes the current one, as the next pass's
+    /// `current_monitor()` would say.
+    pub displays: Option<super::display::Displays>,
+    /// The moves the passes asked for, as the shell applies them, oldest first.
+    pub moves: Vec<super::display::Plan>,
 }
 
 /// The last pass's cell layers as they reached the screen.
@@ -187,6 +195,8 @@ impl Driver {
             layers: Vec::new(),
             ime: None,
             full_screen: None,
+            displays: None,
+            moves: Vec::new(),
         }
     }
 
@@ -231,6 +241,7 @@ impl Driver {
         }
         let (shell, gone) = (self.shell, self.window_closed);
         let mut closed_now = false;
+        super::display::set(&self.ctx, self.displays.clone());
         let mut out = self.ctx.run_ui(raw, |ui| {
             // Only the cells of the pass whose shapes come out: egui runs this again after a
             // pass it discards.
@@ -267,6 +278,18 @@ impl Driver {
             self.viewport
                 .push(egui::ViewportCommand::Fullscreen(full.is_some()));
             self.full_screen = full;
+        }
+        // A move, after full screen, as the shell applies it ([`super::display::plan`]).
+        super::display::set(&self.ctx, None);
+        let moving = super::display::take_move(&self.ctx).filter(|_| !gone && !closed_now);
+        if let Some(asked) = moving {
+            let size = (f64::from(self.size.x), f64::from(self.size.y));
+            let full = self.full_screen.is_some();
+            self.moves
+                .push(super::display::plan(&asked, full, size, size));
+            if let Some(displays) = &mut self.displays {
+                displays.current = Some(asked.to);
+            }
         }
         // No renderer: the texture uploads are dropped on purpose.
         out.textures_delta.clear();

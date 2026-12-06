@@ -107,6 +107,31 @@ fn vz1_f_is_full_screen_and_esc_leaves_it_before_the_viewer() {
     assert!(hex_shown(&fx), "view 2: the PNG's bytes");
 }
 
+/// 17 §4 (PL-display): the browser's viewer takes `N` / `Shift+N` as a window of its own does — the
+/// browser's window moved to the next display, the image's status row naming it, the viewer kept;
+/// full screen (`F`), its full screen moved to the previous one, still asked.
+#[test]
+fn pl_display_the_viewer_moves_the_browsers_window_and_its_full_screen() {
+    use crate::gui::display::{tests::three, Plan};
+    let mut fx = fixture();
+    fx.open("photo.png");
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::N);
+    assert!(
+        matches!(fx.drv.moves[..], [Plan::Window { to: 2, .. }]),
+        "{:?}",
+        fx.drv.moves
+    );
+    let right = "display 3/3 — Right 3840×2160 ×1.5";
+    assert!(fx.drv.find_text(right).is_some(), "the image's status row");
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+    full_screen_on(&mut fx);
+    fx.drv.key(&mut fx.b, Key::N, Modifiers::SHIFT);
+    assert_eq!(fx.drv.moves[1..], [Plan::FullScreen { to: 1 }]);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+}
+
 /// One input of `keys` as egui-winit 0.37 sends them (08 §12): each key's press with its physical
 /// key, its typed text when it types (`""`: none), its release.
 fn one_input(fx: &mut Fx, keys: &[(Key, &str)]) {

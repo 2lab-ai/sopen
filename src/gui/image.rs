@@ -3691,6 +3691,10 @@ impl ImageWindow {
         } else if self.full && plain_key(ctx, Key::Escape) {
             self.set_full(false);
         }
+        // `N` / `Shift+N`: the window, or its full screen, to the next / previous display (17 §4).
+        if let Some(said) = super::display::keys(ctx, self.full) {
+            self.status = said;
+        }
         // Esc stops a Save before its rename (07 §10), in a window of its own and hosted in the
         // file browser alike — the viewer stays; a rectangle drawn waits. Leaving the viewer or
         // closing the window during a Save still waits for it: only Esc stops one.
@@ -4401,6 +4405,8 @@ impl super::Window for ImageWindow {
         self.keys(&ctx);
         self.clipboard(&ctx);
         self.progress();
+        // A display a move went to is named for a while (17 §4).
+        super::display::expire(&ctx, &mut self.status);
         // A row that asks something came up (an interrupted Save's file): full screen gives way
         // to it, as `F` does not go full screen over one.
         if self.full && (!self.rows.is_empty() || self.asking.is_some()) {
@@ -4711,6 +4717,8 @@ pub struct Broken {
     step: Option<i8>,
     /// What its host told it ([`super::Window::tell`]), after the reason on the status row.
     told: Option<String>,
+    /// What `N` / `Shift+N` said (17 §4), after that.
+    said: Status,
 }
 
 impl Broken {
@@ -4722,6 +4730,7 @@ impl Broken {
             fill: false,
             step: None,
             told: None,
+            said: Status::default(),
         }
     }
 }
@@ -4739,14 +4748,21 @@ impl super::Window for Broken {
                 self.step = Some(step);
             }
         }
+        if let Some(said) = super::display::keys(&ctx, self.full) {
+            self.said = said;
+        }
+        super::display::expire(&ctx, &mut self.said);
         if self.full {
             super::full_screen(&ctx, super::Display::Current);
         }
         super::own_keys_shown(ui, &[], !self.full);
-        let status = match &self.told {
+        let mut status = match &self.told {
             Some(told) => Status::error(format!("{}: {} · {told}", self.title, self.why)),
             None => Status::error(format!("{}: {}", self.title, self.why)),
         };
+        if !self.said.text.is_empty() {
+            status.text = format!("{} · {}", status.text, self.said.text);
+        }
         if super::in_terminal(&ctx) {
             super::chrome::status_panel_cells(ui, "status", &status);
         } else {

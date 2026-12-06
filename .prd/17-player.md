@@ -6,7 +6,8 @@ tags: [sopen, spec, xtools, player, video, displays]
 
 # 17 — The player: displays and an mpv-class video viewer
 
-Status: planned (2026-12-06). Nothing here is built. It extends 08 §4a (full screen, fit, zoom) and
+Status: PL-display shipped (2026-12-06: §4's `N` / `Shift+N`, A1; A2 is the owner's look); the other
+units of §9 are planned. It extends 08 §4a (full screen, fit, zoom) and
 the media window's keys (08, 04's key table), and 10 §8 for what a terminal does with each feature.
 Each unit of §9 names the rows of 04, 08 and 10 it rewrites when it lands; until then those rows stand.
 
@@ -24,9 +25,10 @@ macOS display behaviour). Code facts below were read on main 150f85b (2026-12-06
   is the loop (on for video, `gui/media.rs:2194`, `:4995-5003`), and a full-screen or zoomed video
   decodes at the size it is drawn (`decode_shown`, `gui/playback.rs:51-61`).
 - Message 34: with several displays, use them all at once or move easily to a chosen one — in full
-  screen too, researched well; and sopen should be an all-round video player too. **Not built:**
-  `Display` has one value, `Current` (`gui/mod.rs:1507-1513`); no player feature beyond play, seek
-  ±1 s / ±5 s, frame step and the loop exists (§5's table).
+  screen too, researched well; and sopen should be an all-round video player too. **Built:** moving
+  the window or its full screen to the next / previous display (PL-display, §4). **Not built:** the span
+  (`Display` still has one value, `Current`, `gui/mod.rs`; PL-span adds it); no player feature beyond
+  play, seek ±1 s / ±5 s, frame step and the loop exists (§5's table).
 
 ## 2. The engine (scope item 12: "the player features … that the ffmpeg programs allow")
 
@@ -114,6 +116,41 @@ A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5
   (winit's `current_monitor`), full screen kept.
 - **A terminal**: none of these (window-only in the help text). F12 brings the window.
 - **The image window** gets `N`, `Shift+N`, `Shift+F` too: full screen is shared (`Display`).
+
+**As built (PL-display, 2026-12-06)** — `src/gui/display.rs`, the shell's half in `gui/mod.rs`
+(`displays_of`, `apply_move`):
+- **The list** is read by the shell only for a pass that may want it — one whose input holds an `N`
+  press, or every pass of a scripted run, whose `SOPEN_KEYS` are played inside the window's own pass —
+  ordered by `display::listed` (logical origin = winit's physical origin ÷ the display's scale, so a ×2
+  display and a ×1 one compare on the desk's points), the window's `current_monitor()` found by its
+  handle, and a window placeable where it has a position (Wayland has none,
+  `wayland/window/mod.rs:263-265`). It is in the pass's context (`display::of`) for that pass only; a
+  pass without one, and a terminal, take no display key.
+- **The keys**, exactly `N` / `Shift+N`, a held key once (`zoom::pressed_once`), in the image window,
+  an image that does not decode reached by ← / → (`image::Broken`), the media window (a sound's too:
+  windowed only) — in a window of its own and as the browser's view 1. Not taken while a streamed image
+  still loads, nor in the black `opening …` pass between two images (both a moment long).
+- **The move is one request, not a display**: the window asks `display::Move` (the target as listed)
+  and full screen stays asked on `Display::Current`, so nothing remembers a target — a display
+  unplugged under a full screen leaves nothing pointing at it, and the next pass's full screen is the
+  display the window is on. The shell applies it after the window's pass and after full screen, by the
+  same rule (never in a scripted run but under `SOPEN_FULLSCREEN_LOG`), and logs `moved full screen to
+  display 2/3 <name> WxH@X,Y …` or `moved the window to …` with the frames after it. On macOS the
+  window is entered again only where it has a screen (winit `expect`s one, `window_delegate.rs:1775`);
+  an enter refused there lets the next pass enter where it is.
+- **[가설, not run]** — no session has two displays: macOS's hop in one pass (winit's own native
+  full screen moves a window by `setFrameOrigin` and toggles in the same call,
+  `window_delegate.rs:1319-1340`, which counts on the window's screen following its frame at once);
+  X11's and Wayland's `Borderless(Some(monitor))` while already full; the window's place on X11 with
+  displays of different scales. **[추정, read in winit]**: on X11 a hop stores the full-screen frame's
+  corner as the place to go back to (`x11/window.rs:802-803`), so `F` after a hop may put the window
+  back at the corner of the display full screen came from. A2 checks these.
+- **Measured here** (the Mac session, one display): `SOPEN_KEYS=N` on an image says `one display` on its
+  status row (`SOPEN_SCREENSHOT`, looked at; `SOPEN_CELLS` cannot show it — a window of its own draws
+  that row with egui, one hand-off box in the grid), and so does the browser's viewer on the same image
+  (`SOPEN_STATE='open=…'`); `help=1` shows the `N · Shift+N` line; with
+  `F,N,Shift+N` under `SOPEN_FULLSCREEN_LOG` the log holds `entered` and `left` only — no `moved` line,
+  no platform call for a key with one display.
 
 Span's slices and the per-display viewports are **[가설]**: not run on any platform, and no session
 can see two displays (the Mac session's machine has one; no window may open on the owner's Linux
@@ -214,7 +251,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 
 | Unit | What the owner sees | Must-fix bar | Receipt | Size |
 |---|---|---|---|---|
-| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product |
+| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 533 product lines (379 without comments and blanks), 600 of tests (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400 [가설] |
 | PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400 |
 | PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |

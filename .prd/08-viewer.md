@@ -8,7 +8,7 @@ tags: [sopen, spec, xtools, viewer, encoding]
 
 Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on main
 ([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
-2026-12-02), and VW-orient's image and video turn (§4a). Still open ([`xtools/loop.md`](xtools/loop.md)):
+2026-12-02), VW-orient's image and video turn (§4a) and PL-display's display keys (§4a, 17 §4). Still open ([`xtools/loop.md`](xtools/loop.md)):
 VM-9 (09's WV-F) and VM-D0.
 §2–§7 are the contract: the model of which views a file has, which key means what, what a switch
 keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
@@ -126,8 +126,9 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 
 ## 4a. The picture's view: full screen, contain and fill, zoom, the folder's images
 
-Planned extensions (scope item 12, [`17-player.md`](17-player.md)): moving full screen to another
-display or across all of them, and the video view's player features; each lands with its 17 §9 unit.
+Extensions of scope item 12 ([`17-player.md`](17-player.md)), each landing with its 17 §9 unit: moving the
+window or its full screen to another display is built (PL-display, below); full screen across all of them
+and the video view's player features are planned.
 
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
@@ -157,12 +158,27 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   with 1. In a terminal the picture's region fills the terminal but its one status row (10 §8). Full
   screen is one function that takes a display (`gui::full_screen`, `Display::Current` today): macOS's
   simple full screen (winit 0.30's `set_simple_fullscreen`, "pre-Lion" full screen: no Space of its own,
-  so the player's units can move it to another display `[추정]`), Linux's borderless full screen on the
+  so `N` can move it to another display, below), Linux's borderless full screen on the
   window's monitor. Its platform half has not run under a test or a receipt yet (both skip it). It is asked for in every pass
   that keeps it, so a view that stops asking — left, hidden, gone — leaves it in that pass. A row that
   asks something (an earlier session's journal, an interrupted Save's file) is not hidden: full screen
   gives way to it. A scripted run (`SOPEN_SCREENSHOT`) draws the full-screen layout in its window and never
   takes the screen.
+- **`N` / `Shift+N` move the window, or its full screen, to the next / previous display** (PL-display,
+  17 §4; owner message 34) — in the image window (an image that does not decode, reached by ← / →, too)
+  and the media window (a sound's too, which has no full screen), as a window of its own or the browser's
+  view 1. Exactly these keys, a held key once. The displays are winit's, ordered by their logical origin,
+  left to right then top to bottom, around the ends; the status row says `display 2/3 — <name> 3840×2160
+  ×1.5` for 3 s after a move. Not full screen, the window goes to the middle of that display, its size
+  kept where it fits, else shrunk to fit; full screen, full screen goes there (macOS: left, the window
+  moved, entered again; X11 and Wayland: borderless on that monitor). With one display both keys say
+  `one display` and nothing moves; on Wayland a window not full screen says `the desktop moves windows
+  here (KDE: Meta+Shift+→)` (a client cannot place its window there). Nothing remembers the display:
+  full screen stays asked on the one the window is on, so a display unplugged under it leaves nothing
+  pointing at it. A terminal has none of them (the help says `(in the window)`). The window asks, the
+  shell applies where it applies `F` — never in a scripted run but under `SOPEN_FULLSCREEN_LOG`, which
+  logs a `moved` line — and the order, the choice and the status line are tested against fake monitor
+  lists (`gui::display`); the moves on real displays are the owner's look (17 §7 A2).
 - **The zoom stays** through play and pause, a view switch (D1, VA-4) and F12 (10 §7.2): it is the
   view's, as the rectangle is.
 - **Video is decoded at the size shown** full screen or zoomed — as wide as the frame is drawn in device

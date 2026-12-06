@@ -114,9 +114,10 @@ pub(crate) const PLAYS_IN_THE_WINDOW: &str = "F12 plays it in the window";
 /// backends (T27): Space's two meanings, a terminal's on a remote screen [`PLAYS_IN_THE_WINDOW`]
 /// (X7-video).
 fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
+    // A sound's window moves between displays too (17 §4); a video's says so with its view.
     let mut lines = match video {
         true => zoom::key_lines(one),
-        false => Vec::new(),
+        false => vec![super::display::key_line()],
     };
     lines.extend(
         [
@@ -4992,6 +4993,11 @@ impl MediaWindow {
         } else if self.full && plain_key(ctx, Key::Escape) {
             self.set_full(false);
         }
+        // `N` / `Shift+N`: the window, or a video's full screen, to the next / previous display
+        // (17 §4) — a sound's window too, which has no full screen.
+        if let Some(said) = super::display::keys(ctx, here && self.full) {
+            self.status = said;
+        }
         // Shift+L (mpv's loop-file key; `L` alone is a turn's, VW-orient) — before any plain L,
         // which egui's own match would take it for.
         if zoom::pressed_once(ctx, Key::L, egui::Modifiers::SHIFT) {
@@ -5981,6 +5987,8 @@ impl super::Window for MediaWindow {
             self.keys(&ctx);
             self.clipboard(&ctx);
         }
+        // A display a move went to is named for a while (17 §4).
+        super::display::expire(&ctx, &mut self.status);
         self.pump(&ctx);
         self.reading(&ctx);
         // A sound's first peaks are its first content on screen.
