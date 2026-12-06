@@ -359,13 +359,13 @@ fn steady_clip(dir: &Path) -> Option<PathBuf> {
 /// Frames are dropped, not queued, when passes are slow (T8): with 150 ms between passes (and
 /// what a pass itself takes), 12 passes that show a frame of the playback. Queued — one frame
 /// shown a pass — the picture moves on one frame (33 ms) a pass, whatever the gap; dropped, a pass
-/// moves it on by its gap, up to the decoder's queue (6 frames, 0.2 s: past it, as built, the
-/// picture falls behind the clock by the rest every pass — 10 §8). So: over the last 4, each pass
-/// moves the picture on by more than 2.5 frames, and the player counted the frames it skipped.
+/// moves it on by its gap, up to the decoder's queue (6 frames, 0.2 s at this clip's 30 fps: past it, as built, the
+/// picture falls behind the clock by the rest every pass — 10 §8). So: between the last 4 passes
+/// (3 moves), each moves the picture on by more than 2.5 frames, and the player counted the frames it skipped.
 /// How far behind the clock the frames are is the machine's (a slow runner's passes come 0.25 s
 /// apart, where the lag grows) and is printed, not asserted.
 #[test]
-fn x7_video_slow_passes_drop_frames_and_never_fall_behind() {
+fn x7_video_slow_passes_drop_frames_not_queue_them() {
     let tmp = tempfile::tempdir().unwrap();
     let Some(clip) = steady_clip(tmp.path()) else {
         return;
