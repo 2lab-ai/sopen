@@ -21,6 +21,10 @@ its own list again — or, inside a git work tree, the **git panel** (below). `F
 to two plain lists (**dual mode**) and back. A preview is only looked at: `Enter` makes it the
 viewer.
 
+Drop a file from the desktop on a browser of this machine's folders (macOS, X11; not on Wayland,
+where the desktop sends no dropped file) and it opens as `Enter` would; a folder dropped there is
+listed.
+
 ## The git panel
 
 In a folder inside a git work tree, rest the bar on `..` (or any folder) and the other side shows

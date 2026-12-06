@@ -1618,3 +1618,197 @@ fn x7_video_transport_keys_in_the_browsers_view() {
         "at the last frame:\n{screen}"
     );
 }
+
+// ---- PL-loop-list (17 §5–§6) in the terminal ----
+
+/// 12 s of 160 × 90 at 10 fps whose frame `n` is grey `2n` (FFV1) with a tone (PCM): long enough
+/// for resume's 5 s guards at both ends.
+fn twelve_seconds(dir: &Path) -> Option<PathBuf> {
+    let tools = fixtures::tools()?;
+    let path = dir.join("twelve.mkv");
+    let picture = "color=black:s=160x90:r=10:d=12,format=rgb24,geq=r='2*N':g='2*N':b='2*N'";
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        picture,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=12",
+        "-c:v",
+        "ffv1",
+        "-pix_fmt",
+        "bgr0",
+        "-c:a",
+        "pcm_s16le",
+    ];
+    fixtures::make(&tools, &args, &path);
+    Some(path)
+}
+
+/// 17 §5's A-B loop in a terminal (A3, a local screen): a playback started inside the selection
+/// loops it — from In again — its sound to a recorder; one started outside plays on past Out.
+#[test]
+fn x7_video_pl_loop_the_selection_on_a_local_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = ten_seconds(tmp.path()) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let (mut b, _tape, _bytes) = video_backend(100, 20, Some(Screen::Local));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    win.select(1.2, 1.0, 2.0);
+    let space = pressed(&mut b, KeyCode::Char(' '));
+    passes(&mut b, &mut win, space, gap, |_, w| w.plays() >= 2);
+    assert_eq!(win.played_from(), (1.0, true), "from In again");
+    let space = pressed(&mut b, KeyCode::Char(' '));
+    passes(&mut b, &mut win, space, gap, |_, w| w.player().is_none());
+    win.select(0.2, 1.0, 2.0);
+    let plays = win.plays();
+    let space = pressed(&mut b, KeyCode::Char(' '));
+    passes(&mut b, &mut win, space, gap, |_, w| w.playhead() > 2.3);
+    assert_eq!(win.plays(), plays + 1, "on past Out");
+    assert_eq!(win.played_from(), (0.2, false));
+    assert!(output.opens.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+/// 17 §7 A5 for resume (10 §8): on a remote screen a file opened again shows the paused frame
+/// where it was left, said on its status row — no player, no audio output opened.
+#[test]
+fn x7_video_pl_resume_a5_on_a_remote_screen_the_paused_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = twelve_seconds(tmp.path()) else {
+        return;
+    };
+    let state = tmp.path().join("state");
+    let stat = std::fs::metadata(&clip).unwrap();
+    let key = crate::gui::media::resume::Key {
+        host: crate::cache::LOCAL_HOST.to_string(),
+        path: clip.to_str().unwrap().to_string(),
+        size: stat.len(),
+        mtime: stat.modified().unwrap(),
+    };
+    let now = std::time::SystemTime::now();
+    crate::gui::media::resume::write(&state, &key, Some(6.0), now).unwrap();
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    win.resume_in(&state);
+    let (mut b, _tape, bytes) = video_backend(100, 20, Some(Screen::Remote));
+    passes(
+        &mut b,
+        &mut win,
+        vec![],
+        Duration::from_millis(5),
+        |b, w| {
+            w.looked()
+                && w.frame_ready()
+                && video_region(b).is_some_and(|(_, f)| index_of_2n(f.pixels.as_raw()) == 60)
+        },
+    );
+    assert_eq!(win.playhead(), 6.0);
+    assert_eq!(
+        win.status(),
+        ("resumed at 0:06 · Home: from the start".to_string(), false)
+    );
+    assert!(status_row(&bytes, (100, 20)).contains("resumed at 0:06"));
+    assert_eq!((win.plays(), win.player()), (0, None), "nothing plays");
+    assert_eq!(output.opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A folder of two videos of other sizes with an image between, in the list's order a, b, c.
+fn two_videos(root: &Path) -> bool {
+    std::fs::create_dir_all(root).unwrap();
+    if indexed(root, (160, 90), false).is_none() {
+        return false;
+    }
+    std::fs::rename(root.join("clip-160x90.mkv"), root.join("a.mkv")).unwrap();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
+        .save(root.join("b.png"))
+        .unwrap();
+    indexed(root, (128, 72), false).unwrap();
+    std::fs::rename(root.join("clip-128x72.mkv"), root.join("c.mkv")).unwrap();
+    true
+}
+
+/// 17 §5's `<` / `>` in a video's view in the browser, in the terminal (A3), as the terminal
+/// sends `>` (its character): the folder's next video — the image skipped — its frame and status
+/// row on screen; on a remote screen (A5) the same, nothing played: its first frame, the screen
+/// named on its status row.
+#[test]
+fn x7_video_pl_step_in_the_browsers_view_local_and_remote() {
+    for screen in [Screen::Local, Screen::Remote] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("videos");
+        if !two_videos(&root) {
+            return;
+        }
+        let fx = kitty::browser_on(tmp, root);
+        let (mut b, tape, bytes) = super::backend(&fx, 100, 30, false);
+        {
+            let mut s = tape.0.borrow_mut();
+            s.graphics = true;
+            s.cell = Some((8, 16));
+            s.stop = Some(libc::SIGTERM);
+        }
+        b.screen_in_force = Some(InForce {
+            screen,
+            source: Source::Variable,
+        });
+        let keys = vec![
+            plain(KeyCode::Down),
+            plain(KeyCode::Enter),
+            plain(KeyCode::Char('>')),
+        ];
+        assert_eq!(
+            super::play(&mut b, &tape, &fx, keys),
+            End::Signal(libc::SIGTERM)
+        );
+        let text = bytes.text();
+        let mut vt = Vt::new(100, 30);
+        vt.feed(&text.as_bytes()[..text.rfind(LEAVE).unwrap()]);
+        let screen_text = vt.text();
+        let status = vt.row(row_with(&vt, 30, "128×72"));
+        assert!(
+            !screen_text.contains("160×90"),
+            "{screen:?}: stepped:\n{screen_text}"
+        );
+        assert!(
+            status.contains("remote") == (screen == Screen::Remote),
+            "{screen:?}: {status:?}"
+        );
+        assert!(
+            screen_text.contains("Play"),
+            "{screen:?}: not playing:\n{screen_text}"
+        );
+    }
+}
+
+/// The window-level half of A5's step: on a remote screen `>` asks the host for the next file
+/// and nothing plays.
+#[test]
+fn x7_video_pl_step_a5_asks_the_host_and_plays_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = indexed(tmp.path(), (160, 90), true) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let (mut b, _tape, _bytes) = video_backend(100, 20, Some(Screen::Remote));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    let step = pressed(&mut b, KeyCode::Char('>'));
+    b.pass(&mut win, step).unwrap();
+    assert_eq!(Window::take_step(&mut win), Some(1));
+    let step = pressed(&mut b, KeyCode::Char('<'));
+    b.pass(&mut win, step).unwrap();
+    assert_eq!(Window::take_step(&mut win), Some(-1));
+    assert_eq!((win.plays(), win.player()), (0, None));
+    assert_eq!(output.opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

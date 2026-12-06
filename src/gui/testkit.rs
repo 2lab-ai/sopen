@@ -108,6 +108,22 @@ pub struct Driver {
     pub winit_lists: usize,
     /// What was measured, as the shell keeps it ([`super::display::Rooms`]).
     pub rooms: super::display::Rooms,
+    /// Files the next pass has dropped on the window ([`Driver::drop_file`]).
+    dropped: Vec<egui::DroppedFileHandle>,
+}
+
+/// A file dropped on the window, as egui-winit hands winit's `DroppedFile` over: its path.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
 }
 
 /// The test kit's platform ([`super::display::Screen`]), for the sequence the shell runs
@@ -294,7 +310,16 @@ impl Driver {
             screens: Vec::new(),
             winit_lists: 0,
             rooms: super::display::Rooms::default(),
+            dropped: Vec::new(),
         }
+    }
+
+    /// One pass in which `path` is dropped on the window (17 §5: macOS and X11 send it, winit's
+    /// `DroppedFile`, as `RawInput::dropped_files`).
+    pub fn drop_file<W: Window>(&mut self, win: &mut W, path: &std::path::Path) {
+        self.dropped
+            .push(std::sync::Arc::new(Dropped(path.to_path_buf())));
+        self.frame(win, Vec::new(), Modifiers::NONE);
     }
 
     /// What the windows full screen this pass measure of their displays ([`Driver::measures`]),
@@ -350,6 +375,7 @@ impl Driver {
             max_texture_side: Some(8192),
             events: all,
             focused: self.focused,
+            dropped_files: std::mem::take(&mut self.dropped),
             ..Default::default()
         };
         let delivered = self.shell && std::mem::take(&mut self.close_pending);

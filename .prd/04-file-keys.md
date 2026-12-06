@@ -66,8 +66,9 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
   exactly, Mono → Stereo), PgUp / PgDn the chapters, Home / End the first and the last frame, each with
   no modifier (Shift+PgUp/PgDn and Shift+arrows are a terminal's scrollback), and the speed from typed
   text (rule 2): `[ ] { } \` and `₩`, the character whatever the layout and the Shift or Option that
-  typed it (with Cmd/Ctrl no text comes). The table has no viewer row for a letter or for any of these
-  keys (`keys.rs:616-624`), so none collides.
+  typed it (with Cmd/Ctrl no text comes) — and, typed too, `<` / `>` the folder's previous / next video
+  or sound (PL-loop-list, 17 §5; 08 §4a's step rules). The table has no viewer row for a letter or for
+  any of these keys (`keys.rs:616-624`), so none collides.
 
 ## 3. Matching keys
 

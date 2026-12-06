@@ -3,7 +3,8 @@
 //! `<cache>/.backup/<host>/<abs path>.<UTC stamp>`, image and hex edits under `<cache>/.edits`,
 //! exports under `<cache>/.exports`, session copies under `<cache>/.sessions` (spec §5), files at
 //! a revision and diffs under `<cache>/.revisions` ([`RevisionSpace`], 03 §6.2–§6.3), and the
-//! state dir (ssh control sockets, `usage.jsonl`). What
+//! state dir (ssh control sockets, `usage.jsonl`, the media windows' places `resume.json` and its
+//! `resume.lock`: `gui::media::resume`). What
 //! sopen knows about a copy lives apart from the mirrored tree, under `<cache>/.meta` (see
 //! [`Claim`]): the record of what the copy held when fetched or saved, and the session lock. `SOPEN_CACHE_DIR` /
 //! `SOPEN_STATE_DIR` override both. What sopen creates under the cache is the owner's only
@@ -171,8 +172,8 @@ pub fn backup_path(cache: &Path, host: &str, abs: &str, at: SystemTime) -> PathB
 /// for every copy. Whoever unlinks a lock's path does so before this drops, while it is held.
 /// Every `flock` sopen takes is taken here ([`Locked::try_take`], [`Locked::take`]), so none
 /// can be taken and then let go only by closing: the cache's own, a journal's
-/// (`journal::Disk::lock`), the F-key switch's (`fnkeys`) and a binary save's and its sweep's
-/// (`gui::binary`). Clippy refuses `File`'s lock methods and `libc::flock` anywhere else
+/// (`journal::Disk::lock`), the F-key switch's (`fnkeys`), a binary save's and its sweep's
+/// (`gui::binary`) and the media windows' places' (`gui::media::resume`). Clippy refuses `File`'s lock methods and `libc::flock` anywhere else
 /// (`clippy.toml`).
 #[derive(Debug)]
 pub(crate) struct Locked(File);

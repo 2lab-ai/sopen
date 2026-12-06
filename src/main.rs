@@ -1855,7 +1855,7 @@ fn open_in_window(
     }
     let known = place.display(abs);
     let origin = place.into_origin(abs, at, dirs);
-    let outcome = open_copy(kind, origin, &local, &known, &dirs.cache, &hooks, notices)?;
+    let outcome = open_copy(kind, origin, &local, &known, dirs, &hooks, notices)?;
     rec.action = Some(outcome.action());
     rec.conflict = outcome.conflict;
     match outcome.refused {
@@ -1917,7 +1917,14 @@ fn open_streamed(
             gui::image::open_stream(origin, source, &dirs.cache, hooks, Vec::new(), switch, walk)?
         }
         gui::streamed::Standalone::Media { origin, source } => {
-            gui::media::open_stream(origin, source, &dirs.cache, hooks, Vec::new())?
+            // `<` / `>` walk the folder over connections of the file's own host (17 §5).
+            let walk = gui::image::walk::Walk::remote_media(
+                dial.clone(),
+                spec.label(),
+                dirs.cache.clone(),
+                hooks.clone(),
+            );
+            gui::media::open_stream(origin, source, &dirs.cache, &dirs.state, hooks, Some(walk))?
         }
         gui::streamed::Standalone::NotMedia { size } => {
             // A `.ts` ffprobe does not read as media: the binary dialog, as any other file, on
@@ -1944,17 +1951,19 @@ fn open_copy(
     origin: gui::Origin,
     local: &Path,
     known: &str,
-    cache: &Path,
+    dirs: &Dirs,
     hooks: &gui::Hooks,
     notices: Vec<String>,
 ) -> Result<gui::Outcome> {
+    let cache = &dirs.cache;
     if kind == Kind::Image {
         let bytes = std::fs::read(local).with_context(|| format!("cannot read {known}"))?;
         let file = gui::image::ImageFile::new(origin, bytes, cache);
         gui::image::open(file, hooks, notices)
     } else {
-        // Names the file by its origin, which is `known`.
-        gui::media::open(origin, local, cache, hooks, notices)
+        // Names the file by its origin, which is `known`; its place kept in the state folder
+        // (17 §5's resume).
+        gui::media::open(origin, local, cache, &dirs.state, hooks, notices)
     }
 }
 
@@ -2419,7 +2428,11 @@ mod tests {
             let abs = format!("/data/{name}");
             let (origin, hooks) = boxed(&abs);
             let known = format!("box:{abs}");
-            let e = open_copy(kind, origin, &copy, &known, &cache, &hooks, Vec::new())
+            let dirs = Dirs {
+                cache: cache.clone(),
+                state: tmp.path().join("state"),
+            };
+            let e = open_copy(kind, origin, &copy, &known, &dirs, &hooks, Vec::new())
                 .expect_err("nothing to open");
             let said = format!("{e:#}");
             assert!(

@@ -112,7 +112,8 @@ pub(crate) const CROP_AND_CUT_IN_THE_WINDOW: &str = "crop and cut: F12 in the wi
 pub(crate) const PLAYS_IN_THE_WINDOW: &str = "F12 plays it in the window";
 /// The media window's keys that are not F-keys, for its key help (F1, 08 §4a): a video's view
 /// keys first, then playback's — the player's of 17 §5 among them, each one a terminal delivers
-/// too (none window-only). `one`: a window of its own (1 is 100 % there). One text in both
+/// too, and dropping a file, which only a window gets (said so, and not on Wayland, where winit
+/// sends no dropped file). `one`: a window of its own (1 is 100 % there). One text in both
 /// backends (T27): Space's two meanings, a terminal's on a remote screen [`PLAYS_IN_THE_WINDOW`]
 /// (X7-video).
 fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
@@ -127,7 +128,11 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
                 "Space",
                 "Play, pause (in a terminal on a remote screen: F12 plays it in the window)",
             ),
-            ("Shift+L", "Loop on, off (a video loops by default)"),
+            (
+                "Shift+L",
+                "Loop on, off (a video loops by default; played from inside the selection, \
+                 the selection loops)",
+            ),
             ("← → · Shift · Alt", "Back, on 1 s · 5 s · a frame"),
             (
                 "PgUp · PgDn",
@@ -145,6 +150,15 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
             ),
             ("I · O", "The selection starts, ends at the playhead"),
             ("E", "Export In–Out (and the crop) into a new file"),
+            (
+                "< · >",
+                "The folder's video or sound before, after (typed; the list's order)",
+            ),
+            (
+                "Drop a file",
+                "Opens it in place of this one — in a window of its own, a video or sound (in \
+                 the window; not on Wayland)",
+            ),
         ]
         .map(|(k, w)| (k.to_string(), w.to_string())),
     );
@@ -177,6 +191,9 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 static VOLUME: AtomicU32 = AtomicU32::new(100);
 /// What one press of ↑ or ↓ changes the volume by, in percent.
 const VOLUME_STEP: i64 = 5;
+/// The shortest selection a playback loops (seconds, 17 §5): a shorter one plays as from
+/// outside it — looping it would start the decoders again every few frames.
+const SHORTEST_LOOP: f64 = 0.5;
 /// PgUp / PgDn on a file without chapters: back and on by this much (seconds).
 const NO_CHAPTERS_STEP: f64 = 60.0;
 /// PgUp more than this far (seconds) into a chapter goes back to its start; within it, to the
@@ -193,11 +210,20 @@ fn speed_words(speed: f64) -> String {
     format!("speed {}×", n.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// The speed's typed characters of the pass, in order, each taken out of the text it came in
+/// What `<` and `>` are typed as (17 §5): the folder's previous and next video or sound.
+const STEP_KEYS: [char; 2] = ['<', '>'];
+
+/// The pass's `<` / `>` (17 §5), typed ([`typed_of`]).
+pub(crate) fn typed_steps(ctx: &egui::Context) -> Vec<char> {
+    typed_of(ctx, &STEP_KEYS)
+}
+
+/// The pass's typed characters among `keys`, in order, each taken out of the text it came in
 /// (17 §3 rule 5: punctuation is read from the text both backends send — `{` comes with Shift
-/// in the window and without it in a terminal, a layout may type `[` with Option — and what an
-/// input method commits, as the browser's keys read it). None while a text field has the typing.
-fn typed_speed(ctx: &egui::Context) -> Vec<char> {
+/// in the window and without it in a terminal, a layout may type `[` with Option, egui has no
+/// key for `<` — and what an input method commits, as the browser's keys read it). None while a
+/// text field has the typing.
+fn typed_of(ctx: &egui::Context, keys: &[char]) -> Vec<char> {
     if ctx.egui_wants_keyboard_input() {
         return Vec::new();
     }
@@ -209,11 +235,11 @@ fn typed_speed(ctx: &egui::Context) -> Vec<char> {
                 return true;
             };
             text.retain(|c| {
-                let speed = SPEED_KEYS.contains(&c);
-                if speed {
+                let key = keys.contains(&c);
+                if key {
                     typed.push(c);
                 }
-                !speed
+                !key
             });
             !text.is_empty()
         });
@@ -1321,11 +1347,13 @@ fn apply_state(timeline: &mut Timeline, media: &Media, hooks: &Hooks) -> Result<
 
 /// Opens the media file: the window, or the windowless `SOPEN_AUTOEXPORT` / `SOPEN_AUTOSAVE`
 /// run. `notices` (where earlier copies' unsaved edits went) are shown whole in the window's
-/// rows.
+/// rows. `state`: sopen's state folder, where the file's place is kept (17 §5's resume). A file
+/// on this machine walks its folder with `<` / `>` (17 §5).
 pub fn open(
     origin: Origin,
     local: &Path,
     cache: &Path,
+    state: &Path,
     hooks: &Hooks,
     notices: Vec<String>,
 ) -> Result<Outcome> {
@@ -1334,34 +1362,150 @@ pub fn open(
     // The file as its owner knows it: `local` may be its copy in sopen's cache.
     let shown = origin.display();
     let media = Media::unplanned(&ffmpeg::resolve()?, &Input::path(local), &name, &shown)?;
-    open_media(origin, media, cache, hooks, notices)
+    let fresh = Fresh::new(Some(state.to_path_buf()), hooks);
+    let walk = (origin.is_local())
+        .then(|| super::image::walk::Walk::local_media(cache.to_path_buf(), hooks.clone()));
+    open_media(origin, media, cache, hooks, notices, (fresh, walk))
 }
 
 /// [`open`] for a remote file read through `source` (06 §7.4, [`Media::stream`]): nothing is
 /// fetched first. The route that opens a remote video or sound as a stream calls this, as
 /// [`embed_stream`] for a window the file browser hosts. Save renders from the stream's
-/// `render` URL and keeps the original as a hard link beside it (07 §5.3, §9).
+/// `render` URL and keeps the original as a hard link beside it (07 §5.3, §9). `walk`: how `<` /
+/// `>` reach the file's folder on its host (17 §5).
 pub fn open_stream(
     origin: Origin,
     source: Source,
     cache: &Path,
+    state: &Path,
     hooks: &Hooks,
-    notices: Vec<String>,
+    walk: Option<super::image::walk::Walk>,
 ) -> Result<Outcome> {
     let (_, name) = origin.parent();
     sweep(cache);
     let media = Media::stream(source, &name, &origin.display())?;
-    open_media(origin, media, cache, hooks, notices)
+    let fresh = Fresh::new(Some(state.to_path_buf()), hooks);
+    open_media(origin, media, cache, hooks, Vec::new(), (fresh, walk))
+}
+
+/// What every media window of its own is given besides its file — the first and each one `<` /
+/// `>` or a drop opens in it (17 §5): where its sound goes, where the volume is kept, the state
+/// folder its place is kept in and whether a hook drives the run.
+#[derive(Clone)]
+pub struct Fresh {
+    sink: Sink,
+    volume: &'static AtomicU32,
+    resume_dir: Option<PathBuf>,
+    scripted: bool,
+}
+
+impl Fresh {
+    /// A window of its own as `sopen` opens it: the output device, the run's volume, its place
+    /// kept in `state` — not under `SOPEN_STATE`'s `t=`, whose place is the state's — and
+    /// `hooks` saying whether the run is scripted.
+    pub fn new(state: Option<PathBuf>, hooks: &Hooks) -> Self {
+        Fresh {
+            sink: Sink::Device,
+            volume: &VOLUME,
+            resume_dir: state.filter(|_| hooks.state.t.is_none()),
+            scripted: hooks.scripted(),
+        }
+    }
+
+    /// Tests: a window's sound to `sink`, the volume kept in `volume`.
+    #[cfg(test)]
+    pub(crate) fn with(sink: Sink, volume: &'static AtomicU32, state: Option<PathBuf>) -> Self {
+        Fresh {
+            sink,
+            volume,
+            resume_dir: state,
+            scripted: false,
+        }
+    }
+
+    fn give(&self, window: &mut MediaWindow) {
+        window.sink = self.sink;
+        window.volume = self.volume;
+        window.resume_dir = self.resume_dir.clone();
+        window.scripted = self.scripted;
+    }
+}
+
+/// A local video or sound at `abs` for a walk's step (17 §5), probed on its worker: its origin
+/// on this machine and the probe.
+pub(crate) fn read_local(abs: &str) -> Result<(Origin, Media)> {
+    use crate::remote::RemoteFs as _;
+    let mut fs = crate::remote::LocalFs::new();
+    let at = fs.stat(abs)?;
+    let name = crate::remote::split_parent(abs).1.to_string();
+    let media = Media::unplanned(
+        &ffmpeg::resolve()?,
+        &Input::path(Path::new(abs)),
+        &name,
+        abs,
+    )?;
+    Ok((
+        Origin::new(Box::new(fs), None, None, abs.to_string(), at),
+        media,
+    ))
+}
+
+/// A remote video or sound at `abs` on `label`'s host for a walk's step (17 §5): a stream of its
+/// own on a connection `dial` makes, probed through its byte server (06 §7.4) — read where it
+/// is, nothing fetched.
+pub(crate) fn read_remote(
+    dial: &super::browser::Connect,
+    label: &str,
+    abs: &str,
+) -> Result<(Origin, Media)> {
+    let kind = crate::kind::by_extension(abs).unwrap_or(crate::kind::Kind::Video);
+    let opened = super::streamed::standalone(dial()?, label, abs, kind, 0, dial.clone())?;
+    let super::streamed::Standalone::Media { origin, source } = opened else {
+        bail!("not a video or a sound");
+    };
+    let name = crate::remote::split_parent(abs).1.to_string();
+    let media = Media::stream(source, &name, &origin.display())?;
+    Ok((origin, media))
+}
+
+/// The window of a video or a sound a walk's step read ([`read_local`], [`read_remote`]), made
+/// on the frame as [`open`] makes it, given `fresh`, with how its writes end.
+pub(crate) fn walked(
+    origin: Origin,
+    media: Media,
+    cache: &Path,
+    fresh: &Fresh,
+) -> super::image::walk::Opened {
+    let title = origin.display();
+    let mut window = hosted_window(origin, media, cache, Vec::new());
+    window.unplanned = true;
+    fresh.give(&mut window);
+    let mut settle = window.settle_after();
+    // A file a step reached that cannot be shown after all is said in place (08 §4a,
+    // `walk::Walking`): its failure is not the run's.
+    let settle = Box::new(move |wait| {
+        settle(wait).map(|outcome| Outcome {
+            failed: None,
+            ..outcome
+        })
+    });
+    super::image::walk::Opened {
+        window: Box::new(window),
+        title,
+        settle,
+    }
 }
 
 /// The window (or the windowless `SOPEN_AUTOEXPORT` / `SOPEN_AUTOSAVE` run) for `media`, probed
-/// and not planned yet.
+/// and not planned yet: walking its folder with `<` / `>` where a walk is given, each window
+/// given `fresh`.
 fn open_media(
     origin: Origin,
     mut media: Media,
     cache: &Path,
     hooks: &Hooks,
     notices: Vec<String>,
+    (fresh, walk): (Fresh, Option<super::image::walk::Walk>),
 ) -> Result<Outcome> {
     // A window works out how Save and Export render the file itself, off its frames (02 §6:
     // for a video above 8 bits that asks ffmpeg); the windowless runs need it now.
@@ -1444,14 +1588,29 @@ fn open_media(
     window.ask_close = state.ask_close;
     window.loading = state.loading;
     // A scripted run's edits are its state's, not the owner's: nothing of them is kept (07 §3).
-    window.scripted = hooks.scripted();
+    fresh.give(&mut window);
     window.save_as_hook = save_as_hook();
     let mut settle = window.settle_after();
-    let run = super::run_window(&title, size, window, hooks);
     // Never exit with a write in flight without its outcome on the terminal, nor before
-    // Discard's end of the journal is on disk.
-    let outcome = settle(true).unwrap_or_default();
-    run?;
+    // Discard's end of the journal is on disk — of any file the window showed.
+    let outcome = match walk {
+        Some(walk) => {
+            let abs = window.home.1.clone();
+            let walk = walk.with_media(fresh);
+            let (walking, settles) =
+                super::image::walk::Walking::new(Box::new(window), abs, walk, settle);
+            let run = super::run_window(&title, size, walking, hooks);
+            let outcome = super::image::walk::settle_all(&settles, true);
+            run?;
+            outcome
+        }
+        None => {
+            let run = super::run_window(&title, size, window, hooks);
+            let outcome = settle(true).unwrap_or_default();
+            run?;
+            outcome
+        }
+    };
     // The window found it cannot show the file: the open failed, as a file ffprobe cannot read
     // fails it.
     if let Some(why) = &outcome.failed {
@@ -2179,6 +2338,11 @@ struct MediaWindow {
     span: bool,
     /// Playback starts again at the end (`Shift+L`, 08 §4a): on by default for a video.
     looping: bool,
+    /// The running playback loops the selection (17 §5's A-B loop): decided where the owner
+    /// starts it or moves the playhead ([`MediaWindow::start_play`], [`MediaWindow::moved`]) —
+    /// inside the selection, with the loop on — and kept by every restart after (a speed, a
+    /// decode size, a turn, the loop's own), so a whole playback stays whole.
+    looped: bool,
     /// Where the playback running now started (timeline seconds): only one that went on from
     /// there loops, so a file that ends at once is not started again and again.
     played_from: f64,
@@ -2216,6 +2380,19 @@ struct MediaWindow {
     /// Where the volume is kept, in percent: the process's [`VOLUME`] (tests give a window one
     /// of its own, so tests running at once do not move each other's).
     volume: &'static AtomicU32,
+    /// The state folder its place is kept in ([`resume`], 17 §5): its opener's, else what its
+    /// context offers at its first look ([`resume::offered`]); none, nowhere.
+    resume_dir: Option<PathBuf>,
+    /// Its place is only read, never written: a scripted run's file browser offered the folder so.
+    resume_read_only: bool,
+    /// Where the window put the playhead once it had looked for its place
+    /// ([`MediaWindow::resume_once`]): until then, and while the playhead is still there,
+    /// closing keeps nothing (a window closed before it looked, or never moved, forgets
+    /// nothing either).
+    opened_at: Option<f64>,
+    /// `<` or `>` (17 §5): the folder's previous or next video or sound asked for, taken once
+    /// by its host ([`super::Window::take_step`]).
+    step: Option<i8>,
 }
 
 /// A generation written in the background: the revision it holds, and the journal it kept them in
@@ -2275,6 +2452,7 @@ impl MediaWindow {
             full: false,
             span: false,
             looping,
+            looped: false,
             played_from: 0.0,
             room: None,
             pointer_moved: None,
@@ -2290,6 +2468,10 @@ impl MediaWindow {
             speed: 1.0,
             muted: false,
             volume: &VOLUME,
+            resume_dir: None,
+            resume_read_only: false,
+            opened_at: None,
+            step: None,
             save_off,
             at_revision: false,
             write_soon: false,
@@ -2648,6 +2830,8 @@ impl MediaWindow {
     /// length: what a far scrub costs is read from there). Its `ready` is the frame there, or
     /// the sound from there once playback goes on.
     fn moved(&mut self, t: f64) {
+        // A playback going on from there loops the selection only if `t` is inside it (17 §5).
+        self.looped = self.loops_at(t);
         let Some(source) = self.stream() else {
             return;
         };
@@ -2702,12 +2886,62 @@ impl MediaWindow {
         }
     }
 
+    /// The selection a playback may loop (17 §5's A-B loop): one at least [`SHORTEST_LOOP`]
+    /// long — a shorter one would start the decoders again every few frames.
+    fn loopable(&self) -> Option<(Tick, Tick)> {
+        let tl = &self.timeline;
+        (self.selection()).filter(|(a, b)| tl.secs(b - a) >= SHORTEST_LOOP - 1e-9)
+    }
+
+    /// Whether a playback the owner starts at `t` loops the selection (17 §5's A-B loop): the
+    /// loop on and `t` inside a selection that may be looped ([`MediaWindow::loopable`]).
+    fn loops_at(&self, t: f64) -> bool {
+        let tick = self.timeline.tick(t);
+        self.looping && (self.loopable()).is_some_and(|(a, b)| (a..b).contains(&tick))
+    }
+
+    /// The selection the running playback plays to and loops (17 §5), while it loops one.
+    fn loop_span(&self) -> Option<(Tick, Tick)> {
+        self.loopable().filter(|_| self.looped && self.looping)
+    }
+
+    /// Where `player` is on the timeline now: its clock, never past its own end — a looped
+    /// selection's Out (17 §5), which its picture never passed — nor the timeline's.
+    fn clock_of(&self, player: &Player) -> f64 {
+        player
+            .clock(Instant::now())
+            .min(player.end())
+            .min(self.length())
+    }
+
+    /// The selection was cleared (Esc) or made too short (I / O) while a playback loops it (17
+    /// §5): it plays on from the playhead as a whole playback, through `play()` (17 §3 rule 3) —
+    /// as Delete leaves it — and no selection made later is looped by it.
+    fn unloop(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.looped) {
+            return;
+        }
+        if let Some(player) = self.player.take() {
+            self.marks.t = self.clock_of(&player);
+            drop(player);
+            self.play(ctx);
+        }
+    }
+
+    /// Space, or the transport's Play: a playback the owner starts, which loops the selection
+    /// if it starts inside it ([`MediaWindow::loops_at`]).
+    fn start_play(&mut self, ctx: &egui::Context) {
+        self.looped = self.loops_at(self.marks.t);
+        self.play(ctx);
+    }
+
     /// What a playback from timeline tick `from` reads: the edit list's pieces of the source from
-    /// there, its picture at the decode size, its sound, at the window's speed.
+    /// there — to the selection's end while it loops it ([`MediaWindow::loop_span`]) — its
+    /// picture at the decode size, its sound, at the window's speed.
     fn play_source(&self, from: Tick) -> playback::Source {
         let (tl, media) = (&self.timeline, &self.media);
-        let pieces: Vec<Piece> = tl
-            .from(from)
+        let upto = self.loop_span().map_or(tl.len(), |(_, out)| out);
+        let pieces: Vec<Piece> = timeline::extract(tl.clips(), from.clamp(0, upto), upto)
             .iter()
             .map(|c| Piece {
                 start: media.origin() + tl.secs(c.start),
@@ -2716,7 +2950,7 @@ impl MediaWindow {
             .collect();
         playback::Source {
             input: media.input.clone(),
-            duration: self.length(),
+            duration: tl.secs(upto),
             video: self.decode.map(|size| (size, media.fps)),
             audio: media.has_audio,
             pieces,
@@ -2753,12 +2987,20 @@ impl MediaWindow {
         {
             self.plays += 1;
         }
+        // A playback that loops a selection gone (cleared, made short, an edit's undo): whole
+        // from here on, so a selection made later is looped only by one started inside it.
+        self.looped &= self.loop_span().is_some();
         let length = self.length();
-        let from = if self.marks.t >= length - 0.05 {
+        let mut from = if self.marks.t >= length - 0.05 {
             0
         } else {
             self.timeline.tick(self.marks.t)
         };
+        // Looping the selection, from its start where the playhead is out of it now (an In or
+        // an Out set since, while it played).
+        if let Some((a, b)) = self.loop_span().filter(|(a, b)| !(*a..*b).contains(&from)) {
+            from = a.min(b);
+        }
         let t0 = self.timeline.secs(from);
         let media = &self.media;
         let src = self.play_source(from);
@@ -2791,7 +3033,7 @@ impl MediaWindow {
             self.unasked();
         }
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             let (shown, dropped) = player.stats();
             crate::debug!(
                 "paused at {:.3}: {shown} frames shown, {dropped} dropped",
@@ -2832,10 +3074,12 @@ impl MediaWindow {
             self.player = None;
             self.marks.t = pump.position;
             // Looping (08 §4a): from the start again — not after a failure, nor after a play
-            // that never went on from where it started.
+            // that never went on from where it started — or, looping the selection (17 §5),
+            // from its In.
             let went_on = pump.position > self.played_from + 1e-3;
             if self.looping && pump.error.is_none() && went_on {
-                self.marks.t = 0.0;
+                let start = self.loop_span().map_or(0, |(a, _)| a);
+                self.marks.t = self.timeline.secs(start);
                 // What the row says (a Save's or an Export's result) stays across the restart.
                 let said = std::mem::take(&mut self.status);
                 self.play(ctx);
@@ -2952,7 +3196,7 @@ impl MediaWindow {
             return false;
         }
         if let Some(player) = &self.player {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(player);
         }
         let quarters = (want + 4 - self.media.turn()) % 4;
         let rect = self.media.video.and_then(|(w, h)| {
@@ -3348,7 +3592,7 @@ impl MediaWindow {
         let host = self.file_host();
         let first_link = !self.title_is_local() && !self.linked();
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
         }
         // A generation begun before this Save writes nothing once it takes the journal: the
         // Save's worker keeps the edits itself, first (07 §3).
@@ -4416,7 +4660,7 @@ impl MediaWindow {
         #[cfg(not(test))]
         let chooser: Box<dyn super::binary::Chooser> = Box::new(super::binary::NativeChooser);
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
         }
         let modal = SaveAs::new(job, &folder, chooser);
         self.save_as = Some((modal, close_after, self.edits().text()));
@@ -4772,7 +5016,7 @@ impl MediaWindow {
         self.scrub = Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, None);
         match self.player.take() {
             Some(player) => {
-                self.marks.t = player.clock(Instant::now()).min(self.length());
+                self.marks.t = self.clock_of(&player);
                 self.play(ctx);
             }
             None => {
@@ -4790,9 +5034,7 @@ impl MediaWindow {
     /// terminal's resize, leave no gap in the sound. Paused, as [`MediaWindow::redecode`]; a
     /// picture that cannot be decoded again starts the playback again there.
     fn redecode_keeping_sound(&mut self, ctx: &egui::Context, size: (u32, u32)) {
-        let length = self.length();
-        let Some(clock) = (self.player.as_ref()).map(|p| p.clock(Instant::now()).min(length))
-        else {
+        let Some(clock) = (self.player.as_ref()).map(|p| self.clock_of(p)) else {
             return self.redecode(ctx, size);
         };
         crate::debug!(
@@ -5037,7 +5279,7 @@ impl MediaWindow {
         if clicked && self.started {
             match playing {
                 true => self.pause(ctx),
-                false => self.play(ctx),
+                false => self.start_play(ctx),
             }
         }
     }
@@ -5125,6 +5367,13 @@ impl MediaWindow {
         // which egui's own match would take it for.
         if zoom::pressed_once(ctx, Key::L, egui::Modifiers::SHIFT) {
             self.looping = !self.looping;
+            // A playback looping the selection plays on past its Out from here (17 §5).
+            let cut_at_out = self.looped && !self.looping;
+            if let Some(player) = self.player.take_if(|_| cut_at_out) {
+                self.marks.t = self.clock_of(&player);
+                drop(player);
+                self.play(ctx);
+            }
             self.status = Status::info(match self.looping {
                 true => "loop on",
                 false => "loop off",
@@ -5154,7 +5403,7 @@ impl MediaWindow {
             if self.player.is_some() {
                 self.pause(ctx);
             } else {
-                self.play(ctx);
+                self.start_play(ctx);
             }
         }
         if plain_key(ctx, Key::I) {
@@ -5220,6 +5469,12 @@ impl MediaWindow {
             self.seek(ctx, t);
         }
         self.player_keys(ctx);
+        // The selection a playback loops cleared (Esc) or made too short (I / O) by this pass's
+        // keys: it plays on from the playhead (17 §5). (A key that started it again — Delete, an
+        // undo — went through `play()`, which dropped the loop already.)
+        if self.looped && self.loop_span().is_none() {
+            self.unloop(ctx);
+        }
     }
 
     /// The player's keys (17 §5, PL-transport), each with exactly its modifiers: ↑ / ↓ the volume
@@ -5248,7 +5503,12 @@ impl MediaWindow {
         if zoom::exactly(ctx, Key::End, none) {
             self.stop_at_the_end(ctx);
         }
-        for c in typed_speed(ctx) {
+        // `<` / `>` (17 §5): the folder's previous / next video or sound, which the window's host
+        // opens — on a remote screen too (nothing plays there either).
+        for c in typed_steps(ctx) {
+            self.step = Some(if c == '>' { 1 } else { -1 });
+        }
+        for c in typed_of(ctx, &SPEED_KEYS) {
             let speed = match c {
                 '[' => self.speed * 0.9,
                 ']' => self.speed * 1.1,
@@ -5309,7 +5569,7 @@ impl MediaWindow {
         let changed = speed != self.speed;
         self.speed = speed;
         if let Some(player) = self.player.take_if(|_| changed) {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             drop(player);
             self.play(ctx);
             if self.player.is_none() {
@@ -5395,6 +5655,78 @@ impl MediaWindow {
         self.seek(ctx, t);
         if let Some(said) = said.filter(|_| !playing || self.player.is_some()) {
             self.status = Status::info(said);
+        }
+    }
+
+    /// What the file's place is kept under ([`resume::Key`]): its host, its path, and its size and
+    /// modification time as opened (or as its last Save left them).
+    fn resume_key(&self) -> resume::Key {
+        resume::Key {
+            host: self.home.0.clone(),
+            path: self.home.1.clone(),
+            size: self.baseline.size,
+            mtime: self.baseline.mtime,
+        }
+    }
+
+    /// Resume (17 §5): once the decoders run and what an earlier session left is listed, the
+    /// file goes to where it was left — paused there, said `resumed at 12:34 · Home: from the
+    /// start` — unless a row asks something (an earlier session's journal, an interrupted Save's
+    /// file: they ask first), it is a file at a revision, or the owner played or moved it
+    /// already. Looked for once; where the playhead is then is the window's own place.
+    fn resume_once(&mut self, ctx: &egui::Context) {
+        let listed = self.at_revision || (self.recovery_started && self.recovering.is_none());
+        if self.opened_at.is_some() || !self.started || self.preview || !listed {
+            return;
+        }
+        if let Some((dir, writes)) = resume::offered(ctx).filter(|_| self.resume_dir.is_none()) {
+            (self.resume_dir, self.resume_read_only) = (Some(dir), !writes);
+        }
+        let untouched = self.player.is_none() && self.marks.t == 0.0;
+        let free = untouched && !self.at_revision && self.rows_free_of_questions();
+        let now = std::time::SystemTime::now();
+        let at = (self.resume_dir.as_deref().filter(|_| free))
+            .and_then(|dir| resume::read(dir, &self.resume_key(), self.media.duration, now));
+        // Its place in the source, where the timeline plays it (none where it was removed).
+        let tl = &self.timeline;
+        let place = at.and_then(|at| timeline::places(tl.clips(), tl.tick(at)).first().copied());
+        let Some(tick) = place else {
+            self.opened_at = Some(self.marks.t);
+            return;
+        };
+        let t = tl.secs(tick);
+        let said = format!("resumed at {} · Home: from the start", resume::clock(t));
+        self.jump(ctx, t, Some(said));
+        self.opened_at = Some(self.marks.t);
+    }
+
+    /// The file's place kept for the next open (17 §5) — the window closing, or its file
+    /// replaced by `<` / `>` or a drop: where the playhead is, in the source's seconds, if the
+    /// owner moved it since the window put it there; one within 5 s of either end forgets the
+    /// file. Never for a preview, a file at a revision, a file that could not be shown, or a
+    /// scripted run (its playhead is its state's).
+    fn keep_place(&self) {
+        let (Some(dir), Some(opened)) = (&self.resume_dir, self.opened_at) else {
+            return;
+        };
+        let read_only = self.scripted || self.resume_read_only;
+        if read_only || self.preview || self.at_revision || self.failed.is_some() {
+            return;
+        }
+        let t = match &self.player {
+            Some(player) => self.clock_of(player),
+            None => self.marks.t,
+        };
+        if t == opened {
+            return;
+        }
+        let tl = &self.timeline;
+        let tick = tl.tick(t).clamp(0, tl.len());
+        let source = tl.secs(timeline::source_at(tl.clips(), tick));
+        let at = resume::worth(source, self.media.duration).then_some(source);
+        let now = std::time::SystemTime::now();
+        if let Err(e) = resume::write(dir, &self.resume_key(), at, now) {
+            crate::debug!("the place is not kept: {e:#}");
         }
     }
 
@@ -5645,7 +5977,7 @@ impl MediaWindow {
                 if playing {
                     self.pause(&ctx);
                 } else {
-                    self.play(&ctx);
+                    self.start_play(&ctx);
                 }
             }
             if ui
@@ -6265,6 +6597,8 @@ impl Drop for MediaWindow {
         if left.is_some() {
             *self.leftover.lock().unwrap() = left;
         }
+        // Where it was left, for the next open (17 §5).
+        self.keep_place();
         // Closing (07 §3): the edits are written once more and kept, or — nothing unsaved, or
         // Discard — the journal goes. A Save still running holds the journal and settles it.
         if !saving && !self.preview {
@@ -6309,6 +6643,8 @@ impl super::Window for MediaWindow {
         }
         self.start_recovery(&ctx);
         self.poll_recovery();
+        // Where the file was left (17 §5), once what an earlier session left is listed.
+        self.resume_once(&ctx);
         self.poll_restoring(&ctx);
         // Losing the keyboard focus writes the edits at once (07 §3), on a worker.
         let focused = ctx.input(|i| i.focused);
@@ -6626,7 +6962,7 @@ impl super::Window for MediaWindow {
             self.unasked();
         }
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             self.reseek = true;
         }
         // (A preview's peaks are its preparation's, decoded nowhere: they stay.)
@@ -6664,6 +7000,47 @@ impl super::Window for MediaWindow {
 
     fn key_lines(&self) -> Vec<(String, String)> {
         key_lines(!self.audio_only(), false)
+    }
+
+    fn take_step(&mut self) -> Option<i8> {
+        self.step.take()
+    }
+
+    fn steps_media(&self) -> bool {
+        true
+    }
+
+    /// What the folder's next video or sound keeps (17 §5): a video's full screen and contain /
+    /// fill (08 §4a's step), the speed and the mute — the volume is the run's anyway.
+    fn kept(&self) -> super::Kept {
+        super::Kept {
+            full: self.full && !self.audio_only(),
+            fill: self.view.fill,
+            played: Some(super::Played {
+                speed: self.speed,
+                muted: self.muted,
+            }),
+        }
+    }
+
+    /// Told before the first pass: a sound has no full screen to keep.
+    fn keep(&mut self, kept: super::Kept) {
+        if !self.audio_only() {
+            self.full = kept.full;
+            self.view = zoom::View {
+                fill: kept.fill,
+                ..zoom::View::default()
+            };
+        }
+        if let Some(played) = kept.played {
+            self.speed = playback::speed_within(played.speed);
+            self.muted = played.muted;
+        }
+    }
+
+    /// Why a step went nowhere (17 §5, 08 §4a's rules), on its own status row.
+    fn tell(&mut self, line: Status) {
+        self.status = line;
     }
 
     /// In a terminal a video's view is cells, its frame a region (X7-video); a sound's window,
@@ -6911,6 +7288,31 @@ impl TestWindow {
     pub(crate) fn frame_ready(&self) -> bool {
         self.0.frame_ready()
     }
+
+    /// Its file's place kept in `dir` (17 §5's resume), told before its first pass.
+    pub(crate) fn resume_in(&mut self, dir: &Path) {
+        self.0.resume_dir = Some(dir.to_path_buf());
+    }
+
+    /// Whether it has looked for its file's place (17 §5).
+    pub(crate) fn looked(&self) -> bool {
+        self.0.opened_at.is_some()
+    }
+
+    /// The playhead at `t` and the selection `in_s`–`out_s` (timeline seconds), as I and O leave
+    /// them.
+    pub(crate) fn select(&mut self, t: f64, in_s: f64, out_s: f64) {
+        self.0.marks = Marks {
+            t,
+            in_s: Some(in_s),
+            out_s: Some(out_s),
+        };
+    }
+
+    /// Where the playback running now started, and whether it loops the selection (17 §5).
+    pub(crate) fn played_from(&self) -> (f64, bool) {
+        (self.0.played_from, self.0.looped)
+    }
 }
 
 #[cfg(test)]
@@ -6946,6 +7348,10 @@ impl super::Window for TestWindow {
     fn paints_cells_in(&self, ctx: &egui::Context) -> bool {
         super::Window::paints_cells_in(&self.0, ctx)
     }
+
+    fn take_step(&mut self) -> Option<i8> {
+        super::Window::take_step(&mut self.0)
+    }
 }
 
 mod file;
@@ -6955,6 +7361,7 @@ mod child;
 pub(crate) mod fixtures;
 pub mod mp3;
 pub mod preview;
+pub mod resume;
 pub mod timeline;
 pub mod wave;
 
@@ -6981,6 +7388,9 @@ mod turn_tests;
 
 #[cfg(test)]
 mod transport_tests;
+
+#[cfg(test)]
+mod loop_list_tests;
 
 #[cfg(test)]
 mod tests {

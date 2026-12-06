@@ -1783,3 +1783,24 @@ fn x7_the_dimmed_screen_has_no_picture_in_any_protocol() {
         assert!(!bytes.text().contains(LEAVE), "the terminal is kept");
     }
 }
+
+/// 17 §5's resume in a scripted run: the browser the terminal makes from HOST's state takes the
+/// run's rule for the places its media viewers keep from the browser it replaces — only read in a
+/// scripted run (`open_on` tells the first one), written otherwise.
+#[test]
+fn the_hand_back_browser_keeps_the_runs_rule_for_places() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    let root = root.to_str().unwrap().to_string();
+    for keeps in [false, true] {
+        let shared = Rc::new(RefCell::new(Browser::new(start(tmp.path(), &root, None))));
+        shared.borrow_mut().keep_places(keeps);
+        let remote = remote_for(tmp.path(), &tmp.path().join("sopen"), &root);
+        let ways = Ways::new("box", None, Some(HOSTNAME)).unwrap();
+        let mut state = state_at(Some("here"), &root);
+        state.viewer = None;
+        give_back(&shared, &remote, &ways, "box", &state.line(), false).unwrap();
+        assert_eq!(shared.borrow().keeps_places(), keeps, "keeps {keeps}");
+    }
+}

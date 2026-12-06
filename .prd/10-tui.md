@@ -573,6 +573,13 @@ alike — and the help, one text in both backends (T27), says `in the window` on
   nothing; PgUp / PgDn and Home / End move the paused frame (17 §7 A5: no player, no audio output
   opened — `term/tests/video.rs`, `x7_video_transport_…`). F1's lines for them are the window's,
   none window-only (T27).
+- **PL-loop-list in a terminal** (17 §5–§6): the selection's loop and resume act as in the window —
+  a playback started inside the selection loops it on a local screen; a file opened again shows the
+  paused frame where it was left and says `resumed at …`, on a remote screen too, where nothing plays
+  and no audio output is opened (17 §7 A5). `<` / `>` arrive as their characters (`term_input`'s
+  text) and step the browser's view to the folder's previous / next video or sound, on a remote screen
+  too (its paused frame — the first, or where resume puts it — nothing played). Dropping a file is window-only: a terminal is sent none; F1's
+  `Drop a file` line says `in the window; not on Wayland` (T27).
 
 ## 9. Keys in a terminal (T7, T9, T25, T26, T33)
 

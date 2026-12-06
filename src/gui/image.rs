@@ -4578,6 +4578,7 @@ impl super::Window for ImageWindow {
         super::Kept {
             full: self.full,
             fill: self.view.fill,
+            played: None,
         }
     }
 
@@ -4754,6 +4755,10 @@ pub struct Broken {
     full: bool,
     fill: bool,
     step: Option<i8>,
+    /// A video or a sound of a media walk's (17 §5): `<` / `>` step on, typed, not ← / →.
+    typed: bool,
+    /// What the video or sound before it played at (17 §5): given on to the next one.
+    played: Option<super::Played>,
     /// What its host told it ([`super::Window::tell`]), after the reason on the status row.
     told: Option<String>,
     /// What `N` / `Shift+N` said (17 §4), after that.
@@ -4768,8 +4773,18 @@ impl Broken {
             full: false,
             fill: false,
             step: None,
+            typed: false,
+            played: None,
             told: None,
             said: Status::default(),
+        }
+    }
+
+    /// A video or a sound a media walk reached that cannot be shown (17 §5): `<` / `>` step on.
+    pub fn typed(title: String, why: String) -> Self {
+        Self {
+            typed: true,
+            ..Self::new(title, why)
         }
     }
 }
@@ -4783,8 +4798,13 @@ impl super::Window for Broken {
             self.full = false;
         }
         for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
-            if zoom::exactly(&ctx, key, egui::Modifiers::NONE) {
+            if !self.typed && zoom::exactly(&ctx, key, egui::Modifiers::NONE) {
                 self.step = Some(step);
+            }
+        }
+        if self.typed {
+            for c in super::media::typed_steps(&ctx) {
+                self.step = Some(if c == '>' { 1 } else { -1 });
             }
         }
         if let Some(said) = super::display::keys(&ctx, self.full) {
@@ -4851,12 +4871,14 @@ impl super::Window for Broken {
         super::Kept {
             full: self.full,
             fill: self.fill,
+            played: self.played,
         }
     }
 
     fn keep(&mut self, kept: super::Kept) {
         self.full = kept.full;
         self.fill = kept.fill;
+        self.played = kept.played;
     }
 
     fn tell(&mut self, line: Status) {

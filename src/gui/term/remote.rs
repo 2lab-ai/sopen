@@ -495,6 +495,8 @@ fn give_back(
     let state = state.rewritten(|place| ways.back(place))?;
     let start = (remote.fresh)().map_err(|e| format!("{e:#}"))?;
     let mut fresh = Browser::new(start);
+    // The run's rule for resume's places (17 §5): the browser it replaces was told it.
+    fresh.keep_places(shared.borrow().keeps_places());
     fresh.give_state(state)?;
     remote.made.borrow_mut().push(fresh.leftovers());
     let mut old = std::mem::replace(&mut *shared.borrow_mut(), fresh);

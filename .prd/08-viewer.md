@@ -129,8 +129,9 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 
 Extensions of scope item 12 ([`17-player.md`](17-player.md)), each landing with its 17 §9 unit: moving the
 window or its full screen to another display (PL-display, below), full screen across all of them
-(PL-span) and the volume, mute, chapters, start / end and speed (PL-transport, below) are built; the
-other player features of 17 §5 are planned.
+(PL-span), the volume, mute, chapters, start / end and speed (PL-transport, below) and the
+selection's loop, `<` / `>`, resume and a dropped file (PL-loop-list, below) are built; the other
+player features of 17 §5 are planned.
 
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
@@ -213,6 +214,13 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   nor after a play that never went on from where it started. **`Shift+L`** (mpv's loop-file key; `L`
   turns) turns it off and on, said on the status row (`loop off`, `loop on`); off, playback stops at the
   last frame. A sound alone does not loop until `Shift+L` (message 35 names video).
+  **A playback started inside the selection loops the selection** (17 §5's A-B loop, PL-loop-list):
+  with the loop on, Space (or Play) with the playhead between In and Out — or the playhead moved there
+  while it plays — plays In → Out and from In again; started outside it, the whole plays as before, so
+  a selection made for a cut never changes Space from elsewhere, and a restart inside it (a speed, a
+  turn) keeps a whole playback whole. A selection shorter than half a second is never looped (it
+  plays as from outside it). `Shift+L` off while it loops the selection, or the selection cleared
+  (Esc), plays on from the playhead past Out, as Delete does.
 - **The player's keys** (PL-transport, 17 §5, scope item 12) in the media window — a video's and a
   sound's, a window of its own or the browser's view 1, and a video's view in a terminal (10 §8) — each
   with exactly its modifiers: **↑ / ↓** the volume 5 % a press (a held key steps on), 0–100 %, heard at
@@ -287,6 +295,20 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   on, Cancel stays. An image that does not decode, reached so, says why in place on black, its view
   keys and arrows still working. The arrows therefore do not move the picture. The video window keeps
   ←/→ as seeks.
+- **`<` / `>` in the media window are the folder's previous / next video or sound** (17 §5,
+  PL-loop-list), typed — read from the text in both backends, as the speed's keys — by the step rules
+  above: the entries whose name is a video's or a sound's, in the list's order, around the ends (an
+  image, a text file, anything else is never stepped to); in the browser the bar follows, only where
+  the active list shows the viewer's folder (else `< / > go through the folder the list shows: this
+  file is not from it`; none other: `no other video or sound in this folder`); a window of its own
+  lists its folder once, on this machine or over a connection of the file's host, and is titled after
+  the file. Unsaved edits ask the close prompt first. A video's full screen and contain / fill carry
+  over, and so do the speed and the mute (the volume is the run's); the next file opens paused. A
+  file opened again starts where it was left (17 §5's resume: `resumed at 12:34 · Home: from the
+  start`), unless an earlier session's rows ask first. A file dropped on the window (macOS, X11; not on
+  Wayland) opens as Enter would in the browser of this machine's folders (a folder in its list), and
+  in a media window of its own replaces its file as `>` does when it is a video or a sound (`not a
+  video or sound: open it from the browser` else).
 
 ## 5. A switch: what it keeps
 
