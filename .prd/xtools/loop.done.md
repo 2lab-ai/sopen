@@ -882,7 +882,12 @@ on the way wrote no part here; this part carries them.
     remote (…) · F12 plays it in the window`, no playback started.
 - **PL-SPEC**: `../17-player.md` — displays (`N`, `Shift+N`, `Shift+F`), the player features the
   ffmpeg programs allow with their keys, the engine's limits measured on three ffmpeg builds (no ASS
-  styling, tone mapping or bitmap subtitles on Homebrew's 9.1), six units. Review recorded with its PR.
+  styling, tone mapping or bitmap subtitles on Homebrew's 9.1), six units.
+  - Review round 1 (two engines, both REJECT): §2 had said ASS styling and tone mapping need libmpv —
+    an ffmpeg built with libass and zimg does both as a program, only Homebrew's lacks them; the speed
+    keys `{ }` cannot match as keys in both backends (typed text now, with `[ ] \ < > #`); `T` and a
+    dropped file do nothing on Wayland in winit 0.30.13 (said per platform); span had no environment to
+    measure on two displays (the owner's look after merge, A2). Fix-check recorded with the PR.
 - **Seen on the way:** `s7::el2_the_git_panels_keys_wait_for_the_read` (3rd sighting, Linux full run on
   X7-video's c8063a3; the same suite green an hour before).
 

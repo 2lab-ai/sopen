@@ -44,15 +44,20 @@ and Linux) and Ubuntu 26.04's ffmpeg 8.0.1 (CI's):
 | HDR tone mapping: `zscale`, `libplacebo` | **no** | yes |
 | screenshot: png encoder, image2 muxer | yes | yes |
 
-So, as built on the owner's machines: **subtitles are text only** (an ASS track's text, without its
-styling); bitmap subtitles (DVD, Blu-ray PGS) are listed but not shown; HDR is shown as decoded,
-without tone mapping; hardware decoding stays off (VideoToolbox through a pipe measured slower,
-`research/player.md`). Rendering ASS styling or tone mapping would need libass/libplacebo in-process
-(libmpv) — a change to AGENTS.md:135-138 and the licence (sopen is MIT, mpv and its ffmpeg GPL), which
-only the owner makes. Nothing in §9 depends on it. **No feature probes ffmpeg by version**: a unit
-that uses a filter asks `ffmpeg -filters` once per ffmpeg path (as `major_version` caches
-`-version`, `ffmpeg.rs:2055-2074`) and says on the status row what is missing
-(`deinterlace: this ffmpeg has no bwdif`) instead of failing a playback.
+So, in this spec's units: **subtitles are text only** (an ASS track's text, without its styling);
+bitmap subtitles (DVD, Blu-ray PGS) are listed but not shown — no build measured has their decoders;
+HDR is shown as decoded, without tone mapping; hardware decoding stays off (VideoToolbox through a
+pipe measured slower, `research/player.md`). Two different things would lift the first and third:
+- **An ffmpeg that has the filters**, still an external program: one built with libass and zimg (as
+  Ubuntu's 8.0.1 is) can burn styled ASS into the decoded frames (`subtitles`) and tone-map
+  (`zscale`, `tonemap`). That needs no rule change; the owner's Homebrew builds lack the filters. A
+  later row may add both, used only where the probe below finds them.
+- **libmpv in sopen's process** (E4 in the research): a change to AGENTS.md:135-138 and a licence
+  question (sopen ships MIT binaries), which only the owner decides. Nothing here depends on it.
+
+**No feature probes ffmpeg by version**: a unit that uses a filter asks `ffmpeg -filters` once per
+ffmpeg path (as `major_version` caches `-version`, `ffmpeg.rs:2055-2074`) and says on the status row
+what is missing (`deinterlace: this ffmpeg has no bwdif`) instead of failing a playback.
 
 ## 3. Rules every feature keeps
 
@@ -67,8 +72,12 @@ that uses a filter asks `ffmpeg -filters` once per ffmpeg path (as `major_versio
 4. **A remote file is read and written where it is.** Sibling files (subtitles, the folder's next
    file) are listed through the same remote listing the browser uses; a screenshot is a new file next
    to the video on its host. **Nothing is ever written over** (AGENTS.md:98-126): a new name.
-5. **Keys** follow 04's rules (`.prd/04-file-keys.md:62-85`): exact modifiers, characters read from
-   typed text (`<`, `>`, `#` have no egui key), one table, one help text in both backends (T27).
+5. **Keys** follow 04's rules (`.prd/04-file-keys.md:62-85`): exact modifiers for letters and named
+   keys; **punctuation is read from typed text** in both backends (04 rule 2) — `[ ] { } \ < > #`:
+   `{` comes with Shift in the window (egui-winit 0.37 `lib.rs:1154-1160`) and without it in the
+   terminal (crossterm 0.29 `parse.rs:129-135`, `term_input.rs:289`), macOS non-US layouts type `[ ] \`
+   with Option, and egui has no key for `< > #`; both backends send the text (egui-winit
+   `lib.rs:1163-1180`, `term_input.rs:243`). One table, one help text in both backends (T27).
    A key a terminal cannot deliver, or a feature a terminal cannot have, is said window-only in that
    text. Shift+PgUp/PgDn and Shift+arrows on their own are avoided: terminals take them for scrollback.
 6. **Where it applies** is stated per feature (§5): the window; the terminal's video view (10 §8,
@@ -79,17 +88,21 @@ that uses a filter asks `ffmpeg -filters` once per ffmpeg path (as `major_versio
 
 **The model.** Displays are winit's `available_monitors()` (eframe 0.37's `Frame::winit_window()`,
 winit 0.30.13), ordered by their logical origin, left to right then top to bottom — not winit's order.
-A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5` for 3 s after a move.
+A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5` for 3 s after a move
+(winit's scale factor; on Wayland it is a whole number, `wayland/output.rs:87-90`, so a KDE display at
+150 % says `×2`).
 
 | Key | Window, not full | Full screen |
 |---|---|---|
-| `N` | the window moves to the next display (keeps its size if it fits, else the display's work area) | full screen moves to the next display |
+| `N` | the window moves to the next display, centred on it, its size kept if it fits the display's size, else shrunk to fit (winit gives no work area, `monitor.rs:112-164`) | full screen moves to the next display |
 | `Shift+N` | the previous display | the previous display |
 | `Shift+F` | span: full screen over every display | span on / off (off = full screen on the display the window was on) |
 
 - **macOS**: full screen is winit's simple full screen (`gui/mod.rs:1559-1572`); a hop is leave,
-  move, enter in one pass. Span = one borderless viewport per display, each drawing its slice of the
-  picture fitted to the displays' bounding box (one window cannot cover two displays on macOS).
+  move, enter in one pass — winit restores the saved frame synchronously on leaving
+  (`macos/window_delegate.rs:1749-1795`) [가설: not run]. Span = one borderless viewport per display,
+  each drawing its slice of the picture fitted to the displays' bounding box (one window cannot cover
+  two displays on macOS).
 - **X11**: `Fullscreen::Borderless(Some(monitor))` moves and fills.
 - **Wayland**: a client cannot place its window: windowed `N` says
   `the desktop moves windows here (KDE: Meta+Shift+→)` on the status row; in full screen `N` asks
@@ -101,14 +114,22 @@ A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5
 - **A terminal**: none of these (window-only in the help text). F12 brings the window.
 - **The image window** gets `N`, `Shift+N`, `Shift+F` too: full screen is shared (`Display`).
 
-Span's slices and the per-display viewport are **[가설]**: not run on any platform. Its unit (PL-span)
-measures them first and may cut span to "full screen on the largest display" with the reason written.
+Span's slices and the per-display viewports are **[가설]**: not run on any platform, and no session
+can see two displays (the Mac session's machine has one; no window may open on the owner's Linux
+laptop; CI has no display). What a session measures: the slice geometry against the test kit's fake
+monitor lists (A1), and on one display one borderless viewport's frame against its monitor through
+`SOPEN_FULLSCREEN_LOG`. The slices' alignment and the viewports on real displays are the owner's look
+(A2). **PL-display and PL-span merge on A1 and that log** — the release note says what A2 has not
+yet seen — and a defect A2 finds is an F row (visible by default when used).
 
 ## 5. Player features (the video view; a sound's window where it plays)
 
 Keys: taken today (`gui/media.rs:4980-5091`) are F, Esc, Shift+L, R, L, 0, A, 1, +, −, Space, I, O,
 E, M, Delete, Backspace, ←/→ (±1 s), Shift+←/→ (±5 s), Alt+←/→ (±1 frame), Cmd/Ctrl combinations,
-F-keys; the viewer takes plain digits and Esc/F3 (`view_keys.rs:338`, `:355`).
+F-keys; the viewer takes plain 1, 2, 3, F9, Esc/F3, Enter and Insert (`view_keys.rs:105-118`, `:338`,
+`:355`). N, J, D, S, T, ↑/↓, PgUp/PgDn and Home/End are free in the media window, the image window, the
+browser's viewer rows (`browser/keys.rs:616-624`) and the view keys; the only other M is Cmd+Shift+M
+(a git-panel key, `keys.rs:670`).
 
 | Feature | Key | What it does | Where |
 |---|---|---|---|
@@ -116,24 +137,28 @@ F-keys; the viewer takes plain digits and Esc/F3 (`view_keys.rs:338`, `:355`).
 | Mute | Shift+M | mute on / off (M, Mono → Stereo, becomes exact so Shift+M is free — a behaviour change with its own test) | window, terminal (local), sound |
 | Chapters | PgUp / PgDn | previous / next chapter (§3.2's timeline times; the status row names it `chapter 3/12 — Title`); a file with none: −/+60 s | window, terminal, sound |
 | Start / end | Home / End | the first / the last frame | window, terminal, sound |
-| Speed | `[` `]` · `{` `}` · `\` | ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1×, 0.25×–4× (`atempo` chained past 0.5–2, `setpts`); status `speed 1.5×` | window, terminal (local), sound |
-| A-B loop | (none) | with the loop on (Shift+L) and a selection (I/O), playback loops the selection instead of the whole | window, terminal, sound |
-| Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen and the volume kept | window, terminal, sound |
-| Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days | window, terminal, sound |
-| Audio track | `#` (typed) | the next audio stream (`-map 0:a:N`); status `audio 2/3 — kor` | window, terminal (local), sound |
-| Subtitles | J | off → each text subtitle (embedded streams, then sibling `.srt`/`.vtt` with the video's stem) → off; drawn in the chrome font at the picture's foot (window), one cells row under the frame (terminal); status names the track | window, terminal |
-| Deinterlace | D | `bwdif` on / off for playback and the paused frame; status `deinterlace` | window, terminal |
-| Screenshot | S | the frame at the playhead at the source's size, turned as shown, not cropped, as PNG next to the video: `<stem> 0-12-34.567.png`, a new name if it exists; status names it | window, terminal |
-| Always on top | T | the window above others, on / off | window |
+| Speed | `[` `]` · `{` `}` · `\` (typed) | ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`\`, or `₩`, which the same key types on a macOS Korean layout), 0.25×–4× (`atempo` chained past 0.5–2, `setpts`; the playback's frame and sample counts and its clock scale with it, `playback.rs:1-11`, `:900-983`); status `speed 1.5×` | window, terminal (local), sound |
+| A-B loop | (none) | with the loop on (Shift+L, on by default for video) and a selection (I/O), a playback **started inside the selection** loops the selection; started outside it, the whole plays as today — so a selection made for a cut does not change Space from elsewhere (08 gets the line, with a test) | window, terminal, sound |
+| Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, by 08 §4a's step rules (the list's bar follows, unsaved edits ask first: `08-viewer.md:228-237`), in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen, volume, mute and speed kept; the subtitle choice and the audio track start again from the new file's defaults | window, terminal, sound |
+| Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days; not kept for a file shown at a git revision | window, terminal, sound |
+| Audio track | `#` (typed) | the next audio stream in file order (`-map 0:a:N`), starting from the one ffmpeg picks today (no `-map`, `playback.rs:900-929`), which the status row names first; status `audio 2/3 — kor`; the waveform keeps showing ffmpeg's pick | window, terminal (local), sound |
+| Subtitles | J | off → each text subtitle (embedded streams, then sibling `.srt`/`.vtt` with the video's stem) → off; drawn at the picture's foot in the window with a size and colour that are `chrome.rs` tokens the unit adds (AGENTS.md:185-190; larger in full screen), one cells row under the frame in a terminal; status names the track. Cue times are read with the input's start time kept (`-copyts`) so they match chapters and the timeline | window, terminal |
+| Deinterlace | D | `bwdif=mode=send_frame` (one frame out per frame in, before `fps`) on / off for playback and the paused frame; status `deinterlace` | window, terminal |
+| Screenshot | S | the frame at the playhead at the source's size, turned as shown, not cropped, as PNG next to the video: `<stem> 0-12-34.567.png`, a new name if it exists (`write_new_sibling`, `remote/mod.rs:937`, returns the name it used); status names it. Not on a file shown at a git revision, which refuses Save and Export already (`media.rs:30-32`): S says so | window, terminal |
+| Always on top | T | the window above others, on / off (winit's window level). **Wayland**: winit 0.30.13 cannot set it (`wayland/window/mod.rs:430` is empty) — `T` says `keep above: the desktop's window menu (KDE: Alt+F3 ▸ More Actions ▸ Keep Above)` on the status row | window (macOS, X11; Wayland says how) |
 | Full screen by mouse | double-click the picture | as `F` | window |
-| Open by dropping | drop a file on a window | opens it as the browser's Enter would | window |
+| Open by dropping | drop a file on a window | in the browser: opens it as Enter would; in a window of its own: replaces its file as `>` does (unsaved edits ask first). **Wayland**: winit 0.30.13 sends no dropped file there (only macOS, X11, Windows do) — the help text says `not on Wayland` | window (macOS, X11) |
 
 Notes:
 - Volume above 100 % (mpv's boost) is not offered: it clips through cpal's f32 path.
 - `.`/`,` (mpv's frame step) are not added: Alt+←/→ is the frame step, one table.
 - Up/Down change volume, not ±60 s (mpv): PgUp/PgDn take the big steps, and ↑/↓ volume is the
   common viewer convention (the browser's viewer does not use ↑/↓).
-- Typed-text keys (`<`, `>`, `#`) depend on the keyboard layout; the help text names the character.
+- Typed-text keys (`[ ] { } \ < > #`) depend on the keyboard layout; the help text names the
+  character.
+- Embedded subtitles of a remote file are read through the byte server; extracting a track may read
+  much of the file [추정] — PL-tracks-subs measures it on a remote MKV and says so on the status row
+  while it reads.
 
 ## 6. The terminal (10 §8)
 
@@ -152,12 +177,15 @@ speed and volume on the status row. Display keys, T, double-click and dropping a
 - A3 each feature's key in both backends (`TestWindow`, a terminal backend with `Sink::Recording`):
   its effect on the player (gain, rate, map, filter), its status line, and that Save writes the same
   bytes as before (rule 1).
-- A4 chapters and cues through an edit that removes a piece holding one (rule 2).
+- A4 chapters and cues through an edit that removes a piece holding one (rule 2), on a fixture whose
+  start time is not 0 (AAC priming), so a cue read without the start time kept fails.
 - A5 remote screen: no key starts anything (rule 3) — the play counter and the recorder's opens.
 - A6 a remote file: sibling subtitles found through the remote listing; a screenshot written next to
   it with a new name when one exists (rule 4).
 - A7 ffmpeg without `bwdif` (a `SOPEN_FFMPEG` wrapper that hides it): D says what is missing.
-- A8 the help text: one text, window-only keys said (T27).
+- A8 the help text: one text, window-only keys said, Wayland's `not on Wayland` said (T27).
+- A9 the typed-text keys in both backends: `{` sent as the window sends it (key with Shift, plus
+  text) and as the terminal does (text, no Shift) both change the speed.
 
 ## 8. Not in scope
 
@@ -172,12 +200,12 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 
 | Unit | What the owner sees | Must-fix bar | Receipt | Size |
 |---|---|---|---|---|
-| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, A2 (owner), the help text | ~300 product |
-| PL-span | `Shift+F` spans every display | a viewport left after span off; the picture's slices misaligned; a crash on unplug | A1 + its own measurement first, A2 (owner) | ~400 [가설] |
-| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed | A3, A4, A5 | ~400 |
-| PL-loop-list | A-B loop of the selection, `<` / `>` folder files, resume, dropping a file | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable | A3, A5, A6 | ~350 |
+| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac saying `one display` (`SOPEN_KEYS`, `SOPEN_FULLSCREEN_LOG`), the help text; A2 (owner) after merge | ~300 product |
+| PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1, one borderless viewport against its monitor in the log; A2 (owner) after merge | ~400 [가설] |
+| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400 |
+| PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed | A3, A4, A6 | ~450 |
-| PL-misc | D deinterlace, S screenshot, T on top, double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
+| PL-misc | D deinterlace, S screenshot, T on top (Wayland says how), double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
 
 Order: PL-display (message 34's explicit ask) → PL-span → PL-transport → PL-loop-list →
 PL-tracks-subs → PL-misc. Each unit updates 04's key table, 08's keys and 10 §8 for what it adds.
