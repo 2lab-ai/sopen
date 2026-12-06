@@ -390,8 +390,10 @@ Notes:
   2× test caught it), and a quarter put every fourth at 4× on the half (1, 4, 9, 13 for 0, 4, 8,
   12; fix round 1). So shifted, slot `k` shows the last frame before `k + ⅛` slots' time, every
   frame at least ⅛ of a slot from a half at 2×, 3×, 4×, 1.5×, 0.5× and 0.25× — none off at twelve
-  speeds on a 30 fps Matroska file; a 120 fps one's millisecond times, scaled up at a slow speed,
-  can still move a frame by one; each piece's
+  speeds on a 30 fps Matroska file; a 120 fps one's millisecond times (the container's own rounding,
+  ±0.5 ms, which no shift absorbs), scaled at a slow or a fast speed, can still move a frame by one
+  slot, without drift — snapping times to the source's frame grid first is the row PL-speed-grid;
+  each piece's
   frames and samples on the grid of the played time (`parts(.., per_s / speed)`), frames timed
   `t0 + index × speed / fps`, and the clock `speed` times the played time in all three of its ways
   (the sound heard, the wall clock without sound, the wall clock taken over) — half a frame and the
