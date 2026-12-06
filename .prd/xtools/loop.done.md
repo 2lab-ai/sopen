@@ -887,7 +887,11 @@ on the way wrote no part here; this part carries them.
     an ffmpeg built with libass and zimg does both as a program, only Homebrew's lacks them; the speed
     keys `{ }` cannot match as keys in both backends (typed text now, with `[ ] \ < > #`); `T` and a
     dropped file do nothing on Wayland in winit 0.30.13 (said per platform); span had no environment to
-    measure on two displays (the owner's look after merge, A2). Fix-check recorded with the PR.
+    measure on two displays (the owner's look after merge, A2).
+  - Fix-check: one APPROVE; the other found bitmap subtitles wrongly excluded — the first count searched
+    the codec names, the decoders are dvdsub/pgssub/dvbsub/xsub and every build has them and `overlay`,
+    so `J` burns bitmap tracks in — and PL-span's merge receipt needing a span on one display (PL-span
+    merges on A1 alone, the owner's look after).
 - **Seen on the way:** `s7::el2_the_git_panels_keys_wait_for_the_read` (3rd sighting, Linux full run on
   X7-video's c8063a3; the same suite green an hour before).
 
