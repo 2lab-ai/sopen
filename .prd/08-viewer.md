@@ -156,7 +156,8 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   Save, clearing the rectangle, leaving the viewer): the view state FullScreen (§4). F3 leaves the viewer
   and full screen together; another view (2) shows no picture, so full screen ends with it and comes back
   with 1. In a terminal the picture's region fills the terminal but its one status row (10 §8). Full
-  screen is one function that takes a display (`gui::full_screen`, `Display::Current` today): macOS's
+  screen is one function that takes a display (`gui::full_screen`: `Display::Current`, or
+  `Display::Span` for `Shift+F` below): macOS's
   simple full screen (winit 0.30's `set_simple_fullscreen`, "pre-Lion" full screen: no Space of its own,
   so `N` can move it to another display, below), Linux's borderless full screen on the
   window's monitor. Its platform half has not run under a test or a receipt yet (both skip it). It is asked for in every pass
@@ -181,6 +182,21 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   logs a `moved` line — and the order, the choice and the status line are tested against fake monitor
   lists (`gui::display`); the moves on real displays are the owner's look on macOS and KDE Wayland
   (17 §7 A2) — X11's are run by no session and no owner look.
+- **`Shift+F` spans the picture over every display** (PL-span, 17 §4; owner message 34) — in the
+  image window and a video's media window, a window of its own or the browser's view 1; not a sound's
+  window, nor an image that does not decode. Exactly that key, a held key once. From the window or
+  from full screen: the window full screen on its own display and a borderless viewport over each
+  other one, the picture contained in the displays' bounding box and each display showing its slice
+  of it (a playing video in every slice); the status row, on the window's display only, says `span:
+  3 displays — 7680×2160` for 3 s. `Shift+F` or Esc (typed on any display) leave the span — full
+  screen stays, on the window's display; `F` leaves both. While it spans, `N` / `Shift+N` say
+  `spanning every display (Shift+F leaves it)` and the view's keys, the wheel and the drags do
+  nothing (a span is the whole picture). ← / → keep full screen but not the span. With one display
+  `Shift+F` says `one display` and nothing else; a display unplugged lays the span out again over
+  the others, and with one left ends it. A terminal has none (the help says `in the window`; a span
+  carried there by F12 is full screen there). Its
+  geometry and the viewports asked for are tested against fake monitor lists (`gui::display`); on
+  real displays they are the owner's look (17 §7 A2).
 - **The zoom stays** through play and pause, a view switch (D1, VA-4) and F12 (10 §7.2): it is the
   view's, as the rectangle is.
 - **Video is decoded at the size shown** full screen or zoomed — as wide as the frame is drawn in device

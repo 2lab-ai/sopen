@@ -87,13 +87,41 @@ pub struct Driver {
     /// Where leaving a moved full screen put the window back ([`super::display::Hops::left`]),
     /// centred on the display it was on, oldest first.
     pub rehomed: Vec<super::display::Placed>,
+    /// The span's viewports the last pass asked for (17 §4), by the shell's rule
+    /// ([`super::display::viewports`]: the kit stands for a run that acts on the screen).
+    pub spans: Vec<super::display::Viewport>,
+    /// The span's viewports the last pass put on their display once more
+    /// ([`super::display::retargets`]; a display's place in the fake list stands for winit's).
+    pub retargeted: Vec<egui::ViewportId>,
+    /// The last pass's viewports full screen on a display, with their places.
+    placed: Vec<(egui::ViewportId, usize)>,
+    /// The screen a viewport full screen on a display has, by display
+    /// ([`super::display::Monitor::key`]) — the platform's word: after each pass, a span's
+    /// viewport full screen on such a display (not macOS's, placed over it) runs a pass of its
+    /// own with that screen rect and winit's full screen in its `ViewportInfo` (no `inner_rect`,
+    /// as on Wayland), and what it says is measured as the shell measures it
+    /// ([`super::display::reported`]). The kit's window keeps the test's size and says no full
+    /// screen of its own: the window's own display is measured by the shell alone.
+    pub screens: Vec<(egui::Id, Vec2)>,
+    /// How many passes read winit's list of monitors ([`super::display::placed`]: only for a
+    /// viewport full screen on a monitor).
+    pub winit_lists: usize,
+    /// What was measured, as the shell keeps it ([`super::display::Rooms`]).
+    pub rooms: super::display::Rooms,
 }
 
-/// The test kit's mover ([`super::display::Mover`]): the window `size` its frame and content, and
-/// what it is asked to do recorded as it is asked.
+/// The test kit's platform ([`super::display::Screen`]), for the sequence the shell runs
+/// ([`super::display::carry`]): the window `size` its frame and content, the display it is on
+/// (`home`, the fake list's current one), what the platform is, and what it is asked to do
+/// recorded as it is asked — a move, a change of full screen (as egui's `Fullscreen` among the
+/// viewport commands), a window put back.
 struct Recorded<'a> {
     size: (f64, f64),
+    home: Option<super::display::Monitor>,
+    platform: (bool, bool),
     done: &'a mut Vec<super::display::Plan>,
+    viewport: &'a mut Vec<egui::ViewportCommand>,
+    rehomed: &'a mut Vec<super::display::Placed>,
 }
 
 impl super::display::Mover for Recorded<'_> {
@@ -107,6 +135,36 @@ impl super::display::Mover for Recorded<'_> {
 
     fn place(&mut self, to: usize, _on: &super::display::Monitor, placed: super::display::Placed) {
         self.done.push(super::display::Plan::Window { to, placed });
+    }
+}
+
+impl super::display::Screen for Recorded<'_> {
+    fn may(&mut self, _entering: bool) -> bool {
+        true
+    }
+
+    fn full_screen(&mut self, full: Option<super::Display>) {
+        let on = full.is_some();
+        self.viewport.push(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn home(&self) -> Option<super::display::Monitor> {
+        self.home.clone()
+    }
+
+    fn rehome(&mut self, home: &super::display::Monitor, (outer, inner): super::display::Frame) {
+        let placed = super::display::centred(outer, inner, home);
+        self.rehomed.push(placed);
+    }
+
+    fn moved(&mut self, _asked: &super::display::Move, _planned: &super::display::Plan) {}
+
+    fn refused(&self) -> bool {
+        false
+    }
+
+    fn platform(&self) -> (bool, bool) {
+        self.platform
     }
 }
 
@@ -230,6 +288,30 @@ impl Driver {
             macos: false,
             hops: super::display::Hops::default(),
             rehomed: Vec::new(),
+            spans: Vec::new(),
+            retargeted: Vec::new(),
+            placed: Vec::new(),
+            screens: Vec::new(),
+            winit_lists: 0,
+            rooms: super::display::Rooms::default(),
+        }
+    }
+
+    /// What the windows full screen this pass measure of their displays ([`Driver::measures`]),
+    /// kept as the shell keeps it.
+    fn measure(&mut self, listed: &super::display::Displays) {
+        let full: Vec<_> = (self.spans.iter())
+            .filter(|v| matches!(v.place, super::display::Place::Full(_)))
+            .filter_map(|v| {
+                let key = v.monitor.key();
+                let screen = self.screens.iter().find(|(k, _)| *k == key)?.1;
+                Some((v.id, v.monitor.clone(), screen))
+            })
+            .collect();
+        for (id, monitor, screen) in full {
+            self.viewport_pass(id, screen, Some(true), Vec::new());
+            let (full, size) = self.ctx.input_for(id, super::display::reported);
+            self.rooms.measure(&monitor, listed.space, full, size);
         }
     }
 
@@ -280,7 +362,12 @@ impl Driver {
         }
         let (shell, gone) = (self.shell, self.window_closed);
         let mut closed_now = false;
-        super::display::set(&self.ctx, self.displays.clone());
+        // The list as the shell reads it ([`super::display::reads`]), as measured.
+        let read = (super::display::reads(false, self.full_screen, &raw.events))
+            .then(|| self.displays.clone())
+            .flatten()
+            .map(|listed| self.rooms.apply(listed));
+        super::display::set(&self.ctx, read.clone());
         let mut out = self.ctx.run_ui(raw, |ui| {
             // Only the cells of the pass whose shapes come out: egui runs this again after a
             // pass it discards.
@@ -314,36 +401,43 @@ impl Driver {
         // passes after it, the shell does not).
         let full = super::full_screen_after(&self.ctx, closed_now).filter(|_| !gone);
         let size = (f64::from(self.size.x), f64::from(self.size.y));
-        if full != self.full_screen {
-            // What is kept of it across moves, as the shell keeps it ([`super::display::Hops`]).
-            let placeable = self.displays.as_ref().is_some_and(|d| d.placeable);
-            match full {
-                Some(_) => self.hops.entered((size, size)),
-                None => {
-                    let back = self
-                        .hops
-                        .left(placeable, self.macos)
-                        .filter(|_| !closed_now);
-                    if let Some(((outer, inner), on)) = back.zip(self.display_on()) {
-                        let placed = super::display::centred(outer, inner, &on);
-                        self.rehomed.push(placed);
-                    }
-                }
-            }
-            self.viewport
-                .push(egui::ViewportCommand::Fullscreen(full.is_some()));
-            self.full_screen = full;
-        }
-        // A move, after full screen, through the shell's seam ([`super::display::apply`]).
         super::display::set(&self.ctx, None);
-        let moving = super::display::take_move(&self.ctx).filter(|_| !gone && !closed_now);
-        if let Some(asked) = moving {
-            let mut mover = Recorded {
-                size,
-                done: &mut self.moves,
-            };
-            let planned = super::display::apply(&mut mover, &asked, self.full_screen.is_some());
-            self.hops.moved(&planned);
+        let moving = super::display::take_move(&self.ctx).filter(|_| !gone);
+        // Full screen, then the move, through the shell's own sequence
+        // ([`super::display::carry`]), what is kept across moves the shell's too
+        // ([`super::display::Hops`]).
+        let placeable = self.displays.as_ref().is_some_and(|d| d.placeable);
+        let mut screen = Recorded {
+            size,
+            home: self.display_on(),
+            platform: (placeable, self.macos),
+            done: &mut self.moves,
+            viewport: &mut self.viewport,
+            rehomed: &mut self.rehomed,
+        };
+        let was = self.full_screen;
+        let carried = moving.as_ref();
+        self.full_screen =
+            super::display::carry(&mut screen, &mut self.hops, was, full, carried, closed_now);
+        // The span's viewports over the pass's list, by the shell's rule; those placed on a
+        // display put there again where it says; what full-screen windows measure, kept.
+        let picture = super::display::take_picture(&self.ctx);
+        let full = self.full_screen;
+        self.spans = super::display::viewports(full, read.as_ref(), picture, true, self.macos);
+        // (A display's place in the fake list stands for its place in winit's.)
+        let mut lists = false;
+        let placed = super::display::placed(&self.spans, |at| {
+            lists = true;
+            Some(at)
+        });
+        self.winit_lists += usize::from(lists);
+        self.retargeted = super::display::retargets(&self.placed, &placed);
+        self.placed = placed;
+        if let Some(listed) = &read {
+            self.measure(listed);
+        }
+        // The display a move went to is the one the next pass's `current_monitor()` names.
+        if let Some(asked) = moving.filter(|_| !closed_now) {
             if let Some(displays) = &mut self.displays {
                 displays.current = Some(asked.to);
             }
@@ -478,6 +572,75 @@ impl Driver {
                 modifiers,
             };
             self.frame(win, vec![event], modifiers);
+        }
+        self.idle(win, 1);
+    }
+
+    /// A pass of a span's viewport (17 §4) on the window's context, as eframe runs one inside the
+    /// window's pass ([`egui::Context::show_viewport_immediate`]): its input `events`, the viewport
+    /// the first one the last pass asked for (or a display's that is none), its screen the
+    /// window's size. What of its input reaches the window's next pass
+    /// ([`super::display::forwarded`], as the shell's viewport gives it) and the shapes the pass
+    /// painted beyond the viewport's own (the kit's viewport paints nothing).
+    pub fn span_pass(&mut self, events: Vec<Event>) -> (Vec<Event>, usize) {
+        let id =
+            (self.spans.first()).map_or(egui::ViewportId::from_hash_of("sopen-span-kit"), |v| v.id);
+        self.viewport_pass(id, self.size, None, events)
+    }
+
+    /// A pass of viewport `id` with a `screen` of that size and `full` its full screen as winit
+    /// says it — every viewport's info as eframe gives it, none with an `inner_rect` (Wayland
+    /// gives no position): what reaches the window and the shapes painted ([`Driver::span_pass`]).
+    fn viewport_pass(
+        &mut self,
+        id: egui::ViewportId,
+        screen: Vec2,
+        full: Option<bool>,
+        events: Vec<Event>,
+    ) -> (Vec<Event>, usize) {
+        let info = |fullscreen| egui::ViewportInfo {
+            fullscreen,
+            ..Default::default()
+        };
+        let viewports = [(egui::ViewportId::ROOT, info(None)), (id, info(full))];
+        let raw = RawInput {
+            viewport_id: id,
+            viewports: viewports.into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            time: Some(self.time),
+            max_texture_side: Some(8192),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut reached = Vec::new();
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            reached = ui.ctx().input(|i| super::display::forwarded(&i.events));
+        });
+        out.textures_delta.clear();
+        (reached, out.shapes.len())
+    }
+
+    /// `key` pressed and let go with `modifiers` in one of a span's viewports (17 §4): each in a
+    /// pass of the viewport ([`Driver::span_pass`]), what reaches the window then given to its next
+    /// pass as the shell gives it ([`super::display::with_span_keys`]) — the window's own
+    /// modifiers none, its keyboard being there.
+    pub fn key_in_span<W: Window>(&mut self, win: &mut W, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            let there = vec![
+                Event::PointerMoved(Pos2::new(5.0, 5.0)),
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let (reached, _) = self.span_pass(there);
+            let mut events = Vec::new();
+            super::display::with_span_keys(&mut events, reached, false);
+            self.frame(win, events, Modifiers::NONE);
         }
         self.idle(win, 1);
     }

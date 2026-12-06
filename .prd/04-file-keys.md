@@ -61,7 +61,8 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
 - **A viewer's own letters are its window's**, not this table's: the image and media windows match
   them in their own pass, exact modifiers, a held toggle once (08 §4a: `F`, `0`, `A`, `R` / `L`,
   `Shift+L`; PL-display's `N` / `Shift+N`, the window or its full screen to the next / previous display,
-  window-only, 17 §4). The table has no viewer row for a letter (`keys.rs:616-624`), so none collides.
+  and PL-span's `Shift+F`, full screen over every display — window-only, 17 §4). The table has no
+  viewer row for a letter (`keys.rs:616-624`), so none collides.
 
 ## 3. Matching keys
 

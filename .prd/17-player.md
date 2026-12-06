@@ -6,8 +6,8 @@ tags: [sopen, spec, xtools, player, video, displays]
 
 # 17 — The player: displays and an mpv-class video viewer
 
-Status: PL-display shipped (2026-12-06: §4's `N` / `Shift+N`, A1; A2 is the owner's look); the other
-units of §9 are planned. It extends 08 §4a (full screen, fit, zoom) and
+Status: PL-display and PL-span shipped (2026-12-06: §4's `N` / `Shift+N` and `Shift+F`, A1 each; A2
+is the owner's look); the other units of §9 are planned. It extends 08 §4a (full screen, fit, zoom) and
 the media window's keys (08, 04's key table), and 10 §8 for what a terminal does with each feature.
 Each unit of §9 names the rows of 04, 08 and 10 it rewrites when it lands; until then those rows stand.
 
@@ -26,9 +26,9 @@ macOS display behaviour). Code facts below were read on main 150f85b (2026-12-06
   decodes at the size it is drawn (`decode_shown`, `gui/playback.rs:51-61`).
 - Message 34: with several displays, use them all at once or move easily to a chosen one — in full
   screen too, researched well; and sopen should be an all-round video player too. **Built:** moving
-  the window or its full screen to the next / previous display (PL-display, §4). **Not built:** the span
-  (`Display` still has one value, `Current`, `gui/mod.rs`; PL-span adds it); no player feature beyond
-  play, seek ±1 s / ±5 s, frame step and the loop exists (§5's table).
+  the window or its full screen to the next / previous display (PL-display, §4) and the span over
+  every display (PL-span, §4: `Display::Span`). **Not built:** no player feature beyond play, seek
+  ±1 s / ±5 s, frame step and the loop exists (§5's table).
 
 ## 2. The engine (scope item 12: "the player features … that the ffmpeg programs allow")
 
@@ -104,26 +104,29 @@ A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5
 
 - **macOS**: full screen is winit's simple full screen (`gui/mod.rs:1559-1572`); a hop is leave,
   move, enter in one pass — winit restores the saved frame synchronously on leaving
-  (`macos/window_delegate.rs:1749-1795`) [가설: not run]. Span = one borderless viewport per display,
-  each drawing its slice of the picture fitted to the displays' bounding box (one window cannot cover
-  two displays on macOS).
+  (`macos/window_delegate.rs:1749-1795`) [가설: not run]. Span = the window full screen on its own
+  display and one borderless viewport over each other display, each drawing its slice of the picture
+  fitted to the displays' bounding box (one window cannot cover two displays on macOS; a native full
+  screen is a Space of its own).
 - **X11**: `Fullscreen::Borderless(Some(monitor))` moves and fills.
 - **Wayland**: a client cannot place its window: windowed `N` says
   `the desktop moves windows here (KDE: Meta+Shift+→)` on the status row; in full screen `N` asks
   `set_fullscreen(output)` with the chosen output, which the compositor honours [가설: not run].
-  Span = one viewport per output as on macOS.
+  Span = one viewport per other output as on macOS, each `set_fullscreen(output)` on its own.
 - **One display**: `N`, `Shift+N` and `Shift+F` say `one display` on the status row.
-- **A display unplugged** while spanning or full there: the window goes back to the display it is on
-  (winit's `current_monitor`), full screen kept.
+- **A display unplugged** under a full screen: the full screen is the display the window is on (winit's
+  `current_monitor`); under a span: the span is laid out again over the displays left, or, one left,
+  ends — full screen kept on the window's display, `one display` said.
 - **A terminal**: none of these (window-only in the help text). F12 brings the window.
 - **The image window** gets `N`, `Shift+N`, `Shift+F` too: full screen is shared (`Display`).
 
 **As built (PL-display, 2026-12-06; fix round 1 the same day)** — `src/gui/display.rs`, the shell's
-half in `gui/mod.rs` (`displays_of`, `apply_move`, `Winit`, `rehome`):
+half in `gui/mod.rs` (`displays_of`, `Winit` — its `display::Screen` —, `rehome`):
 - **The list** is read by the shell only for a pass that may want it — one whose input holds an `N`
-  press, or every pass of a run whose keys are played inside the window's own pass (a hook's, or
-  `SOPEN_KEYS` alone: `fnkeys::scripted_run`) — ordered by `display::listed` in the platform's own
-  space (`display::space`):
+  press (or an `F` press, for PL-span's `Shift+F`), every pass of a span, or every pass of a run whose
+  keys are played inside the window's own pass (a hook's, or `SOPEN_KEYS` alone:
+  `fnkeys::scripted_run`) — ordered by `display::listed` in the platform's own space
+  (`display::space`, kept as `Displays::space`):
   - **macOS and Wayland**: logical points, winit's origin ÷ the display's scale (winit's is the
     logical one × that scale, `macos/monitor.rs:242-249`, `wayland/output.rs:61-75`), so a ×2 display
     and a ×1 one compare on the desk's points;
@@ -145,7 +148,12 @@ half in `gui/mod.rs` (`displays_of`, `apply_move`, `Winit`, `rehome`):
   display the window is on. The shell applies it after the window's pass and after full screen, by the
   same rule (never in a scripted run but under `SOPEN_FULLSCREEN_LOG`), through **one seam with the
   test kit** (`display::apply`: the plan, then a `display::Mover` told to hop or to place as planned —
-  winit's in the shell, a recorder in the kit, so a wrong dispatch fails the windows' tests). It logs
+  winit's in the shell, a recorder in the kit, so a wrong dispatch fails the windows' tests). Since
+  PL-span the pass's whole sequence — full screen entered or left, the move, the window put back — is
+  one function both call (`display::carry`, its platform a `display::Screen`: `gui::Winit` or the
+  kit's recorder), so a step dropped from it fails the windows' tests (A1:
+  `pl_display_leaving_a_moved_full_screen_on_x11_puts_the_window_back` without `Hops::moved`,
+  `pl_display_closing_a_moved_full_screen_puts_nothing_back` without the close filter). It logs
   `moved full screen to display 2/3 <name> WxH@X,Y …` or `moved the window to …` with the frames after
   it. On macOS the window is entered again only where it has a screen (winit `expect`s one,
   `window_delegate.rs:1775`), the line says whether that screen is the target (`on the display` /
@@ -157,9 +165,14 @@ half in `gui/mod.rs` (`displays_of`, `apply_move`, `Winit`, `rehome`):
   was entered — is `display::Hops`, which the shell and the test kit both drive (the kit told which
   platform it stands for); leaving, where `display::rehome` says so (moved, placeable, not macOS), the
   shell reads the display the window is on, leaves, and places the window centred there at that frame,
-  logging `rehomed the window on <name> …` (that the display is read before leaving is the shell's
-  alone: the kit has no platform to read it from). macOS needs none (its move left and entered again, the frame kept on the new
-  display); Wayland cannot place a window (its compositor restores it).
+  logging `rehomed the window on <name> …` (the display read before leaving is `Screen::home`: the
+  window's `current_monitor()` in the shell, the fake list's current one in the kit). macOS needs none
+  (its move left and entered again, the frame kept on the new display); Wayland cannot place a window
+  (its compositor restores it).
+- **A run that plays only `SOPEN_KEYS`** is not a scripted run in the shell's sense (`Hooks::scripted`:
+  a screenshot, cells, an autosave or an autoexport, `gui/mod.rs:689-691`): its keys act on the screen
+  as typed ones do — its `N` moves the window, as its `F` takes the screen, and its `Shift+F` spans
+  two displays or more. A receipt pairs it with `SOPEN_SCREENSHOT` or `SOPEN_CELLS`.
 - **Not run anywhere** — no session has two displays, and the owner's look (A2) is macOS and KDE
   Wayland: macOS's hop in one pass (winit's own native full screen moves a window by `setFrameOrigin`
   and toggles in the same call, `window_delegate.rs:1319-1340`, which counts on the window's screen
@@ -174,21 +187,143 @@ half in `gui/mod.rs` (`displays_of`, `apply_move`, `Winit`, `rehome`):
   `F,N,Shift+N` under `SOPEN_FULLSCREEN_LOG` the log holds `entered` and `left` only — no `moved` line,
   no platform call for a key with one display.
 
-Span's slices and the per-display viewports are **[가설]**: not run on any platform, and no session
-can see two displays (the Mac session's machine has one; no window may open on the owner's Linux
-laptop; CI has no display). What a session measures: the slice geometry and the viewports asked for,
-against the test kit's fake monitor lists (A1). The slices' alignment and the viewports on real displays are the owner's look
-(A2). **PL-span merges on A1 alone** — with one display `Shift+F` only says `one display`, so no
-span viewport can be made where a session runs, and `SOPEN_FULLSCREEN_LOG` covers the main window only
-(`gui/mod.rs:1554`); PL-display merges on A1 and the installed build's status row. The release note
-says what A2 has not yet seen, and a defect A2 finds is an F row (visible by default when used).
+**As built (PL-span, 2026-12-06)** — `src/gui/display.rs` (`span_key`, `span`, `spanned`, `viewports`,
+`forwarded`, `carry`), the shell's half in `gui/mod.rs` (`show_span`, `span_said`, the raw input
+hook), the windows' in `gui/image.rs` and `gui/media.rs`:
+- **The key**: exactly `Shift+F`, a held key once (`zoom::pressed_once`), in the image window and a
+  video's media window — a window of its own or the browser's view 1 — with the pass's list
+  (`display::wanted` reads it for any `F` press): from the window or from full screen it spans; with
+  one display it says `one display` and nothing else; with no list or an empty one it does nothing
+  (F's own test: `Shift+F` is another key). Not a sound's window (no picture, no full screen), not an
+  image that does not decode (`image::Broken`: no picture), not while a streamed image loads nor in
+  the `opening …` pass. A terminal: nothing (window-only; F1's `Shift+F` line, after `N · Shift+N`'s,
+  says `in the window`); a window that spans, carried into a terminal by F12, keeps full screen there,
+  not the span. The status row says `span: 3 displays — 7040×1440` for 3 s: the displays'
+  box in the list's space — points on macOS and Wayland, pixels on X11 (`display::span_words`).
+- **Leaving**: `Shift+F` or Esc leave the span — full screen stays, on the window's display; Esc
+  again leaves full screen; `F` leaves both. While it spans, `N` / `Shift+N` say `spanning every
+  display (Shift+F leaves it)` and move nothing; the view's keys (`0`, `A`, `1`, `+`, `-`), the wheel
+  and the drags do nothing — a span shows the whole picture contained — and the view is the window's
+  again after it. ← / → to the folder's next image keeps full screen (08 §4a's `Kept`) but not the
+  span: `Shift+F` again.
+- **The ask** is `full_screen(ctx, Display::Span)` in every pass that keeps it (`Display::spanning`),
+  cleared as each pass begins, as `F`'s. Going between `Current` and `Span` is no change of the
+  window's full screen (`display::carry` compares on / off): no platform call, `Hops` kept — a full
+  screen moved before a span still puts the window back on X11 (`pl_span_is_no_change_of_full_screen`).
+- **The slices** (`display::span`, pure): the displays' bounding box in the list's space
+  (`Monitor::area`; a display that says no size left out of it), the picture contained in it,
+  centred (`zoom::fit_scale`), and per display its slice — the whole picture in its viewport's
+  points (on X11 its pixels over its scale) and its part: the source in picture units, the texture's
+  coordinates, where it is drawn. A gap between displays keeps its share of the picture, unseen, as a
+  bezel. A1 (`display/tests.rs`): side by side, stacked, different sizes, ×2 beside ×1 in points,
+  X11's ×1 beside ×2 in pixels, a gap, one display, an empty list, a display without a size.
+- **The window** draws its own display's slice (`display::spanned`, which also hands the shell its
+  texture and shape; its map is that slice's picture, the window's corner taken as its display's),
+  its status row on that display only. **The shell** asks one viewport per other display
+  (`display::viewports`, the kit's rule too — none while the full screen applied is not the span, in
+  a scripted run but under `SOPEN_FULLSCREEN_LOG`, with one display, or with the window's display not
+  in the list): an egui immediate viewport — a window of its own: eframe turns egui's embedded
+  viewports off on macOS and Linux, `native/winit_integration.rs:49-59`, and sopen never turns them on
+  — undecorated and not made active (the window keeps the keyboard), drawing its slice of the
+  window's texture on black in every pass of the window — a video's new frame (`tex.set`,
+  `media.rs:2454`) in every slice. **macOS**: over its display's points
+  (`with_position`, `with_inner_size`: egui-winit sets them as points at creation, `lib.rs:2354-2358`,
+  and as the new window's pixels after it, `:2528-2531` — the same points); not `with_monitor`, which
+  ends in winit's `toggleFullScreen`, a Space of its own (`macos/window_delegate.rs:782`, `:1418`).
+  **Elsewhere**: borderless full screen on its display (`with_monitor(i)`, i the display's handle's
+  place in the window's own `available_monitors()` — egui's index is winit's order, not the list's;
+  creation reads the event loop's list, `egui-winit lib.rs:2225`, `SetMonitor` the window's, `:2067`).
+  A viewport is its display's: its id is the display's (`Monitor::key`: name, origin and size as
+  listed), not its place in the list — winit's lists shift as displays go (X11 skips a CRTC turned
+  off, `x11/monitor.rs:251-255`; Wayland removes the output, `wayland/state.rs:328-334`), and egui
+  sends `SetMonitor` itself only when a builder's index changes (`viewport.rs:955-959`). A viewport
+  new since the last pass, or whose display's place in winit's list changed, is put on its display
+  once more (`display::retargets`, `SetMonitor`) — fix round 1: keyed by the place, unplugging the
+  middle of three displays handed its window, unmoved, to the right one's slice. How each is made is
+  `display::builder`'s.
+- **Leaving closes them**: the shell stops asking; egui drops a child viewport a pass did not show
+  (`egui context.rs:3260-3270`) and eframe its window (`wgpu_integration.rs:1330-1340`). The pass a
+  close goes through has no full screen (`full_screen_after`), so none is asked then.
+- **Input from any display**: a span viewport's keys and typed text (`display::forwarded`) reach the
+  window's next pass as its own (`display::with_span_keys`) — `Shift+F` and Esc there leave the span;
+  its pointer does not (and none in a scripted run, whose input is ignored). A viewport's own pass is
+  left as it is by the shell's input hook and pass hooks (`gui::FKeyInput`, `gui::span_pass`: any
+  viewport but egui's root), so F12 and Cmd/Ctrl+digits typed there are made in the window's pass,
+  as typed in it — the switch asked, F1…F10 — and the key help, a dialog, cut-off rows, page views
+  are the window's alone (fix round 1: the hooks ran in every viewport's pass, taking F12 there and
+  drawing F1's help on every display).
+- **Measured rooms**: winit lists a Wayland output by its mode's pixels and a whole-number scale
+  (`wayland/output.rs:48-58`, `:87-90`; its position, the logical one times that scale, gives the
+  logical origin exactly, `:61-75`), so at 150 % its room is listed too small (a 3840×2160 output:
+  1920×1080 points, not 2560×1440). What a full-screen window says of its display is kept
+  (`display::Rooms`, by `Monitor::key`): the window's own — full screen by winit's word, which
+  macOS's simple full screen is not, so never there — and each viewport the pass showed full screen
+  on its display, where the list is in points (macOS, Wayland; X11's pixel sizes are exact). What a
+  window says is its pass's own screen in points (`display::reported`: the screen rect egui-winit
+  makes from the inner size alone, `egui-winit lib.rs:328-334`) — not `ViewportInfo::inner_rect`,
+  which needs the window's position (`lib.rs:1430-1431`) that Wayland never gives (winit's
+  `inner_position` is always an error there, `wayland/window/mod.rs:268-270`): read so, nothing
+  was ever measured on Wayland (fix round 2). The next pass's list carries it (`Monitor::measured`,
+  `room()`) and the span is laid out on it; until a display is measured it is laid out as listed
+  (not black); measured again at another size, the new one; at another resolution it is another
+  display by its key, laid out as listed until measured — what was measured of a display the list
+  no longer has is forgotten.
+  `SOPEN_FULLSCREEN_LOG` gets `span: display K/N measured WxH, listed WxH` once where they differ by
+  more than a point — the line A2 reads.
+- **A display unplugged**: the list is read every pass of a span; the span is laid out again over the
+  displays left (`pl_span_follows_the_displays_as_they_go`), or, fewer than two left, ends
+  (`display::span_holds`) — full screen kept, `one display` said.
+- **`SOPEN_FULLSCREEN_LOG`** adds a line each time the viewports change: `span: the window on display
+  2/3, viewports on display 1/3 <name> WxH@X,Y over X,Y WxH; …` (elsewhere `… full screen on it`),
+  then `span left: 2 viewports closed`. It says what was asked for, not what AppKit or the compositor
+  made of it.
+- **What the kit drives and what it does not**: the list read for a pass (`display::reads`: every
+  pass of a span), the viewports, their ids and what is put on its display again
+  (`display::viewports`, `display::retargets`), how each is made (`display::builder`), what a
+  viewport's keys give the window (`display::forwarded`, `display::with_span_keys`), which
+  viewports need winit's list of monitors (`display::placed`: only those full screen on a monitor —
+  not macOS's, not a pass without a span, which every window's every pass runs through; fix round
+  2) and what is measured (`display::Rooms`, `display::reported`: the kit runs each such viewport's
+  pass with the screen its platform would give, no `inner_rect`) are one function each that the
+  shell and the test kit both call, so dropping one fails tests. The shell's own steps run in no
+  test: finding a display's place in winit's list, showing an immediate viewport and painting its
+  slice, sending `SetMonitor`, counting the viewports shown (for `span left: n`), and measuring the
+  window's own display (the kit's window keeps the test's size and says no full screen)
+  (`gui::show_span`, `gui::measure_span`).
+- **[가설], not run** (no session sees two displays; A2): on macOS, whether a borderless viewport
+  covers its display's menu bar and Dock (the window's simple full screen sets the app's presentation
+  options to auto-hide them, `window_delegate.rs:1766-1767` — on every display [가설]) and lands on its
+  display's frame; on Wayland, whether creation's output is the one asked (the event loop's list in
+  the window's order [가설]; the `SetMonitor` after it reads the window's), and whether **a display at
+  a fractional scale** is laid out right once measured (a 3840×2160 output at 150 % — scale 2 [추정:
+  KDE rounds the `wl_output` scale up] — listed 1920×1080, measured 2560×1440 [가설: that a
+  full-screen viewport's screen rect there is its output's logical size — its inner size over the
+  window's fractional scale]) — A2's first look
+  on KDE, the log's `measured` line decisive; on X11, the viewports' borderless full screen on their
+  monitors; everywhere, the slices' alignment across bezels and the window's own slice, laid out
+  from its display's corner.
+- **Measured here** (the Mac session, one display): `SOPEN_KEYS=Shift+F` on an image says `one
+  display` on its status row and nothing else (`SOPEN_SCREENSHOT`, looked at); `help=1` shows the
+  `Shift+F` line after `N · Shift+N`'s; with `F,Shift+F` under `SOPEN_FULLSCREEN_LOG` the log holds
+  `entered` and `left` only — no `span` line — and the full screen's status row says `one display`
+  (shot, looked at).
+
+Span's slices and viewports are **[가설]** on real displays: no session can see two (the Mac session's
+machine has one; no window may open on the owner's Linux laptop; CI has no display). What a session
+measures: the slice geometry and the viewports asked for, against the test kit's fake monitor lists
+(A1). The slices' alignment and the viewports on real displays are the owner's look (A2). **PL-span
+merges on A1 alone** — with one display `Shift+F` only says `one display`, so no span viewport can be
+made where a session runs, and `SOPEN_FULLSCREEN_LOG` says the viewports asked for, not their frames;
+PL-display merges on A1 and the installed build's status row. The release note says what A2 has not
+yet seen, and a defect A2 finds is an F row (visible by default when used).
 
 ## 5. Player features (the video view; a sound's window where it plays)
 
 Keys: taken today (`gui/media.rs:4980-5091`) are F, Esc, Shift+L, R, L, 0, A, 1, +, −, Space, I, O,
 E, M, Delete, Backspace, ←/→ (±1 s), Shift+←/→ (±5 s), Alt+←/→ (±1 frame), Cmd/Ctrl combinations,
-F-keys; the viewer takes plain 1, 2, 3, F9, Esc/F3, Enter and Insert (`view_keys.rs:105-118`, `:338`,
-`:355`). N, J, D, S, T, ↑/↓, PgUp/PgDn and Home/End are free in the media window, the image window, the
+F-keys, and §4's N, Shift+N (PL-display) and Shift+F (PL-span); the viewer takes plain 1, 2, 3, F9,
+Esc/F3, Enter and Insert (`view_keys.rs:105-118`, `:338`, `:355`). J, D, S, T, ↑/↓, PgUp/PgDn and
+Home/End are free in the media window, the image window, the
 browser's viewer rows (`browser/keys.rs:616-624`) and the view keys; the only other M is Cmd+Shift+M
 (a git-panel key, `keys.rs:670`).
 
@@ -274,7 +409,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 | Unit | What the owner sees | Must-fix bar | Receipt | Size |
 |---|---|---|---|---|
 | PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
-| PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400 [가설] |
+| PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400; **shipped** 2026-12-06 at 1014 product lines added, 181 removed (691 added without comments and blanks), 1303 of tests, the PL-display review's shared sequence (`display::carry`) and fix rounds 1–2 (viewports by display, measured rooms from the pass's screen, the viewports' F-keys, winit's list read only for them) included (§4 "As built") |
 | PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400 |
 | PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and bitmap, sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed; a bitmap track left burned in after J turns it off | A3, A4, A6 | ~550 |

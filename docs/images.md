@@ -13,6 +13,11 @@ leaves it. `N` / `⇧N` move the window — full screen, the full screen — to 
 centred there (shrunk to fit if it is larger), and the status row names it for 3 s
 (`display 2/3 — <name> 3840×2160 ×1.5`); with one display they say `one display`, on Wayland the desktop
 moves a window that is not full screen (KDE: Meta+Shift+→), and in a terminal they do nothing.
+`⇧F` spans the picture over every display — each display shows its slice of the whole picture, the
+status row (`span: 3 displays — 7680×2160`) on the window's display; `⇧F` or `Esc`, typed on any
+display, go back to full screen on the window's display, and `F` leaves both. With one display it
+says `one display`; in a terminal it does nothing. Not yet seen on two real displays (macOS, KDE
+Wayland): its slices are tested against made-up display lists.
 `←` / `→` open the folder's previous / next image in the file list's order, around the
 ends, keeping full screen and the fill (unsaved edits ask first). Drag a rectangle (handles adjust
 it, dragging inside moves it), then:

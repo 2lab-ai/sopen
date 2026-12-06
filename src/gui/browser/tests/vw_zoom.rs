@@ -132,6 +132,30 @@ fn pl_display_the_viewer_moves_the_browsers_window_and_its_full_screen() {
     assert!(fx.b.viewer.is_some(), "the viewer stays");
 }
 
+/// 17 §4 (PL-span): the browser's viewer takes `Shift+F` as a window of its own does — the picture
+/// over the three displays, the browser's rows hidden, a viewport over each other display; Esc
+/// leaves the span first (full screen on the window's display, no viewport), the viewer kept.
+#[test]
+fn pl_span_the_viewer_spans_every_display() {
+    use crate::gui::display::tests::three;
+    let mut fx = fixture();
+    fx.open("photo.png");
+    fx.drv.displays = Some(three(true));
+    fx.drv.key(&mut fx.b, Key::F, Modifiers::SHIFT);
+    fx.drv.until(&mut fx.b, 20, |b| {
+        (b.viewer.as_ref()).is_some_and(|v| v.embedded.window.full_screen())
+    });
+    fx.drv.idle(&mut fx.b, 1);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    let at: Vec<_> = fx.drv.spans.iter().map(|v| v.slice.display).collect();
+    assert_eq!(at, [0, 2], "the left and right displays");
+    assert!(fx.drv.find_text("Exit   ").is_none(), "no F-key row");
+    fx.key(Key::Escape);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+    assert!(fx.b.viewer.is_some(), "the viewer stays");
+}
+
 /// One input of `keys` as egui-winit 0.37 sends them (08 §12): each key's press with its physical
 /// key, its typed text when it types (`""`: none), its release.
 fn one_input(fx: &mut Fx, keys: &[(Key, &str)]) {

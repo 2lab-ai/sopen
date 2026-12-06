@@ -1070,3 +1070,85 @@ fn pl_display_a_sounds_window_moves_and_a_terminal_does_not() {
     assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
     assert_eq!(fx.win.status.text, "before");
 }
+
+/// 17 §4 (PL-span, A1): a video spans as a picture does — `Shift+F` over two displays: its frame,
+/// 320×240, contained in their 3840×1080 box (×4.5, 1440×1080 from 1200); the window draws its own
+/// display's slice, the viewport over the other one its slice of the frame's texture — and, as it
+/// plays, every pass's viewport draws the texture the window puts each new frame in. `Shift+F`
+/// again: no viewport.
+#[test]
+fn pl_span_a_video_spans_every_display_as_it_plays() {
+    use crate::gui::display::{tests::two, Place};
+    use crate::gui::Display;
+    let Some(mut fx) = fixture() else { return };
+    fx.drv.displays = Some(two());
+    fx.drv.key(&mut fx.win, Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    assert_eq!(fx.win.status.text, "span: 2 displays — 3840×1080");
+    let disp = Rect::from_min_max(Pos2::new(1200.0, 0.0), Pos2::new(2640.0, 1080.0));
+    assert_eq!(fx.win.map.unwrap().disp, disp, "the window's slice");
+    let tex = fx.win.tex.as_ref().expect("a frame").id();
+    let [viewport] = &fx.drv.spans[..] else {
+        panic!("{:?}", fx.drv.spans)
+    };
+    assert_eq!(
+        viewport.place,
+        Place::Full(1),
+        "full screen on the right one"
+    );
+    assert_eq!(viewport.tex, Some(tex));
+    let part = viewport.slice.part.expect("its part");
+    assert_eq!(
+        part.dest,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(720.0, 1080.0))
+    );
+    let source = Rect::from_min_max(Pos2::new(160.0, 0.0), Pos2::new(320.0, 240.0));
+    assert_eq!(part.source, source);
+    // Playing: new frames into the window's texture, which every pass's viewport draws.
+    let first = fx.win.tex_at;
+    fx.key(Key::Space);
+    let at = std::time::Instant::now();
+    let mut frames = 0;
+    while frames < 3 {
+        assert!(at.elapsed() < crate::gui::testkit::HANG, "no frame played");
+        let before = fx.win.tex_at;
+        fx.drv.idle(&mut fx.win, 1);
+        let tex = fx.win.tex.as_ref().unwrap().id();
+        assert_eq!(fx.drv.spans.len(), 1);
+        assert_eq!(fx.drv.spans[0].tex, Some(tex));
+        if fx.win.tex_at != before && fx.win.tex_at != first {
+            frames += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fx.drv.key(&mut fx.win, Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+}
+
+/// 17 §4: a sound's window has no picture and no full screen — `Shift+F` there does nothing.
+#[test]
+fn pl_span_a_sound_has_no_span() {
+    use crate::gui::display::tests::two;
+    let Some(tools) = tools_or_skip() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("tone.wav");
+    fixtures::tone(&tools, &path, 2);
+    let media = Media::probe(&path).unwrap();
+    let abs = path.to_str().unwrap().to_string();
+    let mut fs = LocalFs::new();
+    let at = fs.stat(&abs).unwrap();
+    let origin = Origin::new(Box::new(fs), None, None, abs, at);
+    let file = MediaFile::new(origin, &tmp.path().join("cache"));
+    let (work, marks) = (tmp.path().join("work"), Marks::default());
+    let mut win = MediaWindow::new(media, file, work, marks, Selection::default(), vec![]);
+    win.sink = Sink::Null;
+    let mut drv = Driver::new(900.0, 500.0);
+    drv.displays = Some(two());
+    drv.until(&mut win, 20, |w| w.started);
+    win.status = Status::info("before");
+    drv.key(&mut win, Key::F, Modifiers::SHIFT);
+    assert_eq!(drv.full_screen, None);
+    assert!(drv.spans.is_empty());
+    assert_eq!(win.status.text, "before");
+}

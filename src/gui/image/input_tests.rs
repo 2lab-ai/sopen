@@ -2015,3 +2015,482 @@ fn pl_display_leaving_a_moved_full_screen_on_x11_puts_the_window_back() {
         assert_eq!(fx.drv.rehomed, rehomed, "once ({platform})");
     }
 }
+
+/// 17 §4: a full screen moved on X11 and then closed leaves full screen as the window goes, and
+/// puts nothing back — the shell's sequence (`display::carry`), which the kit runs (Mutation: the
+/// close filter dropped — the window put back as it closes — this test fails).
+#[test]
+fn pl_display_closing_a_moved_full_screen_puts_nothing_back() {
+    use crate::gui::display::{tests::three, Plan};
+    let mut fx = open();
+    fx.drv.as_shell();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::N, Modifiers::NONE);
+    assert_eq!(fx.drv.moves, [Plan::FullScreen { to: 2 }]);
+    fx.key(Key::W, command(false));
+    assert!(fx.drv.window_closed, "Cmd/Ctrl+W closed it");
+    assert_eq!(fx.drv.full_screen, None, "left as it closed");
+    assert!(fx.drv.rehomed.is_empty(), "{:?}", fx.drv.rehomed);
+}
+
+/// Where a picture of 240×160 is drawn over [`three`]'s displays (7040×1440 points from -1920):
+/// ×9, 2160×1440 from 520 — in the middle display's (the window's) points.
+///
+/// [`three`]: crate::gui::display::tests::three
+fn spanned_on_the_middle() -> Rect {
+    Rect::from_min_max(Pos2::new(520.0, 0.0), Pos2::new(2680.0, 1440.0))
+}
+
+/// The displays and places of the span's viewports the last pass asked for.
+fn viewports(drv: &Driver) -> Vec<(usize, crate::gui::display::Place)> {
+    (drv.spans.iter())
+        .map(|v| (v.slice.display, v.place))
+        .collect()
+}
+
+/// 17 §4 (PL-span, A1): `Shift+F` spans the three displays — full screen asked over every display,
+/// the status row naming the displays' box; the window draws its own display's slice of the
+/// picture contained in that box, a borderless viewport over each other display (macOS: its
+/// points) its slice of the same texture — the left one none of it: the picture is in the box's
+/// middle. `Shift+F` again: full screen on the window's display, no viewport left, and the
+/// window's full screen neither left nor entered again on the way; `F` then leaves it.
+#[test]
+fn pl_span_shift_f_spans_every_display_and_back() {
+    use crate::gui::display::{tests::three, Place};
+    use crate::gui::Display;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.drv.macos = true;
+    fx.drv.take_viewport_commands();
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    let words = "span: 3 displays — 7040×1440";
+    assert_eq!(fx.win.status.text, words);
+    assert!(fx.drv.find_text(words).is_some(), "on the status row");
+    assert_eq!(fx.win.map.unwrap().disp, spanned_on_the_middle());
+    let over = |x: f32, w: f32, h: f32| Place::Over {
+        at: Pos2::new(x, 0.0),
+        size: Vec2::new(w, h),
+    };
+    let left = (0, over(-1920.0, 1920.0, 1080.0));
+    let right = (2, over(2560.0, 2560.0, 1440.0));
+    assert_eq!(viewports(&fx.drv), [left, right]);
+    let tex = fx.win.tex.as_ref().expect("the texture").id();
+    assert!(fx.drv.spans.iter().all(|v| v.tex == Some(tex)));
+    assert_eq!(
+        fx.drv.spans[0].slice.part, None,
+        "the left display: none of it"
+    );
+    let part = fx.drv.spans[1]
+        .slice
+        .part
+        .expect("the right display's part");
+    let dest = Rect::from_min_max(Pos2::ZERO, Pos2::new(120.0, 1440.0));
+    assert_eq!(part.dest, dest, "its first 120 points");
+    assert!((part.source.min.x - 2040.0 / 9.0).abs() < 1e-3, "{part:?}");
+    assert_eq!(part.source.max, Pos2::new(240.0, 160.0));
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty(), "{:?}", fx.drv.spans);
+    let commands = fx.drv.take_viewport_commands();
+    let full: Vec<_> = (commands.iter())
+        .filter(|c| matches!(c, egui::ViewportCommand::Fullscreen(_)))
+        .collect();
+    assert_eq!(full, [&egui::ViewportCommand::Fullscreen(true)]);
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None);
+}
+
+/// 17 §4: Esc leaves the span first — full screen stays, on the window's display — then full
+/// screen; `F` leaves both at once; from full screen `Shift+F` spans as from the window.
+#[test]
+fn pl_span_esc_leaves_the_span_then_full_screen() {
+    use crate::gui::display::tests::three;
+    use crate::gui::Display;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    fx.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+    fx.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None);
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    assert_eq!(fx.drv.spans.len(), 2);
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None, "F leaves span and full screen");
+    assert!(fx.drv.spans.is_empty());
+}
+
+/// 17 §4: with one display `Shift+F` says `one display` and nothing else — no full screen asked,
+/// none changed, no viewport — in the window and in full screen (Mutation: the one-display guard
+/// off, a span entered over one display — this test fails); with no list (a pass the shell read
+/// none for) or an empty one it does nothing.
+#[test]
+fn pl_span_one_display_says_so() {
+    use crate::gui::display::{tests::one, Displays, ONE_DISPLAY};
+    use crate::gui::Display;
+    let mut fx = open();
+    fx.drv.displays = Some(one());
+    for full in [false, true] {
+        if full {
+            fx.key(Key::F, Modifiers::NONE);
+        }
+        fx.win.status = Status::info("before");
+        fx.key(Key::F, Modifiers::SHIFT);
+        assert_eq!(fx.win.status.text, ONE_DISPLAY, "full {full}");
+        let expected = full.then_some(Display::Current);
+        assert_eq!(fx.drv.full_screen, expected, "full {full}");
+        assert!(fx.drv.spans.is_empty());
+    }
+    for displays in [Some(Displays::default()), None] {
+        fx.drv.displays = displays;
+        fx.win.status = Status::info("before");
+        fx.key(Key::F, Modifiers::SHIFT);
+        assert_eq!(fx.win.status.text, "before");
+        assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    }
+}
+
+/// 17 §4: a terminal has no span (window-only): `Shift+F` there asks nothing; a window that spans,
+/// carried into a terminal (F12), keeps full screen there but not the span — one Esc leaves it.
+#[test]
+fn pl_span_a_terminal_does_nothing() {
+    use crate::gui::display::tests::three;
+    use crate::gui::Display;
+    let mut fx = open();
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.displays = Some(three(true));
+    fx.win.status = Status::info("before");
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.drv.spans.is_empty());
+    assert_eq!(fx.win.status.text, "before");
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    crate::gui::mark_terminal(&fx.drv.ctx);
+    fx.drv.idle(&mut fx.win, 1);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+    fx.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(fx.drv.full_screen, None);
+}
+
+/// 17 §4: a window closed while it spans leaves the span and full screen in the pass the close
+/// goes through (`full_screen_after`, through `display::carry`) — no viewport left.
+#[test]
+fn pl_span_closing_leaves_no_viewport() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.as_shell();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.spans.len(), 2);
+    fx.key(Key::W, command(false));
+    assert!(fx.drv.window_closed);
+    assert_eq!(fx.drv.full_screen, None);
+    assert!(fx.drv.spans.is_empty(), "{:?}", fx.drv.spans);
+}
+
+/// 17 §4: the span follows the list as displays go — one unplugged, it is laid out again over the
+/// two left (one viewport, the window's slice moved); one display left, the span ends and full
+/// screen stays on the window's display, `one display` said; an empty list the same — no panic.
+#[test]
+fn pl_span_follows_the_displays_as_they_go() {
+    use crate::gui::display::{tests::one, tests::three, Displays, ONE_DISPLAY};
+    use crate::gui::Display;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.spans.len(), 2);
+    // Left unplugged: Middle (the window's) and Right, 5120×1440 from 0 — the picture ×9 from 1480.
+    let mut two = three(true);
+    two.list.remove(0);
+    two.current = Some(0);
+    fx.drv.displays = Some(two);
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    assert_eq!(fx.drv.spans.len(), 1);
+    assert_eq!(fx.drv.spans[0].slice.display, 1);
+    let disp = Rect::from_min_max(Pos2::new(1480.0, 0.0), Pos2::new(3640.0, 1440.0));
+    assert_eq!(fx.win.map.unwrap().disp, disp);
+    fx.drv.displays = Some(one());
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+    assert_eq!(fx.win.status.text, ONE_DISPLAY);
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(Display::Span));
+    fx.drv.displays = Some(Displays::default());
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.drv.full_screen, Some(Display::Current));
+    assert!(fx.drv.spans.is_empty());
+}
+
+/// 17 §4: input from any display — `Shift+F` or Esc typed in one of the span's viewports reaches
+/// the window as its own, and leaves the span.
+#[test]
+fn pl_span_keys_from_a_viewport_leave_it() {
+    use crate::gui::display::tests::three;
+    use crate::gui::Display;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    for (key, mods) in [(Key::F, Modifiers::SHIFT), (Key::Escape, Modifiers::NONE)] {
+        fx.key(Key::F, Modifiers::SHIFT);
+        assert_eq!(fx.drv.full_screen, Some(Display::Span));
+        fx.drv.key_in_span(&mut fx.win, key, mods);
+        assert_eq!(fx.drv.full_screen, Some(Display::Current), "{key:?}");
+        assert!(fx.drv.spans.is_empty());
+    }
+}
+
+/// 17 §4: while it spans there is no other display to go to — `N` / `Shift+N` say so and move
+/// nothing.
+#[test]
+fn pl_span_n_moves_nothing_while_it_spans() {
+    use crate::gui::display::{tests::three, SPANNING};
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    for mods in [Modifiers::NONE, Modifiers::SHIFT] {
+        fx.key(Key::N, mods);
+        assert_eq!(fx.win.status.text, SPANNING);
+    }
+    assert!(fx.drv.moves.is_empty(), "{:?}", fx.drv.moves);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Span));
+}
+
+/// 17 §4: a span shows the whole picture whatever the view — a zoom made before is not the
+/// span's (the window's slice is the span's, not the zoom's), and `+` does nothing while it spans;
+/// the view is the window's again after it.
+#[test]
+fn pl_span_shows_the_whole_picture_whatever_the_view() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::Plus, Modifiers::NONE);
+    let zoomed = fx.win.view;
+    assert!(zoomed.scale.is_some(), "{zoomed:?}");
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.win.map.unwrap().disp, spanned_on_the_middle());
+    fx.key(Key::Plus, Modifiers::NONE);
+    assert_eq!(fx.win.view, zoomed, "+ does nothing in a span");
+    assert_eq!(fx.win.map.unwrap().disp, spanned_on_the_middle());
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_ne!(fx.win.map.unwrap().disp, spanned_on_the_middle());
+}
+
+/// 17 §4 (the shared sequence, `display::carry`): going to and from the span is no change of the
+/// window's full screen — on X11, `F`, `N`, `Shift+F`, `Shift+F`, `F` enters once, leaves once
+/// and puts the window back once, the move remembered across the span (Mutation: the span taken
+/// for a change of full screen — entered again, the move forgotten — this test fails).
+#[test]
+fn pl_span_is_no_change_of_full_screen() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.drv.take_viewport_commands();
+    for (key, mods) in [
+        (Key::F, Modifiers::NONE),
+        (Key::N, Modifiers::NONE),
+        (Key::F, Modifiers::SHIFT),
+        (Key::F, Modifiers::SHIFT),
+        (Key::F, Modifiers::NONE),
+    ] {
+        fx.key(key, mods);
+    }
+    let commands = fx.drv.take_viewport_commands();
+    let full: Vec<_> = (commands.iter())
+        .filter(|c| matches!(c, egui::ViewportCommand::Fullscreen(_)))
+        .cloned()
+        .collect();
+    use egui::ViewportCommand::Fullscreen;
+    assert_eq!(full, [Fullscreen(true), Fullscreen(false)]);
+    assert_eq!(fx.drv.rehomed.len(), 1, "{:?}", fx.drv.rehomed);
+}
+
+/// 17 §7 A8: the key help says `Shift+F` after `N · Shift+N`, and that it is the window's.
+#[test]
+fn pl_span_the_help_says_shift_f() {
+    use crate::gui::display::{key_line, span_line};
+    for one in [true, false] {
+        let lines = key_lines(one);
+        let at = lines
+            .iter()
+            .position(|l| *l == key_line())
+            .expect("N's line");
+        assert_eq!(lines[at + 1], span_line());
+    }
+}
+
+/// 17 §4 (fix round 1, X11 and Wayland): a span's viewports are their displays' — three displays,
+/// the window on the left one: the middle one unplugged, the right one keeps its own viewport and
+/// is put on its display again (its place in the list changed), no viewport left for the middle
+/// one; plugged in again, each display its own viewport, both put on their displays — never two
+/// on one (Mutation: viewports by their place in the list — this test fails).
+#[test]
+fn pl_span_a_display_unplugged_keeps_each_viewport_its_own() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    let mut all = three(false);
+    all.current = Some(0);
+    fx.drv.displays = Some(all.clone());
+    fx.key(Key::F, Modifiers::SHIFT);
+    let ids: Vec<_> = fx.drv.spans.iter().map(|v| v.id).collect();
+    let [middle, right] = ids[..] else {
+        panic!("{:?}", fx.drv.spans)
+    };
+    let mut two = all.clone();
+    two.list.remove(1);
+    fx.drv.displays = Some(two);
+    fx.drv.idle(&mut fx.win, 1);
+    let now: Vec<_> = fx
+        .drv
+        .spans
+        .iter()
+        .map(|v| (v.id, v.slice.display))
+        .collect();
+    assert_eq!(now, [(right, 1)], "the right display's own viewport");
+    assert_eq!(fx.drv.retargeted, [right], "put on its display again");
+    fx.drv.idle(&mut fx.win, 1);
+    assert!(fx.drv.retargeted.is_empty(), "once");
+    fx.drv.displays = Some(all);
+    fx.drv.idle(&mut fx.win, 1);
+    let now: Vec<_> = fx
+        .drv
+        .spans
+        .iter()
+        .map(|v| (v.id, v.slice.display))
+        .collect();
+    assert_eq!(now, [(middle, 1), (right, 2)]);
+    assert_eq!(fx.drv.retargeted, [middle, right]);
+}
+
+/// 17 §4 (fix round 1, Wayland at 150 %): the laptop's output listed 1920×1080 points, measured
+/// 2560×1440 by the span's viewport full screen on it — from the pass after, the span is laid out
+/// on what was measured: the viewport's slice 2560×1440, the window's own slice from the 4480×1440
+/// box (×9: 2160×1440 from 1160, its display at 2560). Until measured, the listed room
+/// (Mutation: what was measured not given to the list — this test fails).
+#[test]
+fn pl_span_lays_out_on_what_was_measured() {
+    use crate::gui::display::tests::wayland_at_150;
+    let mut fx = open();
+    let listed = wayland_at_150();
+    let laptop = listed.list[0].key();
+    fx.drv.displays = Some(listed);
+    fx.drv.screens = vec![(laptop, Vec2::new(2560.0, 1440.0))];
+    fx.drv
+        .frame(&mut fx.win, vec![shift_f(true)], Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Span));
+    assert_eq!(
+        fx.drv.spans[0].slice.size,
+        Vec2::new(1920.0, 1080.0),
+        "as listed"
+    );
+    fx.drv.idle(&mut fx.win, 1);
+    let slice = &fx.drv.spans[0].slice;
+    assert_eq!(slice.size, Vec2::new(2560.0, 1440.0), "as measured");
+    assert_eq!(
+        slice.area,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(2560.0, 1440.0))
+    );
+    let disp = Rect::from_min_max(Pos2::new(-1400.0, 0.0), Pos2::new(760.0, 1440.0));
+    assert_eq!(fx.win.map.unwrap().disp, disp, "the window's slice");
+    // Measured again at another size (the scale changed): laid out on that from the next pass.
+    fx.drv.screens = vec![(laptop, Vec2::new(2400.0, 1350.0))];
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.drv.spans[0].slice.size, Vec2::new(2400.0, 1350.0));
+    // Another resolution (2880×1800 pixels, another key) with no report yet: as listed.
+    let mut other = wayland_at_150();
+    other.list[0].size = [2880, 1800];
+    fx.drv.displays = Some(other);
+    fx.drv.idle(&mut fx.win, 1);
+    assert_eq!(
+        fx.drv.spans[0].slice.size,
+        Vec2::new(1440.0, 900.0),
+        "no stale room"
+    );
+}
+
+/// 17 §4 (fix round 2): winit's list of monitors is read only for a span's viewport full screen
+/// on a monitor — never for macOS's (placed over their displays' points), nor in a pass without a
+/// span (every pass of every window runs the shell's span step) — and no more once the span is
+/// left (Mutation: winit's list read for every viewport — macOS's too — this test fails).
+#[test]
+fn pl_span_reads_winits_list_only_for_viewports_on_a_monitor() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.winit_lists, 0, "no span");
+    fx.drv.macos = true;
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.spans.len(), 2);
+    assert_eq!(fx.drv.winit_lists, 0, "macOS: placed over its points");
+    fx.key(Key::F, Modifiers::SHIFT);
+    fx.drv.macos = false;
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert!(
+        fx.drv.winit_lists > 0,
+        "elsewhere: full screen on a monitor"
+    );
+    fx.key(Key::F, Modifiers::SHIFT);
+    let read = fx.drv.winit_lists;
+    fx.drv.idle(&mut fx.win, 3);
+    assert_eq!(fx.drv.winit_lists, read, "none after the span");
+}
+
+/// `Shift+F` pressed, as egui-winit sends it.
+fn shift_f(pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key: Key::F,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    }
+}
+
+/// 17 §4 (fix round 1): the F-keys typed in a span's viewport are the window's — F12 there asks
+/// the window's switch, Cmd/Ctrl+1 there is the window's F1 (the shell's own input hook makes it,
+/// in the window's pass) — and the key help is the window's alone: a viewport's pass draws none of
+/// it (Mutation: the shell's input hook and pass hooks run in a viewport's pass too — F12 taken
+/// there, the help drawn on every display — this test fails).
+#[test]
+fn pl_span_f_keys_typed_in_a_viewport_are_the_windows() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    let f12 = egui::Event::Key {
+        key: Key::F12,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let (reached, _) = fx.drv.span_pass(vec![f12.clone()]);
+    assert_eq!(reached, [f12], "F12 reaches the window as typed");
+    fx.drv.frame(&mut fx.win, reached, Modifiers::NONE);
+    assert!(
+        crate::gui::switch_asked(&fx.drv.ctx),
+        "the window's switch asked"
+    );
+    fx.drv.idle(&mut fx.win, 1);
+    assert!(!crate::gui::help::is_open(&fx.drv.ctx));
+    fx.drv.key_in_span(&mut fx.win, Key::Num1, command(false));
+    assert!(
+        crate::gui::help::is_open(&fx.drv.ctx),
+        "Cmd/Ctrl+1 there: F1"
+    );
+    let (_, shapes) = fx.drv.span_pass(vec![]);
+    assert_eq!(shapes, 0, "no help drawn in a viewport");
+    assert!(fx.drv.find_text("Keys").is_some(), "the window's help");
+}
