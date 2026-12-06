@@ -126,6 +126,9 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 
 ## 4a. The picture's view: full screen, contain and fill, zoom, the folder's images
 
+Planned extensions (scope item 12, [`17-player.md`](17-player.md)): moving full screen to another
+display or across all of them, and the video view's player features; each lands with its 17 §9 unit.
+
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
 browser's view 1 (VW-zoom). `R` / `L` (turning, message 35's second line, ssot item 11) are VW-orient's,

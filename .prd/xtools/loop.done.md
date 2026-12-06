@@ -854,3 +854,51 @@ on the way wrote no part here; this part carries them.
 |---|---|---|---|
 | F-view-key-order | ✅ done 2026-12-04 | A view chosen with a key lands after the viewer's own pass; F8's list, the help and a question drop it. #233 | coder |
 | VW-orient | ✅ done 2026-12-06 | Scope item 11: `R` / `L` turn a quarter in the image and media windows, as an edit; Save by the tag (JPEG, TIFF), the pixels (PNG, WebP, GIF, BMP), the `tkhd` matrix (MP4, MOV), Matroska's roll (MKV, WebM), else a re-encode with a note; read back after every Save. #234, #235 | coder |
+
+## R1 (part 23) — the screen, a video in the terminal, the player spec, 2026-12-06
+
+- **X7-screen** (#236, preview 11204097eb2c on both hosts): the screen in force — `SOPEN_SCREEN`, else
+  the config's `screen`, else remote where `SSH_CONNECTION` or `SSH_TTY` is set, else local — read once
+  at start and named in F1's help in the terminal (`screen: remote (SSH_CONNECTION)`). Nothing is said at
+  start: review round 1 (two engines) rejected a start line through the backend's said line, which
+  covers the whole status row and outranks the modal line; a video's own status row says it (X7-video).
+  - Receipt (the installed build, `SOPEN_STATE=help=1` + `SOPEN_CELLS`): macOS `screen: local (no
+    SSH_CONNECTION, SSH_TTY)`; the Linux laptop over ssh `screen: remote (SSH_CONNECTION)`; both
+    `(SOPEN_SCREEN)` when set.
+- **X7-video** (#237, preview 150f85b368f8 on both hosts): a video's view in a terminal in cells —
+  frame `Video Edit`, the frame a `Video` region, transport, `crop and cut: F12 in the window`, the status
+  row; every protocol at the frame's rate (kitty places before it frees, iTerm2/sixel draw over);
+  decode at the region's pixels; a local screen plays; a remote one shows the first frame, Space says
+  `F12 plays it in the window`, no audio opened; the switch to and from the window re-decodes at once
+  with the sound going on (`Player::restart_video`). 10 §8 and §17 as built.
+  - Review: gpt6 APPROVE; opus REJECT round 0 (the window kept the terminal's small decode for 300 ms
+    and restarted the player) → fixed, fix-check APPROVE; its notes (a shared size, the timing after a
+    switch, a spec sentence) done.
+  - CI try 1 failed on both runners: the first frame after a switch is as late as the new decoder's
+    start (0.31 s macOS, 0.49 s Ubuntu); the test now pins the time it starts from and waits for the
+    catch-up. Reproduced locally only with a `SOPEN_FFMPEG` wrapper that starts ffmpeg 0.6 s late.
+  - Receipt (the installed build, kitty forced, `SOPEN_CELLS`): macOS local 62 distinct frames sent,
+    played to its end; macOS remote and the Linux laptop over ssh (a silent track) 1 frame, `screen:
+    remote (…) · F12 plays it in the window`, no playback started.
+- **PL-SPEC**: `../17-player.md` — displays (`N`, `Shift+N`, `Shift+F`), the player features the
+  ffmpeg programs allow with their keys, the engine's limits measured on three ffmpeg builds (no ASS
+  styling, tone mapping or bitmap subtitles on Homebrew's 9.1), six units.
+  - Review round 1 (two engines, both REJECT): §2 had said ASS styling and tone mapping need libmpv —
+    an ffmpeg built with libass and zimg does both as a program, only Homebrew's lacks them; the speed
+    keys `{ }` cannot match as keys in both backends (typed text now, with `[ ] \ < > #`); `T` and a
+    dropped file do nothing on Wayland in winit 0.30.13 (said per platform); span had no environment to
+    measure on two displays (the owner's look after merge, A2).
+  - Fix-check: one APPROVE; the other found bitmap subtitles wrongly excluded — the first count searched
+    the codec names, the decoders are dvdsub/pgssub/dvbsub/xsub and every build has them and `overlay`,
+    so `J` burns bitmap tracks in — and PL-span's merge receipt needing a span on one display (PL-span
+    merges on A1 alone, the owner's look after). Second fix-check APPROVE; its measurement notes for
+    bitmap tracks (a cue in progress at a seek, a late first cue, a turned picture, the CPU of a 4K
+    PGS track) are PL-tracks-subs' first measurements in 17 §5.
+- **Seen on the way:** `s7::el2_the_git_panels_keys_wait_for_the_read` (3rd sighting, Linux full run on
+  X7-video's c8063a3; the same suite green an hour before).
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| PL-SPEC | ✅ done 2026-12-06 | Scope item 12 (message 34 and the engine choice): the player spec, `../17-player.md` — displays, the player features the ffmpeg programs allow, keys against sopen's edit keys, six units | orchestrator |
