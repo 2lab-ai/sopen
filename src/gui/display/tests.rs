@@ -23,13 +23,13 @@ pub(crate) fn three(placeable: bool) -> Displays {
         (3, monitor("Right", (3840, 2160), (3840, 0), 1.5)),
         (1, monitor("Left", (1920, 1080), (-1920, 0), 1.0)),
     ];
-    listed(monitors, Some(&2), placeable).1
+    listed(monitors, Some(&2), placeable, Space::Logical).1
 }
 
 /// One display, the window's.
 pub(crate) fn one() -> Displays {
     let monitors = vec![(1, monitor("Built-in", (3024, 1964), (0, 0), 2.0))];
-    listed(monitors, Some(&1), true).1
+    listed(monitors, Some(&1), true, Space::Logical).1
 }
 
 /// The names of `displays`' list, in order.
@@ -55,7 +55,7 @@ fn desk() -> Vec<(u32, Monitor)> {
 /// in winit's (Mutation: sorting by nothing, winit's order kept — this test fails).
 #[test]
 fn a1_the_displays_are_ordered_by_origin_not_winits_order() {
-    let (handles, displays) = listed(desk(), Some(&11), true);
+    let (handles, displays) = listed(desk(), Some(&11), true, Space::Logical);
     assert_eq!(names(&displays), ["Laptop", "Above", "Main", "Right"]);
     assert_eq!(handles, [13, 12, 10, 11], "the handles in the same order");
     assert_eq!(
@@ -66,7 +66,7 @@ fn a1_the_displays_are_ordered_by_origin_not_winits_order() {
     assert!(displays.placeable);
 }
 
-/// A1: the order is by logical points — macOS and Wayland give a physical origin, the logical one
+/// A1, macOS and Wayland: the order is by logical points — their physical origin is the logical one
 /// times the display's own scale: a ×2 display 1000 points left of the main one is at -2000
 /// physical, left of a ×1 display at -1500 points, which is right of it on the desk.
 #[test]
@@ -76,11 +76,45 @@ fn a1_the_order_is_by_logical_points_across_scales() {
         (2, monitor("Retina", (2000, 1800), (-2000, 0), 2.0)),
         (3, monitor("Main", (1920, 1080), (0, 0), 1.0)),
     ];
-    let (_, displays) = listed(monitors, None, true);
+    let (_, displays) = listed(monitors, None, true, Space::Logical);
     // Logical origins: Narrow -1500, Retina -1000, Main 0.
     assert_eq!(names(&displays), ["Narrow", "Retina", "Main"]);
     assert_eq!(displays.list[1].origin(), (-1000.0, 0.0));
     assert_eq!(displays.list[1].room(), (1000.0, 900.0));
+}
+
+/// A1, X11: origins are pixels of one space for every display, each CRTC with a scale of its own
+/// (randr's DPI, `x11/util/randr.rs:142-152`): displays at 0 ×1, 1920 ×1 and 3840 ×2.5 are in that
+/// order — divided by their scales they would be 0, 1920 and 1536, and `N` from the left one would
+/// jump to the right-most (Mutation: the origin always divided — this test fails). A window placed
+/// on the ×2.5 one lands in its pixels.
+#[test]
+fn a1_x11_orders_by_its_pixels_whatever_the_scales() {
+    let monitors = vec![
+        (3, monitor("DP-2", (3840, 2160), (3840, 0), 2.5)),
+        (1, monitor("eDP-1", (1920, 1080), (0, 0), 1.0)),
+        (2, monitor("HDMI-1", (1920, 1080), (1920, 0), 1.0)),
+    ];
+    let (handles, displays) = listed(monitors, Some(&1), true, space(false, true));
+    assert_eq!(names(&displays), ["eDP-1", "HDMI-1", "DP-2"]);
+    assert_eq!(handles, [1, 2, 3]);
+    assert_eq!(
+        step(3, displays.current, 1),
+        Some(1),
+        "N from the left: the middle one"
+    );
+    // 1536×864 points from 1536: a 1000×700 window at 268, 82 points in, 670, 205 pixels.
+    let placed = centred((1000.0, 700.0), (1000.0, 700.0), &displays.list[2]);
+    assert_eq!(displays.list[2].physical(placed.at), (4510, 205));
+}
+
+/// The space a platform's origins are compared in: macOS's and Wayland's (no window position) are
+/// logical, X11's — a window placeable, not macOS — pixels.
+#[test]
+fn the_order_space_is_the_platforms() {
+    assert_eq!(space(true, true), Space::Logical, "macOS");
+    assert_eq!(space(false, false), Space::Logical, "Wayland");
+    assert_eq!(space(false, true), Space::Physical, "X11");
 }
 
 /// A1: the window's display is found by its monitor's handle; a monitor winit says the window is
@@ -88,12 +122,13 @@ fn a1_the_order_is_by_logical_points_across_scales() {
 #[test]
 fn a1_the_current_display_is_the_windows_monitor() {
     for (current, at) in [(Some(10), Some(2)), (Some(13), Some(0)), (Some(99), None)] {
-        let (_, displays) = listed(desk(), current.as_ref(), true);
+        let (_, displays) = listed(desk(), current.as_ref(), true, Space::Logical);
         assert_eq!(displays.current, at, "{current:?}");
     }
-    let (_, displays) = listed(desk(), None, false);
+    let (_, displays) = listed(desk(), None, false, Space::Logical);
     assert_eq!((displays.current, displays.placeable), (None, false));
-    let (handles, displays) = listed(Vec::<(u32, Monitor)>::new(), Some(&10), true);
+    let none = Vec::<(u32, Monitor)>::new();
+    let (handles, displays) = listed(none, Some(&10), true, Space::Physical);
     assert!(handles.is_empty() && displays.list.is_empty());
     assert_eq!(displays.current, None);
 }
@@ -198,6 +233,82 @@ fn a1_a_full_screen_move_carries_its_target() {
         plan(&asked, false, (800.0, 600.0), (800.0, 600.0)),
         Plan::Window { to: 3, placed }
     );
+}
+
+/// A mover that keeps what it is asked to do, in order.
+struct Told {
+    frame: ((f64, f64), (f64, f64)),
+    done: Vec<(&'static str, usize, Option<Placed>)>,
+}
+
+impl Mover for Told {
+    fn frame(&self) -> ((f64, f64), (f64, f64)) {
+        self.frame
+    }
+
+    fn hop(&mut self, to: usize, _on: &Monitor) {
+        self.done.push(("hop", to, None));
+    }
+
+    fn place(&mut self, to: usize, _on: &Monitor, placed: Placed) {
+        self.done.push(("place", to, Some(placed)));
+    }
+}
+
+/// The one seam the shell and the test kit both go through ([`apply`]): full screen hops to the
+/// target and places nothing; a window is placed where the plan says, from the frame the mover
+/// gives, and nothing hops; what is done is the plan returned (Mutation: full screen dispatched to
+/// placement — this test and the windows' fail).
+#[test]
+fn the_seam_hops_a_full_screen_and_places_a_window() {
+    let right = monitor("Right", (1920, 1080), (2560, 200), 1.0);
+    let asked = Move {
+        to: 2,
+        of: 3,
+        monitor: right,
+    };
+    let frame = ((2400.0, 628.0), (2400.0, 600.0));
+    let mut told = Told {
+        frame,
+        done: vec![],
+    };
+    assert_eq!(apply(&mut told, &asked, true), Plan::FullScreen { to: 2 });
+    assert_eq!(told.done, [("hop", 2, None)]);
+    let mut told = Told {
+        frame,
+        done: vec![],
+    };
+    let placed = Placed {
+        at: (2560.0, 200.0 + 226.0),
+        inner: Some((1920.0, 600.0)),
+    };
+    assert_eq!(
+        apply(&mut told, &asked, false),
+        Plan::Window { to: 2, placed }
+    );
+    assert_eq!(told.done, [("place", 2, Some(placed))]);
+}
+
+/// A full screen moved to another display and then left puts the window back on the display it is
+/// on only on X11 — a window placeable, not macOS — where winit would put it at the corner of the
+/// display full screen came from (Mutation: never — this test fails). Not after a full screen that
+/// did not move, not on Wayland (no window position), not on macOS (its move left and entered
+/// again, the window's frame kept on the new display).
+#[test]
+fn a_moved_full_screen_left_on_x11_puts_the_window_back() {
+    assert!(rehome(true, true, false), "X11, after a move");
+    let never = [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ];
+    for (hopped, placeable, macos) in never {
+        assert!(
+            !rehome(hopped, placeable, macos),
+            "{hopped} {placeable} {macos}"
+        );
+    }
 }
 
 /// A window whose pass is the display keys alone, keeping what they said.

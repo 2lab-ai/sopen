@@ -1980,3 +1980,38 @@ fn pl_display_a_broken_image_moves_too() {
     let row = drv.text_starting_with("host:/b.png").unwrap_or_default();
     assert!(row.contains("not a picture · display 3/3 — Right"), "{row}");
 }
+
+/// 17 §4: a full screen moved and then left by `F` puts the window back, once, centred on the
+/// display it is on, at the frame it had as full screen was entered — on X11 (a window placeable,
+/// not macOS), where winit would put it at the corner of the display it came from. `F`, `F` without
+/// a move does not, nor the next `F`, `F` after it; macOS and Wayland never do (Mutation: the move
+/// not remembered — this test fails).
+#[test]
+fn pl_display_leaving_a_moved_full_screen_on_x11_puts_the_window_back() {
+    use crate::gui::display::{tests::three, Placed};
+    let back = Placed {
+        at: (2560.0 + 780.0, 370.0),
+        inner: None,
+    };
+    for (placeable, macos, rehomed) in [
+        (true, false, vec![back]),
+        (true, true, vec![]),
+        (false, false, vec![]),
+    ] {
+        let mut fx = open();
+        fx.drv.displays = Some(three(placeable));
+        fx.drv.macos = macos;
+        let platform = format!("placeable {placeable}, macOS {macos}");
+        fx.key(Key::F, Modifiers::NONE);
+        fx.key(Key::F, Modifiers::NONE);
+        assert!(fx.drv.rehomed.is_empty(), "F, F: no move ({platform})");
+        fx.key(Key::F, Modifiers::NONE);
+        fx.key(Key::N, Modifiers::NONE);
+        fx.key(Key::F, Modifiers::NONE);
+        assert_eq!(fx.drv.full_screen, None);
+        assert_eq!(fx.drv.rehomed, rehomed, "{platform}");
+        fx.key(Key::F, Modifiers::NONE);
+        fx.key(Key::F, Modifiers::NONE);
+        assert_eq!(fx.drv.rehomed, rehomed, "once ({platform})");
+    }
+}

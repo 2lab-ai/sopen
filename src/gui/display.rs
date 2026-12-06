@@ -2,9 +2,10 @@
 //! / previous display, in the image and media windows.
 //!
 //! - **The list** ([`Displays`]): winit's monitors, read by the shell for a pass that may want them
-//!   ([`wanted`]) and ordered by their logical origin — left to right, then top to bottom, not
-//!   winit's order ([`listed`]) — with the one the window is on (its `current_monitor()`) and
-//!   whether the platform lets a window be placed at all (Wayland does not). Kept in the pass's
+//!   ([`wanted`]) and ordered by their origin — left to right, then top to bottom, not winit's
+//!   order ([`listed`]), in the platform's own space ([`Space`]: logical points on macOS and
+//!   Wayland, X11's one space of pixels) — with the one the window is on (its `current_monitor()`)
+//!   and whether the platform lets a window be placed at all (Wayland does not). Kept in the pass's
 //!   context ([`set`], [`of`]), as a terminal keeps its screen (`term::screen::of`), for that pass
 //!   only; the test kit puts fake lists there. A terminal's context has none.
 //! - **The keys** ([`keys`]): exactly `N` and `Shift+N`, a held key once; nothing in a terminal
@@ -12,12 +13,15 @@
 //!   [`ONE_DISPLAY`]; on Wayland a window not full screen says [`THE_DESKTOP_MOVES_IT`]; else the
 //!   next / previous display, around the ends ([`step`]), is asked for ([`Move`]) and named on the
 //!   status row ([`line`]) for [`SAID_FOR`] ([`expire`]).
-//! - **The move** ([`plan`]): the shell applies it after the window's pass, where it applies full
-//!   screen (`gui::apply_move`, logged by `SOPEN_FULLSCREEN_LOG`): full screen goes to that display,
-//!   or the window is centred on it, its size kept where it fits, else shrunk to fit ([`centred`];
-//!   winit gives no work area). Nothing remembers the target: full screen is still asked on the
-//!   display the window is on (`Display::Current`), so a display unplugged under it leaves nothing
-//!   pointing at it.
+//! - **The move** ([`apply`], one seam for the shell and the test kit): planned ([`plan`]) and done
+//!   by a [`Mover`] — the shell's is winit's (`gui::apply_move`, after the window's pass, where it
+//!   applies full screen, logged by `SOPEN_FULLSCREEN_LOG`), the test kit's records. Full screen goes
+//!   to that display, or the window is centred on it, its size kept where it fits, else shrunk to
+//!   fit ([`centred`]; winit gives no work area). Nothing remembers the target: full screen is still
+//!   asked on the display the window is on (`Display::Current`), so a display unplugged under it
+//!   leaves nothing pointing at it. A full screen moved so and then left on X11 has the window put
+//!   back on the display it was on ([`rehome`]): winit would put it at the corner of the display
+//!   full screen first came from.
 
 use super::Status;
 use eframe::egui::{self, Key, Modifiers};
@@ -50,9 +54,10 @@ impl Monitor {
         }
     }
 
-    /// Its top-left corner in logical points. winit's origin is physical — on macOS and Wayland the
-    /// logical one times the display's own scale (`macos/monitor.rs:242-249`,
-    /// `wayland/output.rs:61-75`) — so displays of different scales are compared here.
+    /// Its top-left corner in logical points: winit's origin divided by the display's own scale.
+    /// On macOS and Wayland that is the logical origin (winit's is it times that scale,
+    /// `macos/monitor.rs:242-249`, `wayland/output.rs:61-75`); on X11, whose origins are pixels of
+    /// one space for every display, it is only a step of the conversion [`Monitor::physical`] undoes.
     pub fn origin(&self) -> (f64, f64) {
         let s = self.factor();
         (
@@ -92,16 +97,43 @@ pub struct Displays {
     pub placeable: bool,
 }
 
-/// `monitors` — winit's handles, each with what it says — in display order: by logical origin,
+/// The space displays' origins are compared in ([`listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space {
+    /// Logical points: winit's origin divided by the display's own scale ([`Monitor::origin`]) —
+    /// macOS (CoreGraphics' points times the display's scale) and Wayland (the compositor's logical
+    /// position times its whole-number scale).
+    Logical,
+    /// winit's origin as it is: X11's, the CRTC's pixel in one space for every display
+    /// (`x11/monitor.rs:173-175`), its scale each CRTC's own (`x11/util/randr.rs:142-152`) — divided,
+    /// a ×2.5 display at 3840 would sort before a ×1 one at 1920.
+    Physical,
+}
+
+/// The space of the platform's origins: macOS's and Wayland's (no window position there) are
+/// logical, every other's — X11's — one space of pixels.
+pub fn space(macos: bool, placeable: bool) -> Space {
+    match macos || !placeable {
+        true => Space::Logical,
+        false => Space::Physical,
+    }
+}
+
+/// `monitors` — winit's handles, each with what it says — in display order: by origin in `space`,
 /// left to right, then top to bottom (equal origins as winit gave them). The handles in that
 /// order, and the list with `current` (the window's monitor) found by its handle.
 pub fn listed<H: PartialEq>(
     mut monitors: Vec<(H, Monitor)>,
     current: Option<&H>,
     placeable: bool,
+    space: Space,
 ) -> (Vec<H>, Displays) {
+    let at = |m: &Monitor| match space {
+        Space::Logical => m.origin(),
+        Space::Physical => (f64::from(m.position[0]), f64::from(m.position[1])),
+    };
     monitors.sort_by(|(_, a), (_, b)| {
-        let (a, b) = (a.origin(), b.origin());
+        let (a, b) = (at(a), at(b));
         a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
     });
     let current = current.and_then(|c| monitors.iter().position(|(h, _)| h == c));
@@ -205,6 +237,78 @@ pub fn plan(asked: &Move, full: bool, outer: (f64, f64), inner: (f64, f64)) -> P
             to,
             placed: centred(outer, inner, &asked.monitor),
         },
+    }
+}
+
+/// What carries a move out ([`apply`]): the shell's is winit's (`gui::Winit`), the test kit's
+/// records what it is asked.
+pub trait Mover {
+    /// The window's frame and its content, in logical points.
+    fn frame(&self) -> Frame;
+    /// Full screen to display `to` of the list, `on` as listed.
+    fn hop(&mut self, to: usize, on: &Monitor);
+    /// The window placed so on display `to`, `on` as listed.
+    fn place(&mut self, to: usize, on: &Monitor, placed: Placed);
+}
+
+/// A move asked for, carried out: planned for the window full screen or not ([`plan`], the
+/// window's frame as `mover` says) and done by `mover` as planned — the one place the shell and the
+/// test kit both go through. The plan.
+pub fn apply(mover: &mut impl Mover, asked: &Move, full: bool) -> Plan {
+    let (outer, inner) = mover.frame();
+    let planned = plan(asked, full, outer, inner);
+    match &planned {
+        Plan::FullScreen { to } => mover.hop(*to, &asked.monitor),
+        Plan::Window { to, placed } => mover.place(*to, &asked.monitor, *placed),
+    }
+    planned
+}
+
+/// Whether leaving a full screen puts the window back, centred, on the display it is on: only
+/// after the full screen was moved (`hopped`), where a window can be placed and not on macOS.
+/// X11: a move asks winit for borderless full screen on the other monitor while full, and winit
+/// keeps the full frame's corner, on the display left, as where leaving puts the window
+/// (`x11/window.rs:802-803`, `:741-748`). macOS left and entered again for the move, keeping the
+/// window's frame on the new display; Wayland has no window position, its compositor places it.
+pub fn rehome(hopped: bool, placeable: bool, macos: bool) -> bool {
+    hopped && placeable && !macos
+}
+
+/// A window's frame and its content, in logical points.
+pub type Frame = ((f64, f64), (f64, f64));
+
+/// What is kept of a full screen across moves (17 §4), the shell's and the test kit's alike: whether
+/// it was moved to another display and the window's frame as it was entered — where leaving it puts
+/// the window back ([`rehome`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Hops {
+    hopped: bool,
+    windowed: Option<Frame>,
+}
+
+impl Hops {
+    /// Full screen entered, the window's `frame` as it is.
+    pub fn entered(&mut self, frame: Frame) {
+        *self = Hops {
+            hopped: false,
+            windowed: Some(frame),
+        };
+    }
+
+    /// A move carried out as `planned`: full screen moved is remembered.
+    pub fn moved(&mut self, planned: &Plan) {
+        if matches!(planned, Plan::FullScreen { .. }) {
+            self.hopped = true;
+        }
+    }
+
+    /// Full screen left: the frame the window is put back at, centred on the display it is on, where
+    /// [`rehome`] says so (the frame as entered: winit's sizes right after leaving may still be the
+    /// full frame's) — else none. Forgets the move either way (entering again forgets it too).
+    pub fn left(&mut self, placeable: bool, macos: bool) -> Option<Frame> {
+        let back = rehome(self.hopped, placeable, macos).then_some(self.windowed);
+        self.hopped = false;
+        back.flatten()
     }
 }
 

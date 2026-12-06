@@ -167,18 +167,20 @@ in the image and the video viewer (below); the displays and the player are PL-SP
 - **`N` / `Shift+N` move the window, or its full screen, to the next / previous display** (PL-display,
   17 §4; owner message 34) — in the image window (an image that does not decode, reached by ← / →, too)
   and the media window (a sound's too, which has no full screen), as a window of its own or the browser's
-  view 1. Exactly these keys, a held key once. The displays are winit's, ordered by their logical origin,
-  left to right then top to bottom, around the ends; the status row says `display 2/3 — <name> 3840×2160
+  view 1. Exactly these keys, a held key once. The displays are winit's, ordered by their origin
+  (logical points on macOS and Wayland, X11's pixels), left to right then top to bottom, around the ends; the status row says `display 2/3 — <name> 3840×2160
   ×1.5` for 3 s after a move. Not full screen, the window goes to the middle of that display, its size
   kept where it fits, else shrunk to fit; full screen, full screen goes there (macOS: left, the window
-  moved, entered again; X11 and Wayland: borderless on that monitor). With one display both keys say
+  moved, entered again; X11 and Wayland: borderless on that monitor — on X11, `F` afterwards puts the
+  window back, centred, on the display it is on, where winit would put it on the one it came from). With one display both keys say
   `one display` and nothing moves; on Wayland a window not full screen says `the desktop moves windows
   here (KDE: Meta+Shift+→)` (a client cannot place its window there). Nothing remembers the display:
   full screen stays asked on the one the window is on, so a display unplugged under it leaves nothing
   pointing at it. A terminal has none of them (the help says `(in the window)`). The window asks, the
   shell applies where it applies `F` — never in a scripted run but under `SOPEN_FULLSCREEN_LOG`, which
   logs a `moved` line — and the order, the choice and the status line are tested against fake monitor
-  lists (`gui::display`); the moves on real displays are the owner's look (17 §7 A2).
+  lists (`gui::display`); the moves on real displays are the owner's look on macOS and KDE Wayland
+  (17 §7 A2) — X11's are run by no session and no owner look.
 - **The zoom stays** through play and pause, a view switch (D1, VA-4) and F12 (10 §7.2): it is the
   view's, as the rectangle is.
 - **Video is decoded at the size shown** full screen or zoomed — as wide as the frame is drawn in device

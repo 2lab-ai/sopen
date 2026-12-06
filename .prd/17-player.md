@@ -90,7 +90,8 @@ what is missing (`deinterlace: this ffmpeg has no bwdif`) instead of failing a p
 ## 4. Displays (message 34)
 
 **The model.** Displays are winit's `available_monitors()` (eframe 0.37's `Frame::winit_window()`,
-winit 0.30.13), ordered by their logical origin, left to right then top to bottom — not winit's order.
+winit 0.30.13), ordered by their origin, left to right then top to bottom — not winit's order — in
+the platform's space: logical points on macOS and Wayland, X11's one space of pixels ("As built").
 A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5` for 3 s after a move
 (winit's scale factor; on Wayland it is a whole number, `wayland/output.rs:87-90`, so a KDE display at
 150 % says `×2`).
@@ -117,15 +118,23 @@ A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5
 - **A terminal**: none of these (window-only in the help text). F12 brings the window.
 - **The image window** gets `N`, `Shift+N`, `Shift+F` too: full screen is shared (`Display`).
 
-**As built (PL-display, 2026-12-06)** — `src/gui/display.rs`, the shell's half in `gui/mod.rs`
-(`displays_of`, `apply_move`):
+**As built (PL-display, 2026-12-06; fix round 1 the same day)** — `src/gui/display.rs`, the shell's
+half in `gui/mod.rs` (`displays_of`, `apply_move`, `Winit`, `rehome`):
 - **The list** is read by the shell only for a pass that may want it — one whose input holds an `N`
-  press, or every pass of a scripted run, whose `SOPEN_KEYS` are played inside the window's own pass —
-  ordered by `display::listed` (logical origin = winit's physical origin ÷ the display's scale, so a ×2
-  display and a ×1 one compare on the desk's points), the window's `current_monitor()` found by its
-  handle, and a window placeable where it has a position (Wayland has none,
-  `wayland/window/mod.rs:263-265`). It is in the pass's context (`display::of`) for that pass only; a
-  pass without one, and a terminal, take no display key.
+  press, or every pass of a run whose keys are played inside the window's own pass (a hook's, or
+  `SOPEN_KEYS` alone: `fnkeys::scripted_run`) — ordered by `display::listed` in the platform's own
+  space (`display::space`):
+  - **macOS and Wayland**: logical points, winit's origin ÷ the display's scale (winit's is the
+    logical one × that scale, `macos/monitor.rs:242-249`, `wayland/output.rs:61-75`), so a ×2 display
+    and a ×1 one compare on the desk's points;
+  - **X11** (a window with a position, not macOS): winit's origin as it is — a CRTC's pixel in one
+    space for every display (`x11/monitor.rs:173-175`), its scale each CRTC's own when no `Xft.dpi`
+    is set (`x11/util/randr.rs:142-152`), which dividing would misorder (0 ×1, 1920 ×1, 3840 ×2.5
+    would sort 0, 1536, 1920).
+
+  The window's `current_monitor()` is found by its handle, and a window is placeable where it has a
+  position (Wayland has none, `wayland/window/mod.rs:263-265`). The list is in the pass's context
+  (`display::of`) for that pass only; a pass without one, and a terminal, take no display key.
 - **The keys**, exactly `N` / `Shift+N`, a held key once (`zoom::pressed_once`), in the image window,
   an image that does not decode reached by ← / → (`image::Broken`), the media window (a sound's too:
   windowed only) — in a window of its own and as the browser's view 1. Not taken while a streamed image
@@ -134,17 +143,30 @@ A display is named on the status row as `display 2/3 — <name> 3840×2160 ×1.5
   and full screen stays asked on `Display::Current`, so nothing remembers a target — a display
   unplugged under a full screen leaves nothing pointing at it, and the next pass's full screen is the
   display the window is on. The shell applies it after the window's pass and after full screen, by the
-  same rule (never in a scripted run but under `SOPEN_FULLSCREEN_LOG`), and logs `moved full screen to
-  display 2/3 <name> WxH@X,Y …` or `moved the window to …` with the frames after it. On macOS the
-  window is entered again only where it has a screen (winit `expect`s one, `window_delegate.rs:1775`);
-  an enter refused there lets the next pass enter where it is.
-- **[가설, not run]** — no session has two displays: macOS's hop in one pass (winit's own native
-  full screen moves a window by `setFrameOrigin` and toggles in the same call,
-  `window_delegate.rs:1319-1340`, which counts on the window's screen following its frame at once);
-  X11's and Wayland's `Borderless(Some(monitor))` while already full; the window's place on X11 with
-  displays of different scales. **[추정, read in winit]**: on X11 a hop stores the full-screen frame's
-  corner as the place to go back to (`x11/window.rs:802-803`), so `F` after a hop may put the window
-  back at the corner of the display full screen came from. A2 checks these.
+  same rule (never in a scripted run but under `SOPEN_FULLSCREEN_LOG`), through **one seam with the
+  test kit** (`display::apply`: the plan, then a `display::Mover` told to hop or to place as planned —
+  winit's in the shell, a recorder in the kit, so a wrong dispatch fails the windows' tests). It logs
+  `moved full screen to display 2/3 <name> WxH@X,Y …` or `moved the window to …` with the frames after
+  it. On macOS the window is entered again only where it has a screen (winit `expect`s one,
+  `window_delegate.rs:1775`), the line says whether that screen is the target (`on the display` /
+  `on another display (<name>)`), and an enter refused lets the next pass enter where it is.
+- **Leaving a moved full screen on X11** puts the window back, centred, on the display it is on: a
+  move there asks borderless full screen on the other monitor while full, and winit keeps the full
+  frame's corner, on the display left, as where leaving puts the window (`x11/window.rs:802-803`,
+  `:741-748`). What is kept — that the full screen was moved, and the window's frame as full screen
+  was entered — is `display::Hops`, which the shell and the test kit both drive (the kit told which
+  platform it stands for); leaving, where `display::rehome` says so (moved, placeable, not macOS), the
+  shell reads the display the window is on, leaves, and places the window centred there at that frame,
+  logging `rehomed the window on <name> …` (that the display is read before leaving is the shell's
+  alone: the kit has no platform to read it from). macOS needs none (its move left and entered again, the frame kept on the new
+  display); Wayland cannot place a window (its compositor restores it).
+- **Not run anywhere** — no session has two displays, and the owner's look (A2) is macOS and KDE
+  Wayland: macOS's hop in one pass (winit's own native full screen moves a window by `setFrameOrigin`
+  and toggles in the same call, `window_delegate.rs:1319-1340`, which counts on the window's screen
+  following its frame at once; the log line now says); Wayland's `Borderless(Some(output))` while
+  already full. **X11 is run by no session and no owner look**: its order, its move while full, the
+  rehome after `F` (whether the window manager applies the place after its own restore) and the
+  window's place across displays of different scales are A1's fake lists and winit's source only.
 - **Measured here** (the Mac session, one display): `SOPEN_KEYS=N` on an image says `one display` on its
   status row (`SOPEN_SCREENSHOT`, looked at; `SOPEN_CELLS` cannot show it — a window of its own draws
   that row with egui, one hand-off box in the grid), and so does the browser's viewer on the same image
@@ -251,7 +273,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 
 | Unit | What the owner sees | Must-fix bar | Receipt | Size |
 |---|---|---|---|---|
-| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 533 product lines (379 without comments and blanks), 600 of tests (§4 "As built") |
+| PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400 [가설] |
 | PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400 |
 | PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
