@@ -26,6 +26,15 @@ pub(crate) fn three(placeable: bool) -> Displays {
     listed(monitors, Some(&2), placeable, Space::Logical).1
 }
 
+/// Two 1920×1080 ×1 displays side by side, the window on the left one.
+pub(crate) fn two() -> Displays {
+    let monitors = vec![
+        (2, monitor("Right", (1920, 1080), (1920, 0), 1.0)),
+        (1, monitor("Left", (1920, 1080), (0, 0), 1.0)),
+    ];
+    listed(monitors, Some(&1), true, Space::Logical).1
+}
+
 /// One display, the window's.
 pub(crate) fn one() -> Displays {
     let monitors = vec![(1, monitor("Built-in", (3024, 1964), (0, 0), 2.0))];
@@ -371,12 +380,12 @@ impl crate::gui::Window for Wanted {
     }
 }
 
-/// The shell reads the displays for a pass whose input holds an `N` press, with any modifiers — a
-/// key typed reaches the pass's input before the window's pass, where the shell asks (a scripted
-/// run's keys are played inside the window's pass: the shell reads the displays for every pass of
-/// one) — and not for a release, another key or no key.
+/// The shell reads the displays for a pass whose input holds an `N` or `F` press, with any
+/// modifiers — a key typed reaches the pass's input before the window's pass, where the shell asks
+/// (a scripted run's keys are played inside the window's pass: the shell reads the displays for
+/// every pass of one) — and not for a release, another key or no key.
 #[test]
-fn the_shell_reads_the_displays_for_an_n_press() {
+fn the_shell_reads_the_displays_for_an_n_or_f_press() {
     use crate::gui::testkit::Driver;
     let key = |key, pressed, modifiers| egui::Event::Key {
         key,
@@ -393,8 +402,13 @@ fn the_shell_reads_the_displays_for_an_n_press() {
         (vec![key(Key::N, true, shift)], true),
         (vec![key(Key::N, true, Modifiers::COMMAND)], true),
         (vec![key(Key::N, false, none)], false),
+        // `Shift+F`'s span (PL-span) needs the list too.
         (
             vec![key(Key::M, true, none), key(Key::F, true, shift)],
+            true,
+        ),
+        (
+            vec![key(Key::M, true, none), key(Key::F, false, shift)],
             false,
         ),
         (vec![], false),
@@ -411,4 +425,281 @@ fn the_help_line_says_in_the_window() {
     let (keys, what) = key_line();
     assert_eq!(keys, "N · Shift+N");
     assert!(what.ends_with("(in the window)"), "{what}");
+}
+
+// PL-span (17 §4, A1): the slices of a picture over fake monitor lists, the viewports asked for,
+// what reaches the window from them.
+
+/// `monitors` listed in `space`, the window on the one at `current` (their handles their places).
+fn desk_of(monitors: Vec<Monitor>, current: usize, space: Space) -> Displays {
+    let handled = monitors.into_iter().enumerate().collect();
+    listed(handled, Some(&current), space == Space::Physical, space).1
+}
+
+fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+    Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+}
+
+/// Each slice's display, the picture's part it shows (source, in picture units) and where (dest,
+/// in its viewport's points): none where it shows nothing.
+fn parts(span: &Span) -> Vec<(usize, Option<(Rect, Rect)>)> {
+    let part = |s: &Slice| s.part.map(|p| (p.source, p.dest));
+    span.slices.iter().map(|s| (s.display, part(s))).collect()
+}
+
+/// A1: two displays side by side, a 16:9 picture contained in their 32:9 box — the middle of it,
+/// half on each: the left one shows the picture's left half at its right, the right one its right
+/// half at its left; the texture's coordinates the same halves. A picture as wide as the box fills
+/// both.
+#[test]
+fn a1_span_side_by_side() {
+    let monitors = vec![
+        monitor("A", (1920, 1080), (0, 0), 1.0),
+        monitor("B", (1920, 1080), (1920, 0), 1.0),
+    ];
+    let displays = desk_of(monitors, 0, Space::Logical);
+    let span = span(&displays, egui::vec2(1920.0, 1080.0)).expect("a span");
+    assert_eq!(span.bounds, rect(0.0, 0.0, 3840.0, 1080.0));
+    assert_eq!(span.picture, rect(960.0, 0.0, 2880.0, 1080.0));
+    let left = (
+        rect(0.0, 0.0, 960.0, 1080.0),
+        rect(960.0, 0.0, 1920.0, 1080.0),
+    );
+    let right = (
+        rect(960.0, 0.0, 1920.0, 1080.0),
+        rect(0.0, 0.0, 960.0, 1080.0),
+    );
+    assert_eq!(parts(&span), [(0, Some(left)), (1, Some(right))]);
+    let uv = |s: &Slice| s.part.map(|p| p.uv);
+    assert_eq!(uv(&span.slices[0]), Some(rect(0.0, 0.0, 0.5, 1.0)));
+    assert_eq!(uv(&span.slices[1]), Some(rect(0.5, 0.0, 1.0, 1.0)));
+    assert_eq!(span.slices[1].picture, rect(-960.0, 0.0, 960.0, 1080.0));
+    assert_eq!(span.slices[1].size, egui::vec2(1920.0, 1080.0));
+    let wide = super::span(&displays, egui::vec2(3840.0, 1080.0)).unwrap();
+    let whole = |x0, x1| Some((rect(x0, 0.0, x1, 1080.0), rect(0.0, 0.0, 1920.0, 1080.0)));
+    assert_eq!(
+        parts(&wide),
+        [(0, whole(0.0, 1920.0)), (1, whole(1920.0, 3840.0))]
+    );
+}
+
+/// A1: two displays stacked, a tall picture over both: the top one shows its upper half, the
+/// bottom one its lower half, each in the middle of its width.
+#[test]
+fn a1_span_stacked() {
+    let monitors = vec![
+        monitor("Below", (2560, 1440), (0, 1440), 1.0),
+        monitor("Above", (2560, 1440), (0, 0), 1.0),
+    ];
+    let displays = desk_of(monitors, 0, Space::Logical);
+    let span = span(&displays, egui::vec2(1280.0, 2880.0)).unwrap();
+    assert_eq!(span.bounds, rect(0.0, 0.0, 2560.0, 2880.0));
+    let dest = rect(640.0, 0.0, 1920.0, 1440.0);
+    let top = (rect(0.0, 0.0, 1280.0, 1440.0), dest);
+    let bottom = (rect(0.0, 1440.0, 1280.0, 2880.0), dest);
+    assert_eq!(parts(&span), [(0, Some(top)), (1, Some(bottom))]);
+    assert_eq!(displays.list[0].name.as_deref(), Some("Above"));
+}
+
+/// A1: displays of different sizes, their tops aligned: the box is the larger one's height, and
+/// the smaller display shows only its share — the picture's rows below it are seen nowhere. The
+/// status row says the box: `span: 2 displays — 4480×1440`.
+#[test]
+fn a1_span_different_sizes() {
+    let monitors = vec![
+        monitor("Big", (2560, 1440), (0, 0), 1.0),
+        monitor("Small", (1920, 1080), (2560, 0), 1.0),
+    ];
+    let displays = desk_of(monitors, 1, Space::Logical);
+    let span = span(&displays, egui::vec2(4480.0, 1440.0)).unwrap();
+    assert_eq!(span_words(&span), "span: 2 displays — 4480×1440");
+    let big = (
+        rect(0.0, 0.0, 2560.0, 1440.0),
+        rect(0.0, 0.0, 2560.0, 1440.0),
+    );
+    let small = (
+        rect(2560.0, 0.0, 4480.0, 1080.0),
+        rect(0.0, 0.0, 1920.0, 1080.0),
+    );
+    assert_eq!(parts(&span), [(0, Some(big)), (1, Some(small))]);
+}
+
+/// A1, macOS and Wayland: laid out in logical points — a ×2 laptop (3024×1964 pixels, 1512×982
+/// points) beside a ×1 display: the box is 4072×1440 points and each viewport's slice is in its
+/// own points.
+#[test]
+fn a1_span_scales_in_logical_points() {
+    let monitors = vec![
+        monitor("Built-in", (3024, 1964), (0, 0), 2.0),
+        monitor("External", (2560, 1440), (1512, 0), 1.0),
+    ];
+    let displays = desk_of(monitors, 0, space(true, true));
+    let span = span(&displays, egui::vec2(4072.0, 1440.0)).unwrap();
+    assert_eq!(span.bounds, rect(0.0, 0.0, 4072.0, 1440.0));
+    let laptop = (rect(0.0, 0.0, 1512.0, 982.0), rect(0.0, 0.0, 1512.0, 982.0));
+    let external = (
+        rect(1512.0, 0.0, 4072.0, 1440.0),
+        rect(0.0, 0.0, 2560.0, 1440.0),
+    );
+    assert_eq!(parts(&span), [(0, Some(laptop)), (1, Some(external))]);
+    assert_eq!(span.slices[0].size, egui::vec2(1512.0, 982.0), "points");
+}
+
+/// A1, X11: laid out in its pixels, one space for every display — a ×2 display of 3840×2160
+/// pixels right of a ×1 one of 1920 is 3840 pixels wide in the box, and its viewport's slice is in
+/// its own points, half its pixels (Mutation: the slices laid out in logical points whatever the
+/// platform — the ×2 display at 960 over the ×1 one — this test fails).
+#[test]
+fn a1_span_x11_in_its_pixels() {
+    let monitors = vec![
+        monitor("eDP-1", (1920, 1080), (0, 0), 1.0),
+        monitor("DP-2", (3840, 2160), (1920, 0), 2.0),
+    ];
+    let displays = desk_of(monitors, 0, space(false, true));
+    assert_eq!(displays.space, Space::Physical);
+    let span = span(&displays, egui::vec2(5760.0, 2160.0)).unwrap();
+    assert_eq!(span.bounds, rect(0.0, 0.0, 5760.0, 2160.0));
+    let edp = (
+        rect(0.0, 0.0, 1920.0, 1080.0),
+        rect(0.0, 0.0, 1920.0, 1080.0),
+    );
+    let dp = (
+        rect(1920.0, 0.0, 5760.0, 2160.0),
+        rect(0.0, 0.0, 1920.0, 1080.0),
+    );
+    assert_eq!(parts(&span), [(0, Some(edp)), (1, Some(dp))]);
+    assert_eq!(span.slices[1].area, rect(1920.0, 0.0, 5760.0, 2160.0));
+    assert_eq!(span.slices[1].size, egui::vec2(1920.0, 1080.0));
+    assert_eq!(span.slices[1].picture, rect(-960.0, 0.0, 1920.0, 1080.0));
+}
+
+/// A1: a gap between two displays keeps its share of the picture, seen nowhere — as a bezel —
+/// so the picture does not jump across it: the right one's part starts 100 units past the left
+/// one's end.
+#[test]
+fn a1_span_a_gap_between_displays() {
+    let monitors = vec![
+        monitor("A", (1920, 1080), (0, 0), 1.0),
+        monitor("B", (1920, 1080), (2020, 0), 1.0),
+    ];
+    let displays = desk_of(monitors, 0, Space::Logical);
+    let span = span(&displays, egui::vec2(3940.0, 1080.0)).unwrap();
+    assert_eq!(span.bounds, rect(0.0, 0.0, 3940.0, 1080.0));
+    let a = (
+        rect(0.0, 0.0, 1920.0, 1080.0),
+        rect(0.0, 0.0, 1920.0, 1080.0),
+    );
+    let b = (
+        rect(2020.0, 0.0, 3940.0, 1080.0),
+        rect(0.0, 0.0, 1920.0, 1080.0),
+    );
+    assert_eq!(parts(&span), [(0, Some(a)), (1, Some(b))]);
+}
+
+/// A1: one display is no span, nor an empty list; a display that says no size (Wayland without a
+/// current mode) is left out of the box and shows nothing — no panic.
+#[test]
+fn a1_no_span_with_one_display() {
+    let shape = egui::vec2(1920.0, 1080.0);
+    assert_eq!(span(&one(), shape), None);
+    assert_eq!(span(&Displays::default(), shape), None);
+    let monitors = vec![
+        monitor("A", (1920, 1080), (0, 0), 1.0),
+        monitor("Blank", (0, 0), (5000, 0), 1.0),
+    ];
+    let span = span(&desk_of(monitors, 0, Space::Logical), shape).unwrap();
+    assert_eq!(span.bounds, rect(0.0, 0.0, 1920.0, 1080.0));
+    assert_eq!(span.slices[1].part, None);
+    let blank = vec![
+        monitor("A", (0, 0), (0, 0), 1.0),
+        monitor("B", (0, 0), (9, 0), 1.0),
+    ];
+    assert_eq!(super::span(&desk_of(blank, 0, Space::Logical), shape), None);
+}
+
+/// A1: the viewports a span asks for — one per display but the window's, which draws its own
+/// slice: on macOS each borderless over its display's points, elsewhere full screen on it; the
+/// window's texture in each. None while the full screen is the window's own or none (the pass a
+/// close goes through among them), in a run that does not act on the screen, with one display or
+/// the window's not known (Mutation: a viewport asked for whatever the full screen — none closed
+/// on leaving the span — this test fails). Without a picture this pass, the viewports stay, black.
+#[test]
+fn a1_the_viewports_a_span_asks_for() {
+    use super::super::Display;
+    let displays = three(true);
+    let tex = TextureId::User(7);
+    let picture = Some((tex, egui::vec2(2160.0, 1440.0)));
+    let span = Some(Display::Span);
+    let shown = viewports(span, Some(&displays), picture, true, true);
+    let at: Vec<_> = shown.iter().map(|v| (v.slice.display, v.place)).collect();
+    let over = |x: f32, w: f32, h: f32| Place::Over {
+        at: egui::pos2(x, 0.0),
+        size: egui::vec2(w, h),
+    };
+    assert_eq!(
+        at,
+        [
+            (0, over(-1920.0, 1920.0, 1080.0)),
+            (2, over(2560.0, 2560.0, 1440.0))
+        ]
+    );
+    assert!(shown.iter().all(|v| v.tex == Some(tex)));
+    let names: Vec<_> = shown.iter().map(|v| v.monitor.name.as_deref()).collect();
+    assert_eq!(names, [Some("Left"), Some("Right")]);
+    let elsewhere = viewports(span, Some(&displays), picture, true, false);
+    let places: Vec<_> = elsewhere.iter().map(|v| v.place).collect();
+    assert_eq!(places, [Place::Full(0), Place::Full(2)]);
+    let unknown = Displays {
+        current: None,
+        ..displays.clone()
+    };
+    for (full, displays, acting) in [
+        (Some(Display::Current), Some(&displays), true),
+        (None, Some(&displays), true),
+        (span, Some(&displays), false),
+        (span, Some(&unknown), true),
+        (span, None, true),
+    ] {
+        let none = viewports(full, displays, picture, acting, true);
+        assert!(none.is_empty(), "{full:?} acting {acting}: {none:?}");
+    }
+    assert!(viewports(span, Some(&one()), picture, true, true).is_empty());
+    let black = viewports(span, Some(&displays), None, true, true);
+    assert_eq!(black.len(), 2);
+    assert!(black
+        .iter()
+        .all(|v| v.tex.is_none() && v.slice.part.is_none()));
+}
+
+/// What a span viewport's input gives the window: its keys, pressed and let go, and typed text —
+/// not its pointer, its wheel or a clipboard event.
+#[test]
+fn a_span_viewports_keys_reach_the_window() {
+    let key = |pressed| egui::Event::Key {
+        key: Key::F,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    };
+    let events = [
+        egui::Event::PointerMoved(egui::pos2(1.0, 2.0)),
+        key(true),
+        egui::Event::Text("F".to_string()),
+        egui::Event::Copy,
+        key(false),
+    ];
+    let reached = forwarded(&events);
+    assert_eq!(
+        reached,
+        [key(true), egui::Event::Text("F".to_string()), key(false)]
+    );
+}
+
+/// The help's `Shift+F` line is one text (T27): its key and that it is the window's.
+#[test]
+fn the_span_help_line_says_in_the_window() {
+    let (keys, what) = span_line();
+    assert_eq!(keys, "Shift+F");
+    assert!(what.ends_with("in the window)"), "{what}");
 }

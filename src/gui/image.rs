@@ -35,6 +35,7 @@ pub mod walk;
 pub(in crate::gui) use file::failed;
 pub use file::{ImageFile, Saved, CANNOT_REPLACE};
 
+use super::display::SpanKey;
 use super::fonts::{self, Face};
 use super::zoom::{self, View};
 use super::{binary, save_as};
@@ -2330,6 +2331,8 @@ struct ImageWindow {
     view: View,
     /// Full screen (`F`, 08 §4a): the picture over the whole screen, its status row kept.
     full: bool,
+    /// The span (`Shift+F`, 17 §4): full screen over every display — never without `full`.
+    span: bool,
     /// ← or → asked for the folder's previous or next image ([`super::Window::take_step`]).
     step: Option<i8>,
     /// The room the picture was last drawn in (points): what a key's zoom is about.
@@ -2535,6 +2538,7 @@ impl ImageWindow {
             block,
             view: View::default(),
             full: false,
+            span: false,
             step: None,
             room: None,
             status: Status::default(),
@@ -3686,13 +3690,30 @@ impl ImageWindow {
         }
         // `F` and Esc leave full screen before any other Esc meaning (08 §4a): a running Save
         // goes on, the rectangle stays, the viewer stays.
+        // Esc leaves the span (17 §4) first, then full screen.
         if zoom::pressed_once(ctx, Key::F, egui::Modifiers::NONE) {
             self.set_full(!self.full);
         } else if self.full && plain_key(ctx, Key::Escape) {
-            self.set_full(false);
+            match self.span {
+                true => self.span = false,
+                false => self.set_full(false),
+            }
+        }
+        // `Shift+F`: full screen over every display, and back to the window's own (17 §4).
+        match super::display::span_key(ctx, self.span) {
+            Some(SpanKey::On(said)) => {
+                self.set_full(true);
+                self.span = self.full;
+                if self.span {
+                    self.status = said;
+                }
+            }
+            Some(SpanKey::Off) => self.span = false,
+            Some(SpanKey::Said(said)) => self.status = said,
+            None => {}
         }
         // `N` / `Shift+N`: the window, or its full screen, to the next / previous display (17 §4).
-        if let Some(said) = super::display::keys(ctx, self.full) {
+        if let Some(said) = super::display::keys_with(ctx, self.full, self.span) {
             self.status = said;
         }
         // Esc stops a Save before its rename (07 §10), in a window of its own and hosted in the
@@ -3758,8 +3779,8 @@ impl ImageWindow {
             self.sel.clear();
         }
         // `0` contain ↔ fill, `A` 100 % — and 1 in a window of its own, which has no views (08
-        // D12, D24) — `+` / `-` a step (08 §4a).
-        if let Some(room) = self.room {
+        // D12, D24) — `+` / `-` a step (08 §4a). Not in a span: it shows the whole picture.
+        if let Some(room) = self.room.filter(|_| !self.span) {
             let (one, shape) = (!super::hosted(ctx), self.bounds());
             zoom::keys(ctx, &mut self.view, room, shape, one);
         }
@@ -3780,6 +3801,7 @@ impl ImageWindow {
             return;
         }
         self.full = on;
+        self.span &= on;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -4235,6 +4257,8 @@ impl ImageWindow {
         let resp = ui.allocate_rect(panel, sense);
         let view = match self.preview {
             true => View::default(),
+            // A span shows the whole picture: no zoom or move there (17 §4).
+            false if self.span => self.view,
             false => {
                 // Full screen has no rectangle: a plain drag moves the picture there.
                 zoom::navigate(&mut self.view, ui, &resp, panel, src, self.full);
@@ -4242,9 +4266,16 @@ impl ImageWindow {
             }
         };
         self.room = Some(panel.size());
-        let map = view.map(panel, src, src);
-        let scale = map.scale();
         let tex = self.texture(&ctx);
+        // Spanning (17 §4): this display's slice of the picture laid over every display.
+        let spanned = (self.span && !self.preview)
+            .then(|| super::display::spanned(&ctx, tex, src))
+            .flatten();
+        let map = match spanned {
+            Some(disp) => Map { disp, src },
+            None => view.map(panel, src, src),
+        };
+        let scale = map.scale();
         let painter = ui.painter_at(panel);
         painter.rect_filled(panel, 0.0, super::chrome::PALETTE.picture_back);
         painter.image(
@@ -4412,9 +4443,17 @@ impl super::Window for ImageWindow {
         if self.full && (!self.rows.is_empty() || self.asking.is_some()) {
             self.full = false;
         }
-        // Full screen (08 §4a): asked for again in every pass that keeps it.
+        // The span goes with full screen, in a terminal (F12 back to one: the window's), and
+        // where one display is left of the list (17 §4).
+        if self.span && !super::display::span_holds(&ctx) {
+            self.status = Status::info(super::display::ONE_DISPLAY);
+            self.span = false;
+        }
+        self.span &= self.full && !terminal;
+        // Full screen (08 §4a): asked for again in every pass that keeps it — over every display
+        // while it spans (17 §4).
         if self.full {
-            super::full_screen(&ctx, super::Display::Current);
+            super::full_screen(&ctx, super::Display::spanning(self.span));
         }
         let full = self.full;
         if full {

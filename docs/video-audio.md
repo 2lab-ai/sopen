@@ -24,13 +24,14 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `R` / `L` | video: turn the picture 90° clockwise / counter-clockwise — an edit (undo, the unsaved mark); the status row says the turn (`· 90°`). Save writes a turn alone without re-encoding: an MP4's, MOV's or M4V's display matrix (36 bytes of the file, every player turns by it), an MKV's or WebM's roll (a stream copy; VLC, Firefox and Safari ignore it, Export bakes it); a format with no field for a turn (AVI, MPEG-TS) is re-encoded turned, and says so. With other edits the turn is rendered into the picture |
 | `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
 | `N` / `⇧N` | the window — a video's full screen, when it is full screen — to the next / previous display, centred there (shrunk to fit if it is larger); the status row names it for 3 s (`display 2/3 — <name> 3840×2160 ×1.5`). One display: `one display`; on Wayland the desktop moves a window that is not full screen (KDE: Meta+Shift+→); not in a terminal |
+| `⇧F` | video: full screen over every display — each display shows its slice of the picture as it plays, the status row on the window's display; `⇧F` or `Esc` (on any display) back to full screen on the window's display, `F` out of both. One display: `one display`; not in a terminal. Not yet seen on two real displays: its slices are tested against made-up display lists |
 | `0` · `A` · `+` / `-` · wheel · right-drag | video: fill ↔ the whole frame, 100 %, zoom, move — as in the image window; a rectangle lands on the source's pixels at any zoom |
 | `⌘C` (Ctrl+C on Linux) | copy the selection (to this window only, not the system clipboard) |
 | `⌘X` | cut: the selection goes, the gap closes, and it can be pasted |
 | `Delete` / `Backspace` | remove the selection without keeping it |
 | `⌘V` | paste what was copied or cut at the playhead, or over the selection |
 | `M` | audio, mono file: Mono → Stereo — left and right are both the one channel (`M` again: mono) |
-| `Esc` | leave full screen, then clear the crop rectangle, then the selection |
+| `Esc` | leave the span (`⇧F`), then full screen, then clear the crop rectangle, then the selection |
 | `⌘Z` / `⇧⌘Z` | undo / redo |
 | `⌘S` or `F5` | Save: the edit is rendered (video: H.264 + AAC; audio: its own codec) and written over the original in the same format — refused, nothing rendered, if the file changed since it was opened. The original is kept first: a local file as a local backup (path printed); a remote one on its own server, as a hidden hard link beside it (`.<name>.sopen-backup-<time>`, named in the result — not a copy: a program that still has the original open can change it; delete it when you no longer need it). Then the window plays the saved file. `Esc` stops a Save before the original is replaced |
 | `⌥⌘S` or `F7` | Save As: render the edit into a new file on this machine (never over an existing one) |

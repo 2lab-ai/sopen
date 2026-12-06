@@ -31,6 +31,7 @@
 //! other, but nothing is edited and no Save, Save As or Export starts — each says
 //! [`AT_A_REVISION`] — and no journal is kept or looked for.
 
+use super::display::SpanKey;
 use super::image::{AT_A_REVISION, CANNOT_REPLACE};
 use super::playback::{self, Piece, Player, Sink};
 use super::save_as::{self, SaveAs};
@@ -2108,6 +2109,9 @@ struct MediaWindow {
     /// Full screen (`F`, 08 §4a): the frame over the whole screen, one status row, the
     /// transport while the pointer moves.
     full: bool,
+    /// The span (`Shift+F`, 17 §4): a video's full screen over every display — never without
+    /// `full`.
+    span: bool,
     /// Playback starts again at the end (`Shift+L`, 08 §4a): on by default for a video.
     looping: bool,
     /// Where the playback running now started (timeline seconds): only one that went on from
@@ -2196,6 +2200,7 @@ impl MediaWindow {
         Self {
             view: zoom::View::default(),
             full: false,
+            span: false,
             looping,
             played_from: 0.0,
             room: None,
@@ -4602,6 +4607,7 @@ impl MediaWindow {
             return;
         }
         self.full = on;
+        self.span &= on;
         self.pointer_moved = None;
     }
 
@@ -4991,11 +4997,32 @@ impl MediaWindow {
         if here && zoom::pressed_once(ctx, Key::F, egui::Modifiers::NONE) {
             self.set_full(!self.full);
         } else if self.full && plain_key(ctx, Key::Escape) {
-            self.set_full(false);
+            // The span first (17 §4), then full screen.
+            match self.span {
+                true => self.span = false,
+                false => self.set_full(false),
+            }
+        }
+        // `Shift+F`: a video's full screen over every display, and back to the window's own (17
+        // §4) — not a sound's, which has no picture.
+        let span = here
+            .then(|| super::display::span_key(ctx, self.span))
+            .flatten();
+        match span {
+            Some(SpanKey::On(said)) => {
+                self.set_full(true);
+                self.span = self.full;
+                if self.span {
+                    self.status = said;
+                }
+            }
+            Some(SpanKey::Off) => self.span = false,
+            Some(SpanKey::Said(said)) => self.status = said,
+            None => {}
         }
         // `N` / `Shift+N`: the window, or a video's full screen, to the next / previous display
         // (17 §4) — a sound's window too, which has no full screen.
-        if let Some(said) = super::display::keys(ctx, here && self.full) {
+        if let Some(said) = super::display::keys_with(ctx, here && self.full, self.span) {
             self.status = said;
         }
         // Shift+L (mpv's loop-file key; `L` alone is a turn's, VW-orient) — before any plain L,
@@ -5017,8 +5044,9 @@ impl MediaWindow {
             self.turn(ctx, 3);
         }
         // `0` contain ↔ fill, `A` 100 % — and 1 in a window of its own (08 D12, D24) — `+` / `-`
-        // a step (08 §4a).
-        if let (Some(room), Some(shape)) = (self.room, self.media.shape()) {
+        // a step (08 §4a). Not in a span: it shows the whole picture.
+        let room = self.room.filter(|_| !self.span);
+        if let (Some(room), Some(shape)) = (room, self.media.shape()) {
             let one = !super::hosted(ctx);
             zoom::keys(ctx, &mut self.view, room, shape, one);
         }
@@ -5641,11 +5669,22 @@ impl MediaWindow {
         // The image's wheel, pinch, scroll and drags (08 §4a); full screen has no rectangle, so
         // a plain drag moves the picture there.
         let tex_id = tex.id();
-        zoom::navigate(&mut self.view, ui, &resp, room, shape, self.full);
+        // A span shows the whole picture: no zoom or move there (17 §4).
+        if !self.span {
+            zoom::navigate(&mut self.view, ui, &resp, room, shape, self.full);
+        }
         self.room = Some(room.size());
+        // Spanning (17 §4): this display's slice of the frame laid over every display, the
+        // frame the shell's viewports draw theirs of — each new frame in every slice.
+        let spanned = (self.span)
+            .then(|| super::display::spanned(ui.ctx(), tex_id, shape))
+            .flatten();
         // Drawn at its shape, counted in source pixels: the rectangle lands on the source
         // pixels under any zoom.
-        let map = self.view.map(room, shape, src);
+        let map = match spanned {
+            Some(disp) => Map { disp, src },
+            None => self.view.map(room, shape, src),
+        };
         painter.image(
             tex_id,
             map.disp,
@@ -6055,10 +6094,18 @@ impl super::Window for MediaWindow {
         if self.full && !self.rows_free_of_questions() {
             self.full = false;
         }
-        // Full screen (08 §4a): asked for again in every pass that keeps it.
+        // The span goes with full screen, in a terminal, and where one display is left of the
+        // list (17 §4).
+        if self.span && !super::display::span_holds(&ctx) {
+            self.status = Status::info(super::display::ONE_DISPLAY);
+            self.span = false;
+        }
+        self.span &= self.full && !self.audio_only() && !cells;
+        // Full screen (08 §4a): asked for again in every pass that keeps it — over every display
+        // while it spans (17 §4).
         let full = self.full && !self.audio_only();
         if full {
-            super::full_screen(&ctx, super::Display::Current);
+            super::full_screen(&ctx, super::Display::spanning(self.span));
             if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed()) {
                 self.pointer_moved = Some(Instant::now());
             }
