@@ -2328,3 +2328,126 @@ fn pl_span_the_help_says_shift_f() {
         assert_eq!(lines[at + 1], span_line());
     }
 }
+
+/// 17 §4 (fix round 1, X11 and Wayland): a span's viewports are their displays' — three displays,
+/// the window on the left one: the middle one unplugged, the right one keeps its own viewport and
+/// is put on its display again (its place in the list changed), no viewport left for the middle
+/// one; plugged in again, each display its own viewport, both put on their displays — never two
+/// on one (Mutation: viewports by their place in the list — this test fails).
+#[test]
+fn pl_span_a_display_unplugged_keeps_each_viewport_its_own() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    let mut all = three(false);
+    all.current = Some(0);
+    fx.drv.displays = Some(all.clone());
+    fx.key(Key::F, Modifiers::SHIFT);
+    let ids: Vec<_> = fx.drv.spans.iter().map(|v| v.id).collect();
+    let [middle, right] = ids[..] else {
+        panic!("{:?}", fx.drv.spans)
+    };
+    let mut two = all.clone();
+    two.list.remove(1);
+    fx.drv.displays = Some(two);
+    fx.drv.idle(&mut fx.win, 1);
+    let now: Vec<_> = fx
+        .drv
+        .spans
+        .iter()
+        .map(|v| (v.id, v.slice.display))
+        .collect();
+    assert_eq!(now, [(right, 1)], "the right display's own viewport");
+    assert_eq!(fx.drv.retargeted, [right], "put on its display again");
+    fx.drv.idle(&mut fx.win, 1);
+    assert!(fx.drv.retargeted.is_empty(), "once");
+    fx.drv.displays = Some(all);
+    fx.drv.idle(&mut fx.win, 1);
+    let now: Vec<_> = fx
+        .drv
+        .spans
+        .iter()
+        .map(|v| (v.id, v.slice.display))
+        .collect();
+    assert_eq!(now, [(middle, 1), (right, 2)]);
+    assert_eq!(fx.drv.retargeted, [middle, right]);
+}
+
+/// 17 §4 (fix round 1, Wayland at 150 %): the laptop's output listed 1920×1080 points, measured
+/// 2560×1440 by the span's viewport full screen on it — from the pass after, the span is laid out
+/// on what was measured: the viewport's slice 2560×1440, the window's own slice from the 4480×1440
+/// box (×9: 2160×1440 from 1160, its display at 2560). Until measured, the listed room
+/// (Mutation: what was measured not given to the list — this test fails).
+#[test]
+fn pl_span_lays_out_on_what_was_measured() {
+    use crate::gui::display::tests::wayland_at_150;
+    let mut fx = open();
+    let listed = wayland_at_150();
+    let laptop = listed.list[0].key();
+    fx.drv.displays = Some(listed);
+    fx.drv.measures = vec![(laptop, Vec2::new(2560.0, 1440.0))];
+    fx.drv
+        .frame(&mut fx.win, vec![shift_f(true)], Modifiers::SHIFT);
+    assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Span));
+    assert_eq!(
+        fx.drv.spans[0].slice.size,
+        Vec2::new(1920.0, 1080.0),
+        "as listed"
+    );
+    fx.drv.idle(&mut fx.win, 1);
+    let slice = &fx.drv.spans[0].slice;
+    assert_eq!(slice.size, Vec2::new(2560.0, 1440.0), "as measured");
+    assert_eq!(
+        slice.area,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(2560.0, 1440.0))
+    );
+    let disp = Rect::from_min_max(Pos2::new(-1400.0, 0.0), Pos2::new(760.0, 1440.0));
+    assert_eq!(fx.win.map.unwrap().disp, disp, "the window's slice");
+}
+
+/// `Shift+F` pressed, as egui-winit sends it.
+fn shift_f(pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key: Key::F,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    }
+}
+
+/// 17 §4 (fix round 1): the F-keys typed in a span's viewport are the window's — F12 there asks
+/// the window's switch, Cmd/Ctrl+1 there is the window's F1 (the shell's own input hook makes it,
+/// in the window's pass) — and the key help is the window's alone: a viewport's pass draws none of
+/// it (Mutation: the shell's input hook and pass hooks run in a viewport's pass too — F12 taken
+/// there, the help drawn on every display — this test fails).
+#[test]
+fn pl_span_f_keys_typed_in_a_viewport_are_the_windows() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::SHIFT);
+    let f12 = egui::Event::Key {
+        key: Key::F12,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let (reached, _) = fx.drv.span_pass(vec![f12.clone()]);
+    assert_eq!(reached, [f12], "F12 reaches the window as typed");
+    fx.drv.frame(&mut fx.win, reached, Modifiers::NONE);
+    assert!(
+        crate::gui::switch_asked(&fx.drv.ctx),
+        "the window's switch asked"
+    );
+    fx.drv.idle(&mut fx.win, 1);
+    assert!(!crate::gui::help::is_open(&fx.drv.ctx));
+    fx.drv.key_in_span(&mut fx.win, Key::Num1, command(false));
+    assert!(
+        crate::gui::help::is_open(&fx.drv.ctx),
+        "Cmd/Ctrl+1 there: F1"
+    );
+    let (_, shapes) = fx.drv.span_pass(vec![]);
+    assert_eq!(shapes, 0, "no help drawn in a viewport");
+    assert!(fx.drv.find_text("Keys").is_some(), "the window's help");
+}

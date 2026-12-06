@@ -11,6 +11,7 @@ fn monitor(name: &str, (w, h): (u32, u32), (x, y): (i32, i32), scale: f64) -> Mo
         size: [w, h],
         position: [x, y],
         scale,
+        measured: None,
     }
 }
 
@@ -33,6 +34,17 @@ pub(crate) fn two() -> Displays {
         (1, monitor("Left", (1920, 1080), (0, 0), 1.0)),
     ];
     listed(monitors, Some(&1), true, Space::Logical).1
+}
+
+/// Two displays on Wayland (no window position, logical points): a laptop's 3840×2160 output at
+/// 150 % — listed with a whole-number scale, 2, so 1920×1080 points, where a window full screen
+/// on it measures 2560×1440 — and a 1920×1080 ×1 display right of it at 2560 points, the window's.
+pub(crate) fn wayland_at_150() -> Displays {
+    let monitors = vec![
+        (1, monitor("eDP-1", (3840, 2160), (0, 0), 2.0)),
+        (2, monitor("DP-1", (1920, 1080), (2560, 0), 1.0)),
+    ];
+    listed(monitors, Some(&2), false, Space::Logical).1
 }
 
 /// One display, the window's.
@@ -702,4 +714,180 @@ fn the_span_help_line_says_in_the_window() {
     let (keys, what) = span_line();
     assert_eq!(keys, "Shift+F");
     assert!(what.ends_with("in the window)"), "{what}");
+}
+
+// PL-span fix round 1: a viewport is its display's, whatever its place; what full-screen windows
+// measure; which pass reads the list; the keys of a viewport.
+
+/// The span's viewports full screen on a display (elsewhere than macOS), each its id and place.
+fn placed(shown: &[Viewport]) -> Vec<(egui::ViewportId, usize)> {
+    (shown.iter())
+        .filter_map(|v| match v.place {
+            Place::Full(at) => Some((v.id, at)),
+            Place::Over { .. } => None,
+        })
+        .collect()
+}
+
+/// A1: a span viewport is its display's — its id the display's, not its place in the list. Three
+/// displays, the window on the left one: unplugging the middle one leaves the right one's
+/// viewport its own (the same id) and puts it on its display again, its place having changed; the
+/// middle one's id is gone, not reused. Plugged in again, the middle one gets its own viewport
+/// and both are put on their displays — no two on one display (Mutation: the id by the list's
+/// place — the right display handed the unplugged one's window, nothing put again — this test
+/// fails).
+#[test]
+fn a1_a_span_viewport_is_its_displays_not_its_place() {
+    use super::super::Display;
+    let span = Some(Display::Span);
+    let mut all = three(false);
+    all.current = Some(0);
+    let first = viewports(span, Some(&all), None, true, false);
+    let (middle, right) = (first[0].id, first[1].id);
+    assert_ne!(middle, right);
+    let before = placed(&first);
+    assert_eq!(before, [(middle, 1), (right, 2)]);
+    assert_eq!(retargets(&[], &before), [middle, right], "new: put there");
+    assert!(
+        retargets(&before, &before).is_empty(),
+        "as they were: nothing again"
+    );
+    let mut two = all.clone();
+    two.list.remove(1);
+    let after = viewports(span, Some(&two), None, true, false);
+    assert_eq!(
+        placed(&after),
+        [(right, 1)],
+        "the right one's own viewport, its new place"
+    );
+    assert_eq!(retargets(&before, &placed(&after)), [right]);
+    let again = viewports(span, Some(&all), None, true, false);
+    let now = placed(&again);
+    assert_eq!(now, [(middle, 1), (right, 2)]);
+    assert_eq!(retargets(&placed(&after), &now), [middle, right]);
+}
+
+/// What a span viewport is made with: undecorated and not made active, over its display's points
+/// on macOS, elsewhere full screen on winit's monitor — none where winit's list does not have it.
+#[test]
+fn a_span_viewport_is_made_as_its_platform_places_it() {
+    use super::super::Display;
+    let shown = viewports(Some(Display::Span), Some(&three(true)), None, true, true);
+    let over = builder(&shown[1], None).expect("macOS needs no index");
+    assert_eq!(over.position, Some(egui::pos2(2560.0, 0.0)));
+    assert_eq!(over.inner_size, Some(egui::vec2(2560.0, 1440.0)));
+    assert_eq!(
+        (over.decorations, over.active, over.monitor),
+        (Some(false), Some(false), None)
+    );
+    let shown = viewports(Some(Display::Span), Some(&three(false)), None, true, false);
+    let full = builder(&shown[1], Some(4)).expect("on winit's 5th");
+    assert_eq!((full.monitor, full.position), (Some(4), None));
+    assert_eq!((full.decorations, full.active), (Some(false), Some(false)));
+    assert!(builder(&shown[1], None).is_none(), "not in winit's list");
+}
+
+/// A1, Wayland at 150 %: a full-screen window on the laptop's output measures 2560×1440 points
+/// where the list says 1920×1080 — kept, and the list given with it lays the span out on it: its
+/// room, the box and its slice (Mutation: what was measured not given to the list — this test
+/// fails). Measured only where the list is in points and the window says it is full screen; the
+/// same again changes nothing; the log's line where it is more than a point off.
+#[test]
+fn a1_a_measured_room_lays_the_span_out() {
+    let listed = wayland_at_150();
+    let laptop = listed.list[0].clone();
+    assert_eq!(laptop.room(), (1920.0, 1080.0), "as listed");
+    let shape = egui::vec2(4480.0, 1440.0);
+    let mut rooms = Rooms::default();
+    let size = Some(egui::vec2(2560.0, 1440.0));
+    for (space, full) in [
+        (Space::Physical, Some(true)),
+        (Space::Logical, Some(false)),
+        (Space::Logical, None),
+    ] {
+        assert_eq!(
+            rooms.measure(&laptop, space, full, size),
+            None,
+            "{space:?} {full:?}"
+        );
+    }
+    assert_eq!(
+        rooms.measure(&laptop, Space::Logical, Some(true), None),
+        None,
+        "no size"
+    );
+    let changed = rooms.measure(&laptop, Space::Logical, Some(true), size);
+    assert_eq!(changed, Some(((2560.0, 1440.0), (1920.0, 1080.0))));
+    assert_eq!(
+        rooms.measure(&laptop, Space::Logical, Some(true), size),
+        None,
+        "the same"
+    );
+    let measured = rooms.apply(listed.clone());
+    assert_eq!(measured.list[0].room(), (2560.0, 1440.0));
+    assert_eq!(
+        measured.list[0].key(),
+        laptop.key(),
+        "what it is is as listed"
+    );
+    assert_eq!(
+        measured.list[1].room(),
+        (1920.0, 1080.0),
+        "the other as listed"
+    );
+    let before = span(&listed, shape).unwrap();
+    assert_eq!(before.bounds, rect(0.0, 0.0, 4480.0, 1080.0));
+    assert_eq!(before.slices[0].size, egui::vec2(1920.0, 1080.0));
+    let after = span(&measured, shape).unwrap();
+    assert_eq!(after.bounds, rect(0.0, 0.0, 4480.0, 1440.0));
+    assert_eq!(after.slices[0].size, egui::vec2(2560.0, 1440.0));
+    let part = after.slices[0].part.unwrap();
+    assert_eq!(
+        (part.source, part.dest),
+        (
+            rect(0.0, 0.0, 2560.0, 1440.0),
+            rect(0.0, 0.0, 2560.0, 1440.0)
+        )
+    );
+    let line = measured_words(0, 2, (2560.0, 1440.0), (1920.0, 1080.0));
+    assert_eq!(
+        line.as_deref(),
+        Some("span: display 1/2 measured 2560x1440, listed 1920x1080")
+    );
+    assert_eq!(
+        measured_words(0, 2, (1920.5, 1080.0), (1920.0, 1080.0)),
+        None
+    );
+}
+
+/// Which passes the shell reads the list for — the shell's rule and the kit's: every pass of a
+/// scripted run, every pass of a span (it follows the list as displays go), a pass with a display
+/// key; not a full screen of the window's own alone (Mutation: not for a span — every span ends
+/// after its first pass — this test and the windows' fail).
+#[test]
+fn the_list_is_read_for_every_pass_of_a_span() {
+    use super::super::Display;
+    let n = egui::Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(reads(true, None, &[]));
+    assert!(reads(false, Some(Display::Span), &[]));
+    assert!(reads(false, None, &[n]));
+    assert!(!reads(false, Some(Display::Current), &[]));
+    assert!(!reads(false, None, &[]));
+}
+
+/// The keys of a span's viewports go after the window's own input — in a scripted run not at all.
+#[test]
+fn a_span_viewports_keys_follow_the_windows_input() {
+    let text = |t: &str| egui::Event::Text(t.to_string());
+    let mut events = vec![text("a")];
+    with_span_keys(&mut events, vec![text("b")], false);
+    assert_eq!(events, [text("a"), text("b")]);
+    with_span_keys(&mut events, vec![text("c")], true);
+    assert_eq!(events, [text("a"), text("b")]);
 }

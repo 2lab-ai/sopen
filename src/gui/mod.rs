@@ -1070,7 +1070,10 @@ pub fn own_keys_with(
 /// anything else painted above it is hidden in the same frame. Around all of a pass — first
 /// before it, last after it — whether it is shown in an ambiguous-wide terminal and whether it
 /// runs ([`cells::begin_pass`], [`cells::end_pass`], F-wide-cut), so every hook between lays a
-/// dialog out inside the pass.
+/// dialog out inside the pass. All of it is the window's own pass's — egui's root viewport's: a
+/// span's viewport (17 §4) runs a pass of its own inside the window's, and the plugin leaves it as
+/// it is ([`span_pass`]) — its keys reach the window's next pass as typed
+/// ([`display::forwarded`]), F12 and Cmd/Ctrl+digits made there, and the key help is the window's.
 #[derive(Debug, Default)]
 pub(crate) struct FKeyInput {
     /// What each digit key (1…9, 0) is while it is down.
@@ -1100,6 +1103,10 @@ impl egui::Plugin for FKeyInput {
     }
 
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // (Called before the pass's viewport is the context's: the input says whose it is.)
+        if span_pass(input.viewport_id) {
+            return;
+        }
         // A switch between backends ended every gesture under way: their releases went to the
         // other backend, or were dropped with the terminal's unread input (10 §7.2).
         if ctx
@@ -1140,6 +1147,9 @@ impl egui::Plugin for FKeyInput {
     }
 
     fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        if span_pass(ui.ctx().viewport_id()) {
+            return;
+        }
         // First: every hook and the window's pass after it lay dialogs out for this pass.
         cells::begin_pass(ui.ctx());
         help::begin_pass(ui.ctx());
@@ -1149,11 +1159,20 @@ impl egui::Plugin for FKeyInput {
     }
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        if span_pass(ui.ctx().viewport_id()) {
+            return;
+        }
         help::end_pass(ui.ctx());
         web::after_pass(ui.ctx());
         // Last: the hooks before it ran inside the pass.
         cells::end_pass();
     }
+}
+
+/// Whether a pass is a span viewport's (17 §4) — any viewport but egui's root, which is the
+/// window's (eframe's) and the terminal backend's: [`FKeyInput`] leaves it as it is.
+pub(crate) fn span_pass(viewport: egui::ViewportId) -> bool {
+    viewport != egui::ViewportId::ROOT
 }
 
 /// [`key_aliases`] of a window's pass (no terminal: Alt+digits and Alt+G stay keys), as the
@@ -1630,6 +1649,7 @@ fn monitor_of(m: &winit::monitor::MonitorHandle) -> display::Monitor {
         size: [size.width, size.height],
         position: [at.x, at.y],
         scale: m.scale_factor(),
+        measured: None,
     }
 }
 
@@ -1862,12 +1882,13 @@ fn rehome(
 }
 
 /// The span's viewports for this pass (17 §4, [`display::viewports`]): each an immediate viewport
-/// of egui's — a window of its own, borderless, not made active (the window keeps the keyboard) —
-/// on its display: on macOS over the display's points, elsewhere borderless full screen on its
-/// monitor, by the handle's place in winit's own list (egui's monitor index is winit's order, not
-/// the list's: `egui-winit lib.rs:2067`, `:2225`), sent again as a viewport first comes (`SetMonitor`
-/// reads the window's own list, `:2067`; creation reads the event loop's, `:2225`). Each draws its
-/// slice on black; the keys typed in one are kept for the window's next pass
+/// of egui's — a window of its own (eframe turns embedded viewports off on desktop,
+/// `native/winit_integration.rs:49-59`) — made as [`display::builder`] says, its id its display's
+/// ([`display::Viewport::id`]): on macOS over the display's points, elsewhere full screen on its
+/// monitor by the handle's place in winit's own list (egui's monitor index is winit's order, not
+/// the list's), put there once more where [`display::retargets`] says (`SetMonitor` reads the
+/// window's own list, `egui-winit lib.rs:2067`; creation the event loop's, `:2225`). Each draws
+/// its slice on black; the keys typed in one are kept for the window's next pass
 /// ([`display::forwarded`]). A viewport not shown in a pass is gone after it
 /// (`egui context.rs:3260-3270`; eframe destroys its window, `wgpu_integration.rs:1330-1340`).
 fn show_span(
@@ -1877,28 +1898,30 @@ fn show_span(
     window: Option<&Arc<winit::window::Window>>,
     handles: &[winit::monitor::MonitorHandle],
 ) {
+    let winits: Vec<_> = window.map_or_else(Vec::new, |w| w.available_monitors().collect());
+    let place_of = |k: usize| {
+        handles
+            .get(k)
+            .and_then(|h| winits.iter().position(|m| m == h))
+    };
+    let placed: Vec<(egui::ViewportId, usize)> = (viewports.iter())
+        .filter_map(|v| match v.place {
+            display::Place::Full(k) => place_of(k).map(|at| (v.id, at)),
+            display::Place::Over { .. } => None,
+        })
+        .collect();
+    let again = display::retargets(&moves.spans, &placed);
     for v in viewports {
-        let id = egui::ViewportId::from_hash_of(("sopen-span", v.slice.display));
-        let builder = egui::ViewportBuilder::default()
-            .with_title("xtools — span")
-            .with_decorations(false)
-            .with_active(false);
-        let builder = match v.place {
-            display::Place::Over { at, size } => builder.with_position(at).with_inner_size(size),
-            display::Place::Full(k) => {
-                let mut winits = window.map(|w| w.available_monitors());
-                let at = handles
-                    .get(k)
-                    .and_then(|h| winits.as_mut()?.position(|m| &m == h));
-                let Some(at) = at else { continue };
-                let new = !(moves.spans.iter()).any(|&(d, p)| (d, p) == (v.slice.display, v.place));
-                if new {
-                    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::SetMonitor(at));
-                }
-                builder.with_monitor(at)
-            }
+        let at = (placed.iter())
+            .find(|(id, _)| *id == v.id)
+            .map(|&(_, at)| at);
+        let Some(builder) = display::builder(v, at) else {
+            continue;
         };
-        let keys = ctx.show_viewport_immediate(id, builder, |ui, _| {
+        if let Some(at) = at.filter(|_| again.contains(&v.id)) {
+            ctx.send_viewport_cmd_to(v.id, egui::ViewportCommand::SetMonitor(at));
+        }
+        let keys = ctx.show_viewport_immediate(v.id, builder, |ui, _| {
             let painter = ui.painter();
             painter.rect_filled(ui.max_rect(), 0.0, chrome::PALETTE.picture_back);
             if let (Some(tex), Some(part)) = (v.tex, v.slice.part) {
@@ -1909,6 +1932,38 @@ fn show_span(
         if !keys.is_empty() {
             moves.keys.extend(keys);
             ctx.request_repaint();
+        }
+    }
+    (moves.spans, moves.shown) = (placed, viewports.len());
+}
+
+/// What full-screen windows say of their displays' rooms, kept ([`display::Rooms`]): the
+/// window's own, full screen on its display, and each span viewport full screen on its (egui's
+/// `ViewportInfo` of it, its inside in points). One that changed lays the span out again in the
+/// next pass (a repaint is asked), and `SOPEN_FULLSCREEN_LOG` gets a line where it differs from
+/// the listed room by more than a point ([`display::measured_words`]).
+fn measure_span(
+    ctx: &egui::Context,
+    rooms: &mut display::Rooms,
+    listed: &display::Displays,
+    viewports: &[display::Viewport],
+    log: Option<&Path>,
+) {
+    let info = |i: &egui::InputState| (i.viewport().fullscreen, i.viewport().inner_rect);
+    let own = (listed.current).map(|at| (at, &listed.list[at], ctx.input(info)));
+    let others = (viewports.iter())
+        .filter(|v| matches!(v.place, display::Place::Full(_)))
+        .map(|v| (v.slice.display, &v.monitor, ctx.input_for(v.id, info)));
+    let of = listed.list.len();
+    for (at, monitor, (full, inner)) in own.into_iter().chain(others) {
+        let size = inner.map(|r| r.size());
+        let Some((room, as_listed)) = rooms.measure(monitor, listed.space, full, size) else {
+            continue;
+        };
+        ctx.request_repaint();
+        let line = display::measured_words(at, of, room, as_listed);
+        if let (Some(log), Some(line)) = (log, line) {
+            log_full_screen(log, &line);
         }
     }
 }
@@ -2195,13 +2250,16 @@ struct Moves {
     every_pass: bool,
     /// Whether the full screen on now was moved, and the window's frame as it was entered.
     hops: display::Hops,
-    /// The span's viewports of the last pass (17 §4): each display's and where it went — one
-    /// new since is put on its output once more (`SetMonitor`, through the list the window's
-    /// handles come from) — and what the log last said of them.
-    spans: Vec<(usize, display::Place)>,
+    /// The span's viewports of the last pass (17 §4): those full screen on a monitor, each with
+    /// its place in winit's list — one new since, or whose display's place changed, is put there
+    /// once more ([`display::retargets`]) — how many there were, and what the log last said.
+    spans: Vec<(egui::ViewportId, usize)>,
+    shown: usize,
     said: String,
     /// The keys typed in the span's viewports, for the window's next pass ([`display::forwarded`]).
     keys: Vec<egui::Event>,
+    /// What full-screen windows measured of their displays ([`display::Rooms`]).
+    rooms: display::Rooms,
 }
 
 /// The `help=1` receipt: F1 pressed once what the state asked for is on screen, then the
@@ -2378,15 +2436,14 @@ impl<W: Window> eframe::App for Shell<W> {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // The keys typed in a span's viewports (17 §4) reach the window as its own.
-        let spans = std::mem::take(&mut self.moves.keys);
         if self.scripted {
             // A scripted run renders the state it was given; keys typed into whatever window
             // the owner is using while a receipt window flashes up must not edit it.
             raw.events.clear();
-        } else {
-            raw.events.extend(spans);
         }
+        // The keys typed in a span's viewports (17 §4) reach the window as its own.
+        let spans = std::mem::take(&mut self.moves.keys);
+        display::with_span_keys(&mut raw.events, spans, self.scripted);
         play_drag(ctx, raw);
         if self.press == Press::Now {
             self.press = Press::Done;
@@ -2455,12 +2512,14 @@ impl<W: Window> eframe::App for Shell<W> {
         // The displays for a pass that may move the window (`N` / `Shift+N`, 17 §4): read before
         // the window's pass, gone after it. A run that plays keys (`SOPEN_KEYS`, a hook's) plays
         // them inside that pass, so every pass of one reads them.
-        // A span follows the list as it changes (a display unplugged): read for every pass of one.
-        let spanning = self.full == Some(Display::Span);
-        let displays = match self.moves.every_pass || spanning || display::wanted(&ctx) {
+        // A span follows the list as it changes (a display unplugged): read for every pass of one
+        // ([`display::reads`], the test kit's rule too), each display's room as measured.
+        let (every_pass, applied) = (self.moves.every_pass, self.full);
+        let displays = match ctx.input(|i| display::reads(every_pass, applied, &i.events)) {
             true => frame.winit_window().map(|window| displays_of(window)),
             false => None,
         };
+        let displays = displays.map(|(handles, listed)| (handles, self.moves.rooms.apply(listed)));
         display::set(&ctx, displays.as_ref().map(|(_, listed)| listed.clone()));
         self.inner.ui(ui);
         display::set(&ctx, None);
@@ -2499,15 +2558,8 @@ impl<W: Window> eframe::App for Shell<W> {
         let macos = cfg!(target_os = "macos");
         let viewports = display::viewports(self.full, listed, picture, acting, macos);
         let handles = displays.as_ref().map_or(&[][..], |(h, _)| h.as_slice());
-        show_span(
-            &ctx,
-            &mut self.moves,
-            &viewports,
-            frame.winit_window(),
-            handles,
-        );
         // One line each time they change: `span: …` or `span left: …`.
-        let said = match (viewports.is_empty(), self.moves.spans.len()) {
+        let said = match (viewports.is_empty(), self.moves.shown) {
             (true, 0) => None,
             (true, n) => Some(format!("span left: {n} viewports closed")),
             (false, _) => Some(span_said(&viewports, listed)),
@@ -2518,9 +2570,17 @@ impl<W: Window> eframe::App for Shell<W> {
                 self.moves.said = said;
             }
         }
-        self.moves.spans = (viewports.iter())
-            .map(|v| (v.slice.display, v.place))
-            .collect();
+        let window = frame.winit_window();
+        show_span(&ctx, &mut self.moves, &viewports, window, handles);
+        if let Some(listed) = listed {
+            measure_span(
+                &ctx,
+                &mut self.moves.rooms,
+                listed,
+                &viewports,
+                log.as_deref(),
+            );
+        }
         if self.press == Press::Waiting && self.inner.ready() {
             self.press = Press::Now;
             ctx.request_repaint();

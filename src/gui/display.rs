@@ -56,6 +56,10 @@ pub struct Monitor {
     pub size: [u32; 2],
     pub position: [i32; 2],
     pub scale: f64,
+    /// Its size in points as a window full screen on it measured it ([`Rooms`]) — where that is
+    /// not its listed one: Wayland lists a mode's pixels and a whole-number scale
+    /// (`wayland/output.rs:48-58`, `:87-90`), so an output at 150 % says too little room.
+    pub measured: Option<(f64, f64)>,
 }
 
 impl Monitor {
@@ -79,10 +83,23 @@ impl Monitor {
         )
     }
 
-    /// Its size in logical points.
+    /// Its size in logical points: as measured where it was ([`Monitor::measured`]), else as
+    /// listed ([`Monitor::listed_room`]).
     pub fn room(&self) -> (f64, f64) {
+        self.measured.unwrap_or_else(|| self.listed_room())
+    }
+
+    /// Its size in logical points as winit lists it: its pixels over its scale.
+    pub fn listed_room(&self) -> (f64, f64) {
         let s = self.factor();
         (f64::from(self.size[0]) / s, f64::from(self.size[1]) / s)
+    }
+
+    /// What it is, whatever its place in a list (which shifts as displays come and go): its name,
+    /// origin and size as listed — the key of its span viewport ([`Viewport::id`]) and of what was
+    /// measured of it ([`Rooms`]).
+    pub fn key(&self) -> egui::Id {
+        egui::Id::unique(("sopen-display", &self.name, self.position, self.size))
     }
 
     /// The physical pixel of the logical point `at` on this display (X11 places windows by
@@ -453,18 +470,29 @@ pub fn of(ctx: &egui::Context) -> Option<Displays> {
 /// the window's pass (`SOPEN_KEYS`), after this is asked: the shell reads them for every pass of
 /// one — and for every pass of a span, which follows the list as it changes.
 pub fn wanted(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        (i.events.iter()).any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: Key::N | Key::F,
-                    pressed: true,
-                    ..
-                }
-            )
-        })
+    ctx.input(|i| wanted_in(&i.events))
+}
+
+/// [`wanted`] of a pass's input `events`.
+pub fn wanted_in(events: &[egui::Event]) -> bool {
+    (events.iter()).any(|e| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: Key::N | Key::F,
+                pressed: true,
+                ..
+            }
+        )
     })
+}
+
+/// Whether the shell reads the displays for a pass — the shell's rule and the test kit's: for
+/// every pass of a run whose keys are played inside the window's pass (`every_pass`), of a span
+/// (the full screen applied, `applied`: the span follows the list as it changes), and where the
+/// pass's input holds a display key ([`wanted_in`]).
+pub fn reads(every_pass: bool, applied: Option<super::Display>, events: &[egui::Event]) -> bool {
+    every_pass || applied == Some(super::Display::Span) || wanted_in(events)
 }
 
 /// The move a pass asked for ([`keys`]).
@@ -761,6 +789,9 @@ pub enum Place {
 /// picture, `tex` (none: the window gave none this pass — black).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewport {
+    /// Its egui viewport: the display's own ([`Monitor::key`]), not its place in the list — a
+    /// display unplugged or plugged in shifts the places, never another display's viewport.
+    pub id: egui::ViewportId,
     pub monitor: Monitor,
     pub place: Place,
     pub slice: Slice,
@@ -796,6 +827,7 @@ pub fn viewports(
     (span.slices.into_iter().zip(&displays.list))
         .filter(|(slice, _)| slice.display != current)
         .map(|(slice, monitor)| Viewport {
+            id: egui::ViewportId(monitor.key()),
             monitor: monitor.clone(),
             place: match macos {
                 true => Place::Over {
@@ -822,6 +854,107 @@ pub fn forwarded(events: &[egui::Event]) -> Vec<egui::Event> {
         .iter()
         .filter(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
     keys.cloned().collect()
+}
+
+/// The keys typed in a span's viewports ([`forwarded`]) put into the window's next input
+/// `events`, after its own — none in a scripted run, whose input is ignored (the shell's raw input
+/// hook and the test kit's alike).
+pub fn with_span_keys(events: &mut Vec<egui::Event>, keys: Vec<egui::Event>, scripted: bool) {
+    if !scripted {
+        events.extend(keys);
+    }
+}
+
+/// The span's viewports full screen on a display by its place in winit's list (`now`: each its
+/// id and that place) that are put there once more (`SetMonitor`): a viewport new since the last
+/// pass (`before`), or one whose display's place changed — a display unplugged or plugged in
+/// before it. egui sends `SetMonitor` itself only when a viewport's builder's index changes
+/// (`viewport.rs:955-959`), and creation reads the event loop's list (`egui-winit lib.rs:2225`),
+/// not the window's (`:2067`).
+pub fn retargets(
+    before: &[(egui::ViewportId, usize)],
+    now: &[(egui::ViewportId, usize)],
+) -> Vec<egui::ViewportId> {
+    (now.iter())
+        .filter(|placed| !before.contains(placed))
+        .map(|&(id, _)| id)
+        .collect()
+}
+
+/// What a span's viewport is made with: undecorated, not made active (the window keeps the
+/// keyboard) — over its display's points on macOS ([`Place::Over`]), elsewhere full screen on
+/// winit's monitor `at` (its place in winit's own list, egui's index); none where that is not
+/// known (the display gone from winit's list).
+pub fn builder(viewport: &Viewport, at: Option<usize>) -> Option<egui::ViewportBuilder> {
+    let builder = egui::ViewportBuilder::default()
+        .with_title("xtools — span")
+        .with_decorations(false)
+        .with_active(false);
+    match viewport.place {
+        Place::Over { at, size } => Some(builder.with_position(at).with_inner_size(size)),
+        Place::Full(_) => at.map(|at| builder.with_monitor(at)),
+    }
+}
+
+/// What full-screen windows measured of their displays (17 §4), by display ([`Monitor::key`]):
+/// its room in points, where the list is in points (macOS, Wayland) — Wayland's listed room is a
+/// mode's pixels over a whole-number scale. Kept by the shell and the test kit across passes,
+/// given to each pass's list ([`Rooms::apply`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rooms(std::collections::HashMap<egui::Id, (f64, f64)>);
+
+impl Rooms {
+    /// A window on `monitor` — full screen as winit says it (`full`: egui's `ViewportInfo`), its
+    /// inside `size` points — measuring it: kept where the list's `space` is points and the
+    /// window is full screen (macOS's simple full screen is not winit's: never measured there).
+    /// The room kept and the one listed where it changed what was kept (a pass whose list then
+    /// differs lays the span out again), else none.
+    pub fn measure(
+        &mut self,
+        monitor: &Monitor,
+        space: Space,
+        full: Option<bool>,
+        size: Option<Vec2>,
+    ) -> Option<((f64, f64), (f64, f64))> {
+        let size = size.filter(|s| s.x >= 1.0 && s.y >= 1.0);
+        let (Some(size), Some(true), Space::Logical) = (size, full, space) else {
+            return None;
+        };
+        let room = (f64::from(size.x), f64::from(size.y));
+        let before = self.0.insert(monitor.key(), room);
+        (before != Some(room)).then(|| (room, monitor.listed_room()))
+    }
+
+    /// `displays` with each display's room as measured, where it was.
+    pub fn apply(&self, mut displays: Displays) -> Displays {
+        for monitor in &mut displays.list {
+            monitor.measured = self.0.get(&monitor.key()).copied();
+        }
+        displays
+    }
+}
+
+/// The log's line for a measured room ([`Rooms::measure`]) that differs from the listed one by
+/// more than a point: `span: display 2/3 measured 2560x1440, listed 1920x1080`.
+pub fn measured_words(
+    at: usize,
+    of: usize,
+    measured: (f64, f64),
+    listed: (f64, f64),
+) -> Option<String> {
+    let off = (measured.0 - listed.0)
+        .abs()
+        .max((measured.1 - listed.1).abs());
+    (off > 1.0).then(|| {
+        format!(
+            "span: display {}/{of} measured {:.0}x{:.0}, listed {:.0}x{:.0}",
+            at + 1,
+            measured.0,
+            measured.1,
+            listed.0,
+            listed.1
+        )
+    })
 }
 
 #[cfg(test)]
