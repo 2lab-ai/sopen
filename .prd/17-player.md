@@ -8,7 +8,9 @@ tags: [sopen, spec, xtools, player, video, displays]
 
 Status: PL-display and PL-span shipped (2026-12-06: §4's `N` / `Shift+N` and `Shift+F`, A1 each; A2
 is the owner's look); PL-transport shipped (2026-12-06: §5's volume, mute, chapters, start / end and
-speed, A3, A4, A5, A8, A9 — §5 "As built"); the other units of §9 are planned. It extends 08 §4a
+speed, A3, A4, A5, A8, A9 — §5 "As built"); PL-loop-list shipped (2026-12-06: §5's A-B loop, next /
+previous file, resume and dropping a file, A3, A5, A6, A8, A9 — §5 "As built (PL-loop-list)"); the
+other units of §9 are planned. It extends 08 §4a
 (full screen, fit, zoom) and the media window's keys (08, 04's key table), and 10 §8 for what a
 terminal does with each feature.
 Each unit of §9 names the rows of 04, 08 and 10 it rewrites when it lands; until then those rows stand.
@@ -30,7 +32,8 @@ macOS display behaviour). Code facts below were read on main 150f85b (2026-12-06
   screen too, researched well; and sopen should be an all-round video player too. **Built:** moving
   the window or its full screen to the next / previous display (PL-display, §4) and the span over
   every display (PL-span, §4: `Display::Span`), and §5's volume, mute, chapters, start / end and
-  speed (PL-transport, §5 "As built"). **Not built:** the rest of §5's table.
+  speed (PL-transport, §5 "As built"), and its A-B loop, next / previous file, resume and dropping a
+  file (PL-loop-list, §5 "As built (PL-loop-list)"). **Not built:** the rest of §5's table.
 
 ## 2. The engine (scope item 12: "the player features … that the ffmpeg programs allow")
 
@@ -336,16 +339,16 @@ only other M is Cmd+Shift+M (a git-panel key, `keys.rs:670`).
 | Chapters | PgUp / PgDn | previous / next chapter (§3.2's timeline times; the status row names it `chapter 3/12 — Title`); a file with none: −/+60 s. **Built** (PL-transport): numbered among the chapters the edited timeline holds; PgUp more than 5 s into a chapter goes to its start | window, terminal, sound |
 | Start / end | Home / End | the first / the last frame. **Built** (PL-transport): End stops playback there | window, terminal, sound |
 | Speed | `[` `]` · `{` `}` · `\` (typed) | ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`\`, or `₩`, which a macOS Korean layout types for it [추정: which key types `₩` there is not checked]), 0.25×–4× (`atempo` chained past 0.5–2, `setpts`; the playback's frame and sample counts and its clock scale with it, `playback.rs:1-11`, `:900-983`); status `speed 1.5×`. **Built** (PL-transport): the window's speed; a change while playing restarts through `play()` at the playhead | window, terminal (local), sound |
-| A-B loop | (none) | with the loop on (Shift+L, on by default for video) and a selection (I/O), a playback **started inside the selection** loops the selection; started outside it, the whole plays as today — so a selection made for a cut does not change Space from elsewhere (08 gets the line, with a test) | window, terminal, sound |
-| Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, by 08 §4a's step rules (the list's bar follows, unsaved edits ask first: `08-viewer.md:228-237`), in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen, volume, mute and speed kept; the subtitle choice and the audio track start again from the new file's defaults | window, terminal, sound |
-| Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days; not kept for a file shown at a git revision | window, terminal, sound |
+| A-B loop | (none) | with the loop on (Shift+L, on by default for video) and a selection (I/O), a playback **started inside the selection** loops the selection; started outside it, the whole plays as today — so a selection made for a cut does not change Space from elsewhere (08 gets the line, with a test). **Built** (PL-loop-list): decided where the owner starts the playback or moves the playhead, kept by every restart after | window, terminal, sound |
+| Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, by 08 §4a's step rules (the list's bar follows, unsaved edits ask first: `08-viewer.md:228-237`), in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen, volume, mute and speed kept; the subtitle choice and the audio track start again from the new file's defaults. **Built** (PL-loop-list): contain / fill kept too (08's step rule); the next file opens paused | window, terminal, sound |
+| Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days; not kept for a file shown at a git revision. **Built** (PL-loop-list): `<state>/resume.json`, written when the window closes or its file is replaced | window, terminal, sound |
 | Audio track | `#` (typed) | the next audio stream in file order (`-map 0:a:N`). sopen picks the first one itself — the first stream ffprobe marks `default` (Matroska marks every track default unless the file says otherwise), else the first — and maps it explicitly in playback and the waveform (today neither passes `-map`, `playback.rs:900-929`, so ffmpeg's own rule picks; a file whose default is not ffmpeg's pick changes which track plays first, a test says so); status `audio 2/3 — kor`; the waveform stays on that first pick (another track's waveform would re-read the whole file, remotely too) | window, terminal (local), sound |
 | Subtitles | J | off → each subtitle (embedded streams in file order, then sibling `.srt`/`.vtt` with the video's stem) → off; a bitmap track (DVD, PGS, DVB) is burned into the decoded picture (`[0:v][0:s:N]overlay`, before `scale`) for playback and the paused frame; a text track is drawn at the picture's foot in the window with a size and colour that are `chrome.rs` tokens the unit adds (AGENTS.md:185-190; larger in full screen), one cells row under the frame in a terminal; status names the track. Cue times are read with the input's start time kept (`-copyts`) so they match chapters and the timeline | window, terminal |
 | Deinterlace | D | `bwdif=mode=send_frame` (one frame out per frame in, before `fps`) on / off for playback and the paused frame; status `deinterlace` | window, terminal |
 | Screenshot | S | the frame at the playhead at the source's size, turned as shown, not cropped, as PNG next to the video: `<stem> 0-12-34.567.png`, a new name if it exists (`write_new_sibling`, `remote/mod.rs:937`, returns the name it used); status names it. Not on a file shown at a git revision, which refuses Save and Export already (`media.rs:30-32`): S says so | window, terminal |
 | Always on top | T | the window above others, on / off (winit's window level). **Wayland**: winit 0.30.13 cannot set it (`wayland/window/mod.rs:430` is empty) — `T` says `keep above: the desktop's window menu (KDE: Alt+F3 ▸ More Actions ▸ Keep Above)` on the status row | window (macOS, X11; Wayland says how) |
 | Full screen by mouse | double-click the picture | as `F` | window |
-| Open by dropping | drop a file on a window | in the browser: opens it as Enter would; in a window of its own: replaces its file as `>` does (unsaved edits ask first) when it is a video or sound, else the status row says `not a video or sound: open it from the browser`. **Wayland**: winit 0.30.13 sends no dropped file there (only macOS, X11, Windows do) — the help text says `not on Wayland` | window (macOS, X11) |
+| Open by dropping | drop a file on a window | in the browser: opens it as Enter would; in a window of its own: replaces its file as `>` does (unsaved edits ask first) when it is a video or sound, else the status row says `not a video or sound: open it from the browser`. **Wayland**: winit 0.30.13 sends no dropped file there (only macOS, X11, Windows do) — the help text says `not on Wayland`. **Built** (PL-loop-list): the browser of this machine's folders only; the media window of its own | window (macOS, X11) |
 
 Notes:
 - Volume above 100 % (mpv's boost) is not offered: it clips through cpal's f32 path.
@@ -450,6 +453,105 @@ Notes:
   its last timestamp to ffprobe (the A4 fixture, 4 s from 2 s, says 6 s), so the window's timeline
   runs 2 s past the picture, the last frame held.
 
+**As built (PL-loop-list, 2026-12-06)** — the window's half in `gui/media.rs` (`loops_at`,
+`loop_span`, `start_play`, `resume_once`, `keep_place`, `typed_of`, the `Window` hooks `take_step`,
+`steps_media`, `kept`, `keep`, `tell`; `Fresh`, `read_local`, `read_remote`, `walked`), the place's
+store in `gui/media/resume.rs`, the browser's half in `gui/browser.rs` (`step_viewer`, `dropped`) and
+`gui/browser/panel.rs` (`media_step`), the window of its own's in `gui/image/walk.rs` (its `Walk`
+walks videos and sounds too: `local_media`, `remote_media`, `Walking::dropped`), the opener's in
+`main.rs` (`open_streamed`'s remote walk, the state folder to `media::open` / `open_stream`):
+- **The A-B loop**: whether the playback loops the selection is decided where the owner starts it
+  (Space, the transport's Play, a terminal's Play: `start_play`) or moves the playhead (← / →,
+  PgUp / PgDn, Home, a click or a drag on the timeline: `moved`) — the loop on and the playhead
+  inside a selection that is not empty — and kept by every restart after (a speed, a decode size, a
+  turn, an edit, the loop's own): a whole playback that a speed key restarts inside the selection
+  stays whole, and the whole file's wrap to 0 is whole even where a selection starts at 0. Looping,
+  the playback's pieces end at Out (`timeline::extract` to Out, its length Out's) — `Player`'s own
+  end — and the wrap starts at In; a playhead found outside (an In or Out set while it played)
+  starts at In. `Shift+L` off while it loops the selection plays on past Out from the playhead.
+- **`<` / `>`** are read from the pass's typed text (`Event::Text`, an input method's commit), as
+  the speed's keys are (rule 5), in both backends — egui has no key for them; on a remote screen too
+  (nothing plays there). The window asks its host (`take_step`); the browser steps by
+  `panel::media_step` — files whose name is a video's or a sound's (`kind::by_extension`), the one
+  on screen counted whatever its name (a `.ts`) — under 08 §4a's rules: the list's bar follows; the
+  viewer leaves first (its close prompt; Cancel drops the step); refused, on the viewer's own row,
+  where the active list does not show its folder, the tree or the editor is open
+  (`< / > go through the folder the list shows: this file is not from it`), or no other video or
+  sound is there (`no other video or sound in this folder`). The window of its own walks its folder
+  as the image window does — listed once, at the first step, on this machine or over a connection of
+  the file's host (`remote_media`: never listed here, A6) — each next file probed on the walk's
+  worker (a remote one through a stream of its own, nothing fetched) and its window made as the first
+  was (`Fresh`: its sound's output, the run's volume, the state folder, scripted or not); one whose
+  probe fails says why in place (`image::Broken::typed`), `<` / `>` still stepping. Kept across the
+  step (`Kept::played`): a video's full screen and contain / fill (08's step rule), the speed and the
+  mute; a sound has no full screen, so a video after it starts windowed. The next file opens paused,
+  as Enter opens it; the subtitle choice and the audio track are not built yet (PL-tracks-subs).
+- **Resume** (`resume.rs`): `<state>/resume.json`, a list of entries `{host, path, size, mtime_s,
+  mtime_ns, at, saved}` — `host` the cache's host key (`local` here), `at` the place in the source's
+  seconds (mapped through the edit list's pieces when it is written and read), `saved` when it was
+  written. Written in one step (a temp beside it, 0600, renamed over it; the folder made 0700) when a
+  window closes or its file is replaced (`<` / `>`, a drop), never every pass, and only if the owner
+  moved the playhead since the window put it there; a place within 5 s of either end forgets the
+  file's entry (watched to its end, it starts from the start); every write drops entries older than
+  90 days and the file's earlier one (any size and time), and a read takes none of them. Looked for
+  once (`resume_once`), when the decoders run and what an earlier session left is listed: not when a
+  row asks something (its journal's rows, an interrupted Save's file), not at a revision, not once
+  the owner played or moved the file; then the paused frame there and `resumed at 12:34 · Home: from
+  the start` (whole seconds). The state folder is the opener's (`main.rs`: `SOPEN_STATE_DIR`, else
+  XDG state) or the browser's (`Start::state_dir`, offered to its viewers through the context:
+  `resume::offer`); a window told none — every test's but resume's own — reads and writes nothing. A
+  scripted run reads it (a receipt can shoot `resumed at …`) unless its state gives `t=`, and never
+  writes — the browser's viewers in one included (offered read only); a preview, a file at a
+  revision and a file that could not be shown never write.
+- **Dropping**: the shell lets winit's `DroppedFile` through as egui-winit hands it over
+  (`RawInput::dropped_files`); `ViewportBuilder::with_drag_and_drop` is a Windows-only switch
+  (egui-winit 0.37 `lib.rs:2441-2446`), so nothing is set. The browser (`Browser::dropped`, each pass
+  before its keys) opens a dropped file as Enter opens one of its list's — the bar on it where the
+  active list shows its folder — the viewer on screen leaving first by the step's path (its close
+  prompt); a list of another machine's folder takes none (`<path> is on this machine and this list
+  shows box's files: open it from a list of this machine`: its viewer's F4 and views would reach the
+  remote host's file of that path), nor do the editor, the tree or a dialog, nor what holds Enter —
+  an opening, the editor's read or a listing on its way (said); a dropped folder is listed in the
+  active list as Enter enters one (over a viewer: `<path> is a folder: drop it on the list`). The media window of its own (`Walking::dropped`): a video or a sound replaces the one on
+  screen as `>` does — its close prompt first — and the walk goes on in the dropped file's folder on
+  this machine (a remote walk becomes a local one only once the file on screen has left); anything
+  else says `not a video or sound: open it from the browser`. An image window of its own takes none.
+- **The help** (`key_lines`, one text in both backends): `< · >`, `Drop a file` (`in the window; not
+  on Wayland`) and Shift+L's line names the selection's loop.
+- **Tested** (`gui/media/loop_list_tests.rs`, the window: the A-B loop started inside — every frame
+  the selection's, the second pass from In, and with the selection cleared (Esc) the wrap after it
+  the whole's, from 0 —, Space from outside playing on past Out, a whole playback kept whole through
+  a speed's restart inside the selection and through the wrap to 0 into a selection from 0, a
+  sound's selection looped once `Shift+L` turns its loop on; resume written on close and read on
+  open, Home and the end's guard forgetting it, the state file alone in its folder, recovery rows
+  asking first, a changed file's time, a revision and a script; `<` / `>` as the window sends them,
+  as text alone and as a commit, and what the next file keeps; F1's lines. `gui/media/resume.rs`:
+  the store — the key's four parts, the 5 s guards, 90 days, a torn file. `gui/browser/panel.rs`:
+  `media_step` over an image, a text file, a folder named like a video and a `.ts`.
+  `gui/browser/tests/pl_loop_list.rs`, the browser's viewer: the steps (`>` as the window sends it
+  and as text) and the bar, what is kept, the close prompt (Cancel, Discard), a lone video, `>` from
+  a file of another folder (`… this file is not from it`); a dropped file with no viewer, over one,
+  from another folder, a folder (listed; over a viewer, said), a remote list refusing it; resume
+  through a preview's hand-over, and a scripted run's browser reading it and writing nothing.
+  `gui/image/walk.rs`, the window of its own: the steps, the title, what is kept, its output the
+  test's; A6 over this machine's `sftp-server`, counting the connections the walk makes (one for the
+  listing, one per file); a drop refused, asking first, from another folder, and on a remote walk
+  making no connection. `gui/term/tests/video.rs`, the terminal: the A-B loop on a local screen, A5's
+  resume (the paused frame, no player, no output opened), `>` through the browser's view on a local
+  and a remote screen, and A5's step asking its host with nothing played.) No test bounds how late a
+  first frame or a pass is: the loop's clips are 8 s (10 s in the terminal), so no wait reaches an
+  end it does not ask for, and its waits are deadlines.
+- **Measured here** (the Mac session, the debug build, `SOPEN_SCREENSHOT`, looked at): a 12 s
+  320×180 clip with a place kept at 6 s opens in a window of its own paused on frame 60, its
+  timecode `00:00:06.000`, the clock `0:06.00 / 0:12.00`; the row says `resumed at 0:06 · Home: from
+  the start` whole from about 820 points wide (`SOPEN_WINDOW_SIZE=820x500`), and the window's
+  default width for such a clip, 640 points, cuts it at `resumed at 0:06…` (the info row ends in
+  `…` where it is too narrow, as before this unit) — the state file unchanged after it (a scripted
+  run). The browser on that folder with `SOPEN_STATE='open=a.mkv' SOPEN_KEYS='text:>'` shows the
+  next video, `256×144 · 10.00 fps · 0:03.00`, a text file between them skipped.
+- **Not run on a real display**: a drop from a file manager (winit's `DroppedFile` on macOS and X11)
+  — the kit plays `RawInput::dropped_files` as egui-winit fills it.
+
 ## 6. The terminal (10 §8)
 
 A video's view in a terminal (X7-video) takes every key the table marks "terminal". Anything that
@@ -495,7 +597,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 | PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400; **shipped** 2026-12-06 at 1014 product lines added, 181 removed (691 added without comments and blanks), 1303 of tests, the PL-display review's shared sequence (`display::carry`) and fix rounds 1–2 (viewports by display, measured rooms from the pass's screen, the viewports' F-keys, winit's list read only for them) included (§4 "As built") |
 | PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400; **shipped** 2026-12-06 at 549 product lines added, 75 removed (383 added without comments and blanks), 1448 of tests, fix round 1 included (§5 "As built") |
-| PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
+| PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350; **shipped** 2026-12-06 at 886 product lines added, 82 removed (645 added without comments and blanks), 1497 of tests — the step and the drop in a window of its own through the image window's walk, made to walk videos and sounds too (§5 "As built (PL-loop-list)") |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and bitmap, sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed; a bitmap track left burned in after J turns it off | A3, A4, A6 | ~550 |
 | PL-misc | D deinterlace, S screenshot, T on top (Wayland says how), double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
 

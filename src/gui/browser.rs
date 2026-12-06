@@ -156,6 +156,7 @@ pub(crate) fn open_on(
     };
     let mut browser = Browser::new(start);
     browser.scripted(&hooks.state);
+    browser.places_kept = !hooks.scripted();
     browser.whole_sizes = hooks.cells.is_some();
     browser.script = script.into();
     let leftover = browser.leftover.clone();
@@ -499,6 +500,14 @@ pub(crate) const NO_OTHER_IMAGE: &str = "no other image in this folder";
 /// ← / → where the active list does not show the image viewer's folder (08 §4a).
 const NO_STEP_HERE: &str = "← / → go through the folder the list shows: this image is not from it";
 
+/// `<` / `>` in a folder with no other video or sound (17 §5).
+pub(crate) const NO_OTHER_MEDIA: &str = "no other video or sound in this folder";
+
+/// `<` / `>` where the active list does not show the media viewer's folder (17 §5, by 08 §4a's
+/// rule).
+const NO_MEDIA_STEP_HERE: &str =
+    "< / > go through the folder the list shows: this file is not from it";
+
 /// One step of `SOPEN_KEYS`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Play {
@@ -645,14 +654,17 @@ struct Viewer {
     text_wrap: Option<bool>,
 }
 
-/// The folder's image a step of the image viewer goes to (08 §4a).
+/// The folder's image a step of the image viewer goes to (08 §4a) — or a file dropped on the
+/// window (17 §5).
 struct StepTo {
-    /// Its row in the active list, its path and its name.
-    at: usize,
+    /// Its row in the active list (none: a dropped file the list does not show), its path and
+    /// its name.
+    at: Option<usize>,
     path: String,
     name: String,
-    /// The view it keeps of the one before: full screen, contain / fill.
-    kept: super::Kept,
+    /// The view it keeps of the one before: full screen, contain / fill (none: a dropped file,
+    /// opened as Enter opens it).
+    kept: Option<super::Kept>,
 }
 
 /// The directory tree on the side that had the keyboard when F10 was pressed (05; 02 §3.1
@@ -991,6 +1003,11 @@ pub(crate) struct Browser {
     step_after: Option<StepTo>,
     /// The view an opening a folder step started keeps, given to the viewer it makes.
     step_kept: Option<super::Kept>,
+    /// sopen's state folder: where the media viewers keep the places their files were left
+    /// (17 §5's resume, offered them through the context: `media::resume::offer`) — read only in
+    /// a scripted run (`places_kept` false), whose playhead is its script's.
+    state_dir: PathBuf,
+    places_kept: bool,
     exit: Exit,
     status: Status,
     /// The status row as the last pass drew it (nothing while the editor draws its own): what
@@ -1198,6 +1215,8 @@ impl Browser {
             listing: Vec::new(),
             opening: None,
             preview,
+            state_dir: start.state_dir.clone(),
+            places_kept: true,
             ops: ops::Ops::new(engine(ops_connect(start.state_dir))),
             rename_panel: 0,
             bar_next: None,
@@ -2142,7 +2161,8 @@ impl Browser {
     }
 
     /// ← / → in the image viewer (08 §4a): the folder's previous or next image in the list's
-    /// order, around the ends, the list's bar following it. The viewer leaves first, as Esc
+    /// order, around the ends, the list's bar following it — and `<` / `>` in the media viewer
+    /// its video or sound (17 §5). The viewer leaves first, as Esc
     /// leaves it — unsaved edits ask its close prompt, and the step goes on once that is
     /// answered (Cancel drops it). Full screen and contain / fill carry over; the zoom and the
     /// pan start again. Only where the active list shows the viewer's folder (not over the
@@ -2153,13 +2173,19 @@ impl Browser {
         };
         let (folder, name) = crate::remote::split_parent(&viewer.abs);
         let panel = &self.panels[self.active];
+        // `<` / `>` of the media window (17 §5): its videos and sounds, by the same rules.
+        type Step = fn(&[crate::remote::Entry], &str, isize) -> Option<usize>;
+        let (step, not_here, none): (Step, _, _) = match viewer.embedded.window.steps_media() {
+            true => (panel::media_step, NO_MEDIA_STEP_HERE, NO_OTHER_MEDIA),
+            false => (panel::image_step, NO_STEP_HERE, NO_OTHER_IMAGE),
+        };
         // Why not, on the viewer's own status row: the browser's is hidden in full screen.
         if panel.dir != folder || self.tree.is_some() || self.editing.is_some() {
-            viewer.embedded.window.tell(Status::info(NO_STEP_HERE));
+            viewer.embedded.window.tell(Status::info(not_here));
             return;
         }
-        let Some(at) = panel::image_step(&panel.entries, name, isize::from(delta)) else {
-            viewer.embedded.window.tell(Status::info(NO_OTHER_IMAGE));
+        let Some(at) = step(&panel.entries, name, isize::from(delta)) else {
+            viewer.embedded.window.tell(Status::info(none));
             return;
         };
         let entry = &panel.entries[at];
@@ -2167,10 +2193,10 @@ impl Browser {
         // then Cancel) left `Quit` here, which the step's leaving must not carry out.
         self.exit = Exit::List;
         self.step_after = Some(StepTo {
-            at,
+            at: Some(at),
             path: panel.path_of(entry),
             name: entry.name.clone(),
-            kept: viewer.embedded.window.kept(),
+            kept: Some(viewer.embedded.window.kept()),
         });
         if viewer.embedded.window.close_requested() {
             self.drop_viewer();
@@ -2184,9 +2210,84 @@ impl Browser {
         let Some(to) = self.step_after.take() else {
             return;
         };
-        self.panels[self.active].put_bar(to.at);
-        self.step_kept = Some(to.kept);
+        if let Some(at) = to.at {
+            self.panels[self.active].put_bar(at);
+        }
+        self.step_kept = to.kept;
         self.start_open(ctx, to.path, to.name);
+    }
+
+    /// A file dropped on the window (17 §5; winit sends none on Wayland): opened as Enter opens
+    /// one of the list's — the bar on it where the active list shows its folder — once a viewer
+    /// on screen has left (its close prompt answered first, as a step's); a folder is listed in
+    /// the active list, as Enter enters one (not over a viewer). A list of another machine's
+    /// folder, the editor, the tree, a dialog, and what holds Enter (an opening, the editor's
+    /// read, a listing on its way) take none: said why.
+    fn dropped(&mut self, ctx: &egui::Context) {
+        let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        let Some(file) = files.first() else {
+            return;
+        };
+        let path = file.path().to_string_lossy().to_string();
+        let git_asks = (self.git_focused()).is_some_and(|i| self.git.panels[i].view.dialog_up());
+        // Enter's own gates (`run`): nothing opens while a file is made ready, the editor's read
+        // is on its way or a folder is listed; a dialog has the keyboard.
+        let busy = self.opening.is_some() || self.ed.reading.is_some() || !self.listing.is_empty();
+        let folder = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+        let why = match &self.label {
+            Some(label) => Some(format!(
+                "{path} is on this machine and this list shows {label}'s files: open it from a \
+                 list of this machine"
+            )),
+            None if !path.starts_with('/') || file.path().to_str().is_none() => {
+                Some(format!("cannot open {path}: not a path sopen reads"))
+            }
+            None if self.editing.is_some() || self.tree.is_some() => {
+                Some(format!("{path}: drop it on the list"))
+            }
+            None if busy || self.ops.holds_keyboard() || git_asks => {
+                Some(format!("{path}: drop it once this is done"))
+            }
+            None if folder && self.viewer.is_some() => {
+                Some(format!("{path} is a folder: drop it on the list"))
+            }
+            None => None,
+        };
+        if let Some(why) = why {
+            let said = Status::info(why);
+            match self.viewer.as_mut() {
+                // Full screen hides the browser's row.
+                Some(viewer) => viewer.embedded.window.tell(said),
+                None => self.status = said,
+            }
+            return;
+        }
+        // A folder: the active list goes there, as Enter on it does.
+        if folder {
+            return self.list(Some(self.active), path, None, Some(ctx));
+        }
+        let (folder, name) = crate::remote::split_parent(&path);
+        let panel = &self.panels[self.active];
+        let at = (panel.dir == folder)
+            .then(|| panel.entries.iter().position(|e| e.name == name))
+            .flatten();
+        let to = StepTo {
+            at,
+            path: path.clone(),
+            name: name.to_string(),
+            kept: None,
+        };
+        let Some(viewer) = self.viewer.as_mut() else {
+            self.step_after = Some(to);
+            return self.step_on(ctx);
+        };
+        self.exit = Exit::List;
+        self.step_after = Some(to);
+        if viewer.embedded.window.close_requested() {
+            self.drop_viewer();
+            self.after_viewer(ctx);
+            self.step_on(ctx);
+        }
     }
 
     /// Leaves the viewer — for the list or for good — if it agrees; else it shows its own
@@ -3011,6 +3112,8 @@ impl Browser {
     /// not leave.
     fn viewer_ui(&mut self, ui: &mut egui::Ui, esc_was_a_fields: bool) {
         let ctx = ui.ctx().clone();
+        // Where a media viewer keeps its file's place (17 §5), in whichever backend shows it.
+        crate::gui::media::resume::offer(&ctx, &self.state_dir, self.places_kept);
         // F4's editor waits for the viewer's prompt (12 §6.2): a prompt answered Cancel lets it go.
         if let Some(v) = self.viewer.as_mut().filter(|_| self.ed.after.is_some()) {
             if v.embedded.window.view_state() != crate::view_keys::State::Question {
@@ -3858,6 +3961,8 @@ impl Window for Browser {
         self.play(&ctx);
         self.git_stop_on_esc(&ctx);
         self.poll(&ctx);
+        // A file dropped on the window (17 §5).
+        self.dropped(&ctx);
         // The viewer's views (08 §8): a view key's switch, a view made — before the title row,
         // whose strip shows it.
         self.views_before(&ctx);

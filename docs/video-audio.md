@@ -20,7 +20,8 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `I` / `O` | the selection starts / ends at the playhead (to the end / from the start without one) |
 | `←` / `→` | move the playhead 1 s (`⇧` 5 s; `⌥`/Alt one frame on video, 10 ms on audio) |
 | `Space` | play / pause the edited timeline |
-| `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame |
+| `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame. Played from inside the selection (`I` / `O`), the selection loops instead; played from outside it, the whole file plays as before |
+| `<` / `>` | the previous / next video or sound of the folder, in the list's order and around the ends (images and other files are skipped); the speed, the mute and a video's full screen carry over; unsaved edits ask first. The keys are the characters typed |
 | `Home` / `End` | the first / the last frame (`End` stops playback there) |
 | `PgUp` / `PgDn` | the previous / next chapter, named on the status row (`chapter 3/12 — Title`): the file's chapters where they are on the edited timeline — one in a removed stretch is skipped. More than 5 s into a chapter, `PgUp` goes back to its start. A file with no chapters: 60 s back / on (on past the end: the last frame, as `End`) |
 | `↑` / `↓` | volume up / down by 5 % (0–100 %), heard at once and kept for the other files you open until sopen ends; the status row says it (`volume 80 %`) |
@@ -42,11 +43,24 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `⌥⌘S` or `F7` | Save As: render the edit into a new file on this machine (never over an existing one) |
 | `E` | Export In–Out of the timeline (all of it without a selection) and the crop as `<stem>.cut-<in>-<out>.<ext>` next to the original, and show its remote path; **Cancel** (or `Esc`) stops it and publishes nothing |
 
+A video or a sound opened again starts where you left it — more than 5 s in and more than 5 s
+before its end — paused there, the status row saying `resumed at 12:34 · Home: from the start`;
+`Home` goes back to the start. The place is kept in sopen's state folder (`SOPEN_STATE_DIR`, else
+`~/.local/state/sopen`) for that file as it is (its size and time: a file changed since starts from
+the start), for 90 days. Not while the window asks about unsaved edits an earlier session left (it
+asks first), nor for a file shown at a git revision.
+
+Drop a file on the window (macOS, X11; not on Wayland, where the desktop sends no dropped file): the
+file browser opens it as Enter would, and a folder in its list (a browser of this machine's
+folders); a video or sound window plays the dropped video or sound in place of its own (unsaved
+edits ask first), and says `not a video or sound: open it from the browser` for anything else.
+
 A video's view in a terminal (`sopen --tui`) takes the playing keys too — `Home` / `End`, `PgUp` /
-`PgDn`, the volume, the mute and the speed, which its status row keeps showing while they are not
-the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote screen nothing plays: the
-volume, the mute and the speed keys say `F12 plays it in the window` and change nothing, while
-`Home` / `End` and `PgUp` / `PgDn` move the paused frame there.
+`PgDn`, the volume, the mute, the speed and `<` / `>`; its status row keeps showing the speed and
+the sound while they are not the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote
+screen nothing plays: the volume, the mute and the speed keys say `F12 plays it in the window` and
+change nothing, while `Home` / `End`, `PgUp` / `PgDn` and a resumed place move the paused frame
+there, and `<` / `>` show the next file's first frame.
 
 On video, drag a rectangle on the picture to crop what Export writes (Save writes the edit only,
 never a crop over the original). Cuts land on frame times, so

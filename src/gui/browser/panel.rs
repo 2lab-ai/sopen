@@ -322,21 +322,46 @@ pub fn sort(entries: &mut [Entry]) {
 /// image's (`kind::by_extension`, as Enter routes them), named in UTF-8. Its index in `entries`;
 /// `None` when there is no other image (or `current` is not one of them).
 pub fn image_step(entries: &[Entry], current: &str, delta: isize) -> Option<usize> {
-    let images: Vec<usize> = (entries.iter().enumerate())
-        .filter(|(_, e)| {
-            matches!(e.kind, EntryKind::File | EntryKind::Unknown)
-                && !e.lossy
-                && crate::kind::by_extension(&e.name) == Some(crate::kind::Kind::Image)
-        })
+    step_among(entries, current, delta, |e| {
+        crate::kind::by_extension(&e.name) == Some(crate::kind::Kind::Image)
+    })
+}
+
+/// `<` / `>` (17 §5): the folder's video or sound `delta` places from the one named `current`,
+/// by [`image_step`]'s rules — files whose name is a video's or a sound's (`kind::by_extension`:
+/// nothing else is ever stepped to), in the list's order, around the ends — `current` counted
+/// among them whatever its name says (a `.ts` the media window shows).
+pub fn media_step(entries: &[Entry], current: &str, delta: isize) -> Option<usize> {
+    use crate::kind::Kind;
+    step_among(entries, current, delta, |e| {
+        e.name == current
+            || matches!(
+                crate::kind::by_extension(&e.name),
+                Some(Kind::Video | Kind::Audio)
+            )
+    })
+}
+
+/// The entry `delta` places from the one named `current` among the files (named in UTF-8) that
+/// `takes`, around the ends; none when `current` is not one of them or no other is.
+fn step_among(
+    entries: &[Entry],
+    current: &str,
+    delta: isize,
+    takes: impl Fn(&Entry) -> bool,
+) -> Option<usize> {
+    let files: Vec<usize> = (entries.iter().enumerate())
+        .filter(|(_, e)| matches!(e.kind, EntryKind::File | EntryKind::Unknown) && !e.lossy)
+        .filter(|(_, e)| takes(e))
         .map(|(i, _)| i)
         .collect();
-    let here = images.iter().position(|&i| entries[i].name == current)?;
-    if images.len() < 2 {
+    let here = files.iter().position(|&i| entries[i].name == current)?;
+    if files.len() < 2 {
         return None;
     }
-    let n = images.len() as isize;
+    let n = files.len() as isize;
     let next = (here as isize + delta).rem_euclid(n) as usize;
-    Some(images[next])
+    Some(files[next])
 }
 
 /// A hidden (dot) file or folder.
@@ -804,5 +829,36 @@ mod tests {
         assert_eq!(image_step(&entries, "notes.txt", 1), None, "not an image");
         let alone = vec![entry("x.png", EntryKind::File, 1)];
         assert_eq!(image_step(&alone, "x.png", 1), None);
+    }
+
+    /// 17 §5: `<` / `>` go through the videos and sounds in the list's order and wrap — an
+    /// image, a text file, a folder named like a video and a `.ts` in between are never stepped
+    /// to; a `.ts` the media window shows steps from its place; one alone goes nowhere.
+    #[test]
+    fn media_steps_go_through_the_videos_and_sounds_only() {
+        let mut entries = vec![
+            entry("b.mkv", EntryKind::File, 30),
+            entry("c.png", EntryKind::File, 1),
+            entry("a.mp3", EntryKind::File, 10),
+            entry("clips.mp4", EntryKind::Dir, 0),
+            entry("d.txt", EntryKind::File, 1),
+            entry("e.ts", EntryKind::File, 1),
+            entry("f.WAV", EntryKind::File, 20),
+        ];
+        sort(&mut entries);
+        let names = |i: usize| entries[i].name.clone();
+        let mut at = "a.mp3".to_string();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            at = names(media_step(&entries, &at, 1).unwrap());
+            seen.push(at.clone());
+        }
+        assert_eq!(seen, ["b.mkv", "f.WAV", "a.mp3"]);
+        assert_eq!(names(media_step(&entries, "a.mp3", -1).unwrap()), "f.WAV");
+        assert_eq!(names(media_step(&entries, "e.ts", 1).unwrap()), "f.WAV");
+        assert_eq!(names(media_step(&entries, "e.ts", -1).unwrap()), "b.mkv");
+        assert_eq!(media_step(&entries, "gone.mkv", 1), None, "not in the list");
+        let alone = vec![entry("x.mkv", EntryKind::File, 1)];
+        assert_eq!(media_step(&alone, "x.mkv", 1), None);
     }
 }

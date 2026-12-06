@@ -450,6 +450,7 @@ fn vz3_arrows_step_through_the_folders_images_and_wrap() {
                 == crate::gui::Kept {
                     full: true,
                     fill: true,
+                    played: None,
                 }
         })
     });
@@ -468,7 +469,8 @@ fn vz3_arrows_step_through_the_folders_images_and_wrap() {
         window.kept(),
         crate::gui::Kept {
             full: true,
-            fill: true
+            fill: true,
+            played: None,
         }
     );
     assert_eq!(fx.drv.full_screen, Some(Display::Current));

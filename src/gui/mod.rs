@@ -800,10 +800,16 @@ pub trait Window {
     }
 
     /// ← or → in the image viewer (08 §4a): the folder's previous (`-1`) or next (`1`) image is
-    /// asked for — taken once. Its host opens it, its close prompt answered first. `None` by
-    /// default.
+    /// asked for — taken once; `<` or `>` in the media window (17 §5), its video or sound. Its
+    /// host opens it, its close prompt answered first. `None` by default.
     fn take_step(&mut self) -> Option<i8> {
         None
+    }
+
+    /// What [`Window::take_step`] goes through: the folder's videos and sounds (`true`, the media
+    /// window's `<` / `>`), or its images (the default).
+    fn steps_media(&self) -> bool {
+        false
     }
 
     /// What the folder's next image keeps of this one's view: full screen and contain / fill
@@ -1515,13 +1521,25 @@ pub(crate) fn play_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
     ctx.request_repaint();
 }
 
-/// What the folder's next image keeps of the view of the one before (08 §4a).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the folder's next image keeps of the view of the one before (08 §4a) — and the next
+/// video or sound of `<` / `>` (17 §5) what it played at.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Kept {
     /// Full screen.
     pub full: bool,
     /// The fit fills the screen (`0`) instead of containing the picture.
     pub fill: bool,
+    /// A video's or a sound's speed and mute (the volume is the run's already); none from an
+    /// image.
+    pub played: Option<Played>,
+}
+
+/// What the next video or sound of `<` / `>` plays at (17 §5): the speed and the mute of the
+/// one before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Played {
+    pub speed: f64,
+    pub muted: bool,
 }
 
 /// The display a full screen is on (xtools ssot item 10, 08 §4a): the one the window is on, or

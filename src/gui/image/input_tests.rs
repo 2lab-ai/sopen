@@ -1646,7 +1646,8 @@ fn full_screen_drag_pans_and_arrows_ask_for_a_step() {
         kept,
         crate::gui::Kept {
             full: true,
-            fill: true
+            fill: true,
+            played: None,
         }
     );
     // Out of full screen: a drag is the rectangle again.
@@ -1794,6 +1795,7 @@ fn a_broken_image_shows_what_it_is_told() {
         crate::gui::Kept {
             full: true,
             fill: false,
+            played: None,
         },
     );
     crate::gui::Window::tell(&mut win, Status::info("no other image in this folder"));
