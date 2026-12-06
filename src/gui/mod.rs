@@ -1897,20 +1897,22 @@ fn show_span(
     viewports: &[display::Viewport],
     window: Option<&Arc<winit::window::Window>>,
     handles: &[winit::monitor::MonitorHandle],
-) {
-    let winits: Vec<_> = window.map_or_else(Vec::new, |w| w.available_monitors().collect());
-    let place_of = |k: usize| {
-        handles
-            .get(k)
-            .and_then(|h| winits.iter().position(|m| m == h))
-    };
-    let placed: Vec<(egui::ViewportId, usize)> = (viewports.iter())
-        .filter_map(|v| match v.place {
-            display::Place::Full(k) => place_of(k).map(|at| (v.id, at)),
-            display::Place::Over { .. } => None,
-        })
-        .collect();
+) -> Vec<egui::ViewportId> {
+    if viewports.is_empty() {
+        (moves.spans, moves.shown) = (Vec::new(), 0);
+        return Vec::new();
+    }
+    // winit's list, read only where a viewport is full screen on a monitor (not macOS's).
+    let mut winits: Option<Vec<winit::monitor::MonitorHandle>> = None;
+    let placed = display::placed(viewports, |k| {
+        let winits = winits.get_or_insert_with(|| {
+            window.map_or_else(Vec::new, |w| w.available_monitors().collect())
+        });
+        let handle = handles.get(k)?;
+        winits.iter().position(|m| m == handle)
+    });
     let again = display::retargets(&moves.spans, &placed);
+    let mut shown = Vec::new();
     for v in viewports {
         let at = (placed.iter())
             .find(|(id, _)| *id == v.id)
@@ -1933,13 +1935,16 @@ fn show_span(
             moves.keys.extend(keys);
             ctx.request_repaint();
         }
+        shown.push(v.id);
     }
-    (moves.spans, moves.shown) = (placed, viewports.len());
+    (moves.spans, moves.shown) = (placed, shown.len());
+    shown
 }
 
 /// What full-screen windows say of their displays' rooms, kept ([`display::Rooms`]): the
-/// window's own, full screen on its display, and each span viewport full screen on its (egui's
-/// `ViewportInfo` of it, its inside in points). One that changed lays the span out again in the
+/// window's own, full screen on its display, and each span viewport this pass showed full screen
+/// on its ([`display::reported`]: winit's full screen, the pass's screen in points). One that
+/// changed lays the span out again in the
 /// next pass (a repaint is asked), and `SOPEN_FULLSCREEN_LOG` gets a line where it differs from
 /// the listed room by more than a point ([`display::measured_words`]).
 fn measure_span(
@@ -1947,16 +1952,21 @@ fn measure_span(
     rooms: &mut display::Rooms,
     listed: &display::Displays,
     viewports: &[display::Viewport],
+    shown: &[egui::ViewportId],
     log: Option<&Path>,
 ) {
-    let info = |i: &egui::InputState| (i.viewport().fullscreen, i.viewport().inner_rect);
-    let own = (listed.current).map(|at| (at, &listed.list[at], ctx.input(info)));
+    let own = (listed.current).map(|at| (at, &listed.list[at], ctx.input(display::reported)));
     let others = (viewports.iter())
-        .filter(|v| matches!(v.place, display::Place::Full(_)))
-        .map(|v| (v.slice.display, &v.monitor, ctx.input_for(v.id, info)));
+        .filter(|v| matches!(v.place, display::Place::Full(_)) && shown.contains(&v.id))
+        .map(|v| {
+            (
+                v.slice.display,
+                &v.monitor,
+                ctx.input_for(v.id, display::reported),
+            )
+        });
     let of = listed.list.len();
-    for (at, monitor, (full, inner)) in own.into_iter().chain(others) {
-        let size = inner.map(|r| r.size());
+    for (at, monitor, (full, size)) in own.into_iter().chain(others) {
         let Some((room, as_listed)) = rooms.measure(monitor, listed.space, full, size) else {
             continue;
         };
@@ -2571,15 +2581,10 @@ impl<W: Window> eframe::App for Shell<W> {
             }
         }
         let window = frame.winit_window();
-        show_span(&ctx, &mut self.moves, &viewports, window, handles);
+        let shown = show_span(&ctx, &mut self.moves, &viewports, window, handles);
         if let Some(listed) = listed {
-            measure_span(
-                &ctx,
-                &mut self.moves.rooms,
-                listed,
-                &viewports,
-                log.as_deref(),
-            );
+            let rooms = &mut self.moves.rooms;
+            measure_span(&ctx, rooms, listed, &viewports, &shown, log.as_deref());
         }
         if self.press == Press::Waiting && self.inner.ready() {
             self.press = Press::Now;

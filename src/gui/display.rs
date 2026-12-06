@@ -925,13 +925,44 @@ impl Rooms {
         (before != Some(room)).then(|| (room, monitor.listed_room()))
     }
 
-    /// `displays` with each display's room as measured, where it was.
-    pub fn apply(&self, mut displays: Displays) -> Displays {
+    /// `displays` with each display's room as measured, where it was; what was measured of a
+    /// display the list no longer has is forgotten (one plugged in again, or at another
+    /// resolution — another key — is laid out as listed until it is measured again).
+    pub fn apply(&mut self, mut displays: Displays) -> Displays {
+        let keys: Vec<egui::Id> = displays.list.iter().map(Monitor::key).collect();
+        self.0.retain(|key, _| keys.contains(key));
         for monitor in &mut displays.list {
             monitor.measured = self.0.get(&monitor.key()).copied();
         }
         displays
     }
+}
+
+/// What a window's pass says of its display ([`Rooms::measure`]): whether winit says the window
+/// is full screen (egui's `ViewportInfo`) and the size of the pass's screen in points — the screen
+/// rect egui-winit gives from the window's inner size alone (`egui-winit lib.rs:328-334`), not
+/// `ViewportInfo::inner_rect`, which needs the window's position (`lib.rs:1430-1431`) and is
+/// never there on Wayland (winit's `inner_position` is always an error there,
+/// `wayland/window/mod.rs:268-270`) — the one place measuring is for.
+pub fn reported(input: &egui::InputState) -> (Option<bool>, Option<Vec2>) {
+    let size = Some(input.viewport_rect().size());
+    (input.viewport().fullscreen, size)
+}
+
+/// The span's viewports full screen on a display, each with its display's place in winit's list
+/// (`place_of` its place in the list; none: not in winit's) — asked only for those: winit's list
+/// is read only where a viewport needs it, never for macOS's (placed over their displays' points)
+/// nor in a pass without a span.
+pub fn placed(
+    viewports: &[Viewport],
+    mut place_of: impl FnMut(usize) -> Option<usize>,
+) -> Vec<(egui::ViewportId, usize)> {
+    (viewports.iter())
+        .filter_map(|v| match v.place {
+            Place::Full(k) => place_of(k).map(|at| (v.id, at)),
+            Place::Over { .. } => None,
+        })
+        .collect()
 }
 
 /// The log's line for a measured room ([`Rooms::measure`]) that differs from the listed one by

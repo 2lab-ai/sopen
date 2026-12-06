@@ -858,6 +858,45 @@ fn a1_a_measured_room_lays_the_span_out() {
         measured_words(0, 2, (1920.5, 1080.0), (1920.0, 1080.0)),
         None
     );
+    // The same display measured again at another size: that one from then on.
+    let other = Some(egui::vec2(2400.0, 1350.0));
+    let changed = rooms.measure(&laptop, Space::Logical, Some(true), other);
+    assert_eq!(changed, Some(((2400.0, 1350.0), (1920.0, 1080.0))));
+    assert_eq!(rooms.apply(listed.clone()).list[0].room(), (2400.0, 1350.0));
+    // Its resolution changed (2880×1800 pixels): another display by its key — laid out as listed
+    // until measured, and what was measured of the old one forgotten, as it is listed no more.
+    let mut changed = listed.clone();
+    changed.list[0].size = [2880, 1800];
+    let applied = rooms.apply(changed.clone());
+    assert_eq!(applied.list[0].room(), (1440.0, 900.0), "as listed");
+    assert_eq!(
+        rooms.apply(listed).list[0].room(),
+        (1920.0, 1080.0),
+        "the old one forgotten"
+    );
+}
+
+/// What a window's pass says of its display is its pass's screen, in points, with winit's word
+/// that it is full screen — not `ViewportInfo::inner_rect`, which Wayland never gives (no window
+/// position there; Mutation: the size read from `inner_rect` — nothing ever measured on Wayland
+/// — this test and the kit's fail).
+#[test]
+fn a_full_screen_pass_reports_its_screen() {
+    let ctx = egui::Context::default();
+    let info = egui::ViewportInfo {
+        fullscreen: Some(true),
+        inner_rect: None,
+        ..Default::default()
+    };
+    let raw = egui::RawInput {
+        screen_rect: Some(rect(0.0, 0.0, 2560.0, 1440.0)),
+        viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(),
+        ..Default::default()
+    };
+    let mut said = (None, None);
+    let mut out = ctx.run_ui(raw, |ui| said = ui.ctx().input(reported));
+    out.textures_delta.clear();
+    assert_eq!(said, (Some(true), Some(egui::vec2(2560.0, 1440.0))));
 }
 
 /// Which passes the shell reads the list for — the shell's rule and the kit's: every pass of a

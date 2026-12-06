@@ -95,11 +95,17 @@ pub struct Driver {
     pub retargeted: Vec<egui::ViewportId>,
     /// The last pass's viewports full screen on a display, with their places.
     placed: Vec<(egui::ViewportId, usize)>,
-    /// What a window full screen on a display measures of it, by display
-    /// ([`super::display::Monitor::key`]) — the platform's word: the window's own display while it
-    /// is full screen (not on macOS, whose simple full screen is not winit's) and each span
-    /// viewport full screen on its (not macOS's, placed over it) report it after the pass.
-    pub measures: Vec<(egui::Id, Vec2)>,
+    /// The screen a viewport full screen on a display has, by display
+    /// ([`super::display::Monitor::key`]) — the platform's word: after each pass, a span's
+    /// viewport full screen on such a display (not macOS's, placed over it) runs a pass of its
+    /// own with that screen rect and winit's full screen in its `ViewportInfo` (no `inner_rect`,
+    /// as on Wayland), and what it says is measured as the shell measures it
+    /// ([`super::display::reported`]). The kit's window keeps the test's size and says no full
+    /// screen of its own: the window's own display is measured by the shell alone.
+    pub screens: Vec<(egui::Id, Vec2)>,
+    /// How many passes read winit's list of monitors ([`super::display::placed`]: only for a
+    /// viewport full screen on a monitor).
+    pub winit_lists: usize,
     /// What was measured, as the shell keeps it ([`super::display::Rooms`]).
     pub rooms: super::display::Rooms,
 }
@@ -285,7 +291,8 @@ impl Driver {
             spans: Vec::new(),
             retargeted: Vec::new(),
             placed: Vec::new(),
-            measures: Vec::new(),
+            screens: Vec::new(),
+            winit_lists: 0,
             rooms: super::display::Rooms::default(),
         }
     }
@@ -293,24 +300,18 @@ impl Driver {
     /// What the windows full screen this pass measure of their displays ([`Driver::measures`]),
     /// kept as the shell keeps it.
     fn measure(&mut self, listed: &super::display::Displays) {
-        let size = |m: &super::display::Monitor| {
-            let key = m.key();
-            (self.measures.iter())
-                .find(|(k, _)| *k == key)
-                .map(|&(_, size)| size)
-        };
-        let own = (listed.current.and_then(|at| listed.list.get(at)))
-            .filter(|_| self.full_screen.is_some() && !self.macos);
-        let others = (self.spans.iter())
+        let full: Vec<_> = (self.spans.iter())
             .filter(|v| matches!(v.place, super::display::Place::Full(_)))
-            .map(|v| &v.monitor);
-        let found: Vec<_> = own
-            .into_iter()
-            .chain(others)
-            .map(|m| (m.clone(), size(m)))
+            .filter_map(|v| {
+                let key = v.monitor.key();
+                let screen = self.screens.iter().find(|(k, _)| *k == key)?.1;
+                Some((v.id, v.monitor.clone(), screen))
+            })
             .collect();
-        for (monitor, size) in found {
-            self.rooms.measure(&monitor, listed.space, Some(true), size);
+        for (id, monitor, screen) in full {
+            self.viewport_pass(id, screen, Some(true), Vec::new());
+            let (full, size) = self.ctx.input_for(id, super::display::reported);
+            self.rooms.measure(&monitor, listed.space, full, size);
         }
     }
 
@@ -423,12 +424,13 @@ impl Driver {
         let picture = super::display::take_picture(&self.ctx);
         let full = self.full_screen;
         self.spans = super::display::viewports(full, read.as_ref(), picture, true, self.macos);
-        let placed: Vec<_> = (self.spans.iter())
-            .filter_map(|v| match v.place {
-                super::display::Place::Full(at) => Some((v.id, at)),
-                super::display::Place::Over { .. } => None,
-            })
-            .collect();
+        // (A display's place in the fake list stands for its place in winit's.)
+        let mut lists = false;
+        let placed = super::display::placed(&self.spans, |at| {
+            lists = true;
+            Some(at)
+        });
+        self.winit_lists += usize::from(lists);
         self.retargeted = super::display::retargets(&self.placed, &placed);
         self.placed = placed;
         if let Some(listed) = &read {
@@ -576,19 +578,35 @@ impl Driver {
 
     /// A pass of a span's viewport (17 §4) on the window's context, as eframe runs one inside the
     /// window's pass ([`egui::Context::show_viewport_immediate`]): its input `events`, the viewport
-    /// the first one the last pass asked for (or a display's that is none). What of its input
-    /// reaches the window's next pass ([`super::display::forwarded`], as the shell's viewport
-    /// gives it) and the shapes the pass painted beyond the viewport's own (the kit's viewport
-    /// paints nothing).
+    /// the first one the last pass asked for (or a display's that is none), its screen the
+    /// window's size. What of its input reaches the window's next pass
+    /// ([`super::display::forwarded`], as the shell's viewport gives it) and the shapes the pass
+    /// painted beyond the viewport's own (the kit's viewport paints nothing).
     pub fn span_pass(&mut self, events: Vec<Event>) -> (Vec<Event>, usize) {
         let id =
             (self.spans.first()).map_or(egui::ViewportId::from_hash_of("sopen-span-kit"), |v| v.id);
-        // Every viewport's info, as eframe gives it to each pass.
-        let viewports = [egui::ViewportId::ROOT, id].map(|v| (v, egui::ViewportInfo::default()));
+        self.viewport_pass(id, self.size, None, events)
+    }
+
+    /// A pass of viewport `id` with a `screen` of that size and `full` its full screen as winit
+    /// says it — every viewport's info as eframe gives it, none with an `inner_rect` (Wayland
+    /// gives no position): what reaches the window and the shapes painted ([`Driver::span_pass`]).
+    fn viewport_pass(
+        &mut self,
+        id: egui::ViewportId,
+        screen: Vec2,
+        full: Option<bool>,
+        events: Vec<Event>,
+    ) -> (Vec<Event>, usize) {
+        let info = |fullscreen| egui::ViewportInfo {
+            fullscreen,
+            ..Default::default()
+        };
+        let viewports = [(egui::ViewportId::ROOT, info(None)), (id, info(full))];
         let raw = RawInput {
             viewport_id: id,
             viewports: viewports.into_iter().collect(),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             time: Some(self.time),
             max_texture_side: Some(8192),
             events,

@@ -2384,7 +2384,7 @@ fn pl_span_lays_out_on_what_was_measured() {
     let listed = wayland_at_150();
     let laptop = listed.list[0].key();
     fx.drv.displays = Some(listed);
-    fx.drv.measures = vec![(laptop, Vec2::new(2560.0, 1440.0))];
+    fx.drv.screens = vec![(laptop, Vec2::new(2560.0, 1440.0))];
     fx.drv
         .frame(&mut fx.win, vec![shift_f(true)], Modifiers::SHIFT);
     assert_eq!(fx.drv.full_screen, Some(crate::gui::Display::Span));
@@ -2402,6 +2402,49 @@ fn pl_span_lays_out_on_what_was_measured() {
     );
     let disp = Rect::from_min_max(Pos2::new(-1400.0, 0.0), Pos2::new(760.0, 1440.0));
     assert_eq!(fx.win.map.unwrap().disp, disp, "the window's slice");
+    // Measured again at another size (the scale changed): laid out on that from the next pass.
+    fx.drv.screens = vec![(laptop, Vec2::new(2400.0, 1350.0))];
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(fx.drv.spans[0].slice.size, Vec2::new(2400.0, 1350.0));
+    // Another resolution (2880×1800 pixels, another key) with no report yet: as listed.
+    let mut other = wayland_at_150();
+    other.list[0].size = [2880, 1800];
+    fx.drv.displays = Some(other);
+    fx.drv.idle(&mut fx.win, 1);
+    assert_eq!(
+        fx.drv.spans[0].slice.size,
+        Vec2::new(1440.0, 900.0),
+        "no stale room"
+    );
+}
+
+/// 17 §4 (fix round 2): winit's list of monitors is read only for a span's viewport full screen
+/// on a monitor — never for macOS's (placed over their displays' points), nor in a pass without a
+/// span (every pass of every window runs the shell's span step) — and no more once the span is
+/// left (Mutation: winit's list read for every viewport — macOS's too — this test fails).
+#[test]
+fn pl_span_reads_winits_list_only_for_viewports_on_a_monitor() {
+    use crate::gui::display::tests::three;
+    let mut fx = open();
+    fx.drv.displays = Some(three(true));
+    fx.key(Key::F, Modifiers::NONE);
+    fx.key(Key::F, Modifiers::NONE);
+    assert_eq!(fx.drv.winit_lists, 0, "no span");
+    fx.drv.macos = true;
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert_eq!(fx.drv.spans.len(), 2);
+    assert_eq!(fx.drv.winit_lists, 0, "macOS: placed over its points");
+    fx.key(Key::F, Modifiers::SHIFT);
+    fx.drv.macos = false;
+    fx.key(Key::F, Modifiers::SHIFT);
+    assert!(
+        fx.drv.winit_lists > 0,
+        "elsewhere: full screen on a monitor"
+    );
+    fx.key(Key::F, Modifiers::SHIFT);
+    let read = fx.drv.winit_lists;
+    fx.drv.idle(&mut fx.win, 3);
+    assert_eq!(fx.drv.winit_lists, read, "none after the span");
 }
 
 /// `Shift+F` pressed, as egui-winit sends it.
