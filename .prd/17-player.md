@@ -476,10 +476,12 @@ walks videos and sounds too: `local_media`, `remote_media`, `Walking::dropped`),
   started again there through `play()` once the pass's keys are read (`unloop`), as Delete leaves
   it; and `play()` drops the loop of a playback whose selection is gone (Delete, an undo), so such a
   key starts it again once and a selection made again later is looped only by a playback started
-  inside it. Where a playback is read for the playhead (a pause, a restart) its clock never passes
-  its own end (`clock_of`, `Player::end`: a looped selection's Out, which its picture never passed;
-  round 2). `Shift+L` off while it loops the selection plays on
-  past Out from the playhead.
+  inside it. Every read of a playback's clock for the playhead — a pause, a restart (a speed, a
+  turn, a decode size, its picture alone decoded again, Esc, `Shift+L`), the window hidden, a Save or Save
+  As stopping it, the place kept on close — goes through `clock_of` (`Player::end`), so it never
+  passes the playback's own end: a looped selection's Out, which its picture never passed (rounds
+  2 and 3); while it plays, the playhead is `Player::pump`'s position, clamped the same way.
+  `Shift+L` off while it loops the selection plays on past Out from the playhead.
 - **`<` / `>`** are read from the pass's typed text (`Event::Text`, an input method's commit), as
   the speed's keys are (rule 5), in both backends — egui has no key for them; on a remote screen too
   (nothing plays there). The window asks its host (`take_step`); the browser steps by

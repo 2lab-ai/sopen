@@ -1124,10 +1124,12 @@ mod tests {
     /// Passes until `said` is on screen or the window has closed.
     fn until_said(drv: &mut Driver, w: &mut Walking, said: &str) {
         until_shown(drv, w, said, |drv| says(drv, said));
+        assert!(!drv.window_closed, "{said}: the window closed instead");
     }
 
     /// Passes until `shown` holds of what the last pass painted, or the window has closed — at
-    /// most the hang's ceiling. A prompt is painted invisibly in the first pass it is drawn in
+    /// most the hang's ceiling; a caller that waits for something on screen asserts the window
+    /// is still there after it ([`until_said`], [`until_labelled`]). A prompt is painted invisibly in the first pass it is drawn in
     /// (egui sizes a new area first), and a line comes a pass after what asks for it: never a
     /// fixed count of passes after a key or a drop.
     fn until_shown(drv: &mut Driver, w: &mut Walking, what: &str, shown: impl Fn(&Driver) -> bool) {
@@ -1145,6 +1147,7 @@ mod tests {
     /// [`until_shown`] for the control labelled `label` (a prompt's button).
     fn until_labelled(drv: &mut Driver, w: &mut Walking, label: &str) {
         until_shown(drv, w, label, |drv| drv.find_text(label).is_some());
+        assert!(!drv.window_closed, "{label}: the window closed instead");
     }
 
     /// Passes until the window has closed, at most the hang's ceiling.
@@ -1187,6 +1190,7 @@ mod tests {
         until_shown(&mut drv, &mut w, "d.mkv", |drv| {
             drv.text_starting_with("96×54").is_some()
         });
+        assert!(!drv.window_closed, "d.mkv: the window closed instead");
         // Back to it, and a real close there (Cmd/Ctrl+W, as the close button): the window closes
         // — the walk keeps a window only from its own file's failure, never from a close.
         typed(&mut drv, &mut w, "<");

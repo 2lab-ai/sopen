@@ -5034,9 +5034,7 @@ impl MediaWindow {
     /// terminal's resize, leave no gap in the sound. Paused, as [`MediaWindow::redecode`]; a
     /// picture that cannot be decoded again starts the playback again there.
     fn redecode_keeping_sound(&mut self, ctx: &egui::Context, size: (u32, u32)) {
-        let length = self.length();
-        let Some(clock) = (self.player.as_ref()).map(|p| p.clock(Instant::now()).min(length))
-        else {
+        let Some(clock) = (self.player.as_ref()).map(|p| self.clock_of(p)) else {
             return self.redecode(ctx, size);
         };
         crate::debug!(
