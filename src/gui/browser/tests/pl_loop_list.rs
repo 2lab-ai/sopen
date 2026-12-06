@@ -71,9 +71,33 @@ fn after_step(fx: &mut Fx, before: &str) {
     });
 }
 
-/// Whether a text on screen holds `said`.
-fn says(fx: &Fx, said: &str) -> bool {
-    fx.drv.texts().into_iter().any(|(_, _, t)| t.contains(said))
+/// Passes until `shown` holds of what the last pass painted — at most the hang's ceiling. A
+/// dialog, a prompt's button, is painted invisibly in the first pass it is drawn in (egui sizes a
+/// new area first: egui 0.37 `containers/area.rs:482`, `:583`, `:691-692`), and a line said on
+/// a status row comes a pass after the key that asks for it: neither is there for a fixed count
+/// of passes after a key, nor once the browser has settled — which a fast machine is at once.
+fn until_on_screen(fx: &mut Fx, what: &str, shown: impl Fn(&Driver) -> bool) {
+    let began = std::time::Instant::now();
+    while !shown(&fx.drv) {
+        assert!(
+            began.elapsed() < crate::gui::testkit::HANG,
+            "{what} never on screen"
+        );
+        fx.drv.idle(&mut fx.b, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// [`until_on_screen`] for a text on screen that holds `said`.
+fn until_said(fx: &mut Fx, said: &str) {
+    until_on_screen(fx, said, |drv| {
+        drv.texts().into_iter().any(|(_, _, t)| t.contains(said))
+    });
+}
+
+/// [`until_on_screen`] for the control labelled `label` (a prompt's button).
+fn until_labelled(fx: &mut Fx, label: &str) {
+    until_on_screen(fx, label, |drv| drv.find_text(label).is_some());
 }
 
 /// 17 §5: from a.mkv, `>` `>` `>` visit d.mkv, e.wav and a.mkv again — the image and the text
@@ -132,10 +156,8 @@ fn pl_step_through_the_folders_videos_and_sounds_in_the_viewer() {
             ("a.mkv".to_string(), false, played),
         ]
     );
-    assert!(
-        fx.drv.find_text("Exit   ").is_some(),
-        "the browser's rows back"
-    );
+    // The browser's rows back (a sound has no full screen).
+    until_labelled(&mut fx, "Exit   ");
     step(&mut fx, "<");
     assert_eq!((shown(&fx), fx.current()), ("e.wav".into(), "e.wav".into()));
 }
@@ -155,16 +177,17 @@ fn pl_step_an_edit_asks_first_and_a_lone_video_says_so() {
     }
     let hold = (fx.b.viewer.as_mut()).map(|v| v.embedded.window.hold());
     assert_eq!(hold, Some(crate::views::Hold::Unsaved), "an edit");
-    fx.typed(">");
+    // The edit's frame on screen first: the viewer ready, as a fast machine has it by now.
     fx.settle();
-    assert_eq!(shown(&fx), "a.mkv", "not yet");
-    assert!(fx.drv.find_text("Discard").is_some(), "the close prompt");
+    fx.typed(">");
+    until_labelled(&mut fx, "Discard");
+    assert_eq!(shown(&fx), "a.mkv", "not yet: the close prompt asks");
     fx.drv.click_text(&mut fx.b, "Cancel");
-    fx.settle();
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.step_after.is_none());
     assert_eq!(shown(&fx), "a.mkv", "Cancel stays");
-    assert!(fx.b.step_after.is_none(), "the step dropped");
     fx.typed(">");
-    fx.settle();
+    until_labelled(&mut fx, "Discard");
     fx.drv.click_text(&mut fx.b, "Discard");
     fx.drv
         .until(&mut fx.b, 30, |b| b.ready() && b.viewer.is_some());
@@ -178,9 +201,8 @@ fn pl_step_an_edit_asks_first_and_a_lone_video_says_so() {
     fx.settle();
     fx.open("x.mkv");
     fx.typed(">");
-    fx.drv.idle(&mut fx.b, 2);
+    until_said(&mut fx, NO_OTHER_MEDIA);
     assert_eq!(shown(&fx), "x.mkv", "the viewer stays");
-    assert!(says(&fx, NO_OTHER_MEDIA), "said on the viewer's row");
 }
 
 /// A file dropped on the window (17 §5) opens as Enter opens it: with no viewer, its viewer, the
@@ -214,9 +236,8 @@ fn pl_drop_a_file_on_the_browser_opens_it_as_enter_does() {
     });
     assert_eq!(fx.current(), "e.wav", "the bar where it was");
     fx.typed(">");
-    fx.drv.idle(&mut fx.b, 2);
+    until_said(&mut fx, "< / > go through the folder the list shows");
     assert_eq!(shown(&fx), "solo.mkv");
-    assert!(says(&fx, "< / > go through the folder the list shows"));
     let photo = format!("{}/photo.png", fx.root);
     fx.drv.drop_file(&mut fx.b, Path::new(&photo));
     fx.drv.until(&mut fx.b, 30, |b| {
@@ -226,13 +247,15 @@ fn pl_drop_a_file_on_the_browser_opens_it_as_enter_does() {
     // A folder: not over a viewer (said); on the list, the active list goes there.
     let alpha = format!("{}/alpha", fx.root);
     fx.drv.drop_file(&mut fx.b, Path::new(&alpha));
-    fx.drv.idle(&mut fx.b, 1);
-    assert!(says(&fx, "is a folder: drop it on the list"));
+    until_said(&mut fx, "is a folder: drop it on the list");
     assert_eq!(fx.b.viewer.as_ref().unwrap().abs, photo, "the viewer stays");
     fx.key(Key::Escape);
-    fx.settle();
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.viewer.is_none());
     fx.drv.drop_file(&mut fx.b, Path::new(&alpha));
-    fx.settle();
+    fx.drv.until(&mut fx.b, 30, |b| {
+        b.ready() && b.panels[b.active].dir == alpha
+    });
     assert!(fx.b.viewer.is_none() && fx.b.opening.is_none());
     assert_eq!(
         fx.b.panels[fx.b.active].dir, alpha,
@@ -271,10 +294,9 @@ fn pl_resume_in_the_browsers_viewer() {
     for _ in 0..6 {
         fx.key(Key::ArrowRight);
     }
-    fx.settle();
     fx.key(Key::Escape);
-    fx.settle();
-    assert!(fx.b.viewer.is_none());
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.viewer.is_none());
     let state = fx.cache.parent().unwrap().join("state");
     let kept = std::fs::read_to_string(state.join(crate::gui::media::resume::FILE)).unwrap();
     assert!(
@@ -282,21 +304,18 @@ fn pl_resume_in_the_browsers_viewer() {
         "{kept}"
     );
     fx.open("twelve.mkv");
-    assert!(
-        says(&fx, "resumed at 0:06 · Home: from the start"),
-        "{:?}",
-        fx.drv.texts()
-    );
+    until_said(&mut fx, "resumed at 0:06 · Home: from the start");
     fx.key(Key::Escape);
-    fx.settle();
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.viewer.is_none());
     // A scripted run's browser reads the place and keeps none: its playhead is its script's.
-    fx.b.places_kept = false;
+    fx.b.keep_places(false);
     fx.open("twelve.mkv");
-    assert!(says(&fx, "resumed at 0:06"));
+    until_said(&mut fx, "resumed at 0:06");
     fx.key(Key::ArrowRight);
-    fx.settle();
     fx.key(Key::Escape);
-    fx.settle();
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.viewer.is_none());
     let after = std::fs::read_to_string(state.join(crate::gui::media::resume::FILE)).unwrap();
     assert_eq!(after, kept, "nothing written");
 }
@@ -316,22 +335,23 @@ fn pl_drop_over_unsaved_edits_asks_first() {
     }
     let hold = |fx: &mut Fx| (fx.b.viewer.as_mut()).map(|v| v.embedded.window.hold());
     assert_eq!(hold(&mut fx), Some(crate::views::Hold::Unsaved), "an edit");
+    // The edit's frame on screen first: the viewer ready, as a fast machine has it by now.
+    fx.settle();
     let dropped = format!("{dir}/d.mkv");
     fx.drv.drop_file(&mut fx.b, Path::new(&dropped));
-    fx.settle();
-    assert_eq!(shown(&fx), "a.mkv", "not yet");
-    assert!(fx.drv.find_text("Discard").is_some(), "the close prompt");
+    until_labelled(&mut fx, "Discard");
+    assert_eq!(shown(&fx), "a.mkv", "not yet: the close prompt asks");
     fx.drv.click_text(&mut fx.b, "Cancel");
-    fx.settle();
+    fx.drv
+        .until(&mut fx.b, 30, |b| b.ready() && b.step_after.is_none());
     assert_eq!(shown(&fx), "a.mkv", "Cancel stays");
     assert_eq!(
         hold(&mut fx),
         Some(crate::views::Hold::Unsaved),
         "its edits kept"
     );
-    assert!(fx.b.step_after.is_none(), "the drop dropped");
     fx.drv.drop_file(&mut fx.b, Path::new(&dropped));
-    fx.settle();
+    until_labelled(&mut fx, "Discard");
     fx.drv.click_text(&mut fx.b, "Discard");
     fx.drv.until(&mut fx.b, 30, |b| {
         b.ready() && b.viewer.as_ref().is_some_and(|v| v.abs == dropped)

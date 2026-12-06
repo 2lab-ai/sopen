@@ -476,7 +476,9 @@ walks videos and sounds too: `local_media`, `remote_media`, `Walking::dropped`),
   started again there through `play()` once the pass's keys are read (`unloop`), as Delete leaves
   it; and `play()` drops the loop of a playback whose selection is gone (Delete, an undo), so such a
   key starts it again once and a selection made again later is looped only by a playback started
-  inside it. `Shift+L` off while it loops the selection plays on
+  inside it. Where a playback is read for the playhead (a pause, a restart) its clock never passes
+  its own end (`clock_of`, `Player::end`: a looped selection's Out, which its picture never passed;
+  round 2). `Shift+L` off while it loops the selection plays on
   past Out from the playhead.
 - **`<` / `>`** are read from the pass's typed text (`Event::Text`, an input method's commit), as
   the speed's keys are (rule 5), in both backends — egui has no key for them; on a remote screen too
@@ -548,7 +550,9 @@ walks videos and sounds too: `local_media`, `remote_media`, `Walking::dropped`),
   recovery rows asking first, a changed file's time, a revision and a script; `<` / `>` as the
   window sends them, as text alone and as a commit, and what the next file keeps; F1's lines.
   `gui/media/resume.rs`: the store — the key's four parts, the 5 s guards, 90 days, a torn file, a
-  write refused while another holds the lock and four writers at once keeping every place.
+  write that may not wait refused while another holds the lock (no timing), one that may wait not
+  written until the lock is let go, and four writers at once — each free to wait a hang's ceiling —
+  keeping every place.
   `gui/term/remote/tests.rs`: the hand-back browser taking the run's rule for places.
   `gui/browser/panel.rs`:
   `media_step` over an image, a text file, a folder named like a video and a `.ts`.
@@ -564,8 +568,13 @@ walks videos and sounds too: `local_media`, `remote_media`, `Walking::dropped`),
   (`sopen-ff8:img`), so only macOS runs it; a drop refused, asking first (Cancel keeping the edits),
   from another folder, on a remote walk making no connection, and a drop answered Cancel not
   carried out by a later close; a stepped file that does not probe and one that probes but does not
-  decode, each said in place with `>` stepping on and no failure for the run, the first file's
-  failure ending the window as before; the speed and the mute carried across both. `gui/term/tests/video.rs`, the terminal: the A-B loop on a local screen, A5's
+  decode, each said in place with `>` stepping on and no failure for the run, a real close there
+  (Cmd/Ctrl+W) closing the window, the first file's failure ending the window as before; the speed
+  and the mute carried across both. Every prompt and line said there and in the browser's tests is
+  waited for (a prompt is painted invisibly in the first pass it is drawn in — egui sizes a new
+  area first — so neither a fixed count of passes nor the browser having settled shows it: round
+  2, found on a 32-CPU Linux host), and the loop's tests count the playbacks started from the one
+  before their key. `gui/term/tests/video.rs`, the terminal: the A-B loop on a local screen, A5's
   resume (the paused frame, no player, no output opened), `>` through the browser's view on a local
   and a remote screen, and A5's step asking its host with nothing played.) No test bounds how late a
   first frame or a pass is: the loop's clips are 8 s (10 s in the terminal), so no wait reaches an
@@ -626,7 +635,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 | PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400; **shipped** 2026-12-06 at 1014 product lines added, 181 removed (691 added without comments and blanks), 1303 of tests, the PL-display review's shared sequence (`display::carry`) and fix rounds 1–2 (viewports by display, measured rooms from the pass's screen, the viewports' F-keys, winit's list read only for them) included (§4 "As built") |
 | PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400; **shipped** 2026-12-06 at 549 product lines added, 75 removed (383 added without comments and blanks), 1448 of tests, fix round 1 included (§5 "As built") |
-| PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350; **shipped** 2026-12-06 at 1002 product lines added, 86 removed (722 added without comments and blanks), 1868 of tests — the step and the drop in a window of its own through the image window's walk, made to walk videos and sounds too; review round 1 included (a late decode failure said in place, the speed and mute through a broken file, the hand-back browser's places, the loop's Esc / Delete / shortest selection, resume's lock) (§5 "As built (PL-loop-list)") |
+| PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350; **shipped** 2026-12-06 at 1036 product lines added, 93 removed (747 added without comments and blanks), 1952 of tests — the step and the drop in a window of its own through the image window's walk, made to walk videos and sounds too; review rounds 1 and 2 included (a late decode failure said in place, the speed and mute through a broken file, the hand-back browser's places, the loop's Esc / Delete / shortest selection, resume's lock; the playhead clamped to a playback's end, tests that wait for what they assert) (§5 "As built (PL-loop-list)") |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and bitmap, sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed; a bitmap track left burned in after J turns it off | A3, A4, A6 | ~550 |
 | PL-misc | D deinterlace, S screenshot, T on top (Wayland says how), double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
 

@@ -1447,6 +1447,12 @@ impl Player {
         }
     }
 
+    /// Where it ends, in timeline time (its source's length: the timeline's, or a looped
+    /// selection's Out).
+    pub fn end(&self) -> f64 {
+        self.duration
+    }
+
     /// How many times as fast it plays.
     pub fn speed(&self) -> f64 {
         self.speed

@@ -2905,6 +2905,15 @@ impl MediaWindow {
         self.loopable().filter(|_| self.looped && self.looping)
     }
 
+    /// Where `player` is on the timeline now: its clock, never past its own end — a looped
+    /// selection's Out (17 §5), which its picture never passed — nor the timeline's.
+    fn clock_of(&self, player: &Player) -> f64 {
+        player
+            .clock(Instant::now())
+            .min(player.end())
+            .min(self.length())
+    }
+
     /// The selection was cleared (Esc) or made too short (I / O) while a playback loops it (17
     /// §5): it plays on from the playhead as a whole playback, through `play()` (17 §3 rule 3) —
     /// as Delete leaves it — and no selection made later is looped by it.
@@ -2913,7 +2922,7 @@ impl MediaWindow {
             return;
         }
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             drop(player);
             self.play(ctx);
         }
@@ -3024,7 +3033,7 @@ impl MediaWindow {
             self.unasked();
         }
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             let (shown, dropped) = player.stats();
             crate::debug!(
                 "paused at {:.3}: {shown} frames shown, {dropped} dropped",
@@ -3187,7 +3196,7 @@ impl MediaWindow {
             return false;
         }
         if let Some(player) = &self.player {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(player);
         }
         let quarters = (want + 4 - self.media.turn()) % 4;
         let rect = self.media.video.and_then(|(w, h)| {
@@ -3583,7 +3592,7 @@ impl MediaWindow {
         let host = self.file_host();
         let first_link = !self.title_is_local() && !self.linked();
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
         }
         // A generation begun before this Save writes nothing once it takes the journal: the
         // Save's worker keeps the edits itself, first (07 §3).
@@ -4651,7 +4660,7 @@ impl MediaWindow {
         #[cfg(not(test))]
         let chooser: Box<dyn super::binary::Chooser> = Box::new(super::binary::NativeChooser);
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
         }
         let modal = SaveAs::new(job, &folder, chooser);
         self.save_as = Some((modal, close_after, self.edits().text()));
@@ -5007,7 +5016,7 @@ impl MediaWindow {
         self.scrub = Scrubber::start_sized(&self.media, size, ctx.clone(), SCRUB_BUDGET, None);
         match self.player.take() {
             Some(player) => {
-                self.marks.t = player.clock(Instant::now()).min(self.length());
+                self.marks.t = self.clock_of(&player);
                 self.play(ctx);
             }
             None => {
@@ -5363,7 +5372,7 @@ impl MediaWindow {
             // A playback looping the selection plays on past its Out from here (17 §5).
             let cut_at_out = self.looped && !self.looping;
             if let Some(player) = self.player.take_if(|_| cut_at_out) {
-                self.marks.t = player.clock(Instant::now()).min(self.length());
+                self.marks.t = self.clock_of(&player);
                 drop(player);
                 self.play(ctx);
             }
@@ -5562,7 +5571,7 @@ impl MediaWindow {
         let changed = speed != self.speed;
         self.speed = speed;
         if let Some(player) = self.player.take_if(|_| changed) {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             drop(player);
             self.play(ctx);
             if self.player.is_none() {
@@ -5707,7 +5716,7 @@ impl MediaWindow {
             return;
         }
         let t = match &self.player {
-            Some(player) => player.clock(Instant::now()).min(self.length()),
+            Some(player) => self.clock_of(player),
             None => self.marks.t,
         };
         if t == opened {
@@ -6955,7 +6964,7 @@ impl super::Window for MediaWindow {
             self.unasked();
         }
         if let Some(player) = self.player.take() {
-            self.marks.t = player.clock(Instant::now()).min(self.length());
+            self.marks.t = self.clock_of(&player);
             self.reseek = true;
         }
         // (A preview's peaks are its preparation's, decoded nowhere: they stay.)

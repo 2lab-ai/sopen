@@ -161,6 +161,9 @@ fn pl_loop_a_restart_inside_the_selection_keeps_a_whole_playback_whole() {
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     assert!(!win.looped, "started before In: whole");
     drv.until(&mut win, 30, |w| w.marks.t > 0.4);
+    // Every count from here on is the playback's before the key (a pass long enough for the
+    // file's end to come first is the machine's, not the build's).
+    let plays = win.plays;
     // `]`, as the window sends it.
     let event = |pressed| Event::Key {
         key: Key::CloseBracket,
@@ -175,11 +178,11 @@ fn pl_loop_a_restart_inside_the_selection_keeps_a_whole_playback_whole() {
         Modifiers::NONE,
     );
     drv.frame(&mut win, vec![event(false)], Modifiers::NONE);
-    assert_eq!(win.plays, 2, "the speed started it again");
+    assert_eq!(win.plays, plays + 1, "the speed started it again");
     let (from, end) = (win.played_from, win.length());
     assert!((0.3..end).contains(&from), "inside the selection: {from}");
     assert!(!win.looped, "the restart keeps it whole");
-    drv.until(&mut win, 30, |w| w.plays == 3);
+    drv.until(&mut win, 30, |w| w.plays == plays + 2);
     assert_eq!(
         (win.played_from, win.looped),
         (0.0, false),
@@ -205,14 +208,16 @@ fn pl_loop_esc_while_it_loops_plays_on_from_the_playhead() {
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     assert!(win.looped);
     drv.until(&mut win, 30, |w| w.marks.t > 1.3);
+    // (The loop may have come round meanwhile: counted from here.)
+    let plays = win.plays;
     drv.key(&mut win, Key::Escape, Modifiers::NONE);
     assert!(!win.marks.selected(), "cleared");
-    assert_eq!(win.plays, 2, "started again at the playhead");
+    assert_eq!(win.plays, plays + 1, "started again at the playhead");
     let from = win.played_from;
     assert!((1.0..=2.0).contains(&from), "from the playhead: {from}");
     assert!(!win.looped && win.loop_span().is_none(), "whole");
     drv.until(&mut win, 30, |w| w.marks.t > 2.5);
-    assert_eq!(win.plays, 2, "on past the old Out");
+    assert_eq!(win.plays, plays + 1, "on past the old Out");
 }
 
 /// A selection made again while the whole playback Esc left goes on is not looped by it: at the
@@ -260,14 +265,20 @@ fn pl_loop_delete_while_it_loops_starts_it_again_once() {
     };
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     drv.until(&mut win, 30, |w| w.marks.t > 1.3);
+    // (The loop may have come round meanwhile: counted from here.)
+    let plays = win.plays;
     drv.key(&mut win, Key::Delete, Modifiers::NONE);
     assert!(
         win.unsaved() && !win.marks.selected(),
         "the selection removed"
     );
-    assert_eq!((win.plays, win.looped), (2, false), "started again, whole");
+    assert_eq!(
+        (win.plays, win.looped),
+        (plays + 1, false),
+        "started again, whole"
+    );
     drv.idle(&mut win, 3);
-    assert_eq!(win.plays, 2, "once");
+    assert_eq!(win.plays, plays + 1, "once");
 }
 
 /// A selection shorter than half a second is not looped (17 §5, [`SHORTEST_LOOP`]): a playback

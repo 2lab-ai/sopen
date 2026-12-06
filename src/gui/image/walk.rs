@@ -1044,8 +1044,7 @@ mod tests {
         drv.as_shell();
         drv.until(&mut w, 30, |w| w.ready());
         drv.drop_file(&mut w, Path::new(&format!("{dir}/c.txt")));
-        drv.idle(&mut w, 1);
-        assert!(says(&drv, NOT_MEDIA), "said");
+        until_said(&mut drv, &mut w, NOT_MEDIA);
         assert_eq!(name(&w), "a.mkv");
         // An edit: a piece removed (Right, I, Right, O... the selection then Delete).
         for key in [Key::I, Key::ArrowRight, Key::O, Key::Delete] {
@@ -1053,19 +1052,17 @@ mod tests {
         }
         assert_eq!(w.current.hold(), crate::views::Hold::Unsaved, "an edit");
         drv.drop_file(&mut w, Path::new(&format!("{dir}/e.wav")));
-        drv.idle(&mut w, 1);
-        assert!(drv.find_text("Discard").is_some(), "its close prompt");
+        until_labelled(&mut drv, &mut w, "Discard");
         drv.click_text(&mut w, "Cancel");
-        drv.idle(&mut w, 2);
+        drv.until(&mut w, 30, |w| w.after.is_none());
         assert_eq!(name(&w), "a.mkv", "Cancel stays");
-        assert!(w.after.is_none(), "the drop dropped");
         assert_eq!(
             w.current.hold(),
             crate::views::Hold::Unsaved,
             "its edits kept"
         );
         drv.drop_file(&mut w, Path::new(&format!("{dir}/e.wav")));
-        drv.idle(&mut w, 1);
+        until_labelled(&mut drv, &mut w, "Discard");
         drv.click_text(&mut w, "Discard");
         drv.until(&mut w, 30, |w| name(w) == "e.wav" && w.ready());
         // A file of another folder: the walk goes on there.
@@ -1073,13 +1070,9 @@ mod tests {
         drv.drop_file(&mut w, Path::new(&other));
         drv.until(&mut w, 30, |w| w.abs == other && w.ready());
         typed(&mut drv, &mut w, ">");
-        drv.until(&mut w, 30, |w| w.listed.is_some() && w.pending.is_none());
-        drv.idle(&mut w, 1);
-        assert!(
-            says(&drv, crate::gui::browser::NO_OTHER_MEDIA),
-            "the other folder's one video"
-        );
-        assert!(!drv.window_closed);
+        // The other folder's one video: no other there.
+        until_said(&mut drv, &mut w, crate::gui::browser::NO_OTHER_MEDIA);
+        assert!(w.listed.is_some() && !drv.window_closed);
     }
 
     /// A file dropped on a remote file's window is this machine's: the walk goes on in its folder
@@ -1130,15 +1123,34 @@ mod tests {
 
     /// Passes until `said` is on screen or the window has closed.
     fn until_said(drv: &mut Driver, w: &mut Walking, said: &str) {
+        until_shown(drv, w, said, |drv| says(drv, said));
+    }
+
+    /// Passes until `shown` holds of what the last pass painted, or the window has closed — at
+    /// most the hang's ceiling. A prompt is painted invisibly in the first pass it is drawn in
+    /// (egui sizes a new area first), and a line comes a pass after what asks for it: never a
+    /// fixed count of passes after a key or a drop.
+    fn until_shown(drv: &mut Driver, w: &mut Walking, what: &str, shown: impl Fn(&Driver) -> bool) {
         let began = std::time::Instant::now();
-        while !says(drv, said) && !drv.window_closed {
+        while !shown(drv) && !drv.window_closed {
             assert!(
                 began.elapsed() < crate::gui::testkit::HANG,
-                "{said} never said"
+                "{what} never on screen"
             );
             drv.idle(w, 1);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// [`until_shown`] for the control labelled `label` (a prompt's button).
+    fn until_labelled(drv: &mut Driver, w: &mut Walking, label: &str) {
+        until_shown(drv, w, label, |drv| drv.find_text(label).is_some());
+    }
+
+    /// Passes until the window has closed, at most the hang's ceiling.
+    fn until_closed(drv: &mut Driver, w: &mut Walking) {
+        until_shown(drv, w, "the close", |_| false);
+        assert!(drv.window_closed, "closed");
     }
 
     /// 08 §4a, 17 §5: a file a step reached that probes but cannot be shown after all (none of
@@ -1172,8 +1184,18 @@ mod tests {
         assert!(w.current.failure().is_none(), "said in place");
         media_step(&mut drv, &mut w, ">");
         assert_eq!(name(&w), "d.mkv", "and > steps on");
-        assert!(drv.text_starting_with("96×54").is_some(), "d.mkv on screen");
-        assert!(!drv.window_closed);
+        until_shown(&mut drv, &mut w, "d.mkv", |drv| {
+            drv.text_starting_with("96×54").is_some()
+        });
+        // Back to it, and a real close there (Cmd/Ctrl+W, as the close button): the window closes
+        // — the walk keeps a window only from its own file's failure, never from a close.
+        typed(&mut drv, &mut w, "<");
+        drv.until(&mut w, 30, |w| w.pending.is_none() && name(w) == "c.mkv");
+        until_said(&mut drv, &mut w, "/clips/c.mkv: ");
+        assert_eq!((drv.refused_closes, drv.window_closed), (2, false));
+        drv.key(&mut w, Key::W, crate::gui::testkit::command(false));
+        until_closed(&mut drv, &mut w);
+        assert_eq!(drv.refused_closes, 2, "not refused");
         drop(w);
         let outcome = settle_all(&settles, true);
         assert_eq!(outcome.failed, None, "not the run's failure");
@@ -1242,9 +1264,9 @@ mod tests {
             drv.key(&mut w, key, Modifiers::NONE);
         }
         drv.drop_file(&mut w, Path::new(&format!("{dir}/e.wav")));
-        drv.idle(&mut w, 1);
+        until_labelled(&mut drv, &mut w, "Discard");
         drv.click_text(&mut w, "Cancel");
-        drv.idle(&mut w, 2);
+        drv.until(&mut w, 30, |w| w.after.is_none());
         drv.key(&mut w, Key::Z, crate::gui::testkit::command(false));
         assert_eq!(w.current.hold(), crate::views::Hold::Clean, "undone");
         drv.key(&mut w, Key::W, crate::gui::testkit::command(false));
