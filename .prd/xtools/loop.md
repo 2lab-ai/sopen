@@ -22,10 +22,11 @@ oldest ask still unmet on the installed build — message 23's pictures in the t
 **TP-kitty** (closed, part 20), then **X7-draw2** (closed, part 21). Then the
 viewer asks of messages 33–39 and the origin workstream's message 32, in the order the owner was told
 on 2026-12-01: **VW-zoom** (closed, part 21) → **SS-units** (closed, `../origin/loop.done.md` R1 part 2)
-→ **VW-orient** (closed, part 22) → **X7-screen** (closed: the screen, T12, which X7-video
-reads) → **X7-video** (message 23's video in the terminal, a terminal-only cut of X6-media:
-shipped with its 10 §17 row; X6-media's window half and its sound stay their own later rows) →
-next: **PL-SPEC** → **PL-units**. Then message 29's four asks, each
+→ **VW-orient** (closed, part 22) → **X7-screen** (closed, part 23: the screen, T12, which X7-video
+reads) → **X7-video** (closed, part 23: message 23's video in the terminal, a terminal-only cut of
+X6-media; X6-media's window half and its sound stay their own later rows) → **PL-SPEC** (closed,
+part 23: `../17-player.md`) → next: **PL-units** in 17 §9's order — PL-display → PL-span →
+PL-transport → PL-loop-list → PL-tracks-subs → PL-misc. Then message 29's four asks, each
 core first — VE-look → UH-tree → UH-ask → HR-chain → HR-uncommit →
 SC-matrix → SC-view → SC-diff → SC-hunks → UH-view → UH-keep → HR-edit → HR-model → SC-gutter →
 SC-merge → SC-remote → SC-more → ED-units (VW-syntax, ED-find-wrap, ED-comment, ED-bracket) →
@@ -34,8 +35,7 @@ HR-mergiraf → the rest of X-units. SC-matrix comes before every other SC unit 
 
 | ID | Status | What | Who |
 |---|---|---|---|
-| PL-SPEC | 🔴 open | Scope item 12 (message 34 and the engine choice): the player spec — displays (`N` / `Shift+N` next / previous display, `Shift+F` span as one full-screen view per display), and the player features the ffmpeg programs allow (seek steps, chapters, frame step, speed, A-B loop, the folder as a playlist, resume, volume and mute, tracks, srt/vtt subtitles, deinterlace, screenshot, always on top), keys against sopen's edit keys; research [`../research/player.md`](../research/player.md) | orchestrator |
-| PL-units | 🔴 open | PL-SPEC's units, cut by it | coder |
+| PL-units | 🔴 open | 17 §9's units, in its order: PL-display (`N` / `Shift+N` move the window or its full screen to the next / previous display), PL-span (`Shift+F` over every display; measured first, [가설]), PL-transport (volume ↑/↓, mute Shift+M with M made exact, chapters PgUp/PgDn, Home/End, speed `[ ] { } \`), PL-loop-list (the selection as A-B loop, `<` / `>` folder files, resume, dropping a file), PL-tracks-subs (`#` audio track, J text subtitles: embedded and sibling srt/vtt), PL-misc (D deinterlace, S screenshot, T on top, double-click full screen). Display units carry an owner-look receipt (17 §7 A2). Each rewrites the 04, 08 and 10 rows it extends (scope item 12, owner messages 33–35) | coder |
 | VE-look | 🔴 open | 12 §4.1: the viewer's text area on the skin's `view_paper` (black), single frame, ` VIEW ` badge and status field; the editor on Turbo blue, its frame as today, ` EDIT ` / ` EDIT* ` badge after `[■]` and status field, a bright yellow caret in the window; a text preview on the viewer's paper. It rewrites the 12 rows its §16 row names (owner message 29, item 2) | coder |
 | UH-units | 🔴 open | 13 §10's units, in the drive order: UH-tree (the arena, redo child, moves through the common ancestor, no step limit; 12's re-read reset kept), UH-ask (the branch-point question through Ctrl+K, earlier / later by node, time, save, branch point, Redo to this branch's leaf; Edit ▸ History), UH-view (the tree view in cells and the window; `D` by a `.diff` until SC-diff), UH-keep (the history folder with `original-<k>` and the log, a re-read as a node, attach on open, the recovery row by the last CURRENT, two sessions, forget; memory measured). Each rewrites the 12 rows its 13 §10 row names (owner message 29, item 1) | coder |
 | HR-units | 🔴 open | 15 §8's units, in the drive order: HR-chain (the in-memory rebuild, preflight, landing transaction, checks, tiers; drop's preflight), HR-uncommit (Take out to live changes…, its file list and dependents), HR-edit (Edit this file here… in the file row menu, its history keyed by commit; after UH-keep), HR-model (llmux: consent, request with timeout and Esc, validation, the proposals view), HR-mergiraf (optional structured merge). Each rewrites the 03 rows its 15 §8 row names (owner message 29, item 4) | coder |
