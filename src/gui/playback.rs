@@ -14,6 +14,13 @@
 //! callback for [`STALL`]), the clock continues on the wall clock from where it was: video keeps
 //! playing silently and [`Player::audio_note`] says why.
 //!
+//! A playback has a speed (`.prd/17-player.md` §5, PL-transport): the sound is put through
+//! `atempo` ([`atempo`]), the picture's timestamps are divided by it before the frame-rate filter,
+//! and every piece's counts are on a grid of the played time — a piece `len` long gives
+//! `len / speed` seconds of frames and samples — so the clock, the timeline time of the sound
+//! heard, is `speed` times the played time and picture and sound stay together. The gain is the
+//! mixer's, shared ([`Shared::set_gain`]): the volume and the mute change it with no restart.
+//!
 //! The clock, the mixer and the frame picker are plain values driven by explicit timestamps, so
 //! the tests run them without a window, a device or ffmpeg; [`Sink::Null`] is the device-free
 //! output for the tests that decode real media.
@@ -24,7 +31,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +47,46 @@ const PREROLL_S: f64 = 0.1;
 const RING_S: f64 = 1.0;
 /// Interpolation since the last callback is capped: a late callback must not run the clock on.
 const MAX_INTERPOLATE_S: f64 = 0.05;
+/// The slowest and the fastest a playback goes (17 §5).
+pub const SPEEDS: (f64, f64) = (0.25, 4.0);
+/// How much later (in frames of played time) a picture's frames are put before the frame-rate
+/// filter at a speed other than 1× ([`video_cmd`]): source frame `j` lands `j / speed + 0.375`
+/// slots in, so slot `k` shows the last frame before `k + 0.125` slots' time — at 2×, 3×, 4×,
+/// 1.5×, 0.5× and 0.25× every frame an eighth of a slot or more from half-way between two,
+/// where the time base's rounding (a millisecond in Matroska) would choose the frame. A quarter
+/// put every fourth frame at 4× on the half: 1, 4, 9, 13, … came out for 0, 4, 8, 12; 0.3 left
+/// 0.05 at 4× and missed two frames in 40 at 3.3×; this none at twelve speeds from 0.25× to 4×
+/// on a 30 fps Matroska file (ffmpeg 9.1, 2026-12-06). A 120 fps one's millisecond times, times
+/// `1 / speed` at a slow speed, can still move a frame by one there.
+const SPEED_SHIFT: f64 = 0.375;
+
+/// `speed` within [`SPEEDS`] (anything not a number: 1).
+pub fn speed_within(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(SPEEDS.0, SPEEDS.1)
+    } else {
+        1.0
+    }
+}
+
+/// The `atempo` filters that play sound `speed` times as fast, its pitch kept: one filter for
+/// 0.5–2, chained past that (×2 or ×0.5 each, the rest last) — none at 1.
+pub fn atempo(speed: f64) -> Vec<String> {
+    let mut left = speed_within(speed);
+    let mut out = Vec::new();
+    while left > 2.0 + 1e-9 {
+        out.push(2.0);
+        left /= 2.0;
+    }
+    while left < 0.5 - 1e-9 {
+        out.push(0.5);
+        left /= 0.5;
+    }
+    if (left - 1.0).abs() > 1e-9 {
+        out.push(left);
+    }
+    out.iter().map(|t| format!("atempo={t:.6}")).collect()
+}
 
 /// Display decode size: at most [`MAX_DECODE_WIDTH`] wide, aspect kept, both sides even.
 pub fn decode_size(w: u32, h: u32) -> (u32, u32) {
@@ -333,6 +380,9 @@ pub struct Shared {
     started: AtomicBool,
     /// The decoder reached the end of its input.
     pub eof: AtomicBool,
+    /// What every sample is multiplied by, as an `f32`'s bits: read at each callback, so a
+    /// change of the volume or the mute is heard at the next one ([`Shared::set_gain`]).
+    gain: AtomicU32,
 }
 
 impl Shared {
@@ -349,7 +399,19 @@ impl Shared {
             pushed: AtomicU64::new(0),
             started: AtomicBool::new(false),
             eof: AtomicBool::new(false),
+            gain: AtomicU32::new(1.0f32.to_bits()),
         }
+    }
+
+    /// The gain from the next callback on (0: silent; a value that is not a number: silent).
+    pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+        self.gain.store(gain.to_bits(), SeqCst);
+    }
+
+    /// The gain the callbacks apply now.
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(SeqCst))
     }
 
     pub fn ns(&self, at: Instant) -> u64 {
@@ -383,29 +445,31 @@ impl Shared {
 pub struct Mixer {
     cons: rtrb::Consumer<f32>,
     shared: Arc<Shared>,
-    gain: f32,
     channels: usize,
 }
 
 impl Mixer {
+    /// The mixer of `shared`'s session, its gain `gain` from its first callback on (set here,
+    /// before any output can ask: a silent selftest is silent from the start).
     pub fn new(cons: rtrb::Consumer<f32>, shared: Arc<Shared>, gain: f32, channels: u16) -> Self {
+        shared.set_gain(gain);
         Self {
             cons,
             shared,
-            gain,
             channels: usize::from(channels.max(1)),
         }
     }
 
     /// One device callback at `now_ns` (since the shared epoch) asking for `out.len()` samples
-    /// that start sounding `latency_ns` later.
-    pub fn render(&mut self, out: &mut [f32], latency_ns: u64, now_ns: u64) {
+    /// that start sounding `latency_ns` later; how many of them are the decoder's (the rest is
+    /// silence).
+    pub fn render(&mut self, out: &mut [f32], latency_ns: u64, now_ns: u64) -> usize {
         let s = &self.shared;
         s.callbacks.fetch_add(1, SeqCst);
         if !s.started.load(SeqCst) {
             out.fill(0.0);
             s.last_cb_ns.store(now_ns, SeqCst);
-            return;
+            return 0;
         }
         let want = out.len() - out.len() % self.channels;
         // Whole frames only: the decoder can be mid-frame, and a split frame would swap the
@@ -414,8 +478,9 @@ impl Mixer {
         n -= n % self.channels;
         let (filled, _) = self.cons.pop_partial_slice(&mut out[..n]);
         debug_assert_eq!(filled.len(), n);
-        if self.gain != 1.0 {
-            out[..n].iter_mut().for_each(|x| *x *= self.gain);
+        let gain = s.gain();
+        if gain != 1.0 {
+            out[..n].iter_mut().for_each(|x| *x *= gain);
         }
         out[n..].fill(0.0);
         if n < want && !s.eof.load(SeqCst) {
@@ -427,6 +492,7 @@ impl Mixer {
         s.frames_before_cb.store(before, SeqCst);
         s.latency_ns.store(latency_ns, SeqCst);
         s.last_cb_ns.store(now_ns, SeqCst);
+        n
     }
 }
 
@@ -450,6 +516,9 @@ pub struct Recorder {
     pub opens: AtomicU64,
     /// Buffers written.
     pub writes: AtomicU64,
+    /// The decoder's samples written, as the output got them (the mixer's gain applied;
+    /// interleaved, 48 kHz stereo) — not the silence a buffer is filled up with.
+    pub samples: Mutex<Vec<f32>>,
 }
 
 #[cfg(test)]
@@ -457,6 +526,16 @@ impl Recorder {
     /// A recorder for one test (it lives as long as the test process).
     pub fn new() -> &'static Self {
         Box::leak(Box::default())
+    }
+
+    /// How many of the decoder's samples were written so far.
+    pub fn written(&self) -> usize {
+        self.samples.lock().unwrap().len()
+    }
+
+    /// The samples written from `from` on.
+    pub fn since(&self, from: usize) -> Vec<f32> {
+        self.samples.lock().unwrap()[from..].to_vec()
     }
 }
 
@@ -480,12 +559,15 @@ enum Output {
 /// (`--selftest-audio` on a machine without ffmpeg).
 pub enum Decode<'a> {
     /// `pieces` of `path` in order; `stereo`: left and right are both the source's (mono)
-    /// channel, at its full level — as Save renders it (`-ac 2` alone would lower it 3 dB).
+    /// channel, at its full level — as Save renders it (`-ac 2` alone would lower it 3 dB);
+    /// `speed`: played that many times as fast ([`atempo`]), each piece `len / speed` seconds
+    /// of samples.
     Ffmpeg {
         tools: &'a Tools,
         input: &'a Input,
         pieces: Vec<Piece>,
         stereo: bool,
+        speed: f64,
     },
     Wav(&'a Path),
 }
@@ -630,27 +712,28 @@ impl Consumer for Pcm<'_> {
 }
 
 /// Decodes `pieces` of `input` as f32 PCM at `rate` × `channels` — each piece exactly its
-/// samples on one grid over the play ([`parts`]), padded with silence where a decoder ends early
-/// — into `out` (false: stop). `first`: the first piece's decoder, already started (its failure
-/// is the caller's error); the others are started here, each as the one before it starts.
+/// samples on one grid over the play ([`parts`]; at `speed`, of the played time: `len / speed`
+/// seconds a piece), padded with silence where a decoder ends early — into `out` (false: stop).
+/// `first`: the first piece's decoder, already started (its failure is the caller's error); the
+/// others are started here, each as the one before it starts.
 #[allow(clippy::too_many_arguments)]
 fn decode_pcm(
     tools: &Tools,
     input: &Input,
     pieces: &[Piece],
-    stereo: bool,
+    (stereo, speed): (bool, f64),
     (rate, channels): (u32, u16),
     first: Option<Child>,
     (live, stop, state): (&Live, &AtomicBool, &ChainState),
     told: Told<'_>,
     out: &mut dyn FnMut(&[f32]) -> bool,
 ) {
-    let parts = parts(pieces, f64::from(rate));
+    let parts = parts(pieces, f64::from(rate) / speed);
     let mut first = first;
     let start = |part: &Part| -> std::io::Result<Child> {
         match first.take() {
             Some(child) => Ok(child),
-            None => audio_cmd(tools, input, part, stereo, rate, channels),
+            None => audio_cmd(tools, input, part, (stereo, speed), rate, channels),
         }
     };
     let mut pcm = Pcm {
@@ -750,10 +833,11 @@ impl Audio {
                     let begin = Instant::now();
                     let mut k = 0u32;
                     while !quit.load(SeqCst) {
-                        mixer.render(&mut buf, 0, pace.ns(Instant::now()));
+                        let _given = mixer.render(&mut buf, 0, pace.ns(Instant::now()));
                         #[cfg(test)]
                         if let Some(to) = recorder {
                             to.writes.fetch_add(1, SeqCst);
+                            to.samples.lock().unwrap().extend_from_slice(&buf[.._given]);
                         }
                         k += 1;
                         if let Some(d) = (begin + period * k).checked_duration_since(Instant::now())
@@ -775,7 +859,7 @@ impl Audio {
                 tools: Tools,
                 input: Input,
                 pieces: Vec<Piece>,
-                stereo: bool,
+                sound: (bool, f64),
                 first: Option<Child>,
             },
             Pcm(Vec<f32>),
@@ -786,15 +870,17 @@ impl Audio {
                 input,
                 pieces,
                 stereo,
+                speed,
             } => {
                 cuts = input.cuts();
+                let sound = (stereo, speed_within(speed));
                 // The first piece is started here, so a missing ffmpeg is this call's error.
-                let at = parts(&pieces, f64::from(rate))
+                let at = parts(&pieces, f64::from(rate) / sound.1)
                     .into_iter()
                     .find(|p| p.count != Some(0));
                 let first = match at {
                     Some(part) => Some(
-                        audio_cmd(tools, input, &part, stereo, rate, channels)
+                        audio_cmd(tools, input, &part, sound, rate, channels)
                             .with_context(|| format!("cannot run {}", tools.ffmpeg.display()))?,
                     ),
                     None => None,
@@ -803,7 +889,7 @@ impl Audio {
                     tools: tools.clone(),
                     input: input.clone(),
                     pieces,
-                    stereo,
+                    sound,
                     first,
                 }
             }
@@ -838,13 +924,13 @@ impl Audio {
                     tools,
                     input,
                     pieces,
-                    stereo,
+                    sound,
                     first,
                 } => decode_pcm(
                     &tools,
                     &input,
                     &pieces,
-                    stereo,
+                    sound,
                     (rate, channels),
                     first,
                     (&dec_live, &dec_stop, &dec_state),
@@ -896,12 +982,13 @@ impl Drop for Audio {
 }
 
 /// The ffmpeg that decodes one part's audio as f32 PCM at `rate` × `channels` (no count: to the
-/// end). Bounded a little past the part; the reader takes exactly its count.
+/// end), Mono → Stereo where `stereo`, at `speed`. Bounded a little past the part (in played
+/// time: `-t` is the output's); the reader takes exactly its count.
 fn audio_cmd(
     tools: &Tools,
     path: &Input,
     part: &Part,
-    stereo: bool,
+    (stereo, speed): (bool, f64),
     rate: u32,
     channels: u16,
 ) -> std::io::Result<Child> {
@@ -911,11 +998,12 @@ fn audio_cmd(
         .args(path.args())
         .args(["-vn", "-sn"]);
     // A track that starts after the play position keeps its offset (silence first), as Save
-    // renders it; Mono → Stereo as Save pans it.
-    let mut filters = vec!["aresample=first_pts=0"];
+    // renders it; Mono → Stereo as Save pans it; then the speed, the offset's silence with it.
+    let mut filters = vec!["aresample=first_pts=0".to_string()];
     if stereo {
-        filters.push("pan=stereo|c0=c0|c1=c0");
+        filters.push("pan=stereo|c0=c0|c1=c0".to_string());
     }
+    filters.extend(atempo(speed));
     cmd.args(["-af", &filters.join(",")]);
     if let Some(n) = part.count {
         cmd.args(["-t", &format!("{:.6}", n as f64 / f64::from(rate) + 0.25)]);
@@ -951,28 +1039,43 @@ pub struct Video {
     pub state: Arc<ChainState>,
 }
 
-/// The ffmpeg that decodes `frames` frames of one piece (or, without a count, to the end).
+/// The ffmpeg that decodes `frames` frames of one piece (or, without a count, to the end), at
+/// `speed`: `fps` frames a second of played time, each `speed / fps` of the source on.
 fn video_cmd(
     tools: &Tools,
     path: &Input,
     start: f64,
-    fps: f64,
+    (fps, speed): (f64, f64),
     (w, h): (u32, u32),
     frames: Option<u64>,
 ) -> std::io::Result<Child> {
     let mut cmd = ffmpeg_cmd(tools);
     // Half a frame early, as Save renders a cut: the first frame is the one at `start`.
     let seek = (start - 0.5 / fps.max(1.0)).max(0.0);
+    // Timed from the cut (`start`, which is `start - seek` after the seek), as the sound is:
+    // a picture that starts later than the cut keeps its offset (its first frame held from the
+    // cut on), and the frame-rate filter's grid starts at the cut, not half a frame before it
+    // (that doubled the first frame and lost the last). At a speed the times are the played
+    // ones — divided by it before the frame-rate filter, which then keeps one frame in
+    // `speed` (or gives each `1 / speed` times) — and [`SPEED_SHIFT`] of a frame later: the
+    // filter gives each frame to its nearest slot, the last one there winning, and unshifted at
+    // 2× every other frame falls half-way between two, where the time base's rounding (a
+    // millisecond in Matroska) sent it to either — 1, 2, 5, 7, 8, … came out for 0, 2, 4, 6, 8
+    // (measured on ffmpeg 9.1). So shifted, slot `k` shows the last frame before `k + 0.125`
+    // slots.
+    let from = start - seek;
+    let pts = match (speed - 1.0).abs() < 1e-9 {
+        true => format!("setpts=PTS-{from:.6}/TB"),
+        false => format!(
+            "setpts=(PTS-{from:.6}/TB)/{speed:.6}+{:.6}/TB",
+            SPEED_SHIFT / fps.max(1.0)
+        ),
+    };
     cmd.args(["-ss", &format!("{seek:.6}")])
         .args(path.args())
         .args(["-an", "-sn", "-vf"])
-        // Timed from the cut (`start`, which is `start - seek` after the seek), as the sound is:
-        // a picture that starts later than the cut keeps its offset (its first frame held from
-        // the cut on), and the frame-rate filter's grid starts at the cut, not half a frame
-        // before it (that doubled the first frame and lost the last).
         .arg(format!(
-            "setpts=PTS-{:.6}/TB,fps=fps={}:start_time=0,scale={w}:{h},format=rgba",
-            start - seek,
+            "{pts},fps=fps={}:start_time=0,scale={w}:{h},format=rgba",
             crate::ffmpeg::rate_arg(fps)
         ));
     if let Some(n) = frames {
@@ -982,11 +1085,13 @@ fn video_cmd(
     crate::ffmpeg::spawn(&mut cmd)
 }
 
-/// The picture side of a decoder chain: frames timed `t0 + index / fps` into a bounded queue.
+/// The picture side of a decoder chain: frames timed `t0 + index × speed / fps` (timeline
+/// time) into a bounded queue.
 struct Frames<'a> {
     bytes: usize,
     t0: f64,
     fps: f64,
+    speed: f64,
     index: u64,
     last: Option<Vec<u8>>,
     stop: &'a AtomicBool,
@@ -996,7 +1101,7 @@ struct Frames<'a> {
 
 impl Frames<'_> {
     fn send(&mut self, rgba: Vec<u8>) -> bool {
-        let pts = self.t0 + self.index as f64 / self.fps;
+        let pts = self.t0 + self.index as f64 * self.speed / self.fps;
         self.index += 1;
         let sent = self.tx.send(Frame { pts, rgba }).is_ok();
         (self.wake)();
@@ -1049,15 +1154,19 @@ impl Consumer for Frames<'_> {
 }
 
 impl Video {
-    pub fn start(
+    /// The picture of `src` (it has one) from timeline time `t0`: `pieces`, the source from
+    /// there, at its decode size, frame rate and speed.
+    fn start(
         tools: &Tools,
-        path: &Input,
+        src: &Source,
         pieces: Vec<Piece>,
         t0: f64,
-        fps: f64,
-        (w, h): (u32, u32),
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
+        let Some(((w, h), fps)) = src.video else {
+            bail!("no picture to decode");
+        };
+        let (path, speed) = (&src.input, speed_within(src.speed));
         let pieces = if pieces.is_empty() {
             vec![Piece {
                 start: t0,
@@ -1066,12 +1175,12 @@ impl Video {
         } else {
             pieces
         };
-        let parts = parts(&pieces, fps);
+        let parts = parts(&pieces, fps / speed);
         let cuts = path.cuts();
         // The first piece is started here, so a missing ffmpeg is this call's error.
         let mut first = match parts.iter().find(|p| p.count != Some(0)) {
             Some(p) => Some(
-                video_cmd(tools, path, p.start, fps, (w, h), p.count)
+                video_cmd(tools, path, p.start, (fps, speed), (w, h), p.count)
                     .with_context(|| format!("cannot run {}", tools.ffmpeg.display()))?,
             ),
             None => None,
@@ -1086,13 +1195,14 @@ impl Video {
             let start = |p: &Part| -> std::io::Result<Child> {
                 match first.take() {
                     Some(child) => Ok(child),
-                    None => video_cmd(&tools, &path, p.start, fps, (w, h), p.count),
+                    None => video_cmd(&tools, &path, p.start, (fps, speed), (w, h), p.count),
                 }
             };
             let mut frames = Frames {
                 bytes: (w * h * 4) as usize,
                 t0,
                 fps,
+                speed,
                 index: 0,
                 last: None,
                 stop: &r_stop,
@@ -1207,6 +1317,8 @@ pub struct Source {
     pub pieces: Vec<Piece>,
     /// Mono → Stereo (see [`Decode::Ffmpeg`]).
     pub stereo: bool,
+    /// How many times as fast it plays (17 §5; within [`SPEEDS`]): 1 as the file is.
+    pub speed: f64,
 }
 
 impl Source {
@@ -1224,6 +1336,7 @@ impl Source {
             audio,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         }
     }
 
@@ -1256,6 +1369,9 @@ pub struct Player {
     t0: f64,
     duration: f64,
     fps: f64,
+    /// How many times as fast it plays: the clock is in timeline time, `speed` times the
+    /// played time (the sound heard, or the wall clock).
+    speed: f64,
     video: Option<Video>,
     audio: Option<Audio>,
     picker: Picker,
@@ -1267,6 +1383,8 @@ pub struct Player {
 }
 
 impl Player {
+    /// `src` played from timeline time `t0`, its sound to `sink` at `gain` (from the first
+    /// sample on; [`Player::set_gain`] changes it while it plays).
     pub fn start(
         tools: &Tools,
         src: &Source,
@@ -1276,17 +1394,10 @@ impl Player {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let t0 = t0.clamp(0.0, src.duration.max(0.0));
+        let speed = speed_within(src.speed);
         let pieces = src.pieces_from(t0);
         let video = match src.video {
-            Some((size, fps)) => Some(Video::start(
-                tools,
-                &src.input,
-                pieces.clone(),
-                t0,
-                fps,
-                size,
-                wake,
-            )?),
+            Some(_) => Some(Video::start(tools, src, pieces.clone(), t0, wake)?),
             None => None,
         };
         let (audio, audio_note) = if src.audio {
@@ -1295,6 +1406,7 @@ impl Player {
                 input: &src.input,
                 pieces,
                 stereo: src.stereo,
+                speed,
             };
             match Audio::start(decode, gain, sink) {
                 Ok(a) => (Some(a), None),
@@ -1310,6 +1422,7 @@ impl Player {
             t0,
             duration: src.duration,
             fps: src.video.map(|(_, fps)| fps).unwrap_or(30.0).max(1.0),
+            speed,
             video,
             audio,
             picker: Picker::default(),
@@ -1319,18 +1432,37 @@ impl Player {
         })
     }
 
-    /// Playback position at `now`.
+    /// Playback position at `now` (timeline time: `speed` times the played time since `t0`).
     pub fn clock(&self, now: Instant) -> f64 {
         let Some(started) = self.started_at else {
             return self.t0;
         };
+        let played = |since: Instant| now.saturating_duration_since(since).as_secs_f64();
         if let Some((at, pos)) = self.wall {
-            return pos + now.saturating_duration_since(at).as_secs_f64();
+            return pos + played(at) * self.speed;
         }
         match &self.audio {
-            Some(a) => self.t0 + a.heard(now),
-            None => self.t0 + now.saturating_duration_since(started).as_secs_f64(),
+            Some(a) => self.t0 + a.heard(now) * self.speed,
+            None => self.t0 + played(started) * self.speed,
         }
+    }
+
+    /// How many times as fast it plays.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// The sound's gain from the next buffer on — the volume, 0 muted — with no restart
+    /// (17 §5); nothing without sound.
+    pub fn set_gain(&self, gain: f32) {
+        if let Some(a) = &self.audio {
+            a.shared.set_gain(gain);
+        }
+    }
+
+    /// The gain the output applies now (none without sound).
+    pub fn gain(&self) -> Option<f32> {
+        self.audio.as_ref().map(|a| a.shared.gain())
     }
 
     /// Sound of this session has been given to the output (06 §11's `ready` for a sound).
@@ -1379,10 +1511,17 @@ impl Player {
         t0: f64,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<()> {
-        let (Some(_), Some((size, fps))) = (&self.video, src.video) else {
+        let (Some(_), Some(_)) = (&self.video, src.video) else {
             return Ok(());
         };
-        let video = Video::start(tools, &src.input, src.pieces_from(t0), t0, fps, size, wake)?;
+        // At the speed the sound plays at, whatever `src` says: the clock is the sound's.
+        let src = Source {
+            speed: self.speed,
+            input: src.input.clone(),
+            pieces: src.pieces.clone(),
+            ..*src
+        };
+        let video = Video::start(tools, &src, src.pieces_from(t0), t0, wake)?;
         // The old one dropped: its decoders killed.
         self.video = Some(video);
         self.picker = Picker::default();
@@ -1431,7 +1570,8 @@ impl Player {
             }
         }
         let clock = self.clock(now);
-        let half = 0.5 / self.fps;
+        // Half a frame, in timeline time: a frame is `speed / fps` of it.
+        let half = 0.5 * self.speed / self.fps;
         let frame = match &self.video {
             Some(v) => self.picker.pick(&mut || v.next(), clock, half),
             None => None,
@@ -1444,8 +1584,9 @@ impl Player {
             self.video.is_none() || (self.picker.done && self.picker.next_pts().is_none());
         let ended = clock >= self.duration
             || (video_done && audio_done && (self.video.is_some() || self.audio.is_some()));
+        // In played time: the clock moves `speed` times as fast.
         let wake_in = match (self.picker.next_pts(), &self.video) {
-            (Some(pts), _) => (pts - half - clock).clamp(0.001, 1.0 / self.fps),
+            (Some(pts), _) => ((pts - half - clock) / self.speed).clamp(0.001, 1.0 / self.fps),
             (None, Some(_)) => 0.005,
             (None, None) => 1.0 / 30.0,
         };
@@ -1480,6 +1621,7 @@ pub fn selftest(file: &Path) -> Result<String> {
                     len: f64::INFINITY,
                 }],
                 stereo: false,
+                speed: 1.0,
             },
             "ffmpeg",
         ),
@@ -1620,6 +1762,112 @@ mod tests {
         mix.render(&mut out, 0, 3);
         assert_eq!(shared.underruns.load(SeqCst), 1, "dry after eof is the end");
         assert_eq!(shared.callbacks.load(SeqCst), 3);
+    }
+
+    /// The volume and the mute (17 §5) are the mixer's gain, shared: a gain set while it plays
+    /// is applied from the next callback on, no restart; a gain set at the start, from the first
+    /// one (a silent selftest is silent from its first buffer); a gain that is not a number is
+    /// silence. `render` says how many samples were the decoder's.
+    #[test]
+    fn the_mixer_takes_a_gain_set_while_it_plays_at_its_next_callback() {
+        let (mut prod, mut mix, shared) = mixer(64, 2, 0.0);
+        for v in [0.5f32; 8] {
+            prod.push(v).unwrap();
+        }
+        shared.start();
+        let mut out = [9.0f32; 2];
+        assert_eq!(mix.render(&mut out, 0, 1), 2);
+        assert_eq!(out, [0.0, 0.0], "silent from the first callback");
+        shared.set_gain(1.0);
+        mix.render(&mut out, 0, 2);
+        assert_eq!(out, [0.5, 0.5]);
+        shared.set_gain(0.5);
+        mix.render(&mut out, 0, 3);
+        assert_eq!(out, [0.25, 0.25]);
+        shared.set_gain(f32::NAN);
+        assert_eq!(shared.gain(), 0.0);
+        mix.render(&mut out, 0, 4);
+        assert_eq!(out, [0.0, 0.0]);
+        let mut more = [9.0f32; 6];
+        assert_eq!(mix.render(&mut more, 0, 5), 0, "dry: none of the decoder's");
+    }
+
+    /// 17 §5's speeds: 0.25×–4×, `atempo` one filter for 0.5–2 and chained past it, none at 1×.
+    #[test]
+    fn atempo_chains_past_half_and_twice() {
+        assert!(atempo(1.0).is_empty());
+        assert_eq!(atempo(1.5), ["atempo=1.500000"]);
+        assert_eq!(atempo(2.0), ["atempo=2.000000"]);
+        assert_eq!(atempo(3.0), ["atempo=2.000000", "atempo=1.500000"]);
+        assert_eq!(atempo(4.0), ["atempo=2.000000", "atempo=2.000000"]);
+        assert_eq!(atempo(0.5), ["atempo=0.500000"]);
+        assert_eq!(atempo(0.3), ["atempo=0.500000", "atempo=0.600000"]);
+        assert_eq!(atempo(0.25), ["atempo=0.500000", "atempo=0.500000"]);
+        assert_eq!(atempo(9.0), atempo(4.0), "at most 4×");
+        assert_eq!(atempo(0.1), atempo(0.25), "at least 0.25×");
+        assert!(atempo(f64::NAN).is_empty());
+        assert_eq!(speed_within(f64::INFINITY), 1.0);
+    }
+
+    /// The clock at a speed is timeline time — `speed` times the played time — in each of its
+    /// three ways: the wall clock without sound, the wall clock taken over from a sound that
+    /// stopped (a device gone, a shorter track), and the sound heard.
+    #[test]
+    fn the_clock_runs_at_the_playbacks_speed() {
+        let Some(tools) = tools_or_skip() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v.mp4");
+        generate(
+            &tools,
+            &path,
+            &[
+                "testsrc2=size=160x90:rate=20:duration=3",
+                "sine=frequency=440:duration=3",
+            ],
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
+        );
+        for audio in [false, true] {
+            let mut src = Source::whole(path.clone(), 3.0, Some(((160, 90), 20.0)), audio);
+            src.speed = 2.0;
+            let mut player =
+                Player::start(&tools, &src, 0.5, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
+            assert_eq!(player.speed(), 2.0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while player.started_at.is_none() {
+                assert!(Instant::now() < deadline, "never started");
+                player.pump(Instant::now());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let started = player.started_at.unwrap();
+            let second = Duration::from_secs(1);
+            if audio {
+                // The sound heard — what the output was handed, at its rate — once a tenth of a
+                // second of it has been, twice that on the timeline: the clock read between two
+                // reads of it at one moment (its counters only grow meanwhile).
+                let a = player.audio.as_ref().unwrap();
+                while a.shared.frames_played.load(SeqCst) < 4_800 {
+                    assert!(Instant::now() < deadline, "never heard");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let now = Instant::now();
+                let before = a.heard(now);
+                let clock = player.clock(now);
+                let after = a.heard(now);
+                assert!(before >= 0.05, "heard {before}");
+                assert!(
+                    0.5 + 2.0 * before - 1e-9 <= clock && clock <= 0.5 + 2.0 * after + 1e-9,
+                    "{clock} for {before}–{after} s heard"
+                );
+            } else {
+                assert!((player.clock(started + second) - 2.5).abs() < 1e-9);
+            }
+            player.wall = Some((started, 1.25));
+            assert!((player.clock(started + second / 4) - 1.75).abs() < 1e-9);
+        }
+        let mut src = Source::whole(path, 3.0, Some(((160, 90), 20.0)), true);
+        src.speed = 9.0;
+        let player = Player::start(&tools, &src, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
+        assert_eq!(player.speed(), 4.0, "at most 4×");
     }
 
     #[test]

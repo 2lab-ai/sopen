@@ -521,8 +521,8 @@ pub fn render_and_publish(
 pub fn edit_notes(plan: &ExportPlan, probe: &Probe, spec: &EditSpec) -> Vec<String> {
     let mut notes = plan.notes.clone();
     let _ = spec;
-    if probe.chapters > 0 {
-        let n = probe.chapters;
+    if !probe.chapters.is_empty() {
+        let n = probe.chapters.len();
         notes.push(format!(
             "{n} chapter{} not kept (the edit moves them)",
             if n == 1 { "" } else { "s" }

@@ -8,7 +8,8 @@ tags: [sopen, spec, xtools, viewer, encoding]
 
 Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on main
 ([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
-2026-12-02), VW-orient's image and video turn (§4a) and PL-display's display keys (§4a, 17 §4). Still open ([`xtools/loop.md`](xtools/loop.md)):
+2026-12-02), VW-orient's image and video turn (§4a), PL-display's display keys (§4a, 17 §4) and
+PL-transport's player keys (§4a, 17 §5). Still open ([`xtools/loop.md`](xtools/loop.md)):
 VM-9 (09's WV-F) and VM-D0.
 §2–§7 are the contract: the model of which views a file has, which key means what, what a switch
 keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
@@ -127,8 +128,9 @@ inferred, not read in code or measured. What it amends in 01, 04, 06, 07, the RE
 ## 4a. The picture's view: full screen, contain and fill, zoom, the folder's images
 
 Extensions of scope item 12 ([`17-player.md`](17-player.md)), each landing with its 17 §9 unit: moving the
-window or its full screen to another display is built (PL-display, below); full screen across all of them
-and the video view's player features are planned.
+window or its full screen to another display (PL-display, below), full screen across all of them
+(PL-span) and the volume, mute, chapters, start / end and speed (PL-transport, below) are built; the
+other player features of 17 §5 are planned.
 
 Scope item 10 of [`xtools/ssot.md`](xtools/ssot.md) — owner messages 33, 35 and 39, read there verbatim,
 with their readings — in the image window and the media window, each as a window of its own and as the
@@ -211,6 +213,22 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   nor after a play that never went on from where it started. **`Shift+L`** (mpv's loop-file key; `L`
   turns) turns it off and on, said on the status row (`loop off`, `loop on`); off, playback stops at the
   last frame. A sound alone does not loop until `Shift+L` (message 35 names video).
+- **The player's keys** (PL-transport, 17 §5, scope item 12) in the media window — a video's and a
+  sound's, a window of its own or the browser's view 1, and a video's view in a terminal (10 §8) — each
+  with exactly its modifiers: **↑ / ↓** the volume 5 % a press (a held key steps on), 0–100 %, heard at
+  once (the output's gain, no restart) and kept for the run, across files and windows; **`Shift+M`** the
+  mute, the window's — and so **`M` is exact now**: Mono → Stereo is `M` alone (a held one toggles once),
+  never Shift+M (a behaviour change with its own test); **PgUp / PgDn** the chapter before / the next,
+  named `chapter 3/12 — Title` (17 §3 rule 2: each chapter's time into the file mapped through the edit
+  list's pieces, at each place its frame plays, none where it was removed; numbered among those listed;
+  more than 5 s into a chapter PgUp goes back to its start; before the first, the start; past the last,
+  as End), a file with none 60 s back / on (past the end, as End); **Home / End** the first and the last frame — End stops
+  playback there; **`[ ] { } \`** (or `₩`) the speed, read from the typed text in both backends (17 §3
+  rule 5): ×0.9, ×1.1, ×0.5, ×2, back to 1×, 0.25×–4×, `speed 1.5×` on the status row; while playing a
+  change starts the playback again at the playhead through `play()`. The status row says each; the info
+  row (and a terminal's status row, 10 §8) keeps `speed 1.5×`, `volume 80 %` or `muted` while they are
+  not the file's own. None is an edit: Save and Export write what they wrote (17 §3 rule 1; Save's
+  bytes tested).
 - **`R` / `L` turn the image** a quarter clockwise / counter-clockwise (VW-orient, messages 35–38) — in a
   window of its own, as the browser's view 1, full screen or not, and pressed while it loads, once it is
   whole. In a terminal the image view runs the same keys and its picture region is made again on a turn

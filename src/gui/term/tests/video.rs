@@ -1345,3 +1345,276 @@ fn x7_video_every_protocol_draws_the_frame() {
         }
     }
 }
+
+/// The index a frame whose grey is its index × 2 carries ([`fixtures::chaptered`],
+/// [`ten_seconds`]).
+fn index_of_2n(rgba: &[u8]) -> i64 {
+    (f64::from(rgba[0]) / 2.0).round() as i64
+}
+
+/// 10 s of 160 × 90 at 10 fps whose frame `n` is grey `2n` (FFV1, lossless) with a tone (PCM):
+/// long enough that no playback of a test reaches its end, and loops, on a slow runner too.
+fn ten_seconds(dir: &Path) -> Option<PathBuf> {
+    let tools = fixtures::tools()?;
+    let path = dir.join("ten.mkv");
+    let picture = "color=black:s=160x90:r=10:d=10,format=rgb24,geq=r='2*N':g='2*N':b='2*N'";
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        picture,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=10",
+        "-c:v",
+        "ffv1",
+        "-pix_fmt",
+        "bgr0",
+        "-c:a",
+        "pcm_s16le",
+    ];
+    fixtures::make(&tools, &args, &path);
+    Some(path)
+}
+
+/// `win`'s status row in the last pass's screen of `bytes` (the row that names the file).
+fn status_row(bytes: &Bytes, (cols, rows): (u16, u16)) -> String {
+    let vt = bytes.vt(cols, rows);
+    vt.row(row_with(&vt, rows, "160×90"))
+}
+
+/// PL-transport in the terminal (17 §7 A3, 10 §8): the player's keys as the terminal sends them
+/// act on a local screen as in the window — ↓ the volume (heard at once: the output's gain, no
+/// restart), Shift+M (`M` with Shift) the mute, the speed's characters (a restart at the playhead
+/// through `play()`, the mute carried into it), Home (on from the start), End (the last frame,
+/// stopped), PgUp (no chapters: 60 s back, the start) — each said on the status row, where the
+/// speed and the volume then stay (17 §6). Its sound goes to a recorder, never a device.
+#[test]
+fn x7_video_transport_keys_on_a_local_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = ten_seconds(tmp.path()) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let size = (100, 20);
+    let (mut b, _tape, bytes) = video_backend(size.0, size.1, Some(Screen::Local));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    let space = pressed(&mut b, KeyCode::Char(' '));
+    passes(&mut b, &mut win, space, gap, |_, w| w.player().is_some());
+    let down = pressed(&mut b, KeyCode::Down);
+    passes(&mut b, &mut win, down, gap, |_, w| w.sound().1 == 95);
+    assert_eq!((win.playing(), win.plays()), (Some((1.0, Some(0.95))), 1));
+    assert!(status_row(&bytes, size).contains("volume 95 %"));
+    let shift_m = b.take(&key(KeyCode::Char('M'), KeyModifiers::SHIFT)).0;
+    passes(&mut b, &mut win, shift_m, gap, |_, w| w.sound().2);
+    assert_eq!((win.playing(), win.plays()), (Some((1.0, Some(0.0))), 1));
+    assert!(status_row(&bytes, size).contains("muted"));
+    // The speed: `[` ×0.9 — a restart at the playhead, still muted — then the others, `{` as the
+    // terminal sends it (no Shift), `₩` alone as text.
+    let cases = [
+        ('[', 0.9, "speed 0.9×"),
+        ('{', 0.45, "speed 0.45×"),
+        ('}', 0.9, "speed 0.9×"),
+        (']', 0.99, "speed 0.99×"),
+        ('\\', 1.0, "speed 1×"),
+        ('}', 2.0, "speed 2×"),
+        ('₩', 1.0, "speed 1×"),
+    ];
+    for (k, (c, speed, said)) in cases.into_iter().enumerate() {
+        let typed = pressed(&mut b, KeyCode::Char(c));
+        passes(&mut b, &mut win, typed, gap, |_, w| {
+            (w.sound().0 - speed).abs() < 1e-9
+        });
+        let playing = win.playing().unwrap();
+        assert!((playing.0 - speed).abs() < 1e-9, "{c}: {playing:?}");
+        assert_eq!(
+            playing.1,
+            Some(0.0),
+            "{c}: muted from the restart's first sample"
+        );
+        assert_eq!(win.plays(), 2 + k, "{c}: started again");
+        assert_eq!(win.status(), (said.to_string(), false));
+    }
+    let home = pressed(&mut b, KeyCode::Home);
+    let plays = win.plays();
+    passes(&mut b, &mut win, home, gap, |_, w| w.plays() > plays);
+    assert!(win.player().is_some(), "Home: on from the start");
+    let end = pressed(&mut b, KeyCode::End);
+    passes(&mut b, &mut win, end, gap, |_, w| {
+        w.player().is_none() && w.frame_ready()
+    });
+    assert_eq!(win.playhead(), win.ends().1);
+    assert_eq!(
+        index_of_2n(win.shown().unwrap().1),
+        99,
+        "the last frame, stopped"
+    );
+    let page_up = pressed(&mut b, KeyCode::PageUp);
+    passes(&mut b, &mut win, page_up, gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some_and(|(_, f)| index_of_2n(f.pixels.as_raw()) == 0)
+    });
+    assert_eq!(win.playhead(), 0.0, "60 s back: the start");
+    assert!(
+        status_row(&bytes, size).contains("muted"),
+        "kept on the row"
+    );
+    assert_eq!(
+        output.opens.load(std::sync::atomic::Ordering::SeqCst),
+        win.plays() as u64
+    );
+}
+
+/// 17 §7 A5 (rule 3, 10 §8): on a remote screen none of the player's keys starts anything — no
+/// player, no audio output opened: the volume, the mute and the speed change nothing and say
+/// `F12 plays it in the window`, as Space does; PgDn (60 s on), Home and End move the paused
+/// frame.
+#[test]
+fn x7_video_transport_a5_a_remote_screen_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = indexed(tmp.path(), (160, 90), true) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let (mut b, _tape, _bytes) = video_backend(100, 20, Some(Screen::Remote));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    let heard = [
+        plain(KeyCode::Up),
+        plain(KeyCode::Down),
+        key(KeyCode::Char('M'), KeyModifiers::SHIFT),
+        plain(KeyCode::Char('[')),
+        plain(KeyCode::Char(']')),
+        plain(KeyCode::Char('{')),
+        plain(KeyCode::Char('}')),
+        plain(KeyCode::Char('\\')),
+        plain(KeyCode::Char('₩')),
+        plain(KeyCode::Char(' ')),
+    ];
+    for ev in heard {
+        // Each key's own line: the row emptied before it.
+        win.clear_status();
+        let events = b.take(&ev).0;
+        passes(&mut b, &mut win, events, gap, |_, w| {
+            !w.status().0.is_empty()
+        });
+        assert_eq!(
+            win.status(),
+            (PLAYS_IN_THE_WINDOW.to_string(), false),
+            "{ev:?}"
+        );
+        assert_eq!(win.sound(), (1.0, 100, false), "{ev:?}: nothing changed");
+    }
+    for (code, index) in [
+        (KeyCode::PageDown, 59),
+        (KeyCode::Home, 0),
+        (KeyCode::End, 59),
+    ] {
+        let events = pressed(&mut b, code);
+        passes(&mut b, &mut win, events, gap, |b, w| {
+            w.frame_ready()
+                && video_region(b).is_some_and(|(_, f)| index_of(f.pixels.as_raw()) == index)
+        });
+    }
+    let till = Instant::now() + Duration::from_millis(300);
+    passes(
+        &mut b,
+        &mut win,
+        vec![],
+        Duration::from_millis(20),
+        |_, _| Instant::now() > till,
+    );
+    assert_eq!((win.plays(), win.player()), (0, None), "no player started");
+    assert_eq!(output.opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// 17 §7 A4 and A9 in the terminal: PgDn / PgUp go between a file's chapters — its timestamps
+/// from 2 s on, each chapter at its time into the file — named on the status row with the frame
+/// of each on screen; `{` as the terminal sends it (its key with no Shift, and its text) halves
+/// the speed, and so does its text alone; `₩` gives 1× again.
+#[test]
+fn x7_video_transport_chapters_and_the_typed_speed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = fixtures::chaptered(tmp.path()) else {
+        return;
+    };
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Null);
+    let size = (100, 20);
+    let (mut b, _tape, bytes) = video_backend(size.0, size.1, Some(Screen::Local));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    let steps = [
+        (KeyCode::PageDown, "chapter 2/3 — Two", 30),
+        (KeyCode::PageDown, "chapter 3/3 — Three", 75),
+        (KeyCode::PageUp, "chapter 2/3 — Two", 30),
+    ];
+    for (code, said, index) in steps {
+        let events = pressed(&mut b, code);
+        passes(&mut b, &mut win, events, gap, |b, w| {
+            w.frame_ready()
+                && video_region(b).is_some_and(|(_, f)| index_of_2n(f.pixels.as_raw()) == index)
+        });
+        assert_eq!(win.status(), (said.to_string(), false));
+        assert!(status_row(&bytes, size).contains(said), "{said}");
+    }
+    let curly = pressed(&mut b, KeyCode::Char('{'));
+    let no_shift = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::OpenCurlyBracket, pressed: true, modifiers, .. } if !modifiers.shift);
+    assert!(curly.iter().any(no_shift), "its key, no Shift: {curly:?}");
+    assert!(curly.contains(&egui::Event::Text("{".into())), "its text");
+    passes(&mut b, &mut win, curly, gap, |_, w| w.sound().0 == 0.5);
+    assert!(status_row(&bytes, size).contains("speed 0.5×"));
+    let alone = vec![egui::Event::Text("{".into())];
+    passes(&mut b, &mut win, alone, gap, |_, w| w.sound().0 == 0.25);
+    let won = pressed(&mut b, KeyCode::Char('₩'));
+    assert_eq!(won, [egui::Event::Text("₩".into())], "text alone");
+    passes(&mut b, &mut win, won, gap, |_, w| w.sound().0 == 1.0);
+    assert_eq!(win.plays(), 0);
+}
+
+/// The player's keys in a video's view in the browser (10 §8): the browser's viewer keys and its
+/// key hooks in front of the window take none of them — `[` and `{` as the terminal sends them,
+/// ↑ and PgDn reach the view: its status row says the volume and keeps the speed, its clock at
+/// the last frame (no chapters: 60 s on, past the end, as End). Nothing plays (the browser's
+/// window has the device: no Space).
+#[test]
+fn x7_video_transport_keys_in_the_browsers_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("videos");
+    std::fs::create_dir_all(&root).unwrap();
+    if indexed(&root, (160, 90), false).is_none() {
+        return;
+    }
+    let fx = kitty::browser_on(tmp, root);
+    let keys = vec![
+        plain(KeyCode::Down),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Char('[')),
+        plain(KeyCode::Char('{')),
+        // At 100 % already: the run's volume stays where every other test has it.
+        plain(KeyCode::Up),
+        plain(KeyCode::PageDown),
+    ];
+    let (_b, _tape, bytes) = kitty::picture_run(&fx, keys);
+    let text = bytes.text();
+    let mut vt = Vt::new(100, 30);
+    vt.feed(&text.as_bytes()[..text.rfind(LEAVE).unwrap()]);
+    let screen = vt.text();
+    let status = vt.row(row_with(&vt, 30, "160×90"));
+    assert!(
+        status.contains("volume 100 %") && status.contains("speed 0.45×"),
+        "the status row: {status:?}\n{screen}"
+    );
+    assert!(
+        screen.contains("0:01.97 / 0:02.00"),
+        "at the last frame:\n{screen}"
+    );
+}

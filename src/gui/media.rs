@@ -111,7 +111,8 @@ pub(crate) const CROP_AND_CUT_IN_THE_WINDOW: &str = "crop and cut: F12 in the wi
 /// machine; the window plays it.
 pub(crate) const PLAYS_IN_THE_WINDOW: &str = "F12 plays it in the window";
 /// The media window's keys that are not F-keys, for its key help (F1, 08 §4a): a video's view
-/// keys first, then playback's. `one`: a window of its own (1 is 100 % there). One text in both
+/// keys first, then playback's — the player's of 17 §5 among them, each one a terminal delivers
+/// too (none window-only). `one`: a window of its own (1 is 100 % there). One text in both
 /// backends (T27): Space's two meanings, a terminal's on a remote screen [`PLAYS_IN_THE_WINDOW`]
 /// (X7-video).
 fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
@@ -128,6 +129,20 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
             ),
             ("Shift+L", "Loop on, off (a video loops by default)"),
             ("← → · Shift · Alt", "Back, on 1 s · 5 s · a frame"),
+            (
+                "PgUp · PgDn",
+                "The chapter before, the next (none: back, on 60 s)",
+            ),
+            (
+                "Home · End",
+                "The first frame, the last (playing stops there)",
+            ),
+            ("↑ · ↓", "Volume up, down 5 % (0–100 %, for the run)"),
+            ("Shift+M", "Mute on, off (M alone: Mono → Stereo)"),
+            (
+                "[ · ] · { · } · \\",
+                "Speed ×0.9 · ×1.1 · ×0.5 · ×2 · 1× again (\\ or ₩; 0.25×–4×)",
+            ),
             ("I · O", "The selection starts, ends at the playhead"),
             ("E", "Export In–Out (and the crop) into a new file"),
         ]
@@ -155,6 +170,56 @@ const FRAME_CACHE_BYTES: usize = 64 << 20;
 
 /// Media windows made, and files a window read again (a Save landed): [`MediaWindow::made`].
 static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The playback volume, in percent (17 §5, PL-transport: 0–100, kept for the run — across the
+/// files and windows of this process): every media window's, unless a test gives one its own
+/// ([`MediaWindow::volume`]).
+static VOLUME: AtomicU32 = AtomicU32::new(100);
+/// What one press of ↑ or ↓ changes the volume by, in percent.
+const VOLUME_STEP: i64 = 5;
+/// PgUp / PgDn on a file without chapters: back and on by this much (seconds).
+const NO_CHAPTERS_STEP: f64 = 60.0;
+/// PgUp more than this far (seconds) into a chapter goes back to its start; within it, to the
+/// chapter before (mpv's `chapter-seek-threshold`): pressed again while it plays, it never
+/// lands on the same chapter.
+const CHAPTER_BACK: f64 = 5.0;
+/// What the speed's typed keys are (17 §5): `[` `]` ×0.9 / ×1.1, `{` `}` ×0.5 / ×2, `\` back to
+/// 1× — and `₩`, which a Korean layout types where `\` is.
+const SPEED_KEYS: [char; 6] = ['[', ']', '{', '}', '\\', '₩'];
+
+/// The status row's word for `speed`: `speed 1.5×`, two decimals at most.
+fn speed_words(speed: f64) -> String {
+    let n = format!("{speed:.2}");
+    format!("speed {}×", n.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// The speed's typed characters of the pass, in order, each taken out of the text it came in
+/// (17 §3 rule 5: punctuation is read from the text both backends send — `{` comes with Shift
+/// in the window and without it in a terminal, a layout may type `[` with Option — and what an
+/// input method commits, as the browser's keys read it). None while a text field has the typing.
+fn typed_speed(ctx: &egui::Context) -> Vec<char> {
+    if ctx.egui_wants_keyboard_input() {
+        return Vec::new();
+    }
+    ctx.input_mut(|i| {
+        let mut typed = Vec::new();
+        i.events.retain_mut(|e| {
+            let (egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))) = e
+            else {
+                return true;
+            };
+            text.retain(|c| {
+                let speed = SPEED_KEYS.contains(&c);
+                if speed {
+                    typed.push(c);
+                }
+                !speed
+            });
+            !text.is_empty()
+        });
+        typed
+    })
+}
 
 /// A number no media window of this process had before ([`MADE`]).
 fn made() -> u64 {
@@ -410,11 +475,11 @@ impl Media {
             .as_ref()
             .map(|(_, _, plan)| plan.notes.clone())
             .unwrap_or_default();
-        if self.probe.chapters > 0 {
+        let chapters = self.probe.chapters.len();
+        if chapters > 0 {
             self.notes.push(format!(
-                "{} chapter{} not kept by an edited Save or Export (the edit moves them)",
-                self.probe.chapters,
-                if self.probe.chapters == 1 { "" } else { "s" }
+                "{chapters} chapter{} not kept by an edited Save or Export (the edit moves them)",
+                if chapters == 1 { "" } else { "s" }
             ));
         }
     }
@@ -2143,6 +2208,14 @@ struct MediaWindow {
     /// decode not of its choosing (the window's, before the switch back) is replaced at once.
     region_px: Option<(u32, u32)>,
     terminal_decode: Option<(u32, u32)>,
+    /// How many times as fast playback goes (17 §5: `[ ] { } \`, 0.25×–4×) — this window's,
+    /// never an edit: Save and Export write what they write at 1×.
+    speed: f64,
+    /// The sound muted (Shift+M) — this window's; the volume is the run's.
+    muted: bool,
+    /// Where the volume is kept, in percent: the process's [`VOLUME`] (tests give a window one
+    /// of its own, so tests running at once do not move each other's).
+    volume: &'static AtomicU32,
 }
 
 /// A generation written in the background: the revision it holds, and the journal it kept them in
@@ -2214,6 +2287,9 @@ impl MediaWindow {
             term_frame: None,
             region_px: None,
             terminal_decode: None,
+            speed: 1.0,
+            muted: false,
+            volume: &VOLUME,
             save_off,
             at_revision: false,
             write_soon: false,
@@ -2627,7 +2703,7 @@ impl MediaWindow {
     }
 
     /// What a playback from timeline tick `from` reads: the edit list's pieces of the source from
-    /// there, its picture at the decode size, its sound.
+    /// there, its picture at the decode size, its sound, at the window's speed.
     fn play_source(&self, from: Tick) -> playback::Source {
         let (tl, media) = (&self.timeline, &self.media);
         let pieces: Vec<Piece> = tl
@@ -2645,6 +2721,23 @@ impl MediaWindow {
             audio: media.has_audio,
             pieces,
             stereo: tl.stereo(),
+            speed: self.speed,
+        }
+    }
+
+    /// What the sound is multiplied by: the volume, 0 muted (17 §5).
+    fn level(&self) -> f32 {
+        match self.muted {
+            true => 0.0,
+            false => self.volume.load(SeqCst).min(100) as f32 / 100.0,
+        }
+    }
+
+    /// The playback's gain as [`MediaWindow::level`] says now — at once, no restart (the
+    /// volume may have been changed in another window of the run).
+    fn sync_gain(&self) {
+        if let Some(player) = &self.player {
+            player.set_gain(self.level());
         }
     }
 
@@ -2676,7 +2769,7 @@ impl MediaWindow {
             src.video.map(|(size, _)| size),
             if src.audio { "to the output" } else { "none" }
         );
-        match Player::start(&media.tools, &src, t0, 1.0, self.sink, wake) {
+        match Player::start(&media.tools, &src, t0, self.level(), self.sink, wake) {
             Ok(player) => {
                 self.player = Some(player);
                 self.played_from = t0;
@@ -4952,7 +5045,8 @@ impl MediaWindow {
     /// The status row in cells (X7-video), as the image's (TP-kitty): one line of parts, `·`
     /// between — on a remote screen the screen's line first ([`super::term::screen::InForce::
     /// line`]: nothing else says it, 10 §8), then the status text (the audio note, a Save's
-    /// result, [`PLAYS_IN_THE_WINDOW`]), what the file is ([`MediaWindow::about`]), the
+    /// result, [`PLAYS_IN_THE_WINDOW`]), what the file is ([`MediaWindow::about`]), the speed and
+    /// the volume where they are not the file's ([`MediaWindow::playing_words`], 17 §6), the
     /// rectangle and the unsaved edits with where they are kept — each part in its own colour:
     /// the screen's line in the text's, never the error's; a local screen's is not named.
     fn status_cells(&self, ui: &mut egui::Ui, screen: Option<super::term::screen::InForce>) {
@@ -4966,6 +5060,8 @@ impl MediaWindow {
             parts.push((self.status.text.clone(), colour));
         }
         parts.push((self.about(), p.text));
+        // The speed and the volume (17 §6), where they are not as the file is.
+        parts.extend(self.playing_words().into_iter().map(|w| (w, p.text)));
         if let Some([x, y, w, h]) = self.crop() {
             parts.push((format!("crop {x},{y} {w}×{h}"), p.text));
         }
@@ -5083,7 +5179,8 @@ impl MediaWindow {
         if plain_key(ctx, Key::Delete) || plain_key(ctx, Key::Backspace) {
             self.remove(ctx, false);
         }
-        if plain_key(ctx, Key::M) {
+        // `M` exactly — Shift+M is the mute (17 §5) — and a held one toggles once.
+        if zoom::pressed_once(ctx, Key::M, egui::Modifiers::NONE) {
             self.toggle_stereo(ctx);
         }
         // Esc: a running export's Cancel first, then a running Save's stop, then the crop
@@ -5122,6 +5219,195 @@ impl MediaWindow {
             self.moved(t);
             self.seek(ctx, t);
         }
+        self.player_keys(ctx);
+    }
+
+    /// The player's keys (17 §5, PL-transport), each with exactly its modifiers: ↑ / ↓ the volume
+    /// (a held key steps on), Shift+M the mute, PgUp / PgDn the chapters, Home / End the first
+    /// and the last frame, and the speed's typed characters ([`typed_speed`]).
+    fn player_keys(&mut self, ctx: &egui::Context) {
+        let none = egui::Modifiers::NONE;
+        let presses =
+            |key: Key| std::iter::from_fn(move || zoom::exactly(ctx, key, none).then_some(()));
+        let volume = presses(Key::ArrowUp).count() as i64 - presses(Key::ArrowDown).count() as i64;
+        if volume != 0 {
+            self.step_volume(ctx, volume);
+        }
+        if zoom::pressed_once(ctx, Key::M, egui::Modifiers::SHIFT) {
+            self.toggle_mute(ctx);
+        }
+        for _ in presses(Key::PageUp) {
+            self.chapter(ctx, false);
+        }
+        for _ in presses(Key::PageDown) {
+            self.chapter(ctx, true);
+        }
+        if zoom::exactly(ctx, Key::Home, none) {
+            self.jump(ctx, 0.0, None);
+        }
+        if zoom::exactly(ctx, Key::End, none) {
+            self.stop_at_the_end(ctx);
+        }
+        for c in typed_speed(ctx) {
+            let speed = match c {
+                '[' => self.speed * 0.9,
+                ']' => self.speed * 1.1,
+                '{' => self.speed * 0.5,
+                '}' => self.speed * 2.0,
+                _ => 1.0,
+            };
+            self.set_speed(ctx, speed);
+        }
+    }
+
+    /// Whether a key that changes what is heard has nothing to change here (17 §6): on a remote
+    /// screen nothing plays — it says so, as Space does, and changes nothing.
+    fn plays_elsewhere(&mut self, ctx: &egui::Context) -> bool {
+        let remote = on_a_remote_screen(ctx);
+        if remote {
+            self.status = Status::info(PLAYS_IN_THE_WINDOW);
+        }
+        remote
+    }
+
+    /// ↑ / ↓: the run's volume `steps` × 5 % up (down where negative), 0–100 %, heard at once.
+    fn step_volume(&mut self, ctx: &egui::Context, steps: i64) {
+        if self.plays_elsewhere(ctx) {
+            return;
+        }
+        let now = i64::from(self.volume.load(SeqCst));
+        let next = (now + steps * VOLUME_STEP).clamp(0, 100) as u32;
+        self.volume.store(next, SeqCst);
+        self.sync_gain();
+        self.status = Status::info(match self.muted {
+            true => format!("volume {next} % — muted"),
+            false => format!("volume {next} %"),
+        });
+    }
+
+    /// Shift+M: the sound muted, or heard again at the volume — at once.
+    fn toggle_mute(&mut self, ctx: &egui::Context) {
+        if self.plays_elsewhere(ctx) {
+            return;
+        }
+        self.muted = !self.muted;
+        self.sync_gain();
+        self.status = Status::info(match self.muted {
+            true => "muted".to_string(),
+            false => format!("volume {} %", self.volume.load(SeqCst)),
+        });
+    }
+
+    /// The speed `speed` (within 0.25×–4×): a playback starts again at the playhead through
+    /// [`MediaWindow::play`] (17 §3 rule 3), the status row says it after. A key that leaves it
+    /// as it is (`}` at 4×, `\` at 1×) only says it: no restart, no gap in the sound.
+    fn set_speed(&mut self, ctx: &egui::Context, speed: f64) {
+        if self.plays_elsewhere(ctx) {
+            return;
+        }
+        let speed = playback::speed_within(speed);
+        let changed = speed != self.speed;
+        self.speed = speed;
+        if let Some(player) = self.player.take_if(|_| changed) {
+            self.marks.t = player.clock(Instant::now()).min(self.length());
+            drop(player);
+            self.play(ctx);
+            if self.player.is_none() {
+                // It could not start again: what is said is why.
+                return;
+            }
+        }
+        self.status = Status::info(speed_words(self.speed));
+    }
+
+    /// The file's chapters on the timeline (17 §3 rule 2), in its order: each one's start —
+    /// its source time, the first tick at or after it; one that starts before the file's first
+    /// sample (an MP3's encoder delay puts the file's start after a chapter at 0) starts at it,
+    /// tick 0 — at every place that tick plays ([`timeline::places`]: none where it was removed),
+    /// with its title; one a tick: of those at one tick, the one that starts last, which is the
+    /// one playing there.
+    fn chapters(&self) -> Vec<(Tick, Option<String>)> {
+        let (tl, origin) = (&self.timeline, self.media.origin());
+        let mut out: Vec<(Tick, f64, Option<String>)> = Vec::new();
+        for c in &self.media.probe.chapters {
+            let Some(start) = c.start else { continue };
+            let tick = (((start - origin) * tl.rate - 1e-6).ceil() as Tick).max(0);
+            let places = timeline::places(tl.clips(), tick);
+            out.extend(places.into_iter().map(|at| (at, start, c.title.clone())));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        out.dedup_by_key(|(at, ..)| *at);
+        out.into_iter().map(|(at, _, title)| (at, title)).collect()
+    }
+
+    /// PgDn (`next`) or PgUp: the next chapter on the timeline, or back to the start of the one
+    /// the playhead is in — the one before it within [`CHAPTER_BACK`] of its start — named on the
+    /// status row; before the first, the start; past the last, as End. A file with none: 60 s on
+    /// (past the end, as End) or back.
+    fn chapter(&mut self, ctx: &egui::Context, next: bool) {
+        let list = self.chapters();
+        if list.is_empty() {
+            let step = if next {
+                NO_CHAPTERS_STEP
+            } else {
+                -NO_CHAPTERS_STEP
+            };
+            let t = self.marks.t + step;
+            // On past the end: as End, as past the last chapter.
+            if next && t >= self.length() {
+                return self.stop_at_the_end(ctx);
+            }
+            return self.jump(ctx, t, None);
+        }
+        let here = self.timeline.tick(self.marks.t);
+        let target = match next {
+            true => list.iter().position(|(at, _)| *at > here),
+            false => match list.iter().rposition(|(at, _)| *at <= here) {
+                Some(k) if self.marks.t - self.timeline.secs(list[k].0) > CHAPTER_BACK => Some(k),
+                Some(k) => k.checked_sub(1),
+                None => None,
+            },
+        };
+        let words = |k: usize| {
+            let n = format!("chapter {}/{}", k + 1, list.len());
+            match &list[k].1 {
+                Some(title) => format!("{n} — {title}"),
+                None => n,
+            }
+        };
+        match target {
+            Some(k) => self.jump(ctx, self.timeline.secs(list[k].0), Some(words(k))),
+            None if next => self.stop_at_the_end(ctx),
+            None => {
+                let first = (list[0].0 == 0).then(|| words(0));
+                self.jump(ctx, 0.0, first)
+            }
+        }
+    }
+
+    /// The playhead to `t` by a key (PgUp / PgDn, Home) as ← / → move it — a playback goes on
+    /// from there — and `said` on the status row after it (unless the playback could not start
+    /// again: then why).
+    fn jump(&mut self, ctx: &egui::Context, t: f64, said: Option<String>) {
+        let t = t.clamp(0.0, self.length());
+        let playing = self.player.is_some();
+        self.moved(t);
+        self.seek(ctx, t);
+        if let Some(said) = said.filter(|_| !playing || self.player.is_some()) {
+            self.status = Status::info(said);
+        }
+    }
+
+    /// End (and PgDn past the last chapter): the last frame, where playback stops — played from
+    /// there it would end at once, and a loop would take it to the start.
+    fn stop_at_the_end(&mut self, ctx: &egui::Context) {
+        let last = self.timeline.secs((self.timeline.len() - 1).max(0));
+        if self.player.take().is_some() && self.audio_only() {
+            // As a pause: a stopped sound waits for nothing new at its place.
+            self.unasked();
+        }
+        self.moved(last);
+        self.seek(ctx, last);
     }
 
     /// The stretches of the timeline (seconds) whose source the waveform's decode has not read
@@ -5574,6 +5860,22 @@ impl MediaWindow {
         }
     }
 
+    /// How it plays where that is not as the file is (17 §5, §6), for the info row and a
+    /// terminal's status row: `speed 1.5×` off 1×, `muted`, or `volume 80 %` below 100 %.
+    fn playing_words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if (self.speed - 1.0).abs() > 1e-9 {
+            words.push(speed_words(self.speed));
+        }
+        let volume = self.volume.load(SeqCst);
+        if self.muted {
+            words.push("muted".to_string());
+        } else if volume < 100 {
+            words.push(format!("volume {volume} %"));
+        }
+        words
+    }
+
     /// One line whatever it says (see [`super::one_line`]): the frame below must not move.
     fn info(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -5590,6 +5892,11 @@ impl MediaWindow {
                 true => "loop on",
                 false => "loop off",
             });
+            // The speed and the sound where they are not as the file is (17 §5).
+            for words in self.playing_words() {
+                ui.separator();
+                ui.monospace(words);
+            }
             if let Some([x, y, w, h]) = self.crop() {
                 ui.separator();
                 let even = if w % 2 + h % 2 > 0 {
@@ -6028,6 +6335,8 @@ impl super::Window for MediaWindow {
         }
         // A display a move went to is named for a while (17 §4).
         super::display::expire(&ctx, &mut self.status);
+        // The run's volume, which another window may have changed (17 §5).
+        self.sync_gain();
         self.pump(&ctx);
         self.reading(&ctx);
         // A sound's first peaks are its first content on screen.
@@ -6537,7 +6846,25 @@ impl TestWindow {
             Vec::new(),
         );
         win.sink = sink;
+        // A volume of its own: tests run at once in one process.
+        win.volume = Box::leak(Box::new(AtomicU32::new(100)));
         TestWindow(win)
+    }
+
+    /// The window's speed, the run's volume (percent) and whether it is muted.
+    pub(crate) fn sound(&self) -> (f64, u32, bool) {
+        (self.0.speed, self.0.volume.load(SeqCst), self.0.muted)
+    }
+
+    /// The playback's speed and the gain its output applies now (none without sound).
+    pub(crate) fn playing(&self) -> Option<(f64, Option<f32>)> {
+        (self.0.player.as_ref()).map(|p| (p.speed(), p.gain()))
+    }
+
+    /// The timeline's length (seconds) and the time of its last frame.
+    pub(crate) fn ends(&self) -> (f64, f64) {
+        let tl = &self.0.timeline;
+        (self.0.length(), tl.secs(tl.len() - 1))
     }
 
     /// How often playback was started (the audio output is opened there).
@@ -6568,6 +6895,11 @@ impl TestWindow {
     /// The status text and whether it is an error.
     pub(crate) fn status(&self) -> (String, bool) {
         (self.0.status.text.clone(), self.0.status.error)
+    }
+
+    /// The status row emptied, so the next line said is a key's own.
+    pub(crate) fn clear_status(&mut self) {
+        self.0.status = Status::default();
     }
 
     /// Where the window's own (egui) pass drew the frame: none in a terminal.
@@ -6646,6 +6978,9 @@ mod stream_tests;
 
 #[cfg(test)]
 mod turn_tests;
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

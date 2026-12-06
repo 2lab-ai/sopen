@@ -62,6 +62,91 @@ pub(crate) fn clip(tools: &Tools, dst: &Path, (w, h): (u32, u32)) {
     );
 }
 
+/// 4 s of 160 × 90 at 30 fps (FFV1, frame `n` grey `2n`) with PCM sound, whose
+/// timestamps start at 2 s (`-output_ts_offset`), its chapters on that clock — One at 2 s, Two
+/// at 3 s, Three at 4.5 s, so 0, 1 and 2.5 s into the file (17 §7 A4: a chapter read without
+/// the file's start lands elsewhere). Both CI ffmpegs keep them so (measured on 8.0.1 and 9.1),
+/// and both say the file is 6 s long: Matroska's duration is its last timestamp, counted from 0
+/// — the window's timeline is 6 s, its last 2 s the last frame held.
+pub(crate) fn chaptered(dir: &Path) -> Option<PathBuf> {
+    let tools = tools()?;
+    let meta = dir.join("chapters.txt");
+    let chapter = |from: u32, to: u32, title: &str| {
+        format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={from}\nEND={to}\ntitle={title}\n")
+    };
+    let text = [
+        ";FFMETADATA1\n".to_string(),
+        chapter(2000, 3000, "One"),
+        chapter(3000, 4500, "Two"),
+        chapter(4500, 6000, "Three"),
+    ]
+    .concat();
+    std::fs::write(&meta, text).unwrap();
+    let path = dir.join("chaptered.mkv");
+    let picture = "color=black:s=160x90:r=30:d=4,format=rgb24,geq=r='2*N':g='2*N':b='2*N'";
+    let meta = meta.to_str().unwrap();
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        picture,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=4",
+        "-i",
+        meta,
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map_chapters",
+        "2",
+        "-c:v",
+        "ffv1",
+        "-pix_fmt",
+        "bgr0",
+        "-c:a",
+        "pcm_s16le",
+        "-output_ts_offset",
+        "2",
+    ];
+    make(&tools, &args, &path);
+    Some(path)
+}
+
+/// 4 s of a 440 Hz tone as an MP3 (44.1 kHz, LAME) with two chapters, One at 0 and Two at 2 s
+/// (ID3 chapters, as a podcast or an audiobook carries them). The encoder's delay puts the
+/// file's start at 1105 samples, 0.025057 s (measured on 9.1), so One starts before its first
+/// sample.
+pub(crate) fn chaptered_mp3(dir: &Path) -> Option<PathBuf> {
+    let tools = tools()?;
+    let meta = dir.join("mp3-chapters.txt");
+    let text = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n\
+                [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n";
+    std::fs::write(&meta, text).unwrap();
+    let path = dir.join("chaptered.mp3");
+    let meta = meta.to_str().unwrap();
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=4",
+        "-i",
+        meta,
+        "-map_metadata",
+        "1",
+        "-map_chapters",
+        "1",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "4",
+    ];
+    make(&tools, &args, &path);
+    Some(path)
+}
+
 /// `secs` of a 440 Hz tone, mono, 8 kHz (a WAV: its samples are where its time says).
 pub(crate) fn tone(tools: &Tools, dst: &Path, secs: u32) {
     let source = format!("sine=frequency=440:sample_rate=8000:duration={secs}");

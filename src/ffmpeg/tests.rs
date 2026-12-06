@@ -388,7 +388,7 @@ fn probe_json() {
             channels: None,
             sample_rate: None,
             tracks: vec![Track::default()],
-            chapters: 0,
+            chapters: Vec::new(),
             audio_streams: 1,
             dropped: Vec::new(),
         }
@@ -712,14 +712,18 @@ fn depth_reduction_notes() {
     }
 }
 
-/// Every audio track's channels and rate, and the chapter count, come from ffprobe; the first
-/// track's are also the file's.
+/// Every audio track's channels and rate, and the chapters, come from ffprobe; the first
+/// track's are also the file's. A chapter's start is counted from the file's start — ffprobe's
+/// `start_time` less the format's, the clock `-ss` counts on (PL-transport, 17 §3 rule 2) —
+/// with its title; one ffprobe gives no time for is still a chapter (the "not kept" note counts
+/// it), with no start.
 #[test]
 fn probe_reads_each_audio_track_and_the_chapters() {
     let json = r#"{"streams":[
         {"codec_type":"audio","codec_name":"aac","channels":1,"sample_rate":"48000"},
         {"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"44100"}],
-        "chapters":[{"id":0},{"id":1}],"format":{"duration":"2.0"}}"#;
+        "chapters":[{"id":0},{"id":1,"start_time":"11.500000","tags":{"title":"Two"}}],
+        "format":{"duration":"2.0","start_time":"10.000000"}}"#;
     let p = parse_probe(json).unwrap();
     assert_eq!((p.channels, p.sample_rate), (Some(1), Some(48_000)));
     assert_eq!(
@@ -737,7 +741,19 @@ fn probe_reads_each_audio_track_and_the_chapters() {
             }
         ]
     );
-    assert_eq!(p.chapters, 2);
+    assert_eq!(
+        p.chapters,
+        [
+            Chapter {
+                start: None,
+                title: None
+            },
+            Chapter {
+                start: Some(1.5),
+                title: Some("Two".to_string())
+            }
+        ]
+    );
 }
 
 fn span(file: usize, start: f64, len: f64) -> Span {

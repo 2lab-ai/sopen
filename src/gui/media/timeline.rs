@@ -96,6 +96,21 @@ pub fn source_at(clips: &[Clip], t: Tick) -> Tick {
     clips.last().map_or(0, |c| c.end)
 }
 
+/// Where source tick `source` plays on the timeline (17 §3 rule 2: a time the file carries, a
+/// chapter's): once for each clip that holds it — none where it was removed, twice where it was
+/// pasted again — in timeline order.
+pub fn places(clips: &[Clip], source: Tick) -> Vec<Tick> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for c in clips {
+        if (c.start..c.end).contains(&source) {
+            out.push(at + source - c.start);
+        }
+        at += c.len();
+    }
+    out
+}
+
 /// Where each clip starts on the timeline (the boundaries the window draws), the first at 0.
 pub fn starts(clips: &[Clip]) -> Vec<Tick> {
     let mut at = 0;

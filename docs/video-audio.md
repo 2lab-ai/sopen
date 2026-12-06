@@ -21,6 +21,11 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `←` / `→` | move the playhead 1 s (`⇧` 5 s; `⌥`/Alt one frame on video, 10 ms on audio) |
 | `Space` | play / pause the edited timeline |
 | `⇧L` | loop on / off — a video loops by default; off, playback stops at the last frame |
+| `Home` / `End` | the first / the last frame (`End` stops playback there) |
+| `PgUp` / `PgDn` | the previous / next chapter, named on the status row (`chapter 3/12 — Title`): the file's chapters where they are on the edited timeline — one in a removed stretch is skipped. More than 5 s into a chapter, `PgUp` goes back to its start. A file with no chapters: 60 s back / on (on past the end: the last frame, as `End`) |
+| `↑` / `↓` | volume up / down by 5 % (0–100 %), heard at once and kept for the other files you open until sopen ends; the status row says it (`volume 80 %`) |
+| `⇧M` | mute on / off (`M` alone is Mono → Stereo) |
+| `[` `]` · `{` `}` · `\` | speed ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`₩` too, on a Korean layout), 0.25×–4×; the sound keeps its pitch, and picture and sound stay together. The keys are the characters typed, wherever the layout puts them. Speed, volume and mute only change what plays: Save and Export write the same file as without them |
 | `R` / `L` | video: turn the picture 90° clockwise / counter-clockwise — an edit (undo, the unsaved mark); the status row says the turn (`· 90°`). Save writes a turn alone without re-encoding: an MP4's, MOV's or M4V's display matrix (36 bytes of the file, every player turns by it), an MKV's or WebM's roll (a stream copy; VLC, Firefox and Safari ignore it, Export bakes it); a format with no field for a turn (AVI, MPEG-TS) is re-encoded turned, and says so. With other edits the turn is rendered into the picture |
 | `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
 | `N` / `⇧N` | the window — a video's full screen, when it is full screen — to the next / previous display, centred there (shrunk to fit if it is larger); the status row names it for 3 s (`display 2/3 — <name> 3840×2160 ×1.5`). One display: `one display`; on Wayland the desktop moves a window that is not full screen (KDE: Meta+Shift+→); not in a terminal |
@@ -30,12 +35,18 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `⌘X` | cut: the selection goes, the gap closes, and it can be pasted |
 | `Delete` / `Backspace` | remove the selection without keeping it |
 | `⌘V` | paste what was copied or cut at the playhead, or over the selection |
-| `M` | audio, mono file: Mono → Stereo — left and right are both the one channel (`M` again: mono) |
+| `M` | audio, mono file: Mono → Stereo — left and right are both the one channel (`M` again: mono); `M` alone, not `⇧M` (the mute) |
 | `Esc` | leave the span (`⇧F`), then full screen, then clear the crop rectangle, then the selection |
 | `⌘Z` / `⇧⌘Z` | undo / redo |
 | `⌘S` or `F5` | Save: the edit is rendered (video: H.264 + AAC; audio: its own codec) and written over the original in the same format — refused, nothing rendered, if the file changed since it was opened. The original is kept first: a local file as a local backup (path printed); a remote one on its own server, as a hidden hard link beside it (`.<name>.sopen-backup-<time>`, named in the result — not a copy: a program that still has the original open can change it; delete it when you no longer need it). Then the window plays the saved file. `Esc` stops a Save before the original is replaced |
 | `⌥⌘S` or `F7` | Save As: render the edit into a new file on this machine (never over an existing one) |
 | `E` | Export In–Out of the timeline (all of it without a selection) and the crop as `<stem>.cut-<in>-<out>.<ext>` next to the original, and show its remote path; **Cancel** (or `Esc`) stops it and publishes nothing |
+
+A video's view in a terminal (`sopen --tui`) takes the playing keys too — `Home` / `End`, `PgUp` /
+`PgDn`, the volume, the mute and the speed, which its status row keeps showing while they are not
+the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote screen nothing plays: the
+volume, the mute and the speed keys say `F12 plays it in the window` and change nothing, while
+`Home` / `End` and `PgUp` / `PgDn` move the paused frame there.
 
 On video, drag a rectangle on the picture to crop what Export writes (Save writes the edit only,
 never a crop over the original). Cuts land on frame times, so

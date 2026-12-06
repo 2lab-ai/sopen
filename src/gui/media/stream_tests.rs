@@ -408,6 +408,7 @@ fn v16_playback_of_an_edit_fetches_within_its_bound() {
                     })
                     .collect(),
                 stereo: false,
+                speed: 1.0,
             };
             let server = media.input.served().unwrap().server();
             let (stats, again, opened, traced_at) = (
@@ -1221,6 +1222,7 @@ fn v16_every_run_on_a_stream_has_an_owner_that_frees_its_seats() {
             audio: media.has_audio,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let player = Player::start(&held, &src, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         until("the player's decoders hold their seats", || seats() >= 2);
@@ -1317,6 +1319,7 @@ fn v18_an_mp3_seeks_fast_to_play_and_exactly_to_export() {
             audio: true,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let mut player =
             Player::start(&tools, &src, 480.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
@@ -1533,6 +1536,7 @@ fn v19_the_waveform_yields_to_playback() {
             audio: true,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let mut player =
             Player::start(&tools, &src, 480.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
@@ -1756,6 +1760,7 @@ fn every_run_on_a_stream_reads_its_kind_behind_the_whitelist() {
             audio: media.has_audio,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let player = Player::start(&rec, &src, 1.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         // Both decoders have said their command line (a loaded machine starts them slowly).
@@ -1891,6 +1896,7 @@ fn a_stream_cut_short_fails_every_run_with_the_source_s_state() {
             audio: media.has_audio,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let mut player =
             Player::start(&tools, &src, 100.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
@@ -2382,6 +2388,7 @@ fn ffmpeg_s_errors_name_the_file_never_the_stream_s_url() {
             audio: media.has_audio,
             pieces: Vec::new(),
             stereo: false,
+            speed: 1.0,
         };
         let player = Player::start(&bad, &src, 1.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         until("playback fails", || player.error().is_some());

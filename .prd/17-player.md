@@ -7,8 +7,10 @@ tags: [sopen, spec, xtools, player, video, displays]
 # 17 — The player: displays and an mpv-class video viewer
 
 Status: PL-display and PL-span shipped (2026-12-06: §4's `N` / `Shift+N` and `Shift+F`, A1 each; A2
-is the owner's look); the other units of §9 are planned. It extends 08 §4a (full screen, fit, zoom) and
-the media window's keys (08, 04's key table), and 10 §8 for what a terminal does with each feature.
+is the owner's look); PL-transport shipped (2026-12-06: §5's volume, mute, chapters, start / end and
+speed, A3, A4, A5, A8, A9 — §5 "As built"); the other units of §9 are planned. It extends 08 §4a
+(full screen, fit, zoom) and the media window's keys (08, 04's key table), and 10 §8 for what a
+terminal does with each feature.
 Each unit of §9 names the rows of 04, 08 and 10 it rewrites when it lands; until then those rows stand.
 
 Source: `xtools/ssot.md` scope item 12 and owner messages 33–35 (verbatim there). Prior art and
@@ -27,8 +29,8 @@ macOS display behaviour). Code facts below were read on main 150f85b (2026-12-06
 - Message 34: with several displays, use them all at once or move easily to a chosen one — in full
   screen too, researched well; and sopen should be an all-round video player too. **Built:** moving
   the window or its full screen to the next / previous display (PL-display, §4) and the span over
-  every display (PL-span, §4: `Display::Span`). **Not built:** no player feature beyond play, seek
-  ±1 s / ±5 s, frame step and the loop exists (§5's table).
+  every display (PL-span, §4: `Display::Span`), and §5's volume, mute, chapters, start / end and
+  speed (PL-transport, §5 "As built"). **Not built:** the rest of §5's table.
 
 ## 2. The engine (scope item 12: "the player features … that the ffmpeg programs allow")
 
@@ -319,21 +321,21 @@ yet seen, and a defect A2 finds is an F row (visible by default when used).
 
 ## 5. Player features (the video view; a sound's window where it plays)
 
-Keys: taken today (`gui/media.rs:4980-5091`) are F, Esc, Shift+L, R, L, 0, A, 1, +, −, Space, I, O,
-E, M, Delete, Backspace, ←/→ (±1 s), Shift+←/→ (±5 s), Alt+←/→ (±1 frame), Cmd/Ctrl combinations,
-F-keys, and §4's N, Shift+N (PL-display) and Shift+F (PL-span); the viewer takes plain 1, 2, 3, F9,
-Esc/F3, Enter and Insert (`view_keys.rs:105-118`, `:338`, `:355`). J, D, S, T, ↑/↓, PgUp/PgDn and
-Home/End are free in the media window, the image window, the
-browser's viewer rows (`browser/keys.rs:616-624`) and the view keys; the only other M is Cmd+Shift+M
-(a git-panel key, `keys.rs:670`).
+Keys: taken before PL-transport (`gui/media.rs:4980-5091` on 150f85b) were F, Esc, Shift+L, R, L, 0, A,
+1, +, −, Space, I, O, E, M, Delete, Backspace, ←/→ (±1 s), Shift+←/→ (±5 s), Alt+←/→ (±1 frame),
+Cmd/Ctrl combinations, F-keys, and §4's N, Shift+N (PL-display) and Shift+F (PL-span); the viewer takes
+plain 1, 2, 3, F9, Esc/F3, Enter and Insert (`view_keys.rs:105-118`, `:338`, `:355`). PL-transport took
+↑/↓, Shift+M, PgUp/PgDn, Home/End and the typed `[ ] { } \ ₩`; J, D, S and T are free in the media
+window, the image window, the browser's viewer rows (`browser/keys.rs:616-624`) and the view keys; the
+only other M is Cmd+Shift+M (a git-panel key, `keys.rs:670`).
 
 | Feature | Key | What it does | Where |
 |---|---|---|---|
-| Volume | ↑ / ↓ | ±5 %, 0–100 %, on the status row; kept for the run | window, terminal (local), sound |
-| Mute | Shift+M | mute on / off (M, Mono → Stereo, becomes exact so Shift+M is free — a behaviour change with its own test) | window, terminal (local), sound |
-| Chapters | PgUp / PgDn | previous / next chapter (§3.2's timeline times; the status row names it `chapter 3/12 — Title`); a file with none: −/+60 s | window, terminal, sound |
-| Start / end | Home / End | the first / the last frame | window, terminal, sound |
-| Speed | `[` `]` · `{` `}` · `\` (typed) | ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`\`, or `₩`, which a macOS Korean layout types for it [추정: which key types `₩` there is not checked]), 0.25×–4× (`atempo` chained past 0.5–2, `setpts`; the playback's frame and sample counts and its clock scale with it, `playback.rs:1-11`, `:900-983`); status `speed 1.5×` | window, terminal (local), sound |
+| Volume | ↑ / ↓ | ±5 %, 0–100 %, on the status row; kept for the run. **Built** (PL-transport): the output's gain at once, no restart | window, terminal (local), sound |
+| Mute | Shift+M | mute on / off (M, Mono → Stereo, becomes exact so Shift+M is free — a behaviour change with its own test). **Built** (PL-transport): the window's; `M` exact, a held one toggling once | window, terminal (local), sound |
+| Chapters | PgUp / PgDn | previous / next chapter (§3.2's timeline times; the status row names it `chapter 3/12 — Title`); a file with none: −/+60 s. **Built** (PL-transport): numbered among the chapters the edited timeline holds; PgUp more than 5 s into a chapter goes to its start | window, terminal, sound |
+| Start / end | Home / End | the first / the last frame. **Built** (PL-transport): End stops playback there | window, terminal, sound |
+| Speed | `[` `]` · `{` `}` · `\` (typed) | ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`\`, or `₩`, which a macOS Korean layout types for it [추정: which key types `₩` there is not checked]), 0.25×–4× (`atempo` chained past 0.5–2, `setpts`; the playback's frame and sample counts and its clock scale with it, `playback.rs:1-11`, `:900-983`); status `speed 1.5×`. **Built** (PL-transport): the window's speed; a change while playing restarts through `play()` at the playhead | window, terminal (local), sound |
 | A-B loop | (none) | with the loop on (Shift+L, on by default for video) and a selection (I/O), a playback **started inside the selection** loops the selection; started outside it, the whole plays as today — so a selection made for a cut does not change Space from elsewhere (08 gets the line, with a test) | window, terminal, sound |
 | Next / previous file | `>` / `<` (typed) | the folder's next / previous video or sound, by 08 §4a's step rules (the list's bar follows, unsaved edits ask first: `08-viewer.md:228-237`), in name order as the browser lists it, wrapping as images do (`image/walk.rs`); full screen, volume, mute and speed kept; the subtitle choice and the audio track start again from the new file's defaults | window, terminal, sound |
 | Resume | (none) | a file opened again starts where it was left (> 5 s in, > 5 s before the end), the status row says `resumed at 12:34 · Home: from the start`; not when an earlier session's recovery rows are up (they ask first). Kept in sopen's state directory (`SOPEN_STATE_DIR`, `cache.rs:49-60`), keyed by host, path, size and modification time, forgotten after 90 days; not kept for a file shown at a git revision | window, terminal, sound |
@@ -365,6 +367,88 @@ Notes:
   keeps the source's size, so it is scaled to the turned frame's width and laid at its foot: subtitles
   stay upright, as text ones do; (4) overlay before `scale` composites at source size — the CPU cost of a
   4K PGS track is measured. The speed's `setpts` applies to the subtitle input too.
+
+**As built (PL-transport, 2026-12-06)** — the keys in `gui/media.rs` (`MediaWindow::player_keys`,
+`typed_speed`, `step_volume`, `toggle_mute`, `set_speed`, `chapters`, `chapter`, `jump`,
+`stop_at_the_end`, `playing_words`), the playback's half in `gui/playback.rs` (`Shared::set_gain`,
+`atempo`, `speed_within`, `Source::speed`, `Player::{speed, set_gain, gain}`), the chapters in
+`ffmpeg.rs` (`Chapter`) and `gui/media/timeline.rs` (`places`):
+- **Where**: the media window — a video's and a sound's, a window of its own and the browser's view 1
+  — and a video's view in a terminal (10 §8), one key handler for all. Each key with exactly its
+  modifiers (`zoom::exactly`, a toggle `zoom::pressed_once`); ↑ / ↓ and PgUp / PgDn step on while held.
+- **Volume** is the run's (`media::VOLUME`, percent; a test window gets one of its own), **mute and
+  speed are the window's** (a new window plays at 1×, heard: a forgotten mute does not carry to the
+  next file — PL-loop-list's `<` / `>` keep the same window, so they carry there). The volume and the
+  mute are the mixer's gain (`Shared::gain`, an `f32`'s bits read at every callback): changed at once
+  with no restart, given to `Player::start` so a restart is at the level from its first sample, and
+  synced every pass (another window's ↑ / ↓). No boost past 100 % (§5's note).
+- **The speed**: `atempo` after `aresample=first_pts=0` and Mono → Stereo's `pan` (2× / 0.5× filters
+  chained, the rest last; none at 1×, so a 1× command is byte for byte today's); the picture's `setpts`
+  divided by the speed before `fps` — and three eighths of a frame later (`SPEED_SHIFT`): unshifted,
+  at 2× every other frame falls half-way between two of the filter's slots, where the time base's
+  rounding sent it to either (0, 2, 4, 6 came out 1, 2, 5, 7 on ffmpeg 9.1, measured; the window's
+  2× test caught it), and a quarter put every fourth at 4× on the half (1, 4, 9, 13 for 0, 4, 8,
+  12; fix round 1). So shifted, slot `k` shows the last frame before `k + ⅛` slots' time, every
+  frame at least ⅛ of a slot from a half at 2×, 3×, 4×, 1.5×, 0.5× and 0.25× — none off at twelve
+  speeds on a 30 fps Matroska file; a 120 fps one's millisecond times (the container's own rounding,
+  ±0.5 ms, which no shift absorbs), scaled at a slow or a fast speed, can still move a frame by one
+  slot, without drift — snapping times to the source's frame grid first is the row PL-speed-grid;
+  each piece's
+  frames and samples on the grid of the played time (`parts(.., per_s / speed)`), frames timed
+  `t0 + index × speed / fps`, and the clock `speed` times the played time in all three of its ways
+  (the sound heard, the wall clock without sound, the wall clock taken over) — half a frame and the
+  next wake in timeline time and played time alike. `Player::restart_video` (X7-video's switch) keeps
+  the playback's speed. A change while playing starts the playback again at the playhead through
+  `play()` (rule 3); the status line is set after it (`play()` clears the row). A key that leaves
+  the speed as it is (`}` at 4×, `\` at 1×) only says it: no restart, no gap in the sound.
+- **The speed's keys** are read from the pass's typed text (`Event::Text` and an input method's
+  `Ime(Commit)`, as the browser's keys read it; none while a field has the typing), each character
+  taken out of its text: `{` arrives with Shift in the window and without in a terminal, `₩` as text
+  alone; with Cmd/Ctrl neither backend sends text. ×0.9 / ×1.1 multiply (0.9 then 1.1 is 0.99, as
+  mpv's); the row says two decimals at most (`speed 0.45×`).
+- **Chapters**: ffprobe's `start_time` less the format's — the clock the packets are on, from which
+  `-ss` counts (a Matroska file whose timestamps start at 2 s has its chapters at 2 s on, measured on
+  8.0.1 and 9.1; MP4 and MOV clamp a first chapter to 0, so the A4 fixture is Matroska) — less the
+  timeline's origin, the first tick at or after it — one that starts before the file's first sample
+  at it, tick 0 (an MP3's encoder delay puts the file's start 0.025 s after an ID3 chapter at 0;
+  fix round 1: that chapter was dropped) — at every place that tick plays (`timeline::places`: none
+  where removed, twice where pasted twice), one a tick (of several, the one that starts last: the
+  one playing there), numbered among those listed. PgDn: the
+  next after the playhead's tick; past the last, as End. PgUp: the start of the chapter the playhead is
+  in, or within `CHAPTER_BACK` (5 s, mpv's `chapter-seek-threshold`) of its start the one before — so
+  pressed again while playing it never lands on the same one; before the first, the start. A file
+  with none: 60 s back or on — on past the end, as End. A seek is as ← / →'s (`moved`, then
+  `seek`; a playback goes on from there), the chapter named after it.
+- **End** stops playback at the last frame (played from there it would end at once, and the loop
+  would take it to the start — `play()` starts from 0 within 0.05 s of the end); Home plays on from 0.
+- **The rows**: each key's line on the status row; the info row, and a terminal's status row after
+  what the file is (§6), keep `speed 1.5×`, `muted` or `volume 80 %` while they are not the file's.
+  F1's lines (`key_lines`, one text in both backends): `PgUp · PgDn`, `Home · End`, `↑ · ↓`, `Shift+M`,
+  `[ · ] · { · } · \` — none window-only.
+- **On a remote screen** (§6, rule 3): ↑ / ↓, Shift+M and the speed say `F12 plays it in the window`
+  and change nothing (a level changed there would surprise the window it is carried to); PgUp / PgDn,
+  Home and End move the paused frame.
+- **Tested** (`gui/media/transport_tests.rs`, the window: A3 per key — the mixer's gain and what the
+  recorder got of it, silent muted and half as loud at 50 %; the speed's restarts and the player's
+  speed, and none for a key that leaves it as it is; Home / End playing and paused; A4 on the
+  late-starting Matroska with a piece removed; an MP3's chapter before its first sample; A9 `{`
+  as the window sends it, as text alone and as a commit, `₩`; at 2× a 2 s clip ending after 1 s of
+  sound, tone then silence, every frame shown the one of its time and due by the drop rule; Save's
+  bytes the same after every player key, rule 1; F1's lines. `gui/term/tests/video.rs`, the
+  terminal: the keys on a local screen through `Sink::Recording`, A5 on a remote one (each key's
+  F12 line), chapters and
+  `{` / `₩` as the terminal sends them, the keys through the browser's view. `gui/playback.rs` and
+  `chain_tests.rs`: the mixer's gain set while it plays, `atempo`'s chain, the clock's three ways at
+  2×, the picture at 2×, 4×, 0.5×, 0.25× and 1.37× (fractional counts across an edit's boundary)
+  on a driven clock, on H.264 in MP4 and FFV1 in Matroska, the sound at 2×, 4× and 0.5× — its count
+  and its halves. `ffmpeg/tests.rs`: the chapters' start less the format's. `timeline/tests.rs`: `places`
+  against the expanded timeline.) No test bounds how late a first frame or a pass is.
+- **Not measured**: how `atempo` sounds at 4× and 0.25× (two filters chained) — tested for length
+  and for which part of the piece plays, not listened to; the decode's cost at 4× (the picture's
+  decoder reads four source frames a played frame).
+- **Found, not fixed** (before this unit): a Matroska file whose timestamps start late is as long as
+  its last timestamp to ffprobe (the A4 fixture, 4 s from 2 s, says 6 s), so the window's timeline
+  runs 2 s past the picture, the last frame held.
 
 ## 6. The terminal (10 §8)
 
@@ -410,7 +494,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 |---|---|---|---|---|
 | PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400; **shipped** 2026-12-06 at 1014 product lines added, 181 removed (691 added without comments and blanks), 1303 of tests, the PL-display review's shared sequence (`display::carry`) and fix rounds 1–2 (viewports by display, measured rooms from the pass's screen, the viewports' F-keys, winit's list read only for them) included (§4 "As built") |
-| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400 |
+| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400; **shipped** 2026-12-06 at 549 product lines added, 75 removed (383 added without comments and blanks), 1448 of tests, fix round 1 included (§5 "As built") |
 | PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and bitmap, sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed; a bitmap track left burned in after J turns it off | A3, A4, A6 | ~550 |
 | PL-misc | D deinterlace, S screenshot, T on top (Wayland says how), double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
