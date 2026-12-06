@@ -561,12 +561,24 @@ pub struct Probe {
     pub sample_rate: Option<u32>,
     /// Every audio stream's channels and rate, in order.
     pub tracks: Vec<Track>,
-    /// Chapters in the file (an edited output does not carry them).
-    pub chapters: usize,
+    /// Chapters in the file, in ffprobe's order (an edited output does not carry them; the
+    /// player's PgUp / PgDn go between them, `.prd/17-player.md` §5).
+    pub chapters: Vec<Chapter>,
     pub audio_streams: usize,
     /// Streams no export keeps, one entry per stream: `subtitle`, `data`, `attachment`,
     /// `cover art`, `video` (a second picture stream).
     pub dropped: Vec<String>,
+}
+
+/// A chapter as ffprobe prints it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    /// Where it starts, in seconds from the file's start (ffprobe's `start_time` less the
+    /// format's: a chapter is on the clock the packets are, which `-ss` counts from the file's
+    /// start) — the source time a playback's piece starts at. `None` where ffprobe gives none.
+    pub start: Option<f64>,
+    /// Its `title` tag, where it has one.
+    pub title: Option<String>,
 }
 
 /// `ffprobe -v error -print_format json -show_format -show_streams -show_chapters <input>` (a
@@ -904,6 +916,13 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
         }
     }
     let display = video.map(|(w, h)| if rotation % 180 == 90 { (h, w) } else { (w, h) });
+    let format_start = num(&v["format"]["start_time"]).unwrap_or(0.0);
+    let chapters = (v["chapters"].as_array().into_iter().flatten())
+        .map(|c| Chapter {
+            start: num(&c["start_time"]).map(|t| t - format_start),
+            title: text(&c["tags"]["title"]).filter(|t| !t.trim().is_empty()),
+        })
+        .collect();
     Ok(Probe {
         duration,
         video,
@@ -926,7 +945,7 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
         channels,
         sample_rate,
         tracks,
-        chapters: v["chapters"].as_array().map_or(0, Vec::len),
+        chapters,
         audio_streams,
         dropped,
     })

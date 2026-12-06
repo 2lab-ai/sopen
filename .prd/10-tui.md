@@ -562,6 +562,17 @@ alike — and the help, one text in both backends (T27), says `in the window` on
   anything: it already is the screen. A video's view the same (X7-video): `F` makes its frame's
   region the whole terminal but its status row, and `F` or Esc gives the rest back; `R` / `L` turn
   it there as in the window, decoded turned at the turned shape's fit.
+- **The player's keys in a terminal** (PL-transport, 17 §5–§6): a video's view takes the window's —
+  the terminal delivers each (`term_input`: ↑ / ↓, PgUp / PgDn, Home / End as keys; `M` with Shift
+  as the key with Shift; `[ ] { } \` as their key and text, `{` without Shift; `₩` as text alone) and
+  the speed is read from the text, so `{` acts in both backends (17 §7 A9). On a local screen they act
+  as in the window — the volume and the mute at the output's gain at once, the speed by a playback
+  started again at the playhead — and the status row keeps `speed 1.5×`, `volume 80 %` or `muted`
+  after what the file is while they are not the file's own (17 §6). On a remote screen nothing
+  plays: ↑ / ↓, Shift+M and the speed say `F12 plays it in the window`, as Space does, and change
+  nothing; PgUp / PgDn and Home / End move the paused frame (17 §7 A5: no player, no audio output
+  opened — `term/tests/video.rs`, `x7_video_transport_…`). F1's lines for them are the window's,
+  none window-only (T27).
 
 ## 9. Keys in a terminal (T7, T9, T25, T26, T33)
 

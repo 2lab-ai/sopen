@@ -267,3 +267,23 @@ fn pieces_outside_the_source_are_refused() {
     }
     assert!(t.insert(10, &[clip(0, 100)], v));
 }
+
+/// Where a source tick plays (17 §3 rule 2, a chapter's): once for each clip holding it, at its
+/// timeline place — none once removed, twice once pasted again — against the reference (the
+/// timeline expanded tick by tick).
+#[test]
+fn places_are_where_a_source_tick_plays_on_the_timeline() {
+    let clips = [clip(50, 75), clip(0, 25), clip(60, 100), clip(10, 12)];
+    assert_eq!(places(&clips, 10), [35, 90]);
+    assert_eq!(places(&clips, 60), [10, 50]);
+    assert!(places(&clips, 30).is_empty(), "removed");
+    assert!(places(&clips, 100).is_empty(), "past the end");
+    assert!(places(&clips, -1).is_empty());
+    let shown = expand(&clips);
+    for source in -2..105 {
+        let want: Vec<Tick> = (0..shown.len() as Tick)
+            .filter(|&t| shown[t as usize] == source)
+            .collect();
+        assert_eq!(places(&clips, source), want, "source tick {source}");
+    }
+}

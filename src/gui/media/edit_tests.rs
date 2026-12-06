@@ -977,6 +977,7 @@ fn paused_and_played_frames_are_the_frames_save_renders_at_ntsc_rates() {
                 len: 10.0 / fps,
             }],
             stereo: false,
+            speed: 1.0,
         };
         let mut player =
             Player::start(&tools, &src, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();

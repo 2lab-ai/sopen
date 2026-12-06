@@ -107,6 +107,17 @@ fn decode_all(
     rate: u32,
     stop_after: Option<usize>,
 ) -> (Vec<f32>, Arc<ChainState>, usize) {
+    decode_at(tools, input, pieces, (rate, 1.0), stop_after)
+}
+
+/// [`decode_all`] at `speed` (17 §5).
+fn decode_at(
+    tools: &Tools,
+    input: &Input,
+    pieces: &[Piece],
+    (rate, speed): (u32, f64),
+    stop_after: Option<usize>,
+) -> (Vec<f32>, Arc<ChainState>, usize) {
     let live: Live = Arc::default();
     let stop = AtomicBool::new(false);
     let state = Arc::new(ChainState::default());
@@ -125,7 +136,7 @@ fn decode_all(
         tools,
         input,
         pieces,
-        false,
+        (false, speed),
         (rate, 2),
         None,
         (&live, &stop, &state),
@@ -237,7 +248,7 @@ fn a_stop_pads_nothing() {
         samples: Vec::new(),
     };
     let input = Input::path(tmp.path());
-    let start = |p: &Part| audio_cmd(&tools, &input, p, false, 48_000, 2);
+    let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
     chain(
         vec![piece],
         start,
@@ -400,7 +411,7 @@ fn the_chain_kills_and_reaps_a_decoder_however_its_piece_ends() {
             start: 0.0,
             count: Some(48_000),
         };
-        let start = |p: &Part| audio_cmd(&tools, &input, p, false, 48_000, 2);
+        let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
         chain(
             vec![part],
             start,
@@ -456,7 +467,7 @@ fn the_boundary_wait_starts_after_the_padding() {
     let stop = AtomicBool::new(false);
     let state = ChainState::default();
     let input = Input::path(tmp.path());
-    let start = |p: &Part| audio_cmd(&tools, &input, p, false, 48_000, 2);
+    let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
     chain(
         vec![part, part],
         start,
@@ -522,6 +533,18 @@ fn play_on_a_driven_clock(
     fps: f64,
     duration: f64,
 ) -> Vec<(f64, i64)> {
+    play_on_a_driven_clock_at(tools, src, pieces, (fps, 1.0), duration)
+}
+
+/// [`play_on_a_driven_clock`] at `speed` (17 §5): the clock moves one frame of played time a
+/// step, `speed / fps` of the timeline.
+fn play_on_a_driven_clock_at(
+    tools: &Tools,
+    src: &Path,
+    pieces: Vec<Piece>,
+    (fps, speed): (f64, f64),
+    duration: f64,
+) -> Vec<(f64, i64)> {
     let source = Source {
         input: Input::path(src),
         duration,
@@ -529,6 +552,7 @@ fn play_on_a_driven_clock(
         audio: false,
         pieces,
         stereo: false,
+        speed,
     };
     let mut player = Player::start(tools, &source, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -612,6 +636,92 @@ fn fractional_pieces_play_the_grid_s_frames() {
     }
 }
 
+/// At a speed (17 §5) the picture is the pieces' frames on the grid of the played time — at 2×
+/// one frame in two, at 0.5× each twice — in the timeline's order, each piece from its own
+/// first frame, timed `index × speed / fps` on the timeline: what a frame shows is the frame of
+/// its time (a picture whose times were not scaled would show 0, 1, 2 at 0, 2/25, 4/25 s).
+#[test]
+fn at_a_speed_the_picture_is_the_frames_of_its_timeline_times() {
+    let Some(tools) = tools_or_skip() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("c.mp4");
+    counter(&tools, &src, "25", 100);
+    let piece = |a: i64, b: i64| Piece {
+        start: a as f64 / 25.0,
+        len: (b - a) as f64 / 25.0,
+    };
+    let cases: [(f64, Vec<Piece>, Vec<i64>); 2] = [
+        (
+            2.0,
+            vec![piece(0, 50), piece(60, 100)],
+            (0..50).step_by(2).chain((60..100).step_by(2)).collect(),
+        ),
+        (
+            0.5,
+            vec![piece(10, 20)],
+            (10..20).flat_map(|n| [n, n]).collect(),
+        ),
+    ];
+    for (speed, pieces, want) in cases {
+        let total: f64 = pieces.iter().map(|p| p.len).sum();
+        let seen = play_on_a_driven_clock_at(&tools, &src, pieces, (25.0, speed), total);
+        assert_eq!(
+            seen.iter().map(|s| s.1).collect::<Vec<_>>(),
+            want,
+            "at {speed}×"
+        );
+        for (i, (pts, _)) in seen.iter().enumerate() {
+            let at = i as f64 * speed / 25.0;
+            assert!((pts - at).abs() < 1e-9, "frame {i} at {pts}, not {at}");
+        }
+    }
+}
+
+/// A tone for its first second and silence for its second: 2 s at 48 kHz, mono (a WAV).
+fn tone_then_silence(tools: &Tools, dst: &Path) {
+    ff(
+        tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='if(lt(t,1),0.5*sin(2*PI*440*t),0)':s=48000:d=2",
+            dst.to_str().unwrap(),
+        ],
+    );
+}
+
+/// At a speed (17 §5) a piece's sound is `len / speed` seconds of samples — its count on the grid
+/// of the played time — and it is the whole piece `atempo`'d, its pitch kept: at 2× the first
+/// half of it is the first second's tone, the second half its silence (the count alone, without
+/// `atempo`, would hold the first second, all tone); at 4× (two filters) a quarter, at 0.5×
+/// twice as long, the same halves.
+#[test]
+fn at_a_speed_the_sound_is_the_whole_piece_in_len_over_speed() {
+    let Some(tools) = tools_or_skip() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("t.wav");
+    tone_then_silence(&tools, &src);
+    let whole = [Piece {
+        start: 0.0,
+        len: 2.0,
+    }];
+    for (speed, frames) in [(2.0, 48_000), (4.0, 24_000), (0.5, 192_000)] {
+        let (pcm, state, _) = decode_at(&tools, &Input::path(&src), &whole, (48_000, speed), None);
+        assert_eq!(state.error(), None);
+        assert_eq!(pcm.len() / 2, frames, "2 s at {speed}×");
+        let rms = |from: f64, to: f64| {
+            let part = &pcm[(from * pcm.len() as f64) as usize..(to * pcm.len() as f64) as usize];
+            (part.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / part.len() as f64).sqrt()
+        };
+        let (tone, silence) = (rms(0.05, 0.45), rms(0.55, 0.95));
+        assert!(
+            tone > 0.2 && silence < 0.02,
+            "at {speed}×, the tone then the silence: {tone} {silence}"
+        );
+    }
+}
+
 /// Plays frame ranges of `src` at `fps` into the null sink to the end; returns the boundary
 /// waits (video, audio), frames dropped, and the latest a frame was shown after its time (ms).
 fn measure(
@@ -636,6 +746,7 @@ fn measure(
         audio: true,
         pieces,
         stereo: false,
+        speed: 1.0,
     };
     let mut player = Player::start(tools, &source, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
     let begin = Instant::now();
