@@ -1499,6 +1499,8 @@ fn x7_video_transport_a5_a_remote_screen_starts_nothing() {
         plain(KeyCode::Char(' ')),
     ];
     for ev in heard {
+        // Each key's own line: the row emptied before it.
+        win.clear_status();
         let events = b.take(&ev).0;
         passes(&mut b, &mut win, events, gap, |_, w| {
             !w.status().0.is_empty()

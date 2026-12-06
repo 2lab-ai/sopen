@@ -115,6 +115,38 @@ pub(crate) fn chaptered(dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// 4 s of a 440 Hz tone as an MP3 (44.1 kHz, LAME) with two chapters, One at 0 and Two at 2 s
+/// (ID3 chapters, as a podcast or an audiobook carries them). The encoder's delay puts the
+/// file's start at 1105 samples, 0.025057 s (measured on 9.1), so One starts before its first
+/// sample.
+pub(crate) fn chaptered_mp3(dir: &Path) -> Option<PathBuf> {
+    let tools = tools()?;
+    let meta = dir.join("mp3-chapters.txt");
+    let text = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n\
+                [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n";
+    std::fs::write(&meta, text).unwrap();
+    let path = dir.join("chaptered.mp3");
+    let meta = meta.to_str().unwrap();
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=4",
+        "-i",
+        meta,
+        "-map_metadata",
+        "1",
+        "-map_chapters",
+        "1",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "4",
+    ];
+    make(&tools, &args, &path);
+    Some(path)
+}
+
 /// `secs` of a 440 Hz tone, mono, 8 kHz (a WAV: its samples are where its time says).
 pub(crate) fn tone(tools: &Tools, dst: &Path, secs: u32) {
     let source = format!("sine=frequency=440:sample_rate=8000:duration={secs}");

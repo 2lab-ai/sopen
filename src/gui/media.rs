@@ -5299,13 +5299,16 @@ impl MediaWindow {
     }
 
     /// The speed `speed` (within 0.25×–4×): a playback starts again at the playhead through
-    /// [`MediaWindow::play`] (17 §3 rule 3), the status row says it after.
+    /// [`MediaWindow::play`] (17 §3 rule 3), the status row says it after. A key that leaves it
+    /// as it is (`}` at 4×, `\` at 1×) only says it: no restart, no gap in the sound.
     fn set_speed(&mut self, ctx: &egui::Context, speed: f64) {
         if self.plays_elsewhere(ctx) {
             return;
         }
-        self.speed = playback::speed_within(speed);
-        if let Some(player) = self.player.take() {
+        let speed = playback::speed_within(speed);
+        let changed = speed != self.speed;
+        self.speed = speed;
+        if let Some(player) = self.player.take_if(|_| changed) {
             self.marks.t = player.clock(Instant::now()).min(self.length());
             drop(player);
             self.play(ctx);
@@ -5318,20 +5321,23 @@ impl MediaWindow {
     }
 
     /// The file's chapters on the timeline (17 §3 rule 2), in its order: each one's start —
-    /// its source time, the first tick at or after it — at every place that tick plays
-    /// ([`timeline::places`]: none where it was removed), with its title; one a tick.
+    /// its source time, the first tick at or after it; one that starts before the file's first
+    /// sample (an MP3's encoder delay puts the file's start after a chapter at 0) starts at it,
+    /// tick 0 — at every place that tick plays ([`timeline::places`]: none where it was removed),
+    /// with its title; one a tick: of those at one tick, the one that starts last, which is the
+    /// one playing there.
     fn chapters(&self) -> Vec<(Tick, Option<String>)> {
         let (tl, origin) = (&self.timeline, self.media.origin());
-        let mut out: Vec<(Tick, Option<String>)> = Vec::new();
+        let mut out: Vec<(Tick, f64, Option<String>)> = Vec::new();
         for c in &self.media.probe.chapters {
             let Some(start) = c.start else { continue };
-            let tick = ((start - origin) * tl.rate - 1e-6).ceil() as Tick;
+            let tick = (((start - origin) * tl.rate - 1e-6).ceil() as Tick).max(0);
             let places = timeline::places(tl.clips(), tick);
-            out.extend(places.into_iter().map(|at| (at, c.title.clone())));
+            out.extend(places.into_iter().map(|at| (at, start, c.title.clone())));
         }
-        out.sort_by_key(|(at, _)| *at);
-        out.dedup_by_key(|(at, _)| *at);
-        out
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        out.dedup_by_key(|(at, ..)| *at);
+        out.into_iter().map(|(at, _, title)| (at, title)).collect()
     }
 
     /// PgDn (`next`) or PgUp: the next chapter on the timeline, or back to the start of the one
@@ -6889,6 +6895,11 @@ impl TestWindow {
     /// The status text and whether it is an error.
     pub(crate) fn status(&self) -> (String, bool) {
         (self.0.status.text.clone(), self.0.status.error)
+    }
+
+    /// The status row emptied, so the next line said is a key's own.
+    pub(crate) fn clear_status(&mut self) {
+        self.0.status = Status::default();
     }
 
     /// Where the window's own (egui) pass drew the frame: none in a terminal.

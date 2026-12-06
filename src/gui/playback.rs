@@ -49,6 +49,16 @@ const RING_S: f64 = 1.0;
 const MAX_INTERPOLATE_S: f64 = 0.05;
 /// The slowest and the fastest a playback goes (17 §5).
 pub const SPEEDS: (f64, f64) = (0.25, 4.0);
+/// How much later (in frames of played time) a picture's frames are put before the frame-rate
+/// filter at a speed other than 1× ([`video_cmd`]): source frame `j` lands `j / speed + 0.375`
+/// slots in, so slot `k` shows the last frame before `k + 0.125` slots' time — at 2×, 3×, 4×,
+/// 1.5×, 0.5× and 0.25× every frame an eighth of a slot or more from half-way between two,
+/// where the time base's rounding (a millisecond in Matroska) would choose the frame. A quarter
+/// put every fourth frame at 4× on the half: 1, 4, 9, 13, … came out for 0, 4, 8, 12; 0.3 left
+/// 0.05 at 4× and missed two frames in 40 at 3.3×; this none at twelve speeds from 0.25× to 4×
+/// on a 30 fps Matroska file (ffmpeg 9.1, 2026-12-06). A 120 fps one's millisecond times, times
+/// `1 / speed` at a slow speed, can still move a frame by one there.
+const SPEED_SHIFT: f64 = 0.375;
 
 /// `speed` within [`SPEEDS`] (anything not a number: 1).
 pub fn speed_within(speed: f64) -> f64 {
@@ -1047,17 +1057,18 @@ fn video_cmd(
     // cut on), and the frame-rate filter's grid starts at the cut, not half a frame before it
     // (that doubled the first frame and lost the last). At a speed the times are the played
     // ones — divided by it before the frame-rate filter, which then keeps one frame in
-    // `speed` (or gives each `1 / speed` times) — and a quarter of a frame later: the filter
-    // gives each frame to its nearest slot, the last one there winning, and at 2× every other
-    // frame falls half-way between two, where the time base's rounding (a millisecond in
-    // Matroska) sent it to either — 1, 2, 5, 7, 8, … came out for 0, 2, 4, 6, 8 (measured on
-    // ffmpeg 9.1). So shifted, a slot shows the last frame at or before a quarter past it.
+    // `speed` (or gives each `1 / speed` times) — and [`SPEED_SHIFT`] of a frame later: the
+    // filter gives each frame to its nearest slot, the last one there winning, and unshifted at
+    // 2× every other frame falls half-way between two, where the time base's rounding (a
+    // millisecond in Matroska) sent it to either — 1, 2, 5, 7, 8, … came out for 0, 2, 4, 6, 8
+    // (measured on ffmpeg 9.1). So shifted, slot `k` shows the last frame before `k + 0.125`
+    // slots.
     let from = start - seek;
     let pts = match (speed - 1.0).abs() < 1e-9 {
         true => format!("setpts=PTS-{from:.6}/TB"),
         false => format!(
             "setpts=(PTS-{from:.6}/TB)/{speed:.6}+{:.6}/TB",
-            0.25 / fps.max(1.0)
+            SPEED_SHIFT / fps.max(1.0)
         ),
     };
     cmd.args(["-ss", &format!("{seek:.6}")])

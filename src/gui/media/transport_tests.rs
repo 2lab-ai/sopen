@@ -350,7 +350,8 @@ fn pl_transport_home_and_end_are_the_first_and_the_last_frame() {
 /// The speed's keys (17 §5), typed as the window sends them: `[` `]` ×0.9 / ×1.1, `{` `}` ×0.5 /
 /// ×2 (with Shift), `\` back to 1×, 0.25×–4×, said `speed 1.5×`; none is an edit. While playing,
 /// each starts the playback again at the playhead through `play()` (17 §3 rule 3) at the new
-/// speed — said after the restart, which clears the row.
+/// speed — said after the restart, which clears the row — and one that leaves the speed as it is
+/// (`}` at 4×, `\` at 1×) only says it.
 #[test]
 fn pl_transport_the_speed_keys_and_a_restart_at_the_playhead() {
     let tmp = tempfile::tempdir().unwrap();
@@ -399,6 +400,22 @@ fn pl_transport_the_speed_keys_and_a_restart_at_the_playhead() {
     fx.win.status = Status::default();
     fx.drv.idle(&mut fx.win, 1);
     assert!(fx.drv.find_text("speed 2×").is_some(), "the info row");
+    // A key that leaves the speed as it is — `}` at 4×, `\` at 1× — says it and starts nothing
+    // again (no gap in the sound).
+    fx.typed(Key::CloseCurlyBracket, shift, '}');
+    assert_eq!((fx.win.plays, fx.player().map(|p| p.0)), (3, Some(4.0)));
+    fx.win.status = Status::default();
+    fx.typed(Key::CloseCurlyBracket, shift, '}');
+    assert_eq!(fx.status(), "speed 4×");
+    assert_eq!(
+        (fx.win.plays, fx.player().map(|p| p.0)),
+        (3, Some(4.0)),
+        "no restart"
+    );
+    fx.typed(Key::Backslash, Modifiers::NONE, '\\');
+    assert_eq!((fx.win.plays, fx.player().map(|p| p.0)), (4, Some(1.0)));
+    fx.typed(Key::Backslash, Modifiers::NONE, '\\');
+    assert_eq!((fx.status(), fx.win.plays), ("speed 1×", 4), "no restart");
 }
 
 /// 17 §7 A9: `{` as the window sends it (its key with Shift, and its text) and as a terminal or
@@ -507,6 +524,48 @@ fn pl_transport_a4_chapters_through_an_edit_on_a_file_that_starts_late() {
     let t = fx.win.marks.t;
     fx.key(Key::PageUp, Modifiers::SHIFT);
     assert_eq!(fx.win.marks.t, t);
+}
+
+/// A sound whose file starts after 0 — an MP3's encoder delay, 0.025 s — keeps a chapter that
+/// starts before its first sample: it starts at it, tick 0 (17 §3 rule 2; an audiobook's or a
+/// podcast's first ID3 chapter). Both are listed — One at 0, Two 0.025 s before 2 s — PgDn from
+/// the start names `chapter 2/2 — Two`, PgUp back `chapter 1/2 — One`. Of chapters that all start
+/// before the first sample, the one that starts last is the one at 0: it is the one playing there.
+#[test]
+fn pl_transport_a_chapter_before_a_sounds_first_sample_starts_at_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(path) = fixtures::chaptered_mp3(tmp.path()) else {
+        return;
+    };
+    let mut fx = open(tmp, &path);
+    let one = fx.win.media.probe.chapters[0].start.unwrap();
+    assert!(one < 0.0, "One starts before the first sample: {one}");
+    let titles = |fx: &Fx| -> Vec<Option<String>> {
+        fx.win.chapters().into_iter().map(|(_, t)| t).collect()
+    };
+    let named = |v: &[&str]| v.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
+    assert_eq!(titles(&fx), named(&["One", "Two"]));
+    let list = fx.win.chapters();
+    assert_eq!(list[0].0, 0, "One at the first sample");
+    let two = fx.win.timeline.secs(list[1].0);
+    assert!((two - (2.0 + one)).abs() < 1e-4, "Two at {two}");
+    fx.key(Key::PageDown, Modifiers::NONE);
+    assert_eq!((fx.status(), fx.win.marks.t), ("chapter 2/2 — Two", two));
+    fx.key(Key::PageUp, Modifiers::NONE);
+    assert_eq!((fx.status(), fx.win.marks.t), ("chapter 1/2 — One", 0.0));
+    let before = crate::ffmpeg::Chapter {
+        start: Some(-5.0),
+        title: Some("Before".to_string()),
+    };
+    Arc::make_mut(&mut fx.win.media)
+        .probe
+        .chapters
+        .insert(0, before);
+    assert_eq!(
+        titles(&fx),
+        named(&["One", "Two"]),
+        "the one that starts last"
+    );
 }
 
 /// A file without chapters: PgDn is 60 s on — past the end, as End: the last frame, playback

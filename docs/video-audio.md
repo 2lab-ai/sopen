@@ -44,8 +44,9 @@ in as it is read. If no audio device can be opened the video plays silently and 
 
 A video's view in a terminal (`sopen --tui`) takes the playing keys too — `Home` / `End`, `PgUp` /
 `PgDn`, the volume, the mute and the speed, which its status row keeps showing while they are not
-the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote screen nothing plays: those keys
-say `F12 plays it in the window` and change nothing.
+the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote screen nothing plays: the
+volume, the mute and the speed keys say `F12 plays it in the window` and change nothing, while
+`Home` / `End` and `PgUp` / `PgDn` move the paused frame there.
 
 On video, drag a rectangle on the picture to crop what Export writes (Save writes the edit only,
 never a crop over the original). Cuts land on frame times, so

@@ -533,14 +533,14 @@ fn play_on_a_driven_clock(
     fps: f64,
     duration: f64,
 ) -> Vec<(f64, i64)> {
-    play_on_a_driven_clock_at(tools, src, pieces, (fps, 1.0), duration)
+    play_on_a_driven_clock_at(tools, (src, number), pieces, (fps, 1.0), duration)
 }
 
 /// [`play_on_a_driven_clock`] at `speed` (17 §5): the clock moves one frame of played time a
-/// step, `speed / fps` of the timeline.
+/// step, `speed / fps` of the timeline; a frame's number is what `read` makes of its pixels.
 fn play_on_a_driven_clock_at(
     tools: &Tools,
-    src: &Path,
+    (src, read): (&Path, fn(&[u8]) -> i64),
     pieces: Vec<Piece>,
     (fps, speed): (f64, f64),
     duration: f64,
@@ -562,7 +562,7 @@ fn play_on_a_driven_clock_at(
         let p = player.pump(now);
         assert_eq!(p.error, None);
         if let Some(f) = p.frame {
-            seen.push((f.pts, number(&f.rgba)));
+            seen.push((f.pts, read(&f.rgba)));
         }
         if p.ended {
             break;
@@ -636,43 +636,95 @@ fn fractional_pieces_play_the_grid_s_frames() {
     }
 }
 
+/// 100 frames at 25 fps whose frame `n` is red `n` (FFV1 in Matroska: lossless, and a time base
+/// of a millisecond, whose rounding puts a frame on either side of a frame-rate slot's half).
+fn counter_mkv(tools: &Tools, dst: &Path) {
+    ff(
+        tools,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=64x64:r=25:d=4,format=rgb24,geq=r='N':g='N':b='N'",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgr0",
+            dst.to_str().unwrap(),
+        ],
+    );
+}
+
+/// The frame a [`counter_mkv`] frame's pixel carries.
+fn red(rgba: &[u8]) -> i64 {
+    i64::from(rgba[0])
+}
+
 /// At a speed (17 §5) the picture is the pieces' frames on the grid of the played time — at 2×
-/// one frame in two, at 0.5× each twice — in the timeline's order, each piece from its own
-/// first frame, timed `index × speed / fps` on the timeline: what a frame shows is the frame of
-/// its time (a picture whose times were not scaled would show 0, 1, 2 at 0, 2/25, 4/25 s).
+/// one frame in two, at 4× one in four, at 0.5× each twice, at 0.25× each four times — in the
+/// timeline's order, each piece from its own first frame, timed `index × speed / fps` on the
+/// timeline: slot `i` of a piece shows its frame `⌈(i + ⅛) × speed⌉ − 1`, the last before an
+/// eighth of a slot past the slot's time (a picture whose times were not scaled would show 0, 1,
+/// 2 at 0, 2/25, 4/25 s). At 1.37× the counts are fractional across an edit's boundary (the grid
+/// of the played time gives the pieces 27 and 29), and where `(i + ⅛) × speed` is within 0.05 of a
+/// whole frame the time base may give either neighbour. On H.264 in MP4 and on FFV1 in Matroska,
+/// whose millisecond times put 4× on a slot's half with a quarter-frame shift.
 #[test]
 fn at_a_speed_the_picture_is_the_frames_of_its_timeline_times() {
     let Some(tools) = tools_or_skip() else { return };
     let tmp = tempfile::tempdir().unwrap();
-    let src = tmp.path().join("c.mp4");
-    counter(&tools, &src, "25", 100);
+    let (mp4, mkv) = (tmp.path().join("c.mp4"), tmp.path().join("c.mkv"));
+    counter(&tools, &mp4, "25", 100);
+    counter_mkv(&tools, &mkv);
     let piece = |a: i64, b: i64| Piece {
         start: a as f64 / 25.0,
         len: (b - a) as f64 / 25.0,
     };
-    let cases: [(f64, Vec<Piece>, Vec<i64>); 2] = [
-        (
-            2.0,
-            vec![piece(0, 50), piece(60, 100)],
-            (0..50).step_by(2).chain((60..100).step_by(2)).collect(),
-        ),
-        (
-            0.5,
-            vec![piece(10, 20)],
-            (10..20).flat_map(|n| [n, n]).collect(),
-        ),
+    let cases: [(f64, Vec<Piece>); 5] = [
+        (2.0, vec![piece(0, 50), piece(60, 100)]),
+        (4.0, vec![piece(0, 100)]),
+        (0.5, vec![piece(10, 20)]),
+        (0.25, vec![piece(10, 15)]),
+        (1.37, vec![piece(0, 37), piece(60, 100)]),
     ];
-    for (speed, pieces, want) in cases {
-        let total: f64 = pieces.iter().map(|p| p.len).sum();
-        let seen = play_on_a_driven_clock_at(&tools, &src, pieces, (25.0, speed), total);
-        assert_eq!(
-            seen.iter().map(|s| s.1).collect::<Vec<_>>(),
-            want,
-            "at {speed}×"
-        );
-        for (i, (pts, _)) in seen.iter().enumerate() {
-            let at = i as f64 * speed / 25.0;
-            assert!((pts - at).abs() < 1e-9, "frame {i} at {pts}, not {at}");
+    for (src, read) in [(&mp4, number as fn(&[u8]) -> i64), (&mkv, red)] {
+        for (speed, pieces) in cases.clone() {
+            let total: f64 = pieces.iter().map(|p| p.len).sum();
+            let parts = parts(&pieces, 25.0 / speed);
+            let counts: Vec<u64> = parts.iter().map(|p| p.count.unwrap()).collect();
+            if speed == 1.37 {
+                assert_eq!(counts, [27, 29], "fractional counts across the boundary");
+            }
+            let seen = play_on_a_driven_clock_at(
+                &tools,
+                (src, read),
+                pieces.clone(),
+                (25.0, speed),
+                total,
+            );
+            let shown: Vec<i64> = seen.iter().map(|s| s.1).collect();
+            let mut k = 0;
+            for (p, n) in pieces.iter().zip(counts) {
+                let first = (p.start * 25.0).round() as i64;
+                for i in 0..n {
+                    let at = (i as f64 + 0.125) * speed;
+                    let want = first + at.ceil() as i64 - 1;
+                    let near = (at - at.round()).abs() < 0.05;
+                    let got = shown[k];
+                    assert!(
+                        got == want || (near && (got - want).abs() == 1),
+                        "{} at {speed}×: slot {i} of the piece from {first} showed {got}, not \
+                         {want}: {shown:?}",
+                        src.display()
+                    );
+                    k += 1;
+                }
+            }
+            assert_eq!(k, shown.len(), "every frame of the grid, no more");
+            for (i, (pts, _)) in seen.iter().enumerate() {
+                let at = i as f64 * speed / 25.0;
+                assert!((pts - at).abs() < 1e-9, "frame {i} at {pts}, not {at}");
+            }
         }
     }
 }

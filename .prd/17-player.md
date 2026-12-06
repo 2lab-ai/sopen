@@ -384,15 +384,21 @@ Notes:
   synced every pass (another window's ↑ / ↓). No boost past 100 % (§5's note).
 - **The speed**: `atempo` after `aresample=first_pts=0` and Mono → Stereo's `pan` (2× / 0.5× filters
   chained, the rest last; none at 1×, so a 1× command is byte for byte today's); the picture's `setpts`
-  divided by the speed before `fps` — and a quarter of a frame later: at 2× every other frame falls
-  half-way between two of the filter's slots, where the time base's rounding sent it to either (0, 2,
-  4, 6 came out 1, 2, 5, 7 on ffmpeg 9.1, measured; the window's 2× test caught it); each piece's
+  divided by the speed before `fps` — and three eighths of a frame later (`SPEED_SHIFT`): unshifted,
+  at 2× every other frame falls half-way between two of the filter's slots, where the time base's
+  rounding sent it to either (0, 2, 4, 6 came out 1, 2, 5, 7 on ffmpeg 9.1, measured; the window's
+  2× test caught it), and a quarter put every fourth at 4× on the half (1, 4, 9, 13 for 0, 4, 8,
+  12; fix round 1). So shifted, slot `k` shows the last frame before `k + ⅛` slots' time, every
+  frame at least ⅛ of a slot from a half at 2×, 3×, 4×, 1.5×, 0.5× and 0.25× — none off at twelve
+  speeds on a 30 fps Matroska file; a 120 fps one's millisecond times, scaled up at a slow speed,
+  can still move a frame by one; each piece's
   frames and samples on the grid of the played time (`parts(.., per_s / speed)`), frames timed
   `t0 + index × speed / fps`, and the clock `speed` times the played time in all three of its ways
   (the sound heard, the wall clock without sound, the wall clock taken over) — half a frame and the
   next wake in timeline time and played time alike. `Player::restart_video` (X7-video's switch) keeps
   the playback's speed. A change while playing starts the playback again at the playhead through
-  `play()` (rule 3); the status line is set after it (`play()` clears the row).
+  `play()` (rule 3); the status line is set after it (`play()` clears the row). A key that leaves
+  the speed as it is (`}` at 4×, `\` at 1×) only says it: no restart, no gap in the sound.
 - **The speed's keys** are read from the pass's typed text (`Event::Text` and an input method's
   `Ime(Commit)`, as the browser's keys read it; none while a field has the typing), each character
   taken out of its text: `{` arrives with Shift in the window and without in a terminal, `₩` as text
@@ -401,8 +407,11 @@ Notes:
 - **Chapters**: ffprobe's `start_time` less the format's — the clock the packets are on, from which
   `-ss` counts (a Matroska file whose timestamps start at 2 s has its chapters at 2 s on, measured on
   8.0.1 and 9.1; MP4 and MOV clamp a first chapter to 0, so the A4 fixture is Matroska) — less the
-  timeline's origin, the first tick at or after it, at every place that tick plays (`timeline::places`:
-  none where removed, twice where pasted twice), one a tick, numbered among those listed. PgDn: the
+  timeline's origin, the first tick at or after it — one that starts before the file's first sample
+  at it, tick 0 (an MP3's encoder delay puts the file's start 0.025 s after an ID3 chapter at 0;
+  fix round 1: that chapter was dropped) — at every place that tick plays (`timeline::places`: none
+  where removed, twice where pasted twice), one a tick (of several, the one that starts last: the
+  one playing there), numbered among those listed. PgDn: the
   next after the playhead's tick; past the last, as End. PgUp: the start of the chapter the playhead is
   in, or within `CHAPTER_BACK` (5 s, mpv's `chapter-seek-threshold`) of its start the one before — so
   pressed again while playing it never lands on the same one; before the first, the start. A file
@@ -419,15 +428,18 @@ Notes:
   Home and End move the paused frame.
 - **Tested** (`gui/media/transport_tests.rs`, the window: A3 per key — the mixer's gain and what the
   recorder got of it, silent muted and half as loud at 50 %; the speed's restarts and the player's
-  speed; Home / End playing and paused; A4 on the late-starting Matroska with a piece removed; A9 `{`
+  speed, and none for a key that leaves it as it is; Home / End playing and paused; A4 on the
+  late-starting Matroska with a piece removed; an MP3's chapter before its first sample; A9 `{`
   as the window sends it, as text alone and as a commit, `₩`; at 2× a 2 s clip ending after 1 s of
   sound, tone then silence, every frame shown the one of its time and due by the drop rule; Save's
   bytes the same after every player key, rule 1; F1's lines. `gui/term/tests/video.rs`, the
-  terminal: the keys on a local screen through `Sink::Recording`, A5 on a remote one, chapters and
+  terminal: the keys on a local screen through `Sink::Recording`, A5 on a remote one (each key's
+  F12 line), chapters and
   `{` / `₩` as the terminal sends them, the keys through the browser's view. `gui/playback.rs` and
   `chain_tests.rs`: the mixer's gain set while it plays, `atempo`'s chain, the clock's three ways at
-  2×, the picture at 2× and 0.5× on a driven clock, the sound at 2×, 4× and 0.5× — its count and its
-  halves. `ffmpeg/tests.rs`: the chapters' start less the format's. `timeline/tests.rs`: `places`
+  2×, the picture at 2×, 4×, 0.5×, 0.25× and 1.37× (fractional counts across an edit's boundary)
+  on a driven clock, on H.264 in MP4 and FFV1 in Matroska, the sound at 2×, 4× and 0.5× — its count
+  and its halves. `ffmpeg/tests.rs`: the chapters' start less the format's. `timeline/tests.rs`: `places`
   against the expanded timeline.) No test bounds how late a first frame or a pass is.
 - **Not measured**: how `atempo` sounds at 4× and 0.25× (two filters chained) — tested for length
   and for which part of the piece plays, not listened to; the decode's cost at 4× (the picture's
@@ -480,7 +492,7 @@ owner's laptop; the Mac session has no screen capture — display units add A2 a
 |---|---|---|---|---|
 | PL-display | `N` / `Shift+N` move the window or its full screen to the next / previous display; the display named | a full screen left on the wrong display or half-moved; a key acting with one display; the window's own full screen changed | A1, the installed build on the Mac: `N` read from `SOPEN_KEYS`, its status row `one display` from `SOPEN_SCREENSHOT` / `SOPEN_CELLS` (AGENTS.md:231-232), the help text; A2 (owner) after merge | ~300 product; **shipped** 2026-12-06 at 751 product lines (514 without comments and blanks), 807 of tests, fix round 1 included (§4 "As built") |
 | PL-span | `Shift+F` spans every display | a viewport left after span off; the slices' geometry wrong against the fake monitors; a crash on unplug | A1; A2 (owner) after merge | ~400; **shipped** 2026-12-06 at 1014 product lines added, 181 removed (691 added without comments and blanks), 1303 of tests, the PL-display review's shared sequence (`display::carry`) and fix rounds 1–2 (viewports by display, measured rooms from the pass's screen, the viewports' F-keys, winit's list read only for them) included (§4 "As built") |
-| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400; **shipped** 2026-12-06 at 532 product lines added, 75 removed (380 added without comments and blanks), 1297 of tests (§5 "As built") |
+| PL-transport | volume ↑/↓, mute Shift+M (M exact), chapters PgUp/PgDn, Home/End, speed `[ ] { } \` | a Save that differs; anything audible on a remote screen; A/V drift at a speed; a speed key dead in one backend | A3, A4, A5, A9 | ~400; **shipped** 2026-12-06 at 549 product lines added, 75 removed (383 added without comments and blanks), 1448 of tests, fix round 1 included (§5 "As built") |
 | PL-loop-list | A-B loop of a selection started inside it, `<` / `>` folder files, resume, dropping a file (not on Wayland) | a resume over recovery rows; a remote folder listed locally; a file stepped to that is not playable; Space from outside a selection looping it | A3, A5, A6 | ~350 |
 | PL-tracks-subs | `#` audio track, J subtitles (embedded text and bitmap, sibling srt/vtt) | a cue shown at the wrong timeline time after an edit; a remote sibling missed; a bitmap track left burned in after J turns it off | A3, A4, A6 | ~550 |
 | PL-misc | D deinterlace, S screenshot, T on top (Wayland says how), double-click full screen | a screenshot written over a file; D failing a playback where the filter is missing | A3, A6, A7 | ~300 |
