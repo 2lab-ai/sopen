@@ -102,6 +102,45 @@ Message 39 (2026-12-01):
 
 > 이미지를 볼때 <- -> 좌우 화살표를 누르면 다음 이미지가 나오도록해주고 디폴트로 해당 디렉토리의 이미지 루프 하게 해줘
 
+Message 40 (2026-12-11; sent in parts while PL-tracks was being coded):
+
+> 다음 작업들 체크하고 해줘
+>
+> 1. soepn으로 xtools이 로컬에 열렸는데 나중에 네트워크 환경이 바뀌어도 자동으로 재접속되게 해줘 다시 열면 되는데 해당 xtools는 접속 끊겨서 나옴
+> 2. Png? 일부 파일들 스트리밍 안하고 다운로드 전체 받아서 처리하고 있음 븅신아
+> 3. html은 프리뷰에 알아서 텍스트가 아니라 html 보여줘 (그리고 프리뷰 윈도 포커스되어 잇으면 거기서 클릭이랑 스크롤 드래그등도 처리해줘 )
+> 4. svg도 프리뷰로 보여주고 미리 보여줄수 있는건 다 보여줘 (pdf)
+> 5. 그리고 sopen으로 파일하나만 열었어도 해당 뷰어에서 esc누르면 해당 파일이 있던 폴더 열어줘 그게 자연스럽잖아
+>
+> 그리고 html 출력 왜이렇게 느려? 확인해줘 가장 빠른 속도로 출력하게 해줘
+>
+> 아 그리고 아주 중요한거 zip이나 tgz등 파일도 파일 안의 디렉토리 내용을 프리뷰해주고 엔터 누르면 디렉토리인것처럼 그 안으로 들어가서 처리해줘. (이거 알아서 엔터누르면 임시 폴더 만들어서 브라우징하고 나오면 자연스럽게 해당 임시 폴더 삭제해주고 브레드컴은 예를들어 ~/Downloads/down.zip/a.html 이런식으로 처리
+>
+> 아 그리고 xtools에 가운데 divider 클릭해서 좌우로 크기 조절가능하게 해주고 스크롤바 마우스로 움직일수 있게 해줘
+
+(A last line about the driver's working method, not about sopen, is not quoted.)
+
+Message 40's follow-ups (2026-12-11), answers to the driver's two questions and two more lines:
+
+On page scripts in the viewer and the preview:
+
+> 뷰어에서는 키고 프리뷰에서는 설정 어딘가에서 on/off하게해줘
+
+On what may be done inside an archive:
+
+> 수정도 반영
+
+> 압축파일 수정은 수정을 할지를 뭐 키를 눌러서 on/off해줘 디폴트는 ro 모드인데 뭐 키 눌러서 rw 모드로 변경하면 파일에 적으면 자동으로 업데이트 처리
+>
+> (on the driver's summary "the viewer on, the preview a switch, off by default, the network blocked in both":)
+> 둘다 어디선가 옵션에서 on/off할수 있게만 해줘 클릭해서 온오프하든 스크립트랑 네트워크 둘다 온오프할수 있게 해줘 경고 표시는 해줘
+
+And item 9 (2026-12-11), after a terminal paste: inside a `sopen <B>` session on B, `sopen
+http://127.0.0.1:<port>/` was refused with `this sopen opens only this machine's files (on <A>) — sopen
+--here opens it on this machine`; the owner's line:
+
+> 이렇게 해당 머신에서 접근가능한 페이지가 sopen으로 ssh 대신 들어가면 안열림
+
 The owner's choice on the player's engine (2026-12-01, asked after the research
 [`../research/player.md`](../research/player.md)): "1단계 먼저, 엔진은 나중" — the player's first stage
 on the ffmpeg programs sopen runs today (AGENTS.md's "Do not link libav*" unchanged); ASS subtitles, HDR
@@ -225,6 +264,46 @@ Readings of messages 33–39 made on 2026-12-01 (reversible; the owner may chang
   38, the owner's to flip.
 - Message 39: the arrows move between images and no longer pan (drag and the trackpad pan); in the
   video viewer ← / → stay seeks.
+
+Readings of message 40 made on 2026-12-11 (reversible; the owner may change them). Measured first on
+the installed build 2256ac5f8c1a, a 60 MB PNG and HTML files local and on another host:
+- Item 2 ("Png? … 다운로드 전체 받아서"): message 17's contract again — nothing is read whole before it
+  shows. Measured: the browser's preview reads a remote image whole (up to 32 MiB, else the card) before
+  any picture (`02-architecture.md` §4.2's image row says so, against 06 §1); the streamed image window
+  draws only at 25, 50 and 75 % and only JPEG and PNG. So every surface (the preview, Enter, a window of
+  its own, the terminal) shows an image from its first bytes — rows as they arrive where the format
+  allows — and no image is refused a preview for its size alone. Each route that still reads a whole
+  file before its first screen is listed with its reason in 06, or changed.
+- Item 3: the preview already draws a page in a window (09); it shows the source in a terminal and in
+  `sopen x.html`, and runs no script anywhere. "포커스되어 있으면": while the preview side has the
+  keyboard (Tab to it, or a click on it), the page takes the mouse — clicks, the wheel, drags,
+  selection — as the viewer's page does.
+- Item 4 ("미리 보여줄수 있는건 다"): SVG and PDF drawn, and every kind sopen can decode with what it
+  ships or the host has (09, 08 §3 rewritten); "다" is the list in 08, each kind named with what draws it.
+- Item 5: Esc, after everything Esc already does in that window (a dialog, a selection, full screen),
+  opens the browser on the file's folder with the bar on the file — the same window, local or remote.
+- Item 6: the time from the bar's rest to the page on screen is measured hop by hop and cut; the
+  numbers go in 09.
+- Item 7: an archive (zip, tar and its compressed forms, and what else the host's tools read) is a
+  folder: its preview lists the inside, Enter goes in, the path reads `~/Downloads/down.zip/a.html`,
+  and leaving it leaves nothing behind. The owner's "임시 폴더" is the mechanism's shape: the inside is
+  listed from the archive's own index, a file is taken out to a temporary folder when it is opened or
+  copied, and that folder is removed when the browser leaves the archive (and found and removed at the
+  next start after a crash). Read-only: nothing is written into an archive.
+- Item 1: a connection that drops (a network change, sleep) is made again by itself — the panels,
+  previews and viewers on that host carry on; while it is down they say so and keep what they showed.
+- The follow-ups: a page view (the viewer's and the preview's) has two switches, scripts and network, each
+  set in the config and flipped by a click on the page's row or a key, and a warning mark on that row while
+  either is on. Defaults: the viewer's scripts on and its network off; the preview's both off. The network
+  switch on lets the page load other addresses; off keeps 09's rule (only the page's own files).
+- An archive is read-only (`[ro]` on its path) until a key switches it to read-write (`[rw]`); in `[rw]`,
+  whatever writes inside it (a Save, a copy in, a delete, a rename, a new folder) updates the archive by
+  itself — the original kept as a backup first. The key is named in the archive's document.
+- Item 9: inside a `sopen <B>` session, `sopen <address>` opens, on A's screen in sopen's address window, the
+  address as B reaches it (B's loopback through a tunnel over the session). 16 §7's limit grows by exactly
+  that: B can make A show an address B reaches, in sopen's own window, never A's browser.
+- Item 8: the line between the two panels is dragged to resize them, and every scroll bar in xtools is
+  dragged with the mouse — in the window and in a terminal that reports the mouse.
 
 ## Not in scope
 
