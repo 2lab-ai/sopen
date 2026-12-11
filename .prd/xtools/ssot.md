@@ -120,6 +120,27 @@ Message 40 (2026-12-11; sent in parts while PL-tracks was being coded):
 
 (A last line about the driver's working method, not about sopen, is not quoted.)
 
+Message 40's follow-ups (2026-12-11), answers to the driver's two questions and two more lines:
+
+On page scripts in the viewer and the preview:
+
+> 뷰어에서는 키고 프리뷰에서는 설정 어딘가에서 on/off하게해줘
+
+On what may be done inside an archive:
+
+> 수정도 반영
+
+> 압축파일 수정은 수정을 할지를 뭐 키를 눌러서 on/off해줘 디폴트는 ro 모드인데 뭐 키 눌러서 rw 모드로 변경하면 파일에 적으면 자동으로 업데이트 처리
+>
+> (on the driver's summary "the viewer on, the preview a switch, off by default, the network blocked in both":)
+> 둘다 어디선가 옵션에서 on/off할수 있게만 해줘 클릭해서 온오프하든 스크립트랑 네트워크 둘다 온오프할수 있게 해줘 경고 표시는 해줘
+
+And item 9 (2026-12-11), after a terminal paste: inside a `sopen <B>` session on B, `sopen
+http://127.0.0.1:<port>/` was refused with `this sopen opens only this machine's files (on <A>) — sopen
+--here opens it on this machine`; the owner's line:
+
+> 이렇게 해당 머신에서 접근가능한 페이지가 sopen으로 ssh 대신 들어가면 안열림
+
 The owner's choice on the player's engine (2026-12-01, asked after the research
 [`../research/player.md`](../research/player.md)): "1단계 먼저, 엔진은 나중" — the player's first stage
 on the ffmpeg programs sopen runs today (AGENTS.md's "Do not link libav*" unchanged); ASS subtitles, HDR
@@ -271,6 +292,16 @@ the installed build 2256ac5f8c1a, a 60 MB PNG and HTML files local and on anothe
   next start after a crash). Read-only: nothing is written into an archive.
 - Item 1: a connection that drops (a network change, sleep) is made again by itself — the panels,
   previews and viewers on that host carry on; while it is down they say so and keep what they showed.
+- The follow-ups: a page view (the viewer's and the preview's) has two switches, scripts and network, each
+  set in the config and flipped by a click on the page's row or a key, and a warning mark on that row while
+  either is on. Defaults: the viewer's scripts on and its network off; the preview's both off. The network
+  switch on lets the page load other addresses; off keeps 09's rule (only the page's own files).
+- An archive is read-only (`[ro]` on its path) until a key switches it to read-write (`[rw]`); in `[rw]`,
+  whatever writes inside it (a Save, a copy in, a delete, a rename, a new folder) updates the archive by
+  itself — the original kept as a backup first. The key is named in the archive's document.
+- Item 9: inside a `sopen <B>` session, `sopen <address>` opens, on A's screen in sopen's address window, the
+  address as B reaches it (B's loopback through a tunnel over the session). 16 §7's limit grows by exactly
+  that: B can make A show an address B reaches, in sopen's own window, never A's browser.
 - Item 8: the line between the two panels is dragged to resize them, and every scroll bar in xtools is
   dragged with the mouse — in the window and in a terminal that reports the mouse.
 
