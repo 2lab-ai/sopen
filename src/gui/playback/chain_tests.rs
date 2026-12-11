@@ -136,7 +136,7 @@ fn decode_at(
         tools,
         input,
         pieces,
-        (false, speed),
+        (0, false, speed),
         (rate, 2),
         None,
         (&live, &stop, &state),
@@ -248,7 +248,7 @@ fn a_stop_pads_nothing() {
         samples: Vec::new(),
     };
     let input = Input::path(tmp.path());
-    let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
+    let start = |p: &Part| audio_cmd(&tools, &input, p, (0, false, 1.0), 48_000, 2);
     chain(
         vec![piece],
         start,
@@ -411,7 +411,7 @@ fn the_chain_kills_and_reaps_a_decoder_however_its_piece_ends() {
             start: 0.0,
             count: Some(48_000),
         };
-        let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
+        let start = |p: &Part| audio_cmd(&tools, &input, p, (0, false, 1.0), 48_000, 2);
         chain(
             vec![part],
             start,
@@ -467,7 +467,7 @@ fn the_boundary_wait_starts_after_the_padding() {
     let stop = AtomicBool::new(false);
     let state = ChainState::default();
     let input = Input::path(tmp.path());
-    let start = |p: &Part| audio_cmd(&tools, &input, p, (false, 1.0), 48_000, 2);
+    let start = |p: &Part| audio_cmd(&tools, &input, p, (0, false, 1.0), 48_000, 2);
     chain(
         vec![part, part],
         start,
@@ -549,7 +549,7 @@ fn play_on_a_driven_clock_at(
         input: Input::path(src),
         duration,
         video: Some(((64, 64), fps)),
-        audio: false,
+        audio: None,
         pieces,
         stereo: false,
         speed,
@@ -795,7 +795,7 @@ fn measure(
         input: Input::path(src),
         duration,
         video: Some((size, fps)),
-        audio: true,
+        audio: Some(0),
         pieces,
         stereo: false,
         speed: 1.0,

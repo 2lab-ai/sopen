@@ -558,7 +558,8 @@ enum Output {
 /// Where the PCM comes from: ffmpeg from a position (playback), or a WAV file read in-process
 /// (`--selftest-audio` on a machine without ffmpeg).
 pub enum Decode<'a> {
-    /// `pieces` of `path` in order; `stereo`: left and right are both the source's (mono)
+    /// `pieces` of `path` in order; `track`: the audio stream played, its index among the
+    /// audio streams (`-map 0:a:N`, 17 §5); `stereo`: left and right are both the source's (mono)
     /// channel, at its full level — as Save renders it (`-ac 2` alone would lower it 3 dB);
     /// `speed`: played that many times as fast ([`atempo`]), each piece `len / speed` seconds
     /// of samples.
@@ -566,6 +567,7 @@ pub enum Decode<'a> {
         tools: &'a Tools,
         input: &'a Input,
         pieces: Vec<Piece>,
+        track: usize,
         stereo: bool,
         speed: f64,
     },
@@ -721,7 +723,7 @@ fn decode_pcm(
     tools: &Tools,
     input: &Input,
     pieces: &[Piece],
-    (stereo, speed): (bool, f64),
+    (track, stereo, speed): (usize, bool, f64),
     (rate, channels): (u32, u16),
     first: Option<Child>,
     (live, stop, state): (&Live, &AtomicBool, &ChainState),
@@ -733,7 +735,7 @@ fn decode_pcm(
     let start = |part: &Part| -> std::io::Result<Child> {
         match first.take() {
             Some(child) => Ok(child),
-            None => audio_cmd(tools, input, part, (stereo, speed), rate, channels),
+            None => audio_cmd(tools, input, part, (track, stereo, speed), rate, channels),
         }
     };
     let mut pcm = Pcm {
@@ -859,7 +861,7 @@ impl Audio {
                 tools: Tools,
                 input: Input,
                 pieces: Vec<Piece>,
-                sound: (bool, f64),
+                sound: (usize, bool, f64),
                 first: Option<Child>,
             },
             Pcm(Vec<f32>),
@@ -869,13 +871,14 @@ impl Audio {
                 tools,
                 input,
                 pieces,
+                track,
                 stereo,
                 speed,
             } => {
                 cuts = input.cuts();
-                let sound = (stereo, speed_within(speed));
+                let sound = (track, stereo, speed_within(speed));
                 // The first piece is started here, so a missing ffmpeg is this call's error.
-                let at = parts(&pieces, f64::from(rate) / sound.1)
+                let at = parts(&pieces, f64::from(rate) / sound.2)
                     .into_iter()
                     .find(|p| p.count != Some(0));
                 let first = match at {
@@ -982,13 +985,14 @@ impl Drop for Audio {
 }
 
 /// The ffmpeg that decodes one part's audio as f32 PCM at `rate` × `channels` (no count: to the
-/// end), Mono → Stereo where `stereo`, at `speed`. Bounded a little past the part (in played
-/// time: `-t` is the output's); the reader takes exactly its count.
+/// end) — of audio stream `track` (`-map 0:a:N`: never ffmpeg's own pick, 17 §5) — Mono →
+/// Stereo where `stereo`, at `speed`. Bounded a little past the part (in played time: `-t` is
+/// the output's); the reader takes exactly its count.
 fn audio_cmd(
     tools: &Tools,
     path: &Input,
     part: &Part,
-    (stereo, speed): (bool, f64),
+    (track, stereo, speed): (usize, bool, f64),
     rate: u32,
     channels: u16,
 ) -> std::io::Result<Child> {
@@ -996,7 +1000,7 @@ fn audio_cmd(
     let start = part.start;
     cmd.args(["-ss", &format!("{start:.6}")])
         .args(path.args())
-        .args(["-vn", "-sn"]);
+        .args(["-map", &format!("0:a:{track}"), "-vn", "-sn"]);
     // A track that starts after the play position keeps its offset (silence first), as Save
     // renders it; Mono → Stereo as Save pans it; then the speed, the offset's silence with it.
     let mut filters = vec!["aresample=first_pts=0".to_string()];
@@ -1311,7 +1315,9 @@ pub struct Source {
     pub duration: f64,
     /// `(decode size, fps)` when there is a video stream.
     pub video: Option<((u32, u32), f64)>,
-    pub audio: bool,
+    /// The audio stream played, its index among the audio streams (`-map 0:a:N`, 17 §5: the
+    /// first pick, or the one `#` chose); `None`: no sound.
+    pub audio: Option<usize>,
     /// The pieces of the source from the play position on, in order (the edit list from there);
     /// empty: the file itself from the play position.
     pub pieces: Vec<Piece>,
@@ -1322,12 +1328,13 @@ pub struct Source {
 }
 
 impl Source {
-    /// The file as it is.
+    /// The file as it is, its sound audio stream `audio` (the probe's first pick,
+    /// [`crate::ffmpeg::Probe::first_pick`]).
     pub fn whole(
         path: PathBuf,
         duration: f64,
         video: Option<((u32, u32), f64)>,
-        audio: bool,
+        audio: Option<usize>,
     ) -> Self {
         Self {
             input: Input::path(&path),
@@ -1400,11 +1407,12 @@ impl Player {
             Some(_) => Some(Video::start(tools, src, pieces.clone(), t0, wake)?),
             None => None,
         };
-        let (audio, audio_note) = if src.audio {
+        let (audio, audio_note) = if let Some(track) = src.audio {
             let decode = Decode::Ffmpeg {
                 tools,
                 input: &src.input,
                 pieces,
+                track,
                 stereo: src.stereo,
                 speed,
             };
@@ -1626,6 +1634,8 @@ pub fn selftest(file: &Path) -> Result<String> {
                     start: 0.0,
                     len: f64::INFINITY,
                 }],
+                // The first audio stream: a check of the device, not of a file's tracks.
+                track: 0,
                 stereo: false,
                 speed: 1.0,
             },
@@ -1833,7 +1843,12 @@ mod tests {
             &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
         );
         for audio in [false, true] {
-            let mut src = Source::whole(path.clone(), 3.0, Some(((160, 90), 20.0)), audio);
+            let mut src = Source::whole(
+                path.clone(),
+                3.0,
+                Some(((160, 90), 20.0)),
+                audio.then_some(0),
+            );
             src.speed = 2.0;
             let mut player =
                 Player::start(&tools, &src, 0.5, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
@@ -1870,7 +1885,7 @@ mod tests {
             player.wall = Some((started, 1.25));
             assert!((player.clock(started + second / 4) - 1.75).abs() < 1e-9);
         }
-        let mut src = Source::whole(path, 3.0, Some(((160, 90), 20.0)), true);
+        let mut src = Source::whole(path, 3.0, Some(((160, 90), 20.0)), Some(0));
         src.speed = 9.0;
         let player = Player::start(&tools, &src, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         assert_eq!(player.speed(), 4.0, "at most 4×");
@@ -2020,7 +2035,7 @@ mod tests {
             path.clone(),
             probe.duration.unwrap(),
             Some((decode_size(320, 180), 25.0)),
-            true,
+            Some(0),
         );
         let mut player =
             Player::start(&tools, &src, 1.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
@@ -2072,7 +2087,7 @@ mod tests {
                 "-shortest",
             ],
         );
-        let src = Source::whole(path, 2.0, Some(((160, 90), 20.0)), true);
+        let src = Source::whole(path, 2.0, Some(((160, 90), 20.0)), Some(0));
         let mut player =
             Player::start(&tools, &src, 0.0, 0.0, Sink::Device, Arc::new(|| {})).unwrap();
         let begin = Instant::now();
@@ -2111,7 +2126,7 @@ mod tests {
         let probe = crate::ffmpeg::probe(&tools, &path).unwrap();
         let duration = probe.duration.unwrap();
         assert!(duration > 3.9, "container duration {duration}");
-        let src = Source::whole(path, duration, Some(((160, 90), 20.0)), true);
+        let src = Source::whole(path, duration, Some(((160, 90), 20.0)), Some(0));
         let mut player =
             Player::start(&tools, &src, 0.0, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         let begin = Instant::now();
@@ -2137,7 +2152,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("a.wav");
         generate(&tools, &path, &["sine=frequency=440:duration=0.6"], &[]);
-        let src = Source::whole(path, 0.6, None, true);
+        let src = Source::whole(path, 0.6, None, Some(0));
         let mut player =
             Player::start(&tools, &src, 0.2, 0.0, Sink::Null, Arc::new(|| {})).unwrap();
         let begin = Instant::now();
