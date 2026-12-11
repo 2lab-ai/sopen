@@ -242,8 +242,10 @@ fn pl_tracks_the_words_name_the_language_else_the_title() {
 /// after its input — the first piece's (started by the playback) and the next piece's of an edit
 /// list of two (started by its chain), and every restart's: a seek, a new decode size, a speed
 /// change, the selection's loop. A new decode size that keeps the sound going (a terminal's)
-/// starts no sound command: the stream chosen plays on. A stand-in ffmpeg records each command
-/// line and runs the real one.
+/// starts no playback and opens no output: the stream chosen plays on. Each decode size is put
+/// back to the window's own at once, so the window's own wish for it (`follow_decode`, after
+/// [`DECODE_REST`]) starts nothing the test does not count. A stand-in ffmpeg records each
+/// command line and runs the real one; a restart's commands are waited for, one a piece.
 #[test]
 fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
     let tmp = tempfile::tempdir().unwrap();
@@ -261,8 +263,10 @@ fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
             tools.ffmpeg.display()
         ),
     );
-    let (mut win, mut drv) = window(&path, &tmp.path().join("own"), Sink::Null);
+    let rec = Recorder::new();
+    let (mut win, mut drv) = window(&path, &tmp.path().join("own"), Sink::Recording(rec));
     Arc::make_mut(&mut win.media).tools.ffmpeg = recorder;
+    let own = win.decode.expect("a picture");
     let audio = || -> Vec<String> {
         let said = std::fs::read_to_string(&calls).unwrap_or_default();
         (said.lines())
@@ -270,34 +274,46 @@ fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
             .map(str::to_string)
             .collect()
     };
-    // An edit list of two pieces: 2 s – 3 s removed.
+    // An edit list of two pieces: 5 s – 6 s removed.
     let ctx = drv.ctx.clone();
     let view = win.view();
-    assert!(win.timeline.cut(20, 30, view).is_some());
+    assert!(win.timeline.cut(50, 60, view).is_some());
     win.edited(&ctx);
     hash_as_a_terminal_sends_it(&mut drv, &mut win);
     assert_eq!(win.track, Some(1));
-    // Each restart's command is waited for before the next: a decoder stopped at once may be
-    // killed before the stand-in has said its line.
+    // Each restart's commands are waited for before the next, one a piece it plays (from before
+    // the cut, two; a looped selection, one): a decoder stopped at once may be killed before the
+    // stand-in has said its line.
     let after = |drv: &mut Driver, win: &mut MediaWindow, n: usize| {
+        let from = win.timeline.tick(win.played_from);
+        let n = n + win.play_source(from).pieces.len();
         drv.until(win, 20, |_| audio().len() >= n);
         audio().len()
     };
     drv.key(&mut win, Key::Space, Modifiers::NONE);
-    let n = after(&mut drv, &mut win, 2);
+    let n = after(&mut drv, &mut win, 0);
     // A seek, a new decode size, a speed, the selection's loop: each a restart.
     drv.until(&mut win, 20, |w| w.marks.t > 0.3);
+    let plays = win.plays;
     drv.key(&mut win, Key::ArrowRight, Modifiers::NONE);
-    let n = after(&mut drv, &mut win, n + 1);
+    assert_eq!(win.plays, plays + 1, "the seek's restart");
+    let n = after(&mut drv, &mut win, n);
+    // Another decode size, then the window's own again at once (no pass between: the window's
+    // own wish starts nothing): two restarts, the second one's commands waited for.
     win.redecode(&ctx, (96, 54));
-    assert_eq!(win.plays, 3, "the seek's and the decode size's restarts");
-    let n = after(&mut drv, &mut win, n + 1);
+    win.redecode(&ctx, own);
+    assert_eq!(win.plays, plays + 3, "the decode sizes' restarts");
+    let n = after(&mut drv, &mut win, n);
+    // A terminal's, its own again at once: the sound goes on — no playback, no output opened.
+    let opens = rec.opens.load(SeqCst);
     win.redecode_keeping_sound(&ctx, (128, 72));
+    win.redecode_keeping_sound(&ctx, own);
     drv.idle(&mut win, 3);
-    assert_eq!((win.plays, audio().len()), (3, n), "the sound went on");
+    assert_eq!(win.plays, plays + 3, "the sound went on");
+    assert_eq!(rec.opens.load(SeqCst), opens, "no output opened");
     drv.frame(&mut win, vec![Event::Text("}".into())], Modifiers::NONE);
-    assert_eq!(win.plays, 4, "the speed's restart");
-    let n = after(&mut drv, &mut win, n + 1);
+    assert_eq!(win.plays, plays + 4, "the speed's restart");
+    let n = after(&mut drv, &mut win, n);
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     win.marks = Marks {
         t: 4.1,
@@ -306,12 +322,14 @@ fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
     };
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     assert!(win.looped, "the selection loops");
-    let n = after(&mut drv, &mut win, n + 1);
-    drv.until(&mut win, 20, |w| w.plays > 5);
-    after(&mut drv, &mut win, n + 1);
+    let looped = win.plays;
+    let n = after(&mut drv, &mut win, n);
+    drv.until(&mut win, 20, |w| w.plays > looped);
+    after(&mut drv, &mut win, n);
+    assert_eq!(win.decode, Some(own), "no decode size of the test's left");
     let said = audio();
     let input = format!("-i {} -map 0:a:1 -vn -sn ", path.display());
-    assert!(said.len() >= 7, "{said:#?}");
+    assert!(said.len() >= 10, "{said:#?}");
     for line in &said {
         assert!(line.contains(&input), "{line}");
     }
@@ -477,7 +495,15 @@ fn pl_tracks_a_save_plays_the_saved_files_first_pick_unless_hash_chose() {
         drv.key(&mut win, Key::S, command(false));
         drv.until(&mut win, 60, |w| w.save.is_none());
         assert!(win.status.text.starts_with("saved "), "{}", win.status.text);
+        // The fixture's premise: Save's render (filter outputs, no `-disposition`) marked the
+        // saved file's first stream default (8.0.1 and 9.1); an ffmpeg that kept the mark would
+        // leave nothing here to tell apart.
         let pick = win.media.probe.first_pick();
+        assert_eq!(
+            pick,
+            Some(0),
+            "{hash}: Save moved the default mark to the first stream"
+        );
         let (track, said) = match hash {
             true => (Some(2), Some("audio 3/3")),
             false => (pick, None),

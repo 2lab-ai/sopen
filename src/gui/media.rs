@@ -4822,8 +4822,8 @@ impl MediaWindow {
         self.clipboard.clear();
         self.marks = Marks::default();
         // The stream `#` chose stays (Save maps every one, in order), where the file has it; else
-        // the saved file's first pick — Save writes no default mark, and ffmpeg marks its first
-        // stream (8.0.1 and 9.1), so the pick can move.
+        // the saved file's first pick — Save maps filter outputs with no `-disposition`, and
+        // ffmpeg (8.0.1, 9.1) marks the first of them, so the pick can move.
         let chosen = (self.track).filter(|t| Some(*t) != self.media.probe.first_pick());
         let streams = media.probe.tracks.len();
         self.track = (chosen.filter(|t| *t < streams)).or(media.probe.first_pick());
