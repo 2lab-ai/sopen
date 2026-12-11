@@ -1285,4 +1285,40 @@ mod tests {
         assert_eq!(name(&w), "a.mkv", "never the dropped file");
         assert!(w.pending.is_none());
     }
+
+    /// PL-tracks (17 §5): the stream `#` chose is the window's, not carried by `>` — the next
+    /// file, one stream of its own, plays its first pick (its tone heard; a second stream's
+    /// `-map 0:a:1` would match nothing there) and its row names no stream.
+    #[test]
+    fn the_next_file_plays_its_first_pick_after_hash() {
+        let Some(tools) = fixtures::tools() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap().join("pl");
+        std::fs::create_dir(&dir).unwrap();
+        let tone = fixtures::Tone::of;
+        let two = [tone(440, 2, true), tone(880, 2, false)];
+        fixtures::tracks(&tools, &dir.join("a.mkv"), 4, true, &two);
+        fixtures::tracks(&tools, &dir.join("b.mkv"), 4, true, &[tone(660, 2, true)]);
+        let cache = tmp.path().join("cache");
+        let rec = Recorder::new();
+        let fresh = Fresh::with(Sink::Recording(rec), own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default());
+        let a = dir.join("a.mkv");
+        let (mut w, _settles) = media_walking(a.to_str().unwrap(), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        typed(&mut drv, &mut w, "#");
+        until_said(&mut drv, &mut w, "audio 2/2");
+        media_step(&mut drv, &mut w, ">");
+        assert_eq!(name(&w), "b.mkv");
+        drv.key(&mut w, Key::Space, Modifiers::NONE);
+        let from = rec.written();
+        drv.until(&mut w, 20, |_| rec.written() >= from + 19_200);
+        let heard = fixtures::tone_hz(&rec.since(from));
+        assert!((heard - 660.0).abs() < 40.0, "its own stream: {heard} Hz");
+        assert!(!says(&drv, "audio 2/"), "no stream named");
+    }
 }

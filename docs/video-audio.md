@@ -27,6 +27,7 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `↑` / `↓` | volume up / down by 5 % (0–100 %), heard at once and kept for the other files you open until sopen ends; the status row says it (`volume 80 %`) |
 | `⇧M` | mute on / off (`M` alone is Mono → Stereo) |
 | `[` `]` · `{` `}` · `\` | speed ×0.9 / ×1.1 · ×0.5 / ×2 · back to 1× (`₩` too, on a Korean layout), 0.25×–4×; the sound keeps its pitch, and picture and sound stay together. The keys are the characters typed, wherever the layout puts them. Speed, volume and mute only change what plays: Save and Export write the same file as without them |
+| `#` | the next audio track, in the file's order and around the end; the status row names it (`audio 2/3 — kor`: its language, else its title) and keeps `audio 2/3` while it is not the first one. A file starts on the track it marks as the default (else its first), and a sound's waveform shows that one. Playing, the sound switches from the playhead; paused, the next `Space` plays the track chosen; the next file (`<` / `>`) starts on its own default. The key is the character typed. Like the speed it only changes what plays: Save and Export keep every track |
 | `R` / `L` | video: turn the picture 90° clockwise / counter-clockwise — an edit (undo, the unsaved mark); the status row says the turn (`· 90°`). Save writes a turn alone without re-encoding: an MP4's, MOV's or M4V's display matrix (36 bytes of the file, every player turns by it), an MKV's or WebM's roll (a stream copy; VLC, Firefox and Safari ignore it, Export bakes it); a format with no field for a turn (AVI, MPEG-TS) is re-encoded turned, and says so. With other edits the turn is rendered into the picture |
 | `F` | video: full screen — the transport shows when the mouse moves; `F` or `Esc` leaves it |
 | `N` / `⇧N` | the window — a video's full screen, when it is full screen — to the next / previous display, centred there (shrunk to fit if it is larger); the status row names it for 3 s (`display 2/3 — <name> 3840×2160 ×1.5`). One display: `one display`; on Wayland the desktop moves a window that is not full screen (KDE: Meta+Shift+→); not in a terminal |
@@ -56,11 +57,11 @@ folders); a video or sound window plays the dropped video or sound in place of i
 edits ask first), and says `not a video or sound: open it from the browser` for anything else.
 
 A video's view in a terminal (`sopen --tui`) takes the playing keys too — `Home` / `End`, `PgUp` /
-`PgDn`, the volume, the mute, the speed and `<` / `>`; its status row keeps showing the speed and
-the sound while they are not the file's own (`speed 1.5×`, `volume 80 %`, `muted`). On a remote
-screen nothing plays: the volume, the mute and the speed keys say `F12 plays it in the window` and
-change nothing, while `Home` / `End`, `PgUp` / `PgDn` and a resumed place move the paused frame
-there, and `<` / `>` show the next file paused (at its start, or where you left it).
+`PgDn`, the volume, the mute, the speed, `#` and `<` / `>`; its status row keeps showing the track,
+the speed and the sound while they are not the file's own (`audio 2/3`, `speed 1.5×`, `volume 80 %`,
+`muted`). On a remote screen nothing plays: the volume, the mute, the speed and `#` say `F12 plays it
+in the window` and change nothing, while `Home` / `End`, `PgUp` / `PgDn` and a resumed place move the
+paused frame there, and `<` / `>` show the next file paused (at its start, or where you left it).
 
 On video, drag a rectangle on the picture to crop what Export writes (Save writes the edit only,
 never a crop over the original). Cuts land on frame times, so

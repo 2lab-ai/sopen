@@ -611,6 +611,80 @@ fn a_handed_over_long_sound_decodes_on_from_where_the_preview_stopped() {
     });
 }
 
+/// The smallest of `peaks`' first-lane bins' tops (|min| or |max|) from `from` to `to` seconds:
+/// the level a stream of one level was read at, all through.
+fn lowest_top(peaks: &wave::Source, from: f64, to: f64) -> f32 {
+    let lane = &peaks.lanes[0];
+    let at = |secs: f64| ((secs / peaks.bin_secs) as usize).min(lane.len());
+    (lane[at(from)..at(to)].iter())
+        .map(|[lo, hi]| lo.abs().max(hi.abs()))
+        .fold(f32::MAX, f32::min)
+}
+
+/// Passes of `win` until its waveform's decode has ended, well or not: its peaks then.
+fn read_whole(drv: &mut Driver, win: &mut MediaWindow) -> wave::Source {
+    let ended = |w: &MediaWindow| {
+        let peaks = w.wave.as_ref().map(|d| d.peaks.lock().unwrap().clone());
+        peaks.flatten().filter(|p| p.complete || p.error.is_some())
+    };
+    drv.until(win, 20, |w| ended(w).is_some());
+    ended(win).expect("ended")
+}
+
+/// PL-tracks (17 §5): the waveform reads the first pick in its own lanes, in each of its three
+/// entries — the preview of the first 2 s, the window's decode on from there once it is handed
+/// over, and a window opened on the file — and the sound's line says the pick's channels. The
+/// pick is a loud mono stream, the other a quiet stereo one: (a) the pick second, marked default
+/// after one that is not — on the base the lanes were the first stream's (two), filled by
+/// ffmpeg's own pick, the second lane muted (`pan`'s `c1` of a mono stream: 8.0.1 and 9.1 alike,
+/// no failure); (b) both marked default, the pick first — ffmpeg's own pick, unmapped, was the
+/// stereo one (more channels), the quiet stream read in the mono stream's lane.
+#[test]
+fn pl_tracks_the_waveform_reads_the_first_pick_in_its_lanes() {
+    bounded(240, |t| {
+        let Some(tools) = tools_or_skip() else { return };
+        let tone = |hz, level, channels, default| fixtures::Tone {
+            level,
+            ..fixtures::Tone::of(hz, channels, default)
+        };
+        let cases = [
+            [tone(440, 0.1, 2, false), tone(880, 0.8, 1, true)],
+            [tone(440, 0.8, 1, true), tone(880, 0.1, 2, true)],
+        ];
+        for (k, tones) in cases.iter().enumerate() {
+            let tmp = t.tmp();
+            let path = tmp.path().join("two.mkv");
+            fixtures::tracks(&tools, &path, 6, false, tones);
+            let held = Held {
+                sound: Some(2.0),
+                ..Held::budget(&t.hand())
+            };
+            let own = tmp.path().join("own");
+            let mut fx = previewed(tmp, path.clone(), &tools, &held);
+            let (before, cut) = fx.win.peaks.clone().expect("the preview's peaks");
+            assert_eq!((cut, before.lanes.len()), (Some(2.0), 1), "{k}: one lane");
+            assert!(lowest_top(&before, 0.1, 1.9) > 0.6, "{k}: the loud stream");
+            let said = fx.drv.text_starting_with("audio · ").expect("the line");
+            assert!(said.starts_with("audio · mono"), "{k}: the pick's: {said}");
+            fx.win.set_preview(false);
+            fx.drv.until(&mut fx.win, 20, |w| w.ready());
+            let after = read_whole(&mut fx.drv, &mut fx.win);
+            assert!(after.complete, "{k}: {:?}", after.error);
+            assert_eq!(after.lanes.len(), 1);
+            assert!(
+                lowest_top(&after, 2.1, 5.9) > 0.6,
+                "{k}: on from 2 s, the same"
+            );
+            // A window opened on it.
+            let (mut win, mut drv) = super::loop_list_tests::window(&path, &own, Sink::Null);
+            let whole = read_whole(&mut drv, &mut win);
+            assert!(whole.complete, "{k}: {:?}", whole.error);
+            assert_eq!(whole.lanes.len(), 1);
+            assert!(lowest_top(&whole, 0.1, 5.9) > 0.6, "{k}: the loud stream");
+        }
+    });
+}
+
 /// The waveform of a sound read in two runs — its first stretch, then from there on — is the
 /// waveform of one run over the whole sound, within a column: the second run's samples land
 /// where they are in the source. (Loudness that rises and falls, also in a compressed file: a
@@ -640,7 +714,7 @@ fn a_waveform_read_in_two_runs_is_the_waveform_of_one() {
             let input = Input::path(&path);
             let duration = ffmpeg::probe(&tools, &path).unwrap().duration.unwrap();
             let read = |from: f64, len: Option<f64>, onto: Option<(&wave::Source, f64)>| {
-                let out = wave::command(&tools, &input, 1, from, len)
+                let out = wave::command(&tools, &input, (0, 1), from, len)
                     .stderr(Stdio::null())
                     .output()
                     .unwrap();
@@ -1062,7 +1136,7 @@ fn a_dropped_waveform_decode_is_killed() {
             ffmpeg: fake.clone(),
             ffprobe: fake,
         };
-        let decode = wave::start(&tools, &Input::path(tmp.path()), 1, 3600.0, || {});
+        let decode = wave::start(&tools, &Input::path(tmp.path()), (0, 1), 3600.0, || {});
         until("the decode starts", || decode.pid().is_some());
         let pid = decode.pid().unwrap();
         assert_eq!(still_running(&[pid]), 1, "it runs");
@@ -1095,7 +1169,7 @@ fn a_decoder_that_closed_its_output_and_lives_on_is_killed_with_its_window() {
             ffmpeg: fake.clone(),
             ffprobe: fake,
         };
-        let decode = wave::start(&tools, &Input::path(tmp.path()), 1, 60.0, || {});
+        let decode = wave::start(&tools, &Input::path(tmp.path()), (0, 1), 60.0, || {});
         until("the decode starts", || decode.pid().is_some());
         let pid = decode.pid().unwrap();
         until("its output is read to the end", || decode.waiting());
@@ -1468,7 +1542,7 @@ fn a_stop_during_a_slow_waveform_start_is_not_lost() {
             let _ = go_rx.recv_timeout(Duration::from_secs(30));
         }));
         let input = Input::path(tmp.path());
-        let decode = wave::start_in(slot, &tools, &input, 1, 60.0, || {});
+        let decode = wave::start_in(slot, &tools, &input, (0, 1), 60.0, || {});
         reached
             .recv_timeout(Duration::from_secs(20))
             .expect("the start");
@@ -1509,7 +1583,7 @@ fn a_waveform_worker_that_unwinds_leaves_no_child() {
             ffprobe: fake,
         };
         // A short sound: the first hand-over, and its wake-up, come after those two samples.
-        let decode = wave::start(&tools, &Input::path(tmp.path()), 1, 0.01, || {
+        let decode = wave::start(&tools, &Input::path(tmp.path()), (0, 1), 0.01, || {
             panic!("the wake-up failed")
         });
         until("the decode starts", || {
@@ -1540,7 +1614,7 @@ fn a_waveform_that_cannot_watch_its_child_leaves_none() {
         let slot = Arc::new(Children::default());
         slot.fail_watcher.store(true, SeqCst);
         let input = Input::path(tmp.path());
-        let decode = wave::start_in(slot, &tools, &input, 1, 60.0, || {});
+        let decode = wave::start_in(slot, &tools, &input, (0, 1), 60.0, || {});
         until("the decode starts", || {
             !started_under(tmp.path()).is_empty()
         });

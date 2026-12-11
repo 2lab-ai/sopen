@@ -148,6 +148,7 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
                 "[ · ] · { · } · \\",
                 "Speed ×0.9 · ×1.1 · ×0.5 · ×2 · 1× again (\\ or ₩; 0.25×–4×)",
             ),
+            ("#", "The next audio track (typed; in file order)"),
             ("I · O", "The selection starts, ends at the playhead"),
             ("E", "Export In–Out (and the crop) into a new file"),
             (
@@ -212,6 +213,28 @@ fn speed_words(speed: f64) -> String {
 
 /// What `<` and `>` are typed as (17 §5): the folder's previous and next video or sound.
 const STEP_KEYS: [char; 2] = ['<', '>'];
+
+/// What `#` is typed as (17 §5): the next audio stream. egui has no key for it: the window sends
+/// Shift+3 as its digit key with Shift and the text, a terminal the text alone.
+const TRACK_KEYS: [char; 1] = ['#'];
+/// `#` on a file with one audio stream, and with none (17 §5).
+const ONE_AUDIO_TRACK: &str = "one audio track";
+const NO_AUDIO_TRACK: &str = "no audio track";
+
+/// The status row's words for audio stream `track` of `tracks` (17 §5): `audio 2/3`, and with
+/// `named`, ` — ` its language where it has one other than `und`, else its title.
+fn track_words(tracks: &[crate::ffmpeg::Track], track: usize, named: bool) -> String {
+    let mut words = format!("audio {}/{}", track + 1, tracks.len());
+    let t = tracks.get(track).filter(|_| named);
+    let language = t
+        .and_then(|t| t.language.as_deref())
+        .filter(|l| *l != "und");
+    if let Some(name) = language.or(t.and_then(|t| t.title.as_deref())) {
+        words.push_str(" — ");
+        words.push_str(name);
+    }
+    words
+}
 
 /// The pass's `<` / `>` (17 §5), typed ([`typed_of`]).
 pub(crate) fn typed_steps(ctx: &egui::Context) -> Vec<char> {
@@ -570,11 +593,34 @@ impl Media {
         })
     }
 
+    /// The audio stream the waveform reads (17 §5): the first pick, its index among the audio
+    /// streams — never the one `#` chose, whose waveform would read the whole file again.
+    pub fn wave_track(&self) -> usize {
+        self.probe.first_pick().unwrap_or(0)
+    }
+
+    /// The waveform's stream's channels (0 without audio; 2 where ffprobe gives none, as
+    /// [`Media::channels`] has it) and its layout: what its lanes and the sound's line say. Not
+    /// [`Media::channels`], the first stream's, which Save reads (Mono → Stereo, the plan).
+    fn wave_channels(&self) -> (u32, Option<&str>) {
+        match self.probe.tracks.get(self.wave_track()) {
+            Some(t) => (t.channels.unwrap_or(2), t.layout.as_deref()),
+            None => (self.channels, self.probe.channel_layout.as_deref()),
+        }
+    }
+
+    /// The waveform's stream's sample rate, as the sound's line says it (else the first
+    /// stream's, [`Media::sample_rate`], which the timeline counts in).
+    fn wave_rate(&self) -> Option<u32> {
+        let track = self.probe.tracks.get(self.wave_track());
+        track.and_then(|t| t.rate).or(self.sample_rate)
+    }
+
     /// The names of the waveform's lanes: `L` and `R` of a stereo sound; of a sound in more
     /// channels, its first two by their own names (ffmpeg's: every layout it knows by name
     /// begins front left, front right, but the `downmix` pair).
     fn lane_names(&self) -> [&'static str; 2] {
-        match (self.channels, self.probe.channel_layout.as_deref()) {
+        match self.wave_channels() {
             (0..=2, _) => ["L", "R"],
             (_, Some("downmix")) => ["DL", "DR"],
             (_, Some(layout)) if !layout.is_empty() && !layout.contains("channels") => ["FL", "FR"],
@@ -584,7 +630,7 @@ impl Media {
 
     /// Waveform lanes: one for mono, two for anything with more channels.
     fn lanes(&self) -> usize {
-        match self.channels {
+        match self.wave_channels().0 {
             0 => 0,
             1 => 1,
             _ => 2,
@@ -2375,6 +2421,10 @@ struct MediaWindow {
     /// How many times as fast playback goes (17 §5: `[ ] { } \`, 0.25×–4×) — this window's,
     /// never an edit: Save and Export write what they write at 1×.
     speed: f64,
+    /// The audio stream playback plays (17 §5, PL-tracks: `#` the next one), its index among the
+    /// audio streams (`-map 0:a:N`): the file's first pick when the window is made, none without
+    /// audio — this window's, never an edit: Save and Export map every stream themselves.
+    track: Option<usize>,
     /// The sound muted (Shift+M) — this window's; the volume is the run's.
     muted: bool,
     /// Where the volume is kept, in percent: the process's [`VOLUME`] (tests give a window one
@@ -2447,6 +2497,7 @@ impl MediaWindow {
             file.journal_fs.clone(),
         );
         let (looping, decode) = (media.video.is_some(), media.decode_size());
+        let track = media.probe.first_pick();
         Self {
             view: zoom::View::default(),
             full: false,
@@ -2466,6 +2517,7 @@ impl MediaWindow {
             region_px: None,
             terminal_decode: None,
             speed: 1.0,
+            track,
             muted: false,
             volume: &VOLUME,
             resume_dir: None,
@@ -2937,7 +2989,8 @@ impl MediaWindow {
 
     /// What a playback from timeline tick `from` reads: the edit list's pieces of the source from
     /// there — to the selection's end while it loops it ([`MediaWindow::loop_span`]) — its
-    /// picture at the decode size, its sound, at the window's speed.
+    /// picture at the decode size, its sound the window's audio stream ([`MediaWindow::track`]),
+    /// at the window's speed. Every playback — a restart too — is made here.
     fn play_source(&self, from: Tick) -> playback::Source {
         let (tl, media) = (&self.timeline, &self.media);
         let upto = self.loop_span().map_or(tl.len(), |(_, out)| out);
@@ -2948,13 +3001,17 @@ impl MediaWindow {
                 len: tl.secs(c.len()),
             })
             .collect();
+        // Mono → Stereo pans a mono stream only, as Save does (`ffmpeg.rs:1950-1956`): a stereo
+        // stream `#` chose plays as it is.
+        let mono = (self.track.and_then(|t| media.probe.tracks.get(t)))
+            .is_some_and(|t| t.channels == Some(1));
         playback::Source {
             input: media.input.clone(),
             duration: tl.secs(upto),
             video: self.decode.map(|size| (size, media.fps)),
-            audio: media.has_audio,
+            audio: self.track,
             pieces,
-            stereo: tl.stereo(),
+            stereo: tl.stereo() && mono,
             speed: self.speed,
         }
     }
@@ -3009,7 +3066,10 @@ impl MediaWindow {
         crate::debug!(
             "playback starts at {t0:.3} s, frames at {:?}, sound {}",
             src.video.map(|(size, _)| size),
-            if src.audio { "to the output" } else { "none" }
+            match src.audio {
+                Some(track) => format!("of audio stream {track} to the output"),
+                None => "none".to_string(),
+            }
         );
         match Player::start(&media.tools, &src, t0, self.level(), self.sink, wake) {
             Ok(player) => {
@@ -4761,6 +4821,12 @@ impl MediaWindow {
         self.timeline = Timeline::new(media.rate(), media.ticks());
         self.clipboard.clear();
         self.marks = Marks::default();
+        // The stream `#` chose stays (Save maps every one, in order), where the file has it; else
+        // the saved file's first pick — Save maps filter outputs with no `-disposition`, and
+        // ffmpeg (8.0.1, 9.1) marks the first of them, so the pick can move.
+        let chosen = (self.track).filter(|t| Some(*t) != self.media.probe.first_pick());
+        let streams = media.probe.tracks.len();
+        self.track = (chosen.filter(|t| *t < streams)).or(media.probe.first_pick());
         self.media = Arc::new(media);
         // Another file's frames from here: no key of the one before is theirs (X7-video).
         self.made = made();
@@ -5479,7 +5545,8 @@ impl MediaWindow {
 
     /// The player's keys (17 §5, PL-transport), each with exactly its modifiers: ↑ / ↓ the volume
     /// (a held key steps on), Shift+M the mute, PgUp / PgDn the chapters, Home / End the first
-    /// and the last frame, and the speed's typed characters ([`typed_speed`]).
+    /// and the last frame, and the speed's typed characters ([`typed_of`], [`SPEED_KEYS`]) — and
+    /// `#`, typed too, the next audio stream (PL-tracks).
     fn player_keys(&mut self, ctx: &egui::Context) {
         let none = egui::Modifiers::NONE;
         let presses =
@@ -5517,6 +5584,9 @@ impl MediaWindow {
                 _ => 1.0,
             };
             self.set_speed(ctx, speed);
+        }
+        for _ in typed_of(ctx, &TRACK_KEYS) {
+            self.next_track(ctx);
         }
     }
 
@@ -5578,6 +5648,37 @@ impl MediaWindow {
             }
         }
         self.status = Status::info(speed_words(self.speed));
+    }
+
+    /// `#` (17 §5): the next audio stream in file order, around the end — this window's
+    /// ([`MediaWindow::track`]), no edit. A playback starts again at the playhead through
+    /// [`MediaWindow::play`] (17 §3 rule 3), as a speed does, and plays it; paused, nothing
+    /// starts: the next Space plays it. The status row says it after; a file with one stream or
+    /// none says so and changes nothing. On a remote screen nothing plays: said, nothing changed.
+    fn next_track(&mut self, ctx: &egui::Context) {
+        if self.plays_elsewhere(ctx) {
+            return;
+        }
+        let streams = self.media.probe.tracks.len();
+        if streams < 2 {
+            self.status = Status::info(match streams {
+                0 => NO_AUDIO_TRACK,
+                _ => ONE_AUDIO_TRACK,
+            });
+            return;
+        }
+        let track = self.track.map_or(0, |t| (t + 1) % streams);
+        self.track = Some(track);
+        if let Some(player) = self.player.take() {
+            self.marks.t = self.clock_of(&player);
+            drop(player);
+            self.play(ctx);
+            if self.player.is_none() {
+                // It could not start again: what is said is why.
+                return;
+            }
+        }
+        self.status = Status::info(track_words(&self.media.probe.tracks, track, true));
     }
 
     /// The file's chapters on the timeline (17 §3 rule 2), in its order: each one's start —
@@ -6193,9 +6294,16 @@ impl MediaWindow {
     }
 
     /// How it plays where that is not as the file is (17 §5, §6), for the info row and a
-    /// terminal's status row: `speed 1.5×` off 1×, `muted`, or `volume 80 %` below 100 %.
+    /// terminal's status row: `audio 2/3` off the first pick, `speed 1.5×` off 1×, `muted`, or
+    /// `volume 80 %` below 100 %.
     fn playing_words(&self) -> Vec<String> {
         let mut words = Vec::new();
+        if let Some(track) = self
+            .track
+            .filter(|t| Some(*t) != self.media.probe.first_pick())
+        {
+            words.push(track_words(&self.media.probe.tracks, track, false));
+        }
         if (self.speed - 1.0).abs() > 1e-9 {
             words.push(speed_words(self.speed));
         }
@@ -6444,26 +6552,26 @@ impl MediaWindow {
         self.start_wave(ctx);
     }
 
-    /// A sound's waveform: from the peaks a preview (or the window, hidden) left, on from where
-    /// they end, else from the start.
+    /// A sound's waveform — of its first pick (17 §5), as the preview's — from the peaks a
+    /// preview (or the window, hidden) left, on from where they end, else from the start.
     fn start_wave(&mut self, ctx: &egui::Context) {
         if self.audio_only() {
             let waker = ctx.clone();
             let wake = move || waker.request_repaint();
             let m = &self.media;
-            let lanes = m.lanes().max(1);
+            let sound = (m.wave_track(), m.lanes().max(1));
             self.wave = Some(match self.peaks.take() {
                 Some((peaks, None)) => wave::Decode::done(peaks),
                 Some((peaks, Some(upto))) => {
-                    wave::resume(&m.tools, &m.input, lanes, m.duration, (peaks, upto), wake)
+                    wave::resume(&m.tools, &m.input, sound, m.duration, (peaks, upto), wake)
                 }
-                None => wave::start(&m.tools, &m.input, lanes, m.duration, wake),
+                None => wave::start(&m.tools, &m.input, sound, m.duration, wake),
             });
         }
     }
 
     /// What the file is, in one line: the picture's size, rate and length, or the sound's
-    /// channels, rate and length.
+    /// channels and rate (its waveform's stream's, the first pick) and length.
     fn about(&self) -> String {
         let m = &self.media;
         match m.video {
@@ -6489,12 +6597,12 @@ impl MediaWindow {
             ),
             None => format!(
                 "audio · {}{} · {}",
-                match m.channels {
+                match m.wave_channels().0 {
                     1 => "mono".to_string(),
                     2 => "stereo".to_string(),
                     n => format!("{n} channels · first 2 shown"),
                 },
-                m.sample_rate
+                m.wave_rate()
                     .map(|r| format!(" · {r} Hz"))
                     .unwrap_or_default(),
                 clock_text(m.duration)
@@ -7233,6 +7341,11 @@ impl TestWindow {
         (self.0.speed, self.0.volume.load(SeqCst), self.0.muted)
     }
 
+    /// The audio stream it plays (17 §5's `#`), its index among the audio streams.
+    pub(crate) fn track(&self) -> Option<usize> {
+        self.0.track
+    }
+
     /// The playback's speed and the gain its output applies now (none without sound).
     pub(crate) fn playing(&self) -> Option<(f64, Option<f32>)> {
         (self.0.player.as_ref()).map(|p| (p.speed(), p.gain()))
@@ -7391,6 +7504,9 @@ mod transport_tests;
 
 #[cfg(test)]
 mod loop_list_tests;
+
+#[cfg(test)]
+mod tracks_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7552,7 +7668,7 @@ mod tests {
             src.clone(),
             media.duration,
             media.decode_size().map(|size| (size, media.fps)),
-            false,
+            None,
         );
         assert_eq!(media.decode_size(), Some((360, 640)));
         let mut player =

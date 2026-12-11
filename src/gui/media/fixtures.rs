@@ -235,6 +235,85 @@ pub(crate) fn six_channels(tools: &Tools, dst: &Path) {
     );
 }
 
+/// One audio stream of [`tracks`]: a tone of `hz` at `level` in each of its `channels` (1, 2 or 6:
+/// mono, stereo, 5.1), marked default or not, with a `language` and a `title` tag or none.
+#[derive(Clone, Copy)]
+pub(crate) struct Tone {
+    pub hz: u32,
+    pub level: f32,
+    pub channels: u32,
+    pub default: bool,
+    pub language: Option<&'static str>,
+    pub title: Option<&'static str>,
+}
+
+impl Tone {
+    /// A tone of `hz` at half the full level in `channels` channels, default or not, no tags.
+    pub(crate) const fn of(hz: u32, channels: u32, default: bool) -> Tone {
+        Tone {
+            hz,
+            level: 0.5,
+            channels,
+            default,
+            language: None,
+            title: None,
+        }
+    }
+}
+
+/// `secs` s of the audio streams `tones`, in order, as PCM in `dst`'s container (Matroska, or a
+/// MOV, whose bytes ffmpeg writes the same each time) — after 160 × 90 at 10 fps of FFV1 where
+/// `picture` — each marked default or not as it says (`-disposition`: ffmpeg would mark the first
+/// stream itself), with its tags (PL-tracks, 17 §5). Which stream plays is told by its tone
+/// ([`tone_hz`]); which one a waveform read, by its level.
+pub(crate) fn tracks(tools: &Tools, dst: &Path, secs: u32, picture: bool, tones: &[Tone]) {
+    let mut args: Vec<String> = Vec::new();
+    let mut input =
+        |source: String| args.extend(["-f".into(), "lavfi".into(), "-i".into(), source]);
+    if picture {
+        input(format!("testsrc2=size=160x90:rate=10:duration={secs}"));
+    }
+    for t in tones {
+        let one = format!("{}*sin(2*PI*{}*t)", t.level, t.hz);
+        let layout = match t.channels {
+            1 => "mono",
+            2 => "stereo",
+            _ => "5.1",
+        };
+        let exprs = vec![one; t.channels as usize].join("|");
+        input(format!("aevalsrc={exprs}:c={layout}:s=48000:d={secs}"));
+    }
+    for k in 0..tones.len() + usize::from(picture) {
+        args.extend(["-map".into(), k.to_string()]);
+    }
+    if picture {
+        args.extend(["-c:v".into(), "ffv1".into()]);
+    }
+    args.extend(["-c:a".into(), "pcm_s16le".into()]);
+    for (k, t) in tones.iter().enumerate() {
+        let mark = if t.default { "default" } else { "0" };
+        args.extend([format!("-disposition:a:{k}"), mark.into()]);
+        for (key, value) in [("language", t.language), ("title", t.title)] {
+            if let Some(value) = value {
+                args.extend([format!("-metadata:s:a:{k}"), format!("{key}={value}")]);
+            }
+        }
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    make(tools, &args, dst);
+}
+
+/// The tone of `samples` — interleaved, two channels at 48 kHz, as a test's recorder gets them
+/// (`Sink::Recording`): its left channel's rising zero crossings a second.
+pub(crate) fn tone_hz(samples: &[f32]) -> f64 {
+    let left: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let rising = left
+        .windows(2)
+        .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+        .count();
+    rising as f64 / (left.len().max(1) as f64 / 48_000.0)
+}
+
 /// The middle one of `heights` (0 for none).
 pub(crate) fn median(mut heights: Vec<f32>) -> f32 {
     heights.sort_by(f32::total_cmp);

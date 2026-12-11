@@ -67,8 +67,10 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
   no modifier (Shift+PgUp/PgDn and Shift+arrows are a terminal's scrollback), and the speed from typed
   text (rule 2): `[ ] { } \` and `₩`, the character whatever the layout and the Shift or Option that
   typed it (with Cmd/Ctrl no text comes) — and, typed too, `<` / `>` the folder's previous / next video
-  or sound (PL-loop-list, 17 §5; 08 §4a's step rules). The table has no viewer row for a letter or for
-  any of these keys (`keys.rs:616-624`), so none collides.
+  or sound (PL-loop-list, 17 §5; 08 §4a's step rules) and `#` the next audio stream (PL-tracks, 17 §5:
+  a window sends Shift+3 as its digit key with Shift and the text, and a digit with Shift is no view
+  key; a terminal sends the text alone). The table has no viewer row for a letter or for any of these
+  keys (`keys.rs:616-624`), so none collides.
 
 ## 3. Matching keys
 

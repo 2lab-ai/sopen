@@ -398,7 +398,7 @@ fn v16_playback_of_an_edit_fetches_within_its_bound() {
                 input: media.input.clone(),
                 duration: tl.secs(tl.len()),
                 video: media.decode_size().map(|size| (size, media.fps)),
-                audio: media.has_audio,
+                audio: media.probe.first_pick(),
                 pieces: tl
                     .from(from)
                     .iter()
@@ -1219,7 +1219,7 @@ fn v16_every_run_on_a_stream_has_an_owner_that_frees_its_seats() {
             input: media.input.clone(),
             duration: media.duration,
             video: media.decode_size().map(|size| (size, media.fps)),
-            audio: media.has_audio,
+            audio: media.probe.first_pick(),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -1316,7 +1316,7 @@ fn v18_an_mp3_seeks_fast_to_play_and_exactly_to_export() {
             input: media.input.clone(),
             duration: media.duration,
             video: None,
-            audio: true,
+            audio: Some(0),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -1406,7 +1406,7 @@ fn v19_the_waveform_of_a_24_mb_mp3_fetches_it_about_once() {
             let reads = reads.clone();
             let peaks: Arc<Mutex<Option<wave::Shared>>> = Arc::default();
             let theirs = peaks.clone();
-            let decode = wave::start(&tools, &media.input, 2, media.duration, move || {
+            let decode = wave::start(&tools, &media.input, (0, 2), media.duration, move || {
                 let shared = theirs.lock().unwrap().clone();
                 if let Some(s) = shared.and_then(|s| s.lock().unwrap().clone()) {
                     reads.lock().unwrap().push(s.read);
@@ -1483,7 +1483,7 @@ fn v19_the_waveform_yields_to_playback() {
             let core = source.core();
             (core.trace.len(), core.pf.last_id())
         };
-        let decode = wave::start(&tools, &media.input, 2, media.duration, || {});
+        let decode = wave::start(&tools, &media.input, (0, 2), media.duration, || {});
         // The pass streams, then — no step — runs out of blocks and waits for its next one.
         let start = source.stats().fetched;
         while source.stats().fetched.bulk < 4 * MIB {
@@ -1533,7 +1533,7 @@ fn v19_the_waveform_yields_to_playback() {
             input: media.input.clone(),
             duration: media.duration,
             video: None,
-            audio: true,
+            audio: Some(0),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -1757,7 +1757,7 @@ fn every_run_on_a_stream_reads_its_kind_behind_the_whitelist() {
             input: media.input.clone(),
             duration: media.duration,
             video: media.decode_size().map(|size| (size, media.fps)),
-            audio: media.has_audio,
+            audio: media.probe.first_pick(),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -1777,7 +1777,7 @@ fn every_run_on_a_stream_reads_its_kind_behind_the_whitelist() {
             scrub.result.lock().unwrap().take().is_some()
         });
         drop(scrub);
-        let wave = wave::start(&rec, &media.input, 2, media.duration, || {});
+        let wave = wave::start(&rec, &media.input, (0, 2), media.duration, || {});
         until("the waveform's decode ran", || {
             wave.peaks
                 .lock()
@@ -1881,7 +1881,7 @@ fn a_stream_cut_short_fails_every_run_with_the_source_s_state() {
         // No reader open: the readers counted below are the runs'.
         settled_stepped(&source, &mut engine);
         // The waveform streams, then — no step — waits for its next block.
-        let wave = wave::start(&tools, &media.input, 2, media.duration, || {});
+        let wave = wave::start(&tools, &media.input, (0, 2), media.duration, || {});
         while source.stats().fetched.bulk < 4 * MIB {
             engine.step(Some(Duration::from_millis(5)));
         }
@@ -1893,7 +1893,7 @@ fn a_stream_cut_short_fails_every_run_with_the_source_s_state() {
             input: media.input.clone(),
             duration: media.duration,
             video: media.decode_size().map(|size| (size, media.fps)),
-            audio: media.has_audio,
+            audio: media.probe.first_pick(),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -2385,7 +2385,7 @@ fn ffmpeg_s_errors_name_the_file_never_the_stream_s_url() {
             input: media.input.clone(),
             duration: media.duration,
             video: media.decode_size().map(|size| (size, media.fps)),
-            audio: media.has_audio,
+            audio: media.probe.first_pick(),
             pieces: Vec::new(),
             stereo: false,
             speed: 1.0,
@@ -2394,7 +2394,7 @@ fn ffmpeg_s_errors_name_the_file_never_the_stream_s_url() {
         until("playback fails", || player.error().is_some());
         clean("playback", &player.error().unwrap());
         drop(player);
-        let wave = wave::start(&bad, &media.input, 2, media.duration, || {});
+        let wave = wave::start(&bad, &media.input, (0, 2), media.duration, || {});
         until("the waveform fails", || {
             wave.peaks
                 .lock()

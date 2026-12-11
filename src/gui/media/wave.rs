@@ -170,10 +170,17 @@ pub fn read_onto(
     Ok(snapshot(&peaks))
 }
 
-/// The ffmpeg run that decodes `input`'s sound into `lanes` lanes of f32le at [`RATE`] on its
-/// stdout: from `from` seconds of the source, `len` seconds of it (`None`: to its end). Not
-/// started.
-pub fn command(tools: &Tools, input: &Input, lanes: usize, from: f64, len: Option<f64>) -> Command {
+/// The ffmpeg run that decodes `input`'s audio stream `track` (its index among the audio
+/// streams, `-map 0:a:N`: the player's first pick, 17 §5 — never ffmpeg's own) into `lanes`
+/// lanes of f32le at [`RATE`] on its stdout: from `from` seconds of the source, `len` seconds of
+/// it (`None`: to its end). Not started.
+pub fn command(
+    tools: &Tools,
+    input: &Input,
+    (track, lanes): (usize, usize),
+    from: f64,
+    len: Option<f64>,
+) -> Command {
     let mut cmd = Command::new(&tools.ffmpeg);
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     if from > 0.0 {
@@ -182,7 +189,8 @@ pub fn command(tools: &Tools, input: &Input, lanes: usize, from: f64, len: Optio
     if let Some(len) = len {
         cmd.arg("-t").arg(format!("{len:.6}"));
     }
-    cmd.args(input.args()).arg("-vn");
+    cmd.args(input.args())
+        .args(["-map", &format!("0:a:{track}"), "-vn"]);
     if lanes >= 2 {
         // The source's first two channels as they are — of a sound in more than two, not a
         // mix of them all (its lanes are named after those two channels).
@@ -267,18 +275,19 @@ pub(crate) fn starts(file: &std::path::Path) -> Vec<(f64, Option<f64>)> {
         .collect()
 }
 
-/// Starts the one decode of `input` into `lanes` (1 or 2) lanes of peaks, handed over as they
-/// fill: complete once the whole file was read and ffmpeg ended well, else with the error (a
-/// read error, ffmpeg's exit and its last words, or a start that failed). `wake` is called on
-/// each hand-over. Dropping what it returns stops it.
+/// Starts the one decode of `input`'s audio stream `track` into `lanes` (1 or 2) lanes of peaks
+/// (`sound`: `(track, lanes)`, [`command`]), handed over as they fill: complete once the whole
+/// file was read and ffmpeg ended well, else with the error (a read error, ffmpeg's exit and its
+/// last words, or a start that failed). `wake` is called on each hand-over. Dropping what it
+/// returns stops it.
 pub fn start(
     tools: &Tools,
     input: &Input,
-    lanes: usize,
+    sound: (usize, usize),
     duration: f64,
     wake: impl Fn() + Send + 'static,
 ) -> Decode {
-    start_onto(tools, input, lanes, duration, None, Arc::default(), wake)
+    start_onto(tools, input, sound, duration, None, Arc::default(), wake)
 }
 
 /// Tests: [`start`] with its child in `slot` (a start the test holds).
@@ -287,11 +296,11 @@ pub(crate) fn start_in(
     slot: Arc<Slot>,
     tools: &Tools,
     input: &Input,
-    lanes: usize,
+    sound: (usize, usize),
     duration: f64,
     wake: impl Fn() + Send + 'static,
 ) -> Decode {
-    start_onto(tools, input, lanes, duration, None, slot, wake)
+    start_onto(tools, input, sound, duration, None, slot, wake)
 }
 
 /// [`start`] for a file whose first `secs` seconds a preview has read (`before`: their peaks):
@@ -299,7 +308,7 @@ pub(crate) fn start_in(
 pub fn resume(
     tools: &Tools,
     input: &Input,
-    lanes: usize,
+    sound: (usize, usize),
     duration: f64,
     (before, secs): (Source, f64),
     wake: impl Fn() + Send + 'static,
@@ -307,7 +316,7 @@ pub fn resume(
     start_onto(
         tools,
         input,
-        lanes,
+        sound,
         duration,
         Some((before, secs)),
         Arc::default(),
@@ -318,7 +327,7 @@ pub fn resume(
 fn start_onto(
     tools: &Tools,
     input: &Input,
-    lanes: usize,
+    (track, lanes): (usize, usize),
     duration: f64,
     onto: Option<(Source, f64)>,
     child: Arc<Slot>,
@@ -339,7 +348,7 @@ fn start_onto(
     std::thread::spawn(move || {
         let from = onto.as_ref().map_or(0.0, |(_, secs)| *secs);
         let cuts = input.cuts();
-        let mut cmd = command(&tools, &input, lanes, from, None);
+        let mut cmd = command(&tools, &input, (track, lanes), from, None);
         let failed = |why: String, last: Option<Source>| {
             let mut peaks = last.unwrap_or(Source {
                 bin_secs: 1.0,
@@ -583,7 +592,7 @@ mod tests {
         );
         let wait = |tools: Tools| -> Source {
             let (tx, rx) = std::sync::mpsc::channel();
-            let shared = start(&tools, &Input::path(tmp.path()), 1, 1.0, move || {
+            let shared = start(&tools, &Input::path(tmp.path()), (0, 1), 1.0, move || {
                 let _ = tx.send(());
             });
             loop {
@@ -629,7 +638,7 @@ mod tests {
             ffprobe: fake,
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let shared = start(&tools, &Input::path(tmp.path()), 1, 1.0, move || {
+        let shared = start(&tools, &Input::path(tmp.path()), (0, 1), 1.0, move || {
             let _ = tx.send(());
         });
         let got = loop {

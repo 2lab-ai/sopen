@@ -897,10 +897,15 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
                     });
             }
             Some("audio") => {
+                let tag = |key: &str| text(&s["tags"][key]).filter(|t| !t.trim().is_empty());
                 let track = Track {
                     channels: s["channels"].as_u64().map(|c| c as u32).filter(|c| *c > 0),
                     rate: num(&s["sample_rate"]).map(|r| r as u32).filter(|r| *r > 0),
                     format: text(&s["sample_fmt"]),
+                    default: s["disposition"]["default"].as_i64() == Some(1),
+                    language: tag("language"),
+                    title: tag("title"),
+                    layout: text(&s["channel_layout"]),
                 };
                 if !has_audio {
                     channel_layout = text(&s["channel_layout"]);
@@ -952,6 +957,15 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
 }
 
 impl Probe {
+    /// The audio stream the player picks first (17 §5): the first one marked default, else the
+    /// first — its index among the audio streams (`-map 0:a:N`); `None` without audio. ffmpeg's
+    /// own pick, which unmapped playback and the waveform took, prefers a stream marked default
+    /// and then the one with the most channels (measured on 8.0.1 and 9.1).
+    pub fn first_pick(&self) -> Option<usize> {
+        let marked = self.tracks.iter().position(|t| t.default);
+        (!self.tracks.is_empty()).then(|| marked.unwrap_or(0))
+    }
+
     /// Where the picture's frames sit within one frame period, from the file's start: frame
     /// slot `k` of the timeline is the frame at `frame_origin + k / fps`. Cutting both picture
     /// and sound there keeps them together when the frames are not on whole periods from the
@@ -1379,6 +1393,14 @@ pub struct Track {
     pub rate: Option<u32>,
     /// ffprobe's `sample_fmt` (`s16`, `s32p`, `fltp`, `dbl`, …).
     pub format: Option<String>,
+    /// Marked default (`disposition.default`): what the player picks first ([`Probe::first_pick`]).
+    pub default: bool,
+    /// Its `language` tag (`kor`; Matroska writes `und` for none) and its `title`, when set — what
+    /// the player's `#` says of it (17 §5).
+    pub language: Option<String>,
+    pub title: Option<String>,
+    /// Its channel layout as ffprobe names it (`stereo`, `5.1`), if it does.
+    pub layout: Option<String>,
 }
 
 impl Track {

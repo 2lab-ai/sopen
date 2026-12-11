@@ -1619,6 +1619,121 @@ fn x7_video_transport_keys_in_the_browsers_view() {
     );
 }
 
+// ---- PL-tracks (17 §5) in the terminal ----
+
+/// 10 s of 160 × 90 at 10 fps (FFV1) with two audio streams (PCM): a 440 Hz one marked default,
+/// then an 880 Hz one in Korean (`kor`), not marked — the first pick is the first.
+fn two_streams(dir: &Path) -> Option<PathBuf> {
+    let tools = fixtures::tools()?;
+    let path = dir.join("two.mkv");
+    let korean = fixtures::Tone {
+        language: Some("kor"),
+        ..fixtures::Tone::of(880, 2, false)
+    };
+    let first = fixtures::Tone::of(440, 2, true);
+    fixtures::tracks(&tools, &path, 10, true, &[first, korean]);
+    Some(path)
+}
+
+/// `#` in the terminal (17 §5, 10 §8): it arrives as its text alone — egui has no key for it —
+/// and on a local screen steps the stream as in the window: paused, nothing starts; playing, the
+/// playback starts again at the playhead; the status row says `audio 2/2 — kor`, then keeps
+/// `audio 2/2` after what the file is while it is not the first pick. Its sound goes to a recorder.
+#[test]
+fn x7_video_pl_tracks_hash_on_a_local_screen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = two_streams(tmp.path()) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let size = (100, 20);
+    let (mut b, _tape, bytes) = video_backend(size.0, size.1, Some(Screen::Local));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    assert_eq!(win.track(), Some(0), "the first pick");
+    let hash = pressed(&mut b, KeyCode::Char('#'));
+    assert_eq!(hash, [egui::Event::Text("#".into())], "its text alone");
+    passes(&mut b, &mut win, hash, gap, |_, w| w.track() == Some(1));
+    assert_eq!(win.status(), ("audio 2/2 — kor".to_string(), false));
+    assert_eq!(win.plays(), 0, "paused: nothing starts");
+    let space = pressed(&mut b, KeyCode::Char(' '));
+    passes(&mut b, &mut win, space, gap, |_, w| w.player().is_some());
+    let hash = pressed(&mut b, KeyCode::Char('#'));
+    passes(&mut b, &mut win, hash, gap, |_, w| w.track() == Some(0));
+    assert_eq!(win.plays(), 2, "started again");
+    let hash = pressed(&mut b, KeyCode::Char('#'));
+    passes(&mut b, &mut win, hash, gap, |_, w| w.track() == Some(1));
+    assert_eq!(win.plays(), 3);
+    win.clear_status();
+    passes(&mut b, &mut win, vec![], gap, |_, _| {
+        status_row(&bytes, size).contains("audio 2/2")
+    });
+    assert_eq!(output.opens.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// 17 §7 A5 for `#`: on a remote screen it says `F12 plays it in the window`, as Space does, and
+/// changes nothing — the stream stays the first pick, no player, no audio output opened.
+#[test]
+fn x7_video_pl_tracks_hash_on_a_remote_screen_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(clip) = two_streams(tmp.path()) else {
+        return;
+    };
+    let output = Recorder::new();
+    let mut win = TestWindow::open(&clip, tmp.path(), Sink::Recording(output));
+    let (mut b, _tape, _bytes) = video_backend(100, 20, Some(Screen::Remote));
+    let gap = Duration::from_millis(5);
+    passes(&mut b, &mut win, vec![], gap, |b, w| {
+        w.frame_ready() && video_region(b).is_some()
+    });
+    win.clear_status();
+    let hash = pressed(&mut b, KeyCode::Char('#'));
+    passes(&mut b, &mut win, hash, gap, |_, w| !w.status().0.is_empty());
+    assert_eq!(win.status(), (PLAYS_IN_THE_WINDOW.to_string(), false));
+    assert_eq!(win.track(), Some(0), "nothing changed");
+    let till = Instant::now() + Duration::from_millis(300);
+    passes(
+        &mut b,
+        &mut win,
+        vec![],
+        Duration::from_millis(20),
+        |_, _| Instant::now() > till,
+    );
+    assert_eq!((win.plays(), win.player()), (0, None), "no player started");
+    assert_eq!(output.opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// `#` in a video's view in the browser (10 §8): the browser's viewer keys and its key hooks take
+/// none of it — the view's status row says the second stream, and keeps saying it.
+#[test]
+fn x7_video_pl_tracks_hash_in_the_browsers_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap().join("videos");
+    std::fs::create_dir_all(&root).unwrap();
+    if two_streams(&root).is_none() {
+        return;
+    }
+    let fx = kitty::browser_on(tmp, root);
+    let keys = vec![
+        plain(KeyCode::Down),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Char('#')),
+    ];
+    let (_b, _tape, bytes) = kitty::picture_run(&fx, keys);
+    let text = bytes.text();
+    let mut vt = Vt::new(100, 30);
+    vt.feed(&text.as_bytes()[..text.rfind(LEAVE).unwrap()]);
+    let screen = vt.text();
+    let status = vt.row(row_with(&vt, 30, "160×90"));
+    assert!(
+        status.contains("audio 2/2"),
+        "the status row: {status:?}\n{screen}"
+    );
+}
+
 // ---- PL-loop-list (17 §5–§6) in the terminal ----
 
 /// 12 s of 160 × 90 at 10 fps whose frame `n` is grey `2n` (FFV1) with a tone (PCM): long enough

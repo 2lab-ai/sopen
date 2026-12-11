@@ -233,10 +233,16 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   as End), a file with none 60 s back / on (past the end, as End); **Home / End** the first and the last frame — End stops
   playback there; **`[ ] { } \`** (or `₩`) the speed, read from the typed text in both backends (17 §3
   rule 5): ×0.9, ×1.1, ×0.5, ×2, back to 1×, 0.25×–4×, `speed 1.5×` on the status row; while playing a
-  change starts the playback again at the playhead through `play()`. The status row says each; the info
-  row (and a terminal's status row, 10 §8) keeps `speed 1.5×`, `volume 80 %` or `muted` while they are
-  not the file's own. None is an edit: Save and Export write what they wrote (17 §3 rule 1; Save's
-  bytes tested).
+  change starts the playback again at the playhead through `play()`; **`#`** (PL-tracks, typed: the
+  window sends Shift+3's digit key with Shift and the text, a digit with Shift being no view key) the
+  next audio stream in file order, around the end, `audio 2/3 — kor` on the status row (its language
+  where it has one other than `und`, else its title), `one audio track` / `no audio track` where there
+  is nothing to step — playing, the playback starts again at the playhead; paused, the next Space plays
+  it; the window's choice, not carried by `<` / `>`. sopen plays the file's first pick first (the first
+  stream marked default, else the first, mapped with `-map 0:a:N`), and a sound's waveform shows that
+  one whatever `#` chose. The status row says each; the info row (and a terminal's status row, 10 §8)
+  keeps `audio 2/3`, `speed 1.5×`, `volume 80 %` or `muted` while they are not the file's own. None is
+  an edit: Save and Export write what they wrote (17 §3 rule 1; Save's bytes tested).
 - **`R` / `L` turn the image** a quarter clockwise / counter-clockwise (VW-orient, messages 35–38) — in a
   window of its own, as the browser's view 1, full screen or not, and pressed while it loads, once it is
   whole. In a terminal the image view runs the same keys and its picture region is made again on a turn

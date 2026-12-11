@@ -732,12 +732,12 @@ fn probe_reads_each_audio_track_and_the_chapters() {
             Track {
                 channels: Some(1),
                 rate: Some(48_000),
-                format: None
+                ..Track::default()
             },
             Track {
                 channels: Some(2),
                 rate: Some(44_100),
-                format: None
+                ..Track::default()
             }
         ]
     );
@@ -754,6 +754,55 @@ fn probe_reads_each_audio_track_and_the_chapters() {
             }
         ]
     );
+}
+
+/// PL-tracks (17 §5): each audio stream's default mark, language, title and layout come from
+/// ffprobe; the first pick is the first stream marked default, else the first, none without
+/// audio — and the file's own channels, layout and codec stay the first stream's (Save's).
+#[test]
+fn probe_reads_each_tracks_marks_and_the_first_pick() {
+    let json = r#"{"streams":[
+        {"codec_type":"video","width":2,"height":2},
+        {"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo",
+         "disposition":{"default":0},"tags":{"language":"eng","title":" "}},
+        {"codec_type":"audio","codec_name":"ac3","channels":6,"channel_layout":"5.1(side)",
+         "disposition":{"default":1},"tags":{"language":"kor","title":"Dub"}},
+        {"codec_type":"audio","codec_name":"aac","channels":1,
+         "disposition":{"default":1}}],"format":{"duration":"2.0"}}"#;
+    let p = parse_probe(json).unwrap();
+    let marks: Vec<_> = (p.tracks.iter())
+        .map(|t| {
+            (
+                t.default,
+                t.language.as_deref(),
+                t.title.as_deref(),
+                t.layout.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            (false, Some("eng"), None, Some("stereo")),
+            (true, Some("kor"), Some("Dub"), Some("5.1(side)")),
+            (true, None, None, None),
+        ]
+    );
+    assert_eq!(p.first_pick(), Some(1), "the first marked default");
+    assert_eq!(
+        (
+            p.channels,
+            p.channel_layout.as_deref(),
+            p.audio_codec.as_deref()
+        ),
+        (Some(2), Some("stereo"), Some("aac")),
+        "the file's own: the first stream's"
+    );
+    let unmarked = r#"{"streams":[{"codec_type":"audio","channels":2},
+        {"codec_type":"audio","channels":1}],"format":{"duration":"1"}}"#;
+    assert_eq!(parse_probe(unmarked).unwrap().first_pick(), Some(0));
+    let silent = r#"{"streams":[{"codec_type":"video","width":2,"height":2}],"format":{}}"#;
+    assert_eq!(parse_probe(silent).unwrap().first_pick(), None);
 }
 
 fn span(file: usize, start: f64, len: f64) -> Span {
@@ -778,6 +827,7 @@ fn track(channels: u32, rate: u32, format: &str) -> Track {
         channels: Some(channels),
         rate: Some(rate),
         format: Some(format.to_string()),
+        ..Track::default()
     }
 }
 

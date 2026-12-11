@@ -971,7 +971,7 @@ fn paused_and_played_frames_are_the_frames_save_renders_at_ntsc_rates() {
             input: Input::path(&path),
             duration: 1.0,
             video: Some(((64, 64), fps)),
-            audio: false,
+            audio: None,
             pieces: vec![Piece {
                 start: t,
                 len: 10.0 / fps,
