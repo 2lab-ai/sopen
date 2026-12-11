@@ -609,6 +609,13 @@ impl Media {
         }
     }
 
+    /// The waveform's stream's sample rate, as the sound's line says it (else the first
+    /// stream's, [`Media::sample_rate`], which the timeline counts in).
+    fn wave_rate(&self) -> Option<u32> {
+        let track = self.probe.tracks.get(self.wave_track());
+        track.and_then(|t| t.rate).or(self.sample_rate)
+    }
+
     /// The names of the waveform's lanes: `L` and `R` of a stereo sound; of a sound in more
     /// channels, its first two by their own names (ffmpeg's: every layout it knows by name
     /// begins front left, front right, but the `downmix` pair).
@@ -4814,9 +4821,12 @@ impl MediaWindow {
         self.timeline = Timeline::new(media.rate(), media.ticks());
         self.clipboard.clear();
         self.marks = Marks::default();
-        // The audio stream chosen stays (Save maps every one, in order), where the file has it.
+        // The stream `#` chose stays (Save maps every one, in order), where the file has it; else
+        // the saved file's first pick — Save writes no default mark, and ffmpeg marks its first
+        // stream (8.0.1 and 9.1), so the pick can move.
+        let chosen = (self.track).filter(|t| Some(*t) != self.media.probe.first_pick());
         let streams = media.probe.tracks.len();
-        self.track = (self.track.filter(|t| *t < streams)).or(media.probe.first_pick());
+        self.track = (chosen.filter(|t| *t < streams)).or(media.probe.first_pick());
         self.media = Arc::new(media);
         // Another file's frames from here: no key of the one before is theirs (X7-video).
         self.made = made();
@@ -6561,7 +6571,7 @@ impl MediaWindow {
     }
 
     /// What the file is, in one line: the picture's size, rate and length, or the sound's
-    /// channels (its waveform's stream's, the first pick), rate and length.
+    /// channels and rate (its waveform's stream's, the first pick) and length.
     fn about(&self) -> String {
         let m = &self.media;
         match m.video {
@@ -6592,7 +6602,7 @@ impl MediaWindow {
                     2 => "stereo".to_string(),
                     n => format!("{n} channels · first 2 shown"),
                 },
-                m.sample_rate
+                m.wave_rate()
                     .map(|r| format!(" · {r} Hz"))
                     .unwrap_or_default(),
                 clock_text(m.duration)

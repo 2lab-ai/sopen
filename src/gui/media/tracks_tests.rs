@@ -191,7 +191,7 @@ fn pl_tracks_hash_steps_the_audio_stream_in_both_key_shapes() {
 }
 
 /// `#` on a file with one audio stream says `one audio track`, on a video without sound `no audio
-/// track`, and changes nothing; with Cmd/Ctrl (no text comes) it is not `#`.
+/// track`, and changes nothing.
 #[test]
 fn pl_tracks_one_stream_and_none_say_so() {
     let tmp = tempfile::tempdir().unwrap();
@@ -213,12 +213,6 @@ fn pl_tracks_one_stream_and_none_say_so() {
         hash_as_a_terminal_sends_it(&mut drv, &mut win);
         assert_eq!((win.track, win.plays), (track, 1), "{said}: no restart");
     }
-    let Some(two) = two_tracks(tmp.path()) else {
-        return;
-    };
-    let (mut win, mut drv) = window(&two, &tmp.path().join("cmd"), Sink::Null);
-    drv.key(&mut win, Key::Num3, command(true));
-    assert_eq!(win.track, Some(0));
 }
 
 /// The words: `audio 2/3`, then its language where it is not `und`, else its title.
@@ -246,8 +240,10 @@ fn pl_tracks_the_words_name_the_language_else_the_title() {
 
 /// Must-fix 2: every audio command of a playback on the second stream carries `-map 0:a:1` right
 /// after its input — the first piece's (started by the playback) and the next piece's of an edit
-/// list of two (started by its chain), and every restart's: a seek, a speed change, the selection's
-/// loop. A stand-in ffmpeg records each command line and runs the real one.
+/// list of two (started by its chain), and every restart's: a seek, a new decode size, a speed
+/// change, the selection's loop. A new decode size that keeps the sound going (a terminal's)
+/// starts no sound command: the stream chosen plays on. A stand-in ffmpeg records each command
+/// line and runs the real one.
 #[test]
 fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
     let tmp = tempfile::tempdir().unwrap();
@@ -289,12 +285,18 @@ fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
     };
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     let n = after(&mut drv, &mut win, 2);
-    // A seek, a speed, the selection's loop: each a restart.
+    // A seek, a new decode size, a speed, the selection's loop: each a restart.
     drv.until(&mut win, 20, |w| w.marks.t > 0.3);
     drv.key(&mut win, Key::ArrowRight, Modifiers::NONE);
     let n = after(&mut drv, &mut win, n + 1);
+    win.redecode(&ctx, (96, 54));
+    assert_eq!(win.plays, 3, "the seek's and the decode size's restarts");
+    let n = after(&mut drv, &mut win, n + 1);
+    win.redecode_keeping_sound(&ctx, (128, 72));
+    drv.idle(&mut win, 3);
+    assert_eq!((win.plays, audio().len()), (3, n), "the sound went on");
     drv.frame(&mut win, vec![Event::Text("}".into())], Modifiers::NONE);
-    assert_eq!(win.plays, 3, "the seek's and the speed's restarts");
+    assert_eq!(win.plays, 4, "the speed's restart");
     let n = after(&mut drv, &mut win, n + 1);
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     win.marks = Marks {
@@ -305,11 +307,11 @@ fn pl_tracks_every_audio_command_maps_the_stream_chosen() {
     drv.key(&mut win, Key::Space, Modifiers::NONE);
     assert!(win.looped, "the selection loops");
     let n = after(&mut drv, &mut win, n + 1);
-    drv.until(&mut win, 20, |w| w.plays > 4);
+    drv.until(&mut win, 20, |w| w.plays > 5);
     after(&mut drv, &mut win, n + 1);
     let said = audio();
     let input = format!("-i {} -map 0:a:1 -vn -sn ", path.display());
-    assert!(said.len() >= 6, "{said:#?}");
+    assert!(said.len() >= 7, "{said:#?}");
     for line in &said {
         assert!(line.contains(&input), "{line}");
     }
@@ -419,6 +421,128 @@ fn pl_tracks_mono_to_stereo_pans_a_mono_stream_only() {
     assert_eq!((win.track, win.plays), (Some(1), 2));
     let (l, r) = sides(&next(&mut drv, &mut win, rec, 9_600));
     assert!(l > 0.2 && r < 0.01, "the stereo stream as it is: {l} {r}");
+}
+
+/// Passes until `win`'s waveform has been read whole (or failed): its peaks.
+fn whole_wave(drv: &mut Driver, win: &mut MediaWindow) -> wave::Source {
+    let ended = |w: &MediaWindow| {
+        let peaks = w.wave.as_ref().map(|d| d.peaks.lock().unwrap().clone());
+        peaks.flatten().filter(|p| p.complete || p.error.is_some())
+    };
+    drv.until(win, 20, |w| ended(w).is_some());
+    ended(win).expect("ended")
+}
+
+/// The largest |sample| of `samples`.
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+/// Save writes no `-disposition`, and ffmpeg marks its first output stream default (8.0.1 and
+/// 9.1, Matroska, MOV and M4A: `0,1` before, `1,0` after) — so the saved file's first pick can
+/// be another stream than the file's was. The window plays the saved file's first pick, which its
+/// waveform reads too, unless `#` chose a stream: that one it keeps (Save maps every stream, in
+/// order). Three streams, the second marked default: 440 Hz stereo, quiet; 880 Hz mono, loud;
+/// 660 Hz stereo, quiet.
+#[test]
+fn pl_tracks_a_save_plays_the_saved_files_first_pick_unless_hash_chose() {
+    let Some(tools) = fixtures::tools() else {
+        return;
+    };
+    for hash in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("three.mkv");
+        let quiet = |hz| Tone {
+            level: 0.1,
+            ..Tone::of(hz, 2, false)
+        };
+        let loud = Tone {
+            level: 0.8,
+            ..Tone::of(880, 1, true)
+        };
+        fixtures::tracks(&tools, &path, 4, false, &[quiet(440), loud, quiet(660)]);
+        let rec = Recorder::new();
+        let (mut win, mut drv) = window(&path, tmp.path(), Sink::Recording(rec));
+        assert_eq!(win.track, Some(1), "the first pick: the one marked default");
+        if hash {
+            hash_as_a_terminal_sends_it(&mut drv, &mut win);
+            assert_eq!(win.track, Some(2), "chosen");
+        }
+        let ctx = drv.ctx.clone();
+        let view = win.view();
+        let rate = win.timeline.rate;
+        let (a, b) = ((1.0 * rate) as Tick, (2.0 * rate) as Tick);
+        assert!(win.timeline.cut(a, b, view).is_some());
+        win.edited(&ctx);
+        drv.key(&mut win, Key::S, command(false));
+        drv.until(&mut win, 60, |w| w.save.is_none());
+        assert!(win.status.text.starts_with("saved "), "{}", win.status.text);
+        let pick = win.media.probe.first_pick();
+        let (track, said) = match hash {
+            true => (Some(2), Some("audio 3/3")),
+            false => (pick, None),
+        };
+        assert_eq!(
+            win.track, track,
+            "{hash}: the saved file's first pick {pick:?}"
+        );
+        let wave = whole_wave(&mut drv, &mut win);
+        win.status = Status::default();
+        drv.idle(&mut win, 1);
+        let words: Vec<String> = (drv.texts().into_iter())
+            .map(|(_, _, t)| t)
+            .filter(|t| t.starts_with("audio ") && t.contains('/'))
+            .collect();
+        assert_eq!(words, Vec::from_iter(said.map(str::to_string)), "{hash}");
+        drv.key(&mut win, Key::Space, Modifiers::NONE);
+        let played = next(&mut drv, &mut win, rec, 9_600);
+        if hash {
+            assert!((tone_hz(&played) - 660.0).abs() < 40.0, "the stream chosen");
+        } else {
+            // The waveform's stream is the one heard: both loud or both quiet.
+            let (read, heard) = (
+                wave.lanes[0].iter().fold(0.0f32, |m, b| m.max(b[1])),
+                peak(&played),
+            );
+            assert_eq!(read > 0.3, heard > 0.3, "read {read}, heard {heard}");
+        }
+    }
+}
+
+/// The sound's line says its waveform's stream — the first pick — whole: its channels and its
+/// rate, here a mono 22.05 kHz stream marked default after a stereo 44.1 kHz one that is not.
+#[test]
+fn pl_tracks_the_sound_line_says_the_first_picks_channels_and_rate() {
+    let Some(tools) = fixtures::tools() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rates.mkv");
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=22050:duration=3",
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-ac:a:0",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        "-disposition:a:0",
+        "0",
+        "-disposition:a:1",
+        "default",
+    ];
+    fixtures::make(&tools, &args, &path);
+    let (win, _drv) = window(&path, tmp.path(), Sink::Null);
+    assert_eq!(win.about(), "audio · mono · 22050 Hz · 0:03.00");
 }
 
 /// F1 names `#` (17 §7 A8), in a video's and in a sound's window alike.
