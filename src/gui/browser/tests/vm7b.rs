@@ -863,9 +863,9 @@ fn va5_a_remote_images_1_2_1_2_reads_the_file_once() {
     assert_eq!(transports(&meter), 1, "the one stream");
 }
 
-/// VA-5: a handed-over image preview has no stream (it was read whole and gave the preview's
-/// session back); its 2 opens one stream, kept — 1, 2 again open none — and the viewer's
-/// channels never pass 2.
+/// VA-5, M40: a handed-over image preview brings the stream its window read through (the
+/// preview's session, the viewer's now); its 2 reads that stream — no stream opened — and 1, 2
+/// again open none; the viewer's channels never pass 2.
 #[test]
 fn va5_a_handed_over_image_previews_2_opens_one_stream() {
     let meter = Meter::new(u64::MAX, u64::MAX);
@@ -884,11 +884,11 @@ fn va5_a_handed_over_image_previews_2_opens_one_stream() {
     assert!(fx.b.viewer.is_some(), "handed over");
     digit(&mut fx, 2);
     assert!(hex_row(&fx, "89 50 4E 47"));
-    assert_eq!(transports(&meter), before + 1, "2 opened one stream");
+    assert_eq!(transports(&meter), before, "2 reads the handed-over stream");
     for n in [1, 2] {
         digit(&mut fx, n);
     }
-    assert_eq!(transports(&meter), before + 1, "and kept it");
+    assert_eq!(transports(&meter), before, "and opens none");
     assert!(peak(&meter) <= 2, "channels: {}", peak(&meter));
 }
 
@@ -943,36 +943,45 @@ fn d13_d14_on_the_default_route_a_handed_over_texts_views_hold_at_most_two_sessi
     );
 }
 
-/// D14 on the default route with two views that save: a handed-over image (read whole, its
-/// stream closed, the window's preview session idle again) saves through the views' session,
-/// which it gives back when 2 hides it; Hex opens the views' stream and saves through that one
-/// session — the viewer never holds more than 2 (3 with the window's idle preview session).
+/// D14 on the default route with two views that save, M40: a handed-over image brings the
+/// stream its window read through (the preview's session, the viewer's from the hand-over) and
+/// saves through the views' session, which it gives back when 2 hides it; Hex reads that same
+/// stream — reloaded on its session, the image's Save having left it behind the file — and
+/// saves through that one session: the viewer never holds more than 2.
 #[test]
 fn d14_on_the_default_route_a_handed_over_image_and_its_hex_view_saved_hold_at_most_two() {
     let (mut fx, meter) = previewed("photo.png");
     let file = format!("{}/photo.png", fx.root);
     from_here(&meter);
-    let window = live(&meter);
-    assert_eq!(window, 1, "the window's preview session, idle");
+    let stream = live(&meter);
+    assert_eq!(
+        stream, 1,
+        "the preview's stream, on the window's preview session"
+    );
+    let streams = transports(&meter);
     fx.key(Key::Enter);
     fx.settle();
     crop_and_save(&mut fx, &file);
     fx.settle();
-    assert_eq!(live(&meter) - window, 1, "the views' save session");
+    assert_eq!(live(&meter), 2, "the stream and the views' save session");
+    let connects = meter.connects.load(Ordering::SeqCst);
     digit(&mut fx, 2);
     assert!(hex_row(&fx, "89 50 4E 47"));
-    // Hex's stream; the hidden image gives the save session back.
-    until_live(&mut fx, &meter, window + 1);
+    // The image's Save left the stream behind the file: Hex reloads it, on its own session.
+    assert_eq!(
+        meter.connects.load(Ordering::SeqCst),
+        connects,
+        "Hex reads the handed-over stream, no connection of its own"
+    );
+    assert_eq!(transports(&meter), streams + 1, "reloaded after the Save");
+    // The hidden image gives the save session back.
+    until_live(&mut fx, &meter, 1);
     save_byte_at_the_start(&mut fx, &file, 0x41);
-    assert_eq!(live(&meter) - window, 2, "the stream and the save session");
+    assert_eq!(live(&meter), 2, "the stream and the save session");
     digit(&mut fx, 1);
     // Hex hidden gives it back.
-    until_live(&mut fx, &meter, window + 1);
-    assert!(
-        peak(&meter) - window <= 2,
-        "the viewer's at most: {}",
-        peak(&meter)
-    );
+    until_live(&mut fx, &meter, 1);
+    assert!(peak(&meter) <= 2, "the viewer's at most: {}", peak(&meter));
 }
 
 /// VA-5: a revision's 2 shows its bytes — the `.revisions` copy's — read-only.

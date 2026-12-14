@@ -236,31 +236,41 @@ bar does not have to move).
 
 | Resource | Budget |
 |---|---|
-| bytes a preview may read from a remote | every remote file is previewed through a stream (06 §13), and reads only what it shows, whatever its size: one 64 KiB block for hex rows; the first block and the 4 MiB index pass for text; for a video or a sound, what `ffprobe` and `ffmpeg` ask of its byte server for the probe and the first frame, or the waveform's first 10 minutes. An image is read whole — its decode needs every byte — so an image of over 32 MiB is the card, decided from the stat before anything is read (and from the handle's size when the stream opens) |
-| image | 64 MiB encoded, and **64 megapixels** decoded (≤ 256 MiB of RGBA), checked from the image header before decoding |
+| bytes a preview may read from a remote | every remote file is previewed through a stream (06 §13), and reads only what it shows, whatever its size: one 64 KiB block for hex rows; the first block and the 4 MiB index pass for text; for a video or a sound, what `ffprobe` and `ffmpeg` ask of its byte server for the probe and the first frame, or the waveform's first 10 minutes. A remote image in a window previews through a stream in the streamed image window (06 §7.3, M40): its header first, the Exif thumbnail where it has one and the pictures of the bytes so far as they arrive (at 25, 50 and 75 % for JPEG and PNG), read to its end while the bar rests — up to **512 MiB**, the window's own memory line; over it the preview reads its header only and shows its size line, the thumbnail where there is one and `over the preview limit: Enter opens it`, and Enter asks as the window does. In a terminal an image is still read whole before it shows (10 §8, until M40-term), so there an image of over 32 MiB is the card, decided from the stat before anything is read (and from the handle's size when the stream opens) |
+| image | **64 megapixels** decoded (≤ 256 MiB of RGBA), checked from the image header before decoding — a remote one in a window then shows its header (size line, thumbnail) and `image is W×H; Enter opens it`, read no further until Enter, where its window reads on; and 64 MiB encoded for an image read whole first (a local one, a terminal's) |
 | text | the index pass stops after the first **4 MiB** of the file; the preview shows those lines and its last row says `preview of the first 4 MiB` |
 | video | `ffprobe` 5 s, then the first frame 5 s; above 8 bits, then the encoder question 5 s — each step its own time |
 | audio | `ffprobe` 5 s; then the waveform, which decodes at most the first 10 minutes, in 10 s |
 | hex | the rows on screen (the hex window reads pages only) |
 | page | **32 MiB** read in all, local or remote, counted as bytes read — a small range's block and a charset's sample included; each request reserves what it will read before its head, and one that would pass the bound fails before its head (09 §3.1). The page shows what came within it, not the card. Enter lifts it, and a page it cut loads again once, whole |
-| time, text, image and hex | 5 s of preparation after the read (an image's read through its stream shows its progress and is bounded by the 32 MiB; text and hex rows have no read before they show) |
+| time, text, image and hex | 5 s of preparation after the read (a terminal's image read through its stream shows its progress and is bounded by the 32 MiB; a window's remote image has no read before it shows — its streamed window reads and draws as the bytes come; text and hex rows have no read before they show) |
 
 - **A remote video or sound of any size** previews its first frame or its waveform (06 §13, W8b):
   `ffprobe` and the frame's `ffmpeg` read the stream through its byte server's `play` URL, the
   waveform through its `bulk` URL (06 §7.4). For a video whose `moov` is at the front, its first
   frame cost 3–5 MB of a 2 GiB file in W8b's live receipts (the probe, the frame, and what
   their `play` readers read ahead).
-- **What gates a remote preview by its size** is decided from the stat and the kind: only an
-  image, which is read whole. The kind comes from the name where the name says it, and then an
-  image over 32 MiB is its card with nothing read, the sniff's head included. A file whose name
-  does not say its kind is sniffed first (at most 8 KiB): a sniff never says image, so such a
-  file previews through its stream whatever its size — a binary its first rows, text its first
-  page.
+- **What gates a remote preview by its size** is decided from the stat and the kind: in a window,
+  nothing — an image streams in its window and stops at its header past 512 MiB (above); in a
+  terminal, an image, which is read whole there. The kind comes from the name where the name
+  says it, and then a terminal's image over 32 MiB is its card with nothing read, the sniff's
+  head included. A file whose name does not say its kind is sniffed first (at most 8 KiB): a
+  sniff never says image, so such a file previews through its stream whatever its size — a
+  binary its first rows, text its first page.
 - **An image's header first.** Through its stream the image's header is walked before its body
-  (06 §7.3): an image whose header says it is over 64 megapixels is its card (`image is
-  30000×30000; Enter opens it`) having read its header's blocks, not its body. The handle's size
-  decides the read budget too: an image that grew past 32 MiB between the stat and the open is
-  the card, nothing of it read.
+  (06 §7.3): an image whose header says it is over 64 megapixels shows `image is 30000×30000;
+  Enter opens it` (in a terminal, as its card) having read its header's blocks, not its body.
+  In a terminal the handle's size decides the read budget too: an image that grew past 32 MiB
+  between the stat and the open is the card, nothing of it read.
+- **A remote image the streamed window cannot show** (it does not decode, no picture format, its
+  stream changed or failed) is its info card, the window's reason its last line, the kind by its
+  name: the preview never closes the browser's window nor gives way to a hex window there; Enter
+  on the card opens the file from the start, as Enter on any card does (§4.4).
+- **The bar leaving a remote image still reading** stops its window's read at once — within the
+  read step it is in, before the display commits — and the side keeps the picture it drew until
+  the commit; back on the file before the commit, it is prepared again (§4.4). The backend decides
+  the route on the frame (`gui::in_terminal`): a preview made for the other backend (a switch
+  since) is made again, as a page file's is (10 T21).
 - **Remote text over 16 MiB streams** as text of any size does (06 §7.2, W5b): its preview
   indexes its first 4 MiB, as a local file's does.
 - **Media has a time per step, not the one 5 s**: a video may take 5 s for `ffprobe` and 5 s more
@@ -285,9 +295,10 @@ bar does not have to move).
   second one.
 - **A preview reads without claiming the cache, and writes nothing to disk.** A local file is read
   in place, an image included. A remote file — of any kind — is read **through a stream** (06
-  §5, §13): the preview connection becomes the stream's transport. An image is read whole
-  through it (into memory: its decode needs every byte), and its stream closes as soon as the
-  read ends, giving the session back to the window at once; text, hex rows, a video and a sound
+  §5, §13): the preview connection becomes the stream's transport. A terminal's image is read
+  whole through it (into memory: its decode needs every byte) before it shows, and its stream
+  closes as soon as the read ends, giving the session back to the window at once; a window's
+  image (its streamed window reading it to its end, M40), text, hex rows, a video and a sound
   keep their stream for as long as the preview shows. A preview never claims a cached copy,
   publishes into the mirror, moves earlier edits aside or creates a session copy (01 §5's
   machinery is for files that are opened). The private preview copies under `<cache>/.preview`
@@ -340,7 +351,7 @@ bar does not have to move).
 | F9, pin (Cmd/Ctrl+G), Tab | cancel |
 | the tree opens | kept as it is, inside `tree_snapshot` (O4); cancelled when the tree closes if the rules no longer show it |
 | Enter or F3 on the previewed file | **handed over** (below) |
-| Enter or F3 on a file showing an info card | the preview is dropped (its preparation cancelled) and the file opens as Enter opens it in the list (01 §3a), from the start — a remote one through a stream of its own (06 §13): an image over the preview's 64 megapixels opens in the image window at its memory line, and one that does not decode in the hex window on its stream (06 §7.3). A video that `ffprobe` reads but none of whose frames decode fails the open — after it was made ready: the media window, still as it was opened (nothing edited, nothing being written), gives up at its first frame, and the list is back with the reason on its status row |
+| Enter or F3 on a file showing an info card | the preview is dropped (its preparation cancelled) and the file opens as Enter opens it in the list (01 §3a), from the start — a remote one through a stream of its own (06 §13): a terminal's image over the preview's 64 megapixels opens in the image window at its memory line, and an image that does not decode (a window's card from its streamed window, M40) in the hex window on its stream (06 §7.3). A video that `ffprobe` reads but none of whose frames decode fails the open — after it was made ready: the media window, still as it was opened (nothing edited, nothing being written), gives up at its first frame, and the list is back with the reason on its status row |
 | Enter on another entry | cancel |
 | F4 on the previewed text file | the editor takes the side's place (rule 1a, 12 §6): the preview is dropped, the editor reads the file whole (12 §7.4), and the preview is made again when the editor closes — over the saved file after a Save (12 §9.3) |
 | the window closes | cancel; the window does not wait for a cancelled preview. Its worker reads and writes nothing, and for a video or a sound may hold one `ffprobe` or `ffmpeg`: the window sends that process its kill itself as it goes (`Host::cancel`), since sopen may end before the worker has looked at its stop flag. That call is on a frame, so it only signals — it waits neither for the process nor for the worker; the worker reaps, and its stream closes with it |
@@ -369,15 +380,20 @@ bar does not have to move).
   - **A preparation still running** becomes the viewer's opening task: its read or decode continues
     under the viewer's rules (no preview budget, no 5 s deadline), its progress moves to the status row,
     Esc stops it as Enter's does.
-  - **A streamed preview still reading** (text, hex rows, a video or a sound, 06 §13) **moves its
-    stream to the viewer**, with its cache, its readers, its byte server and its session: no byte
-    is read twice, nothing is published into the cache, the text index goes on from where the
-    preview's 4 MiB pass stopped, and the waveform from its 10th minute. The session is the
-    viewer's from then on (it counts as the viewer's one), and the window opens a new preview
-    session at its next remote preview.
-  - **An image** was read whole through its stream, which closed then and gave the session back
-    to the window: the viewer is the window the preview made, the file in memory, decoded once,
-    nothing published into the cache. A local file was read in place and stays so.
+  - **A streamed preview still reading** (text, hex rows, a video or a sound, 06 §13; a window's
+    remote image, M40) **moves its stream to the viewer**, with its cache, its readers, its byte
+    server and its session: no byte is read twice, nothing is published into the cache, the text
+    index goes on from where the preview's 4 MiB pass stopped, and the waveform from its 10th
+    minute. The session is the viewer's from then on (it counts as the viewer's one), and the
+    window opens a new preview session at its next remote preview.
+  - **A window's remote image** is its streamed image window, handed over live: its read goes on
+    where it is, the picture it drew stays on screen, a preview held at its header (64
+    megapixels) reads on, and one that said `Enter opens it` asks its memory line now (06 §7.3);
+    it gives way to the hex window on the same stream as Enter's own window does. A preview whose
+    read the bar's leaving stopped is not handed over: Enter opens the file from the start.
+  - **A terminal's remote image** was read whole through its stream, which closed then and gave
+    the session back to the window: the viewer is the window the preview made, the file in memory,
+    decoded once, nothing published into the cache. A local file was read in place and stays so.
   - **The connection**: a previewed window's `Origin` holds a placeholder connection that fails; the
     viewer's first remote call fails its stat, and `Origin::fs()` reconnects (`gui/mod.rs`), so the
     viewer opens its own session on first use. An image's placeholder answers what the server can
@@ -407,15 +423,18 @@ P1 and the final acceptance run after the text-wrap branch has landed (§4.2).
   input of its state table.)
 - P2. Press ↓ quickly through ten files → nothing is fetched for the files passed (test: a counting
   `RemoteFs` sees one preparation, for the file the bar rested on).
-- P3. Put the bar on a 100 MiB remote image → the info card `over the preview limit`; nothing is
-  read. Put it on a remote image whose header says 30000×30000 → its card, having read its
-  header's block. Put it on a 24 GB remote binary → its first hex rows, one 64 KiB block fetched
+- P3. Put the bar on a 100 MiB remote image in a window → its first picture (the thumbnail, else
+  the 25 % picture) while no more than that mark and one read step is fetched, then the whole image
+  (M40); in a terminal → the info card `over the preview limit`, nothing read. Put it on a 600 MiB
+  remote image in a window → its size line and `over the preview limit: Enter opens it`, its
+  header's block read and nothing past it. Put it on a remote image whose header says 30000×30000
+  → `image is 30000×30000; Enter opens it` (a terminal's card), having read its header's block. Put it on a 24 GB remote binary → its first hex rows, one 64 KiB block fetched
   after a sniff of at most 8 KiB, and on a 2 GiB remote video → its first frame, far short of the
   file (06 §13; test: the reads' ranges). Put it on a local 30000×30000 PNG, a local 2 GB log, a two-hour MP3 and a video whose probe
   hangs (a stand-in `ffprobe` that sleeps) and leave the bar there → each shows its card or its bounded
   preview (`first 4 MiB`, `first 10 minutes`) within its budget, and no worker is left running.
-- P4. Put the bar on a 30 MiB remote image and move away at 40 % → its stream's requests stop,
-  nothing is on disk, and the next preview starts only after the first worker ended (test with a
+- P4. Put the bar on a 30 MiB remote image and move away at 40 % → its stream's requests stop
+  within one read step, before the display commits (M40: its window reads it), nothing is on disk, and the next preview starts only after the first worker ended (test with a
   held worker: peak live preview workers = 1, peak preview SFTP sessions = 1). Twenty quick moves
   over remote images, text and binaries, and over remote videos and sounds: one session, never two
   at once — each dropped preview's stream gave it back — and nothing on disk. (A shutdown slower
@@ -900,7 +919,7 @@ Added to AGENTS.md "Receipts" by the slice that brings them (the hooks travel wi
 | O5 and O6 after 150 ms of rest; a git stream survives 30 s hidden; no refresh younger than 10 s | A sweep over files and folders in a repository would otherwise restart git reads, remote sessions included, on every key. |
 | Tab from a List always reaches the other side; a Preview gives way to its panel, and the side left becomes the preview of the new bar | ssot item 3: the panel opposite the active one follows the bar, whichever side is active; the two-panel Tab habit keeps working, and F9 (dual mode) keeps both lists in view. |
 | Pin = Cmd/Ctrl+G, unpin = Esc (or Cmd/Ctrl+G again) | ssot item 3 asks for one pin key and Esc; G = git; free in the list (keys.md §3.2). |
-| One serialised preview connection per window, the budgets of §4.3, reading without claiming the cache | A bar sweep must not fetch, add sessions or fill the cache; a preview must not cost more than a glance (a 32 MiB read is a few seconds on a slow link; 64 megapixels is 256 MiB of RGBA). |
+| One serialised preview connection per window, the budgets of §4.3, reading without claiming the cache | A bar sweep must not fetch, add sessions or fill the cache; a preview must not cost more than a glance (64 megapixels is 256 MiB of RGBA). A glance at a remote image is its first picture, not its whole file (owner messages 17 and 40, M40): the image streams in its window, read on while the bar rests and stopped when it leaves; only a terminal still waits for the whole image (a 32 MiB read is a few seconds on a slow link), until M40-term. |
 | Previews are drawn disabled, with their events withheld, and switched to full viewers in place (`set_preview(false)`) | Withheld events alone still let egui's pointer state click; a prepared viewer cannot be cloned, so the live window is what is handed over. |
 | At most 3 git commands in flight per host | sshd's `MaxSessions` (OpenSSH default 10) is shared with the SFTP sessions of the listing, a viewer, the preview, the tree and a file operation. |
 | Seven slices, each merged and deployed on its own; slices run at the same time once their "Needs first" is met, and only work on a shared file (a scaffold's `mod` lines, the `keys.rs` and `gui/mod.rs` rows, the integration WUs) runs one at a time | The owner sees each part as it lands, and sooner; each slice's integration is small; nothing waits for one big integration; a WU on disjoint files cannot collide. |

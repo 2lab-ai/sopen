@@ -11,7 +11,9 @@
 //! one preview connection, within the budgets of 02 §4.3 (an info card when one is hit), reading
 //! without claiming the cache — a remote file through a stream on that connection, a local one
 //! in place — and told they are previews; the hand-over ([`Preview::hand_over`]) makes the viewer
-//! a viewer again. Nothing a preview reads is written to disk.
+//! a viewer again. A remote image in a window is the streamed image window from the start (M40):
+//! the preparation opens its stream and reads nothing, the window reads it as it draws it; in a
+//! terminal it is read whole first, as before. Nothing a preview reads is written to disk.
 //!
 //! A remote file's views share what its opening kept ([`Shared`], 08 §6): a view made later
 //! reads through the opening's stream — no connection, no stat, no sniff of its own — and every
@@ -774,11 +776,13 @@ fn hex_of(req: &Request, fs: Box<dyn RemoteFs + Send>, stat: Stat) -> Result<Pre
     })
 }
 
-/// Whether a remote preview of this kind reads the file whole (02 §4.3): an image, whose decode
-/// needs every byte — so the read budget gates it, decided from the stat. Every other kind reads
-/// the ranges it shows.
-fn read_whole(kind: Kind) -> bool {
-    kind == Kind::Image
+/// Whether a remote preview of this kind reads the file whole before it shows anything (02
+/// §4.3): an image in a terminal, whose preview there is drawn once it is whole (10 §8; M40-term
+/// moves it) — so the read budget gates it, decided from the stat. In a window an image previews
+/// through the streamed image window (M40), its pictures as the bytes arrive; every other kind
+/// reads the ranges it shows.
+fn read_whole(kind: Kind, terminal: bool) -> bool {
+    kind == Kind::Image && terminal
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1020,7 +1024,7 @@ impl std::fmt::Display for OverBudget {
 
 impl std::error::Error for OverBudget {}
 
-const OVER_LIMIT: &str = "over the preview limit: Enter opens it";
+const OVER_LIMIT: &str = image::OVER_PREVIEW;
 
 fn over(why: impl Into<String>) -> anyhow::Error {
     anyhow!(OverBudget(why.into()))
@@ -1073,6 +1077,10 @@ pub struct PreviewRequest<'a> {
     pub wake: &'a Waker,
     /// When the bar came to rest on the file (06 §11's `open`).
     pub began: Instant,
+    /// The preview is drawn in a terminal (10 §4): a remote image is read whole there before it
+    /// shows, as before M40 ([`read_whole`]); in a window it previews through the streamed image
+    /// window.
+    pub terminal: bool,
 }
 
 /// The window's preview connection while a preview's stream has it (06 §13): the stream reads
@@ -1146,6 +1154,17 @@ enum Parts {
         doc: Doc,
         shown: Option<::image::RgbaImage>,
     },
+    /// A remote image in a window (M40): the streamed image window, made on the window's thread,
+    /// reads it — nothing is read here. `pixels`: the preview's pixel budget (`None`: lifted);
+    /// `card`: what the info card says if the window finds it cannot show the file, its reason
+    /// then the window's.
+    ImageStream {
+        origin: Origin,
+        source: Source,
+        repaint: hex::Repaint,
+        pixels: Option<u64>,
+        card: Card,
+    },
     Hex {
         file: HexFile,
     },
@@ -1180,6 +1199,9 @@ pub struct Previewed {
     /// The answer of [`Pages::here`] it was prepared under: a page file's preview is handed
     /// over only in a backend whose answer is the same (10 T21).
     made_under: Pages,
+    /// It was prepared for a terminal ([`PreviewRequest::terminal`]): a remote image's preview
+    /// is handed over only in the backend it was made for (M40).
+    terminal: bool,
 }
 
 /// What a preview found of a page file (09 §5–§6), for the views of the viewer it becomes.
@@ -1207,6 +1229,21 @@ impl Previewed {
         &self.made_under
     }
 
+    /// It was prepared for a terminal.
+    pub fn made_in_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    /// It is an image's preview, or an image's card: what a remote one is made of depends on the
+    /// backend (M40).
+    pub fn image(&self) -> bool {
+        match &self.parts {
+            Parts::Image { .. } | Parts::ImageStream { .. } => true,
+            Parts::Card(card) => card.kind == Some(Kind::Image),
+            _ => false,
+        }
+    }
+
     /// The info card, when the file is not previewed.
     #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it.
     pub fn card(&self) -> Option<&Card> {
@@ -1223,11 +1260,13 @@ impl Previewed {
         // What the viewer it is handed over to has for views (08 §3).
         let kind = match &self.parts {
             Parts::Text { .. } | Parts::TextStream { .. } | Parts::Page(_) => Kind::Text,
-            Parts::Image { .. } => Kind::Image,
+            Parts::Image { .. } | Parts::ImageStream { .. } => Kind::Image,
             Parts::Media { made, .. } if made.media.video.is_some() => Kind::Video,
             Parts::Media { .. } => Kind::Audio,
             Parts::Hex { .. } | Parts::Card(_) => Kind::Other,
         };
+        let (mut switch, mut when_failed) = (None, None);
+        let (mut lease, mut shared) = (self.lease, self.shared);
         let (embedded, card) = match self.parts {
             Parts::Text {
                 doc,
@@ -1236,6 +1275,33 @@ impl Previewed {
                 live,
             } => (text::embed(doc, title, &name, Vec::new(), live, None), None),
             Parts::Image { file, doc, shown } => (image::embed_preview(file, doc, shown), None),
+            // M40: the streamed image window, a preview from before its loader runs.
+            Parts::ImageStream {
+                origin,
+                source,
+                repaint,
+                pixels,
+                card,
+            } => {
+                let gives_way = image::HexSwitch::new(repaint);
+                match image::embed_stream_preview(origin, source, cache, gives_way.clone(), pixels)
+                {
+                    Ok(embedded) => {
+                        switch = Some(gives_way);
+                        when_failed = Some(card);
+                        (embedded, None)
+                    }
+                    // No window to read it: the card, and its stream goes now.
+                    Err(e) => {
+                        let card = Card {
+                            why: format!("{e:#}"),
+                            ..card
+                        };
+                        (lease, shared) = (None, Shared::default());
+                        (card_window(card.clone()), Some(card))
+                    }
+                }
+            }
             Parts::Hex { file } => (hex::embed(file, Vec::new()), None),
             // The one preview-index constant is this route's (02 §4.3): the viewer is told.
             Parts::TextStream {
@@ -1257,11 +1323,15 @@ impl Previewed {
             embedded,
             card,
             shown: true,
-            lease: self.lease,
+            lease,
             kind,
             page: self.page,
-            shared: self.shared,
+            shared,
             made_under: self.made_under,
+            terminal: self.terminal,
+            when_failed,
+            switch,
+            stopped: false,
         }
     }
 }
@@ -1281,6 +1351,16 @@ pub struct Preview {
     page: PageSeen,
     shared: Shared,
     made_under: Pages,
+    /// See [`Previewed::made_in_terminal`].
+    terminal: bool,
+    /// A streamed image's (M40): its info card, should its window find it cannot show the file
+    /// ([`Preview::failed_to_card`]).
+    when_failed: Option<Card>,
+    /// A streamed image's way to the hex window, which its viewer takes over (06 §7.3).
+    switch: Option<image::HexSwitch>,
+    /// Its window's read was stopped, the bar having left the file ([`Preview::stop_reading`]):
+    /// it is never handed over, and is prepared again when the bar comes back.
+    stopped: bool,
 }
 
 /// A preview handed over (Enter or F3 on it): the viewer, a viewer again.
@@ -1298,16 +1378,33 @@ pub struct HandedOver {
     /// What the preview found of a page file: whether its views have the page (09 §6).
     pub page: PageSeen,
     /// What a remote file's views share from now on (08 §6, D13, D14): the stream the preview
-    /// read through and still does (none for an image, read whole), and the session its
-    /// `Origin` saves on — so a view made after the hand-over reads that stream, and the
-    /// handed-over view gives its save session back when it is hidden.
+    /// read through and still does (none for an image a terminal's preview read whole), and the
+    /// session its `Origin` saves on — so a view made after the hand-over reads that stream,
+    /// and the handed-over view gives its save session back when it is hidden.
     pub shared: Shared,
+    /// A streamed image's (M40): where the viewer gives way to the hex window on the same
+    /// stream (06 §7.3: Hex view, a file that does not decode), as Enter's own window does.
+    pub switch: Option<image::HexSwitch>,
 }
 
 impl Preview {
     /// The answer of [`Pages::here`] it was prepared under ([`Previewed::made_under`]).
     pub fn made_under(&self) -> &Pages {
         &self.made_under
+    }
+
+    /// It was prepared for a terminal ([`Previewed::made_in_terminal`]).
+    pub fn made_in_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    /// It is an image's preview, or an image's card ([`Previewed::image`]).
+    pub fn image(&self) -> bool {
+        self.kind == Kind::Image
+            || self
+                .card
+                .as_ref()
+                .is_some_and(|c| c.kind == Some(Kind::Image))
     }
 
     /// Tests: a preview around a window of the test's own (the preview host's input isolation,
@@ -1323,7 +1420,46 @@ impl Preview {
             page: PageSeen::default(),
             shared: Shared::default(),
             made_under: Pages::Source(None),
+            terminal: false,
+            when_failed: None,
+            switch: None,
+            stopped: false,
         }
+    }
+
+    /// The bar left its file (02 §4.4): a read its window still makes stops now — within one
+    /// read step — and what it drew stays until the display commits (M40: a streamed image
+    /// reads in its window, past its preparation, which the bar's leaving cancels).
+    pub fn stop_reading(&mut self) {
+        self.stopped |= self.embedded.window.stop_reading();
+    }
+
+    /// Its read was stopped ([`Preview::stop_reading`]): not a preview to hand over or to keep
+    /// once the bar is back on its file.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// A streamed image whose window found it cannot show the file (it does not decode, its
+    /// stream changed or failed) becomes its info card, the window's reason its last line — as
+    /// a preview read whole was its card (02 §4.2). Its stream goes with the window. Whether it
+    /// did now.
+    pub fn failed_to_card(&mut self) -> bool {
+        let Some(why) = self
+            .when_failed
+            .as_ref()
+            .and(self.embedded.window.failure())
+        else {
+            return false;
+        };
+        let card = Card {
+            why,
+            ..self.when_failed.take().expect("looked at above")
+        };
+        self.embedded = card_window(card.clone());
+        self.card = Some(card);
+        (self.lease, self.shared, self.switch) = (None, Shared::default(), None);
+        true
     }
 
     /// The info card, when the file is not previewed.
@@ -1349,17 +1485,21 @@ impl Preview {
 
     /// The hand-over (02 §4.4): the live window becomes the viewer (`set_preview(false)`).
     /// - A preview still reading through its stream (text, hex rows, a video or a sound, 06
-    ///   §13) moves that stream to the viewer, with its cache, its readers and its session: no
-    ///   byte is read twice, nothing is published into the cache, and the window's next remote
-    ///   preview opens a new preview session.
-    /// - An image was read whole through its stream, which then closed and gave the session
-    ///   back to the window: the viewer has the file in memory, decoded once, and its `Origin`
-    ///   connects on its first use.
+    ///   §13; a remote image in a window, M40) moves that stream to the viewer, with its cache,
+    ///   its readers and its session: no byte is read twice, nothing is published into the
+    ///   cache, and the window's next remote preview opens a new preview session. An image's
+    ///   window goes on reading where it is, its picture on screen, and asks its memory line
+    ///   now where its preview said `Enter opens it`.
+    /// - An image a terminal's preview read whole through its stream, which then closed and
+    ///   gave the session back to the window: the viewer has the file in memory, decoded once,
+    ///   and its `Origin` connects on its first use.
     /// - A local file was read in place and stays so.
     ///
-    /// An info card is not handed over: it comes back (Enter opens the file as from the list).
+    /// An info card is not handed over, nor a preview whose read the bar's leaving stopped: it
+    /// comes back (Enter opens the file as from the list).
     pub fn hand_over(mut self) -> std::result::Result<HandedOver, Box<Preview>> {
-        if self.card.is_some() {
+        self.failed_to_card();
+        if self.card.is_some() || self.stopped {
             return Err(Box::new(self));
         }
         self.embedded.window.set_preview(false);
@@ -1375,6 +1515,7 @@ impl Preview {
             kind: self.kind,
             page: self.page,
             shared: self.shared,
+            switch: self.switch,
         })
     }
 }
@@ -1436,6 +1577,7 @@ pub fn preview_paged(
     };
     let host = req.label.unwrap_or(cache::LOCAL_HOST).to_string();
     let cache = req.cache.to_path_buf();
+    let terminal = req.terminal;
     match preview_parts(req, pages, session, budget, cancel, progress, &mut known) {
         Ok(parts) => Ok(Previewed {
             parts,
@@ -1444,6 +1586,7 @@ pub fn preview_paged(
             page: known.page,
             shared: known.shared,
             made_under: pages.clone(),
+            terminal,
         }),
         Err(e) if crate::remote::is_cancelled(&e) => Err(e),
         Err(e) => {
@@ -1463,6 +1606,7 @@ pub fn preview_paged(
                 page: PageSeen::default(),
                 shared: Shared::default(),
                 made_under: pages.clone(),
+                terminal,
             })
         }
     }
@@ -1486,6 +1630,7 @@ fn preview_parts(
         back,
         wake,
         began,
+        terminal,
     } = req;
     // Cancel is looked at between every two requests: none starts once it is set.
     budget.check(cancel)?;
@@ -1544,12 +1689,13 @@ fn preview_parts(
     }
     let limits = budget.limits;
     // A remote file is previewed through a stream, which reads the ranges it shows and no more
-    // (02 §4.3) — but an image is read whole (its decode needs every byte), so the read budget
-    // gates it, decided from the stat and the name: then nothing is read, the sniff's head
-    // included, and the card says the kind its name gives it.
+    // (02 §4.3) — an image in a window too, read to its end by the streamed image window as it
+    // shows it (M40). In a terminal an image is still read whole before it shows, so the read
+    // budget gates it there, decided from the stat and the name: then nothing is read, the
+    // sniff's head included, and the card says the kind its name gives it.
     let over_read = label.is_some() && budget.limit(limits.read).is_some_and(|max| stat.size > max);
     let name_says = kind::by_extension(crate::remote::split_parent(&real).1);
-    if over_read && name_says.is_some_and(read_whole) {
+    if over_read && name_says.is_some_and(|kind| read_whole(kind, terminal)) {
         known.kind = name_says;
         return Err(over(OVER_LIMIT));
     }
@@ -1587,7 +1733,11 @@ fn preview_parts(
             return Ok(Parts::Page(served));
         }
     }
+    // The encoded budget is a whole read's (a local image, a terminal's); the streamed image
+    // window's own bound is its memory line's (06 §7.3: 512 MiB), said as `Enter opens it`.
+    let streamed_image = label.is_some() && !terminal;
     if kind == Kind::Image
+        && !streamed_image
         && budget
             .limit(limits.image_bytes)
             .is_some_and(|max| stat.size > max)
@@ -1666,6 +1816,35 @@ fn preview_parts(
                 index: limits.text,
             }
         }
+        // M40: the streamed image window reads it, as a preview, once it is made on the
+        // window's thread — the thumbnail, then the pictures of the bytes so far, read to its
+        // end while the bar rests. Nothing is read here; the stream and its session are kept
+        // as a text's or hex rows' are, and handed over with the live window.
+        Kind::Image if streamed_image => {
+            budget.read_done();
+            let (origin, save) = origin(answers, opened.at);
+            known.shared = Shared {
+                stream: Some(kept(&source)),
+                save: Some(save),
+            };
+            let card = Card {
+                name: known.name.clone(),
+                kind: Some(Kind::Image),
+                size: Some(stat.size),
+                mtime: Some(stat.mtime),
+                link: known.link.clone(),
+                why: String::new(),
+                what: None,
+            };
+            Parts::ImageStream {
+                origin,
+                source,
+                repaint,
+                pixels: budget.limit(limits.pixels),
+                card,
+            }
+        }
+        // A terminal's: read whole, then decoded (10 §8, until M40-term).
         Kind::Image => {
             let (bytes, sha256) = read_streamed_image(&source, budget, cancel, progress)?;
             // In memory: the stream is done, and it gives the session back to the window now

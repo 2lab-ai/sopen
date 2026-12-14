@@ -321,7 +321,7 @@ today's egui windows (the same rect, given by egui) when it has not; WV-F binds 
   or the preview's, carried over. A page view hidden in 08's set (WV-F) gives its session back, as 08
   D14 does a save connection, and connects again at its next request. WV-D adds the row to 06 §6.
 - **Preview budget** **[decision]**: a preview's page reads at most 32 MiB in all (02 §4.3's bound
-  for an image read whole), counted as bytes read — a small range's block and a charset's sample
+  for an image read whole, a terminal's since M40), counted as bytes read — a small range's block and a charset's sample
   included: each request reserves what it will read before its head, one that would pass the bound
   fails before its head (`stream::page::Control::cut`), and a stopped request gives back what it
   never read. **The hand-over lifts it** (`Control::lift`), as Enter lifts a

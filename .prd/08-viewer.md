@@ -350,8 +350,10 @@ in the image and the video viewer (below); the displays and the player are PL-SP
 - **One stream for every view of a remote file** (D13): the opening's `Source` is kept beside the views,
   so making a view reads nothing again, as today's give-way does (`image.rs:4621-4624`). The image view
   drops its own handle once the picture is whole (`image.rs:4717-4718`); the kept one serves the others.
-- A handed-over image preview has no stream (`prepare.rs:887-890`): a view that needs one opens a new
-  one — one channel, and the image window holds none, so the count stays 1.
+- A handed-over image preview has no stream where a terminal's preview read it whole (`prepare.rs`,
+  `read_whole`): a view that needs one opens a new one — one channel, and the image window holds
+  none, so the count stays 1. In a window (M40, 2026-12-14) the preview is the streamed image window
+  and hands over the stream it reads through, which the other views share as an opening's.
 
 ## 7. Text encodings
 
@@ -771,7 +773,8 @@ index cap; an encoding is set by `enc=` or the document's own call until VM-7 br
 - VA-4. Image zoom and rectangle survive 1→2→1; the media playhead survives and nothing plays while
   hidden; Text→Hex puts the cursor on the top row's first byte; Hex→Text opens at the cursor's line.
 - VA-5. Remote: 1→2→1→2 on an image reads the file once (`SOPEN_STREAM_STATS` `fetched=`); a handed-over
-  image preview's 2 opens one stream; channels never pass 2. A revision's 2 shows its bytes, read-only.
+  image preview's 2 reads the stream it handed over (M40; before it, read whole, its 2 opened one
+  stream); channels never pass 2. A revision's 2 shows its bytes, read-only.
 - VA-6. A video none of whose frames decode, and empty media → Hex with the reason; 1 says it again. F1
   lists 1, 2, 3 and F9; `keys.rs`'s `no_duplicate_bindings` passes.
 

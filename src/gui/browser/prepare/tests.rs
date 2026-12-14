@@ -3,9 +3,10 @@
 //! the cache, keeps to its budgets — an info card when one is hit, before the bytes past it are
 //! read — and uses the window's one preview connection. Every remote file reads through a stream
 //! on that connection (06 §13 W8a, W8b): nothing is written to disk, a cancelled preview gives
-//! the connection back, and the hand-over moves the stream to the viewer — an image's stream,
-//! read whole, gives it back at once, and such a viewer's own session opens on its first remote
-//! call. Enter's own preparation is at the end.
+//! the connection back, and the hand-over moves the stream to the viewer — a terminal's image
+//! (`Fx::terminal`), read whole, gives it back at once, and such a viewer's own session opens on
+//! its first remote call; a window's image streams in its window ([`m40`]). Enter's own
+//! preparation is at the end.
 
 use super::*;
 use crate::gui::testkit::{command, Driver};
@@ -45,7 +46,18 @@ struct Counts {
     /// Called on the first read response — a whole read's, or a stream's reply with bytes —
     /// before the reader gets it (tests: hold the read).
     gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The link serves a stream's replies below this offset and holds the rest — until it is
+    /// taken away, or for [`HELD_FOR`] at most (a route that waits for them is then seen by
+    /// what it fetched, never by a hang; `held_too_long` says so). [`Counts::streamed`] counts
+    /// the replies served.
+    serve_below: Mutex<Option<(u64, std::time::Instant)>>,
+    /// A reply was let through because [`HELD_FOR`] ran out, not because the test served it.
+    held_too_long: std::sync::atomic::AtomicBool,
 }
+
+/// The longest a link holds the replies past [`Counts::serve_below`]: the test kit's ceiling for
+/// a hang, so a slow machine's first picture is never cut short by it.
+const HELD_FOR: Duration = crate::gui::testkit::HANG;
 
 impl Counts {
     fn op(&self, op: &str, path: &str) {
@@ -57,6 +69,33 @@ impl Counts {
 
     fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
+    }
+
+    /// From now on the link serves only the bytes below `stop` ([`Counts::serve_below`]).
+    fn serve_below(&self, stop: u64) {
+        *self.serve_below.lock().unwrap() = Some((stop, std::time::Instant::now() + HELD_FOR));
+    }
+
+    /// The link serves the whole file again.
+    fn serve_all(&self) {
+        *self.serve_below.lock().unwrap() = None;
+    }
+
+    /// A reply of the bytes at `off` waits while the link serves only bytes below it.
+    fn served(&self, off: u64) {
+        loop {
+            let held = *self.serve_below.lock().unwrap();
+            match held {
+                Some((stop, until)) if off >= stop => {
+                    if std::time::Instant::now() >= until {
+                        self.held_too_long.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                _ => return,
+            }
+        }
     }
 }
 
@@ -338,6 +377,9 @@ impl crate::remote::Ranged for CountingRanged {
     }
     fn next(&mut self, timeout: Option<Duration>) -> Option<crate::remote::Completion> {
         let c = self.inner_mut().next(timeout)?;
+        if let crate::remote::Asked::Read { off, .. } = c.asked {
+            self.counts.served(off);
+        }
         let n = c.data().map_or(0, |b| b.len() as u64);
         self.counts.streamed.fetch_add(n, Ordering::Relaxed);
         // The gate, at the first reply that carries bytes (a stream's read held, as a whole
@@ -412,6 +454,9 @@ struct Fx {
     wake: Waker,
     /// Where the preview connection comes back from while a preview's stream has it.
     back: Back,
+    /// Previews are prepared for a terminal (a remote image read whole first, as before M40);
+    /// `false`, a window's.
+    terminal: bool,
 }
 
 /// A session to "host `box`" (this machine's SFTP server), or the local disk.
@@ -458,6 +503,7 @@ fn fixture(label: Option<&'static str>) -> Fx {
         label,
         wake: Arc::new(|| {}),
         back: Back::default(),
+        terminal: false,
     }
 }
 
@@ -478,6 +524,7 @@ impl Fx {
             back: &self.back,
             wake: &self.wake,
             began: std::time::Instant::now(),
+            terminal: self.terminal,
         };
         preview(req, budget, cancel, &mut |_, _| {}).map(Previewed::show)
     }
@@ -675,6 +722,8 @@ fn w8a_a_streamed_preview_writes_nothing_to_disk() {
 #[test]
 fn a_remote_file_over_the_read_budget_is_a_card_with_nothing_read() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let abs = fx.file("big.png", &vec![7u8; 200 << 10]);
     let limits = Limits {
         read: 100 << 10,
@@ -743,6 +792,8 @@ fn w8a_a_large_remote_binary_previews_its_first_rows() {
 #[test]
 fn an_image_grown_past_the_read_budget_before_its_open_is_its_card() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let small = png(64, 48);
     let big = noisy_png(300, 200);
     let limits = Limits {
@@ -1017,6 +1068,8 @@ fn a_handed_over_local_text_reads_past_its_budget_once() {
 #[test]
 fn a_handed_over_remote_image_reconnects_on_first_use() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let bytes = png(64, 48);
     let abs = fx.file("photo.png", &bytes);
     let decoded = crate::gui::image::decodes();
@@ -1100,6 +1153,7 @@ fn twenty_quick_moves_use_one_connection_and_leave_nothing() {
             back: &fx.back,
             wake: &fx.wake,
             began: std::time::Instant::now(),
+            terminal: true,
         };
         let result = preview(req, &budget, &cancel, &mut |_, _| {
             if i % 3 == 1 {
@@ -1194,6 +1248,8 @@ fn the_placeholder_connection_reconnects_on_first_use() {
 #[test]
 fn a_lifted_budget_lets_the_preparation_go_on() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let bytes = noisy_png(300, 200);
     let few_pixels = Limits {
         pixels: 1000,
@@ -1745,6 +1801,8 @@ fn a_cancel_inside_any_step_starts_no_later_one() {
 #[test]
 fn a_cancel_during_a_read_stops_its_requests() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let bytes = noisy_png(1200, 1000);
     let abs = fx.file("big.png", &bytes);
     let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
@@ -1833,6 +1891,8 @@ fn the_deadline_stops_a_preparation_in_the_middle() {
 #[test]
 fn the_deadline_starts_after_the_read() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let abs = fx.file("slow.png", &noisy_png(500, 400));
     let (now, clock) = moved_clock();
     let budget = Budget::with_clock(Limits::PREVIEW, clock);
@@ -1862,12 +1922,53 @@ fn requests(fx: &Fx) -> Vec<String> {
         .collect()
 }
 
-/// Every full read (`read_to`) the connections were asked for.
+/// Every full read (`read_to`) the connections were asked for. A whole read made of a stream's
+/// ranged requests is not one of them: [`first_picture`] bounds what a stream had given by the
+/// first picture a preview drew (M40), [`stream_reads`] lists its ranges.
 fn whole_reads(fx: &Fx) -> Vec<String> {
     let ops = fx.counts.ops();
     ops.into_iter()
         .filter(|op| op.starts_with("read_to "))
         .collect()
+}
+
+/// The streamed image window's read step (`image.rs`' `READ_STEP`): a picture of the bytes so
+/// far is made at the first step that reaches its mark.
+const STEP: u64 = 256 << 10;
+
+/// Where the link stops for "by 25 % fetched": a quarter of the file, up to the end of the read
+/// step it falls in (as `image::stream_tests`' `Fx::quarter`).
+fn quarter(size: u64) -> u64 {
+    size.div_ceil(4).div_ceil(STEP) * STEP
+}
+
+/// Passes of `win` until `done` holds of what the last one drew (at most 60 s).
+fn passes(drv: &mut Driver, win: &mut Host<'_>, what: &str, mut done: impl FnMut(&Driver) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        drv.idle(win, 1);
+        if done(drv) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Passes of the preview until its first picture is on screen; what the stream had been given
+/// by then — counted from the stream's replies, never from `read_to`. A link that held its
+/// replies until its time ran out is said so, apart: what it fetched then says nothing.
+fn first_picture(fx: &Fx, drv: &mut Driver, p: &mut Preview) -> u64 {
+    let mut win = Host(&mut p.embedded.window);
+    passes(drv, &mut win, "the first picture", |d| {
+        !d.pictures().is_empty()
+    });
+    assert!(
+        !fx.counts.held_too_long.load(Ordering::SeqCst),
+        "the link held its replies for {HELD_FOR:?} and let them through: the route waited for \
+         bytes past what it shows first"
+    );
+    fx.counts.streamed.load(Ordering::Relaxed)
 }
 
 /// 06 §12 V1 at the browser's Enter: a remote binary of the owner's size (24 GB, here sparse)
@@ -2222,19 +2323,33 @@ fn w8b_enter_on_a_remote_image_reads_nothing_whole() {
     );
 }
 
-/// W8b as a preview: a remote image previews through a stream on the window's preview session
-/// — read once, nothing read whole, nothing in the cache — and the picture is
-/// drawn.
+/// W8b as a preview, M40: a remote image previews through a stream on the window's preview
+/// session — its first picture drawn before the file is all fetched, by the stream's own counts
+/// (`read_to` alone never saw a whole read made of ranged requests), every range once, nothing
+/// in the cache — and the picture is drawn whole.
 #[test]
 fn w8b_a_remote_image_previews_through_a_stream() {
     let Some(mut fx) = remote() else { return };
-    let bytes = png(64, 48);
+    let bytes = crate::gui::image::stream_tests::png(800, 600, false);
+    let size = bytes.len() as u64;
     let abs = fx.file("photo.png", &bytes);
+    fx.counts.serve_below(quarter(size));
     let mut p = fx.preview(&abs);
     assert!(p.card().is_none(), "{}", card_why(&p));
     let mut drv = Driver::new(500.0, 300.0);
+    let fetched = first_picture(&fx, &mut drv, &mut p);
+    assert!(
+        fetched < size,
+        "a picture before the whole file: {fetched} of {size}"
+    );
+    fx.counts.serve_all();
     shown(&mut drv, &mut Host(&mut p.embedded.window));
     assert_eq!(drv.pictures().len(), 1, "the picture is drawn");
+    assert_eq!(
+        assert_read_once(&stream_reads(&fx, &abs)),
+        size,
+        "read once"
+    );
     assert_eq!(whole_reads(&fx), Vec::<String>::new(), "nothing read whole");
     assert!(fx.cache_files().is_empty(), "{:?}", fx.cache_files().keys());
 }
@@ -2244,6 +2359,8 @@ fn w8b_a_remote_image_previews_through_a_stream() {
 #[test]
 fn w8b_a_remote_image_over_the_pixel_budget_is_its_card_after_its_header() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let abs = fx.file("wide.png", &png_header(30_000, 30_000));
     grow(&abs, 20 << 20);
     let p = fx.preview(&abs);
@@ -2264,6 +2381,8 @@ fn w8b_a_remote_image_over_the_pixel_budget_is_its_card_after_its_header() {
 #[test]
 fn w8b_a_lifted_image_preview_still_asks_before_it_reads_a_huge_image() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let abs = fx.file("huge.png", &png_header(100_000, 100_000));
     grow(&abs, 40 << 20);
     let budget = Budget::preview();
@@ -2318,6 +2437,8 @@ fn w8b_a_local_image_that_does_not_decode_opens_as_bytes() {
 #[test]
 fn w8b_a_handed_over_remote_image_is_the_viewer_with_nothing_cached() {
     let Some(mut fx) = remote() else { return };
+    // A terminal's preview: the image read whole before it shows, as before M40 (10 §8).
+    fx.terminal = true;
     let bytes = png(64, 48);
     let abs = fx.file("photo.png", &bytes);
     let decodes = crate::gui::image::decodes();
@@ -2862,6 +2983,8 @@ fn a_remote_card_names_the_remote_file_and_says_its_kind() {
         read: 100 << 10,
         ..Limits::PREVIEW
     };
+    // The read limit gates a terminal's image preview (a window's streams it, M40).
+    fx.terminal = true;
     let p = fx.preview_limited(&big, limits);
     assert_eq!(card_why(&p), "over the preview limit: Enter opens it");
     assert_eq!(p.card().unwrap().kind, Some(Kind::Image), "by its name");
@@ -2871,3 +2994,5 @@ fn a_remote_card_names_the_remote_file_and_says_its_kind() {
     shown(&mut drv, &mut Host(&mut p.embedded.window));
     assert!(drv.find_text("Kind").is_some(), "the card's Kind row");
 }
+
+mod m40;

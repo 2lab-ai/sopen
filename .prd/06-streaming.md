@@ -430,9 +430,10 @@ window on that host shares that one budget.
   hidden Page is stale (08 D25) and closes with its connection. A view the image gives way to by
   `H` reads the image's stream (no session more). A viewer handed over by the preview (02 §4.4)
   is the same: its views share the stream the preview read through (the window's preview
-  session, the viewer's from the hand-over) and its `Origin`'s save session; a handed-over
-  image, read whole, has no stream, and the first view made after it opens one, kept from then
-  on (08 §6) — the image holding none, the count stays 1.
+  session, the viewer's from the hand-over) and its `Origin`'s save session — a window's image
+  too, whose streamed window reads on through it (M40); an image a terminal's preview read whole
+  has no stream, and the first view made after it opens one, kept from then on (08 §6) — the
+  image holding none, the count stays 1.
 
 | Holder | Channels while it lives |
 |---|---|
@@ -1247,6 +1248,21 @@ Left as whole fetches, with the fetch now pipelined (§2):
 - **`--app`, the terminal editor (01 §3) and the no-display fallback (01 A6).** Each hands a local
   file to a program that reads it whole.
 
+**Every route that still reads a whole remote file before its first screen** (M40, 2026-12-14,
+after owner message 40 — "Png? 일부 파일들 스트리밍 안하고 다운로드 전체 받아서 처리하고 있음"
+— repeated §1's contract; listed, not changed). The browser's preview of an image in a window
+streams since M40 (02 §4.3); these do not, each for its reason:
+
+| Route | Where | Why it reads the whole file first |
+|---|---|---|
+| the no-display fallback (01 A6): an image, a video or a sound with no display, and the binary dialog's file with none | `main.rs` `open_in_window` → `fetch_to_cache`; `gui/binary.rs` `FileSource::local_path` → `make_local` | nothing is shown: its local copy's path is printed for another program |
+| `--app` | `main.rs` `open_in_app` → `fetch_to_cache` | it hands a local file to a program that reads it whole, the copy claimed for the session |
+| the terminal editor (01 §3) | `main.rs` `open_in_editor` → `fetch_to_cache` | the same, to `$VISUAL` / `$EDITOR` |
+| `sopen cut`, `sopen stems` | `main.rs` `run_cut`, `run_stems` → `fetch_to_cache` | no viewer: ffmpeg and the separation read the whole source (above) |
+| xtools's editor (F4) | `gui/browser/editing.rs` `read_whole` | its piece table, baseline hash and guarded Save need every byte (12 E14); through the opening's stream, at most 256 MiB, with progress and Esc |
+| a terminal's preview of a remote image | `gui/browser/prepare.rs` `read_streamed_image` | a terminal draws the picture once it is decoded whole (10 §8): at most 32 MiB, else the card — M40-term moves it |
+| a terminal's image viewer | `gui/term.rs` (the streamed window is egui's: a hand-off box) | the picture is drawn only once whole — M40-term moves it |
+
 ## 9. Robustness and security
 
 **The loopback byte server (`stream::http`)**
@@ -1900,7 +1916,7 @@ needed for hex or for text that fits W5a's index: so W8a routed those first, and
 | Route | What the hex window shows (any size) | Text of any size | Image | Video, audio |
 |---|---|---|---|---|
 | the browser's Enter or F3 on a remote file | stream | stream (W5b's index past 16 MiB) | stream: the header, then the file read whole into memory; Hex view on the same stream | stream, through the byte server's URLs; a `.ts` ffprobe does not read as media is the hex window on the same stream |
-| the browser's preview of a remote file | stream | stream | stream, read whole: over 32 MiB the info card from the stat, over 64 megapixels the card from the header | stream: the first frame, or the waveform's first 10 minutes, whatever the file's size |
+| the browser's preview of a remote file | stream | stream | stream: in a window the image window as a preview (M40) — the thumbnail and the pictures of the bytes so far, read to its end while the bar rests; over 512 MiB its header and `Enter opens it`, over 64 megapixels its header and `image is W×H; Enter opens it`; in a terminal read whole, over 32 MiB the info card from the stat, over 64 megapixels the card from the header | stream: the first frame, or the waveform's first 10 minutes, whatever the file's size |
 | standalone `sopen host:/file` | the dialog; its "Open in hex editor" streams | VS Code or Zed, which read it their own way (01 §3): sopen streams nothing | stream, in a window of its own that becomes the hex window in place | stream; a `.ts` ffprobe does not read as media goes to the dialog |
 | the binary dialog's Enter, `SOPEN_CHOICE=hex` | stream | — (the dialog is for files of no other kind) | — | — |
 | `--hex SOURCE`, any kind of file | stream | stream, as bytes in the hex window | stream, as bytes in the hex window | stream, as bytes in the hex window |
@@ -1967,7 +1983,9 @@ are not disjoint, and are sequenced instead.
        - An image, whose preview is still read whole (through its stream, into memory: its
          decode needs every byte), keeps the gate, decided from the stat and its name, with
          nothing read. A file over the budget whose name does not say its kind is
-         sniffed first (at most 8 KiB), since only its kind says whether it streams.
+         sniffed first (at most 8 KiB), since only its kind says whether it streams. (Since M40,
+         2026-12-14, only in a terminal: a window's image preview is the image window reading
+         as it shows, its bound the memory line's 512 MiB, 02 §4.3.)
        - What a streamed preview fetches is bounded by what it shows: one block for hex rows; for
          text the first block and its index pass, 4 MiB in all. Both are far under 32 MiB.
      - The other budgets are unchanged: 4 MiB of text index, 64 Mpx of image, 5 s and 10 minutes.

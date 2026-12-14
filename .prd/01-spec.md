@@ -263,8 +263,10 @@ too, where F3 closes it as ⌘W does.
   read as an info card saying why); on a folder or `..` it shows its own list, or — when the
   folder is inside a git work tree — the git panel of that repository (below). A preview takes no key, click, drag or wheel, claims nothing in the cache and
   writes nothing to disk (a remote file of any kind is read through a stream on the window's one
-  preview connection, which becomes the stream's transport: an image read whole into memory,
-  text, hex rows, a video and a sound only as far as they show, 02 §4.3–§4.4), and is prepared
+  preview connection, which becomes the stream's transport: an image in a window through the
+  image window, its pictures as its bytes arrive and read to its end while the bar rests (M40),
+  in a terminal read whole into memory first, text, hex rows, a video and a sound only as far as
+  they show, 02 §4.3–§4.4), and is prepared
   one at a time on that connection; Enter or F3 on the file makes the live preview the viewer
   (a streamed preview hands its stream over, nothing read twice; a preview still reading goes on
   as the opening). **F9** switches to **dual mode** — two lists, as before — and

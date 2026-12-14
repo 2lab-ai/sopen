@@ -4969,6 +4969,30 @@ const PREVIEW_MARKS: [u64; 3] = [25, 50, 75];
 const RETRY_LOOK: Duration = Duration::from_millis(100);
 /// The window before the image's size is known.
 const LOADING_SIZE: [f32; 2] = [960.0, 700.0];
+/// What a preview says where the window would ask (02 §4.3: the info card's line too).
+pub const OVER_PREVIEW: &str = "over the preview limit: Enter opens it";
+
+/// Tests: the files whose loader ended stopped (Esc, a preview left), by their title.
+#[cfg(test)]
+static LOADERS_STOPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_loader_ended(title: &str, done: &Result<Loaded>) {
+    if done.as_ref().is_err_and(|e| e.is::<Stopped>()) {
+        LOADERS_STOPPED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(title.to_string());
+    }
+}
+
+/// Tests: the loader of a window on `title` (`host:/abs`) has ended, stopped — its reader let
+/// go, so its stream sends nothing more for it.
+#[cfg(test)]
+pub(crate) fn loader_stopped(title: &str) -> bool {
+    let stopped = LOADERS_STOPPED.lock().unwrap_or_else(|p| p.into_inner());
+    stopped.iter().any(|t| t == title)
+}
 
 /// What the loading window reads.
 enum Input {
@@ -5029,6 +5053,8 @@ struct Progress {
     header: Option<probe::Header>,
     /// The memory line is up: the loader waits for Continue.
     ask: Option<probe::Ask>,
+    /// A preview over its pixel budget (02 §4.3) waits for the hand-over: what it says.
+    held: Option<String>,
     /// The largest decode Continue was given for.
     allowed: u64,
     /// Bytes of the file read so far.
@@ -5063,6 +5089,9 @@ struct Load {
     ctx: Mutex<Option<egui::Context>>,
     /// The window is a preview: its picture is fitted where it is decoded.
     preview: AtomicBool,
+    /// The preview's pixel budget (02 §4.3): while the window is a preview, a picture of more
+    /// pixels is not read past its header ([`Load::hold`]). `u64::MAX`: none.
+    pixels: u64,
     /// A window shows the wait for a stream that failed, and Esc ends it. Without one
     /// (`SOPEN_AUTOSAVE`) nobody could: the failure ends the run.
     waits: bool,
@@ -5073,16 +5102,26 @@ struct Load {
 
 impl Load {
     fn new(budget: u64) -> Arc<Self> {
-        Self::made(budget, true)
+        Arc::new(Self::made(budget, true))
     }
 
     /// For a run without a window: nothing is asked, and a failed stream is not waited for.
     fn windowless() -> Arc<Self> {
-        Self::made(u64::MAX, false)
+        Arc::new(Self::made(u64::MAX, false))
     }
 
-    fn made(budget: u64, waits: bool) -> Arc<Self> {
+    /// A preview's (02 §4.2): told it is one before the loader runs, a picture over `pixels`
+    /// held at its header (`None`: the budget was lifted).
+    fn previewing(budget: u64, pixels: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
+            preview: AtomicBool::new(true),
+            pixels: pixels.unwrap_or(u64::MAX),
+            ..Self::made(budget, true)
+        })
+    }
+
+    fn made(budget: u64, waits: bool) -> Self {
+        Self {
             budget,
             waits,
             cancel: AtomicBool::new(false),
@@ -5090,9 +5129,10 @@ impl Load {
             moved: Condvar::new(),
             ctx: Mutex::default(),
             preview: AtomicBool::new(false),
+            pixels: u64::MAX,
             #[cfg(test)]
             hold_sketch: AtomicBool::new(false),
-        })
+        }
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
@@ -5131,6 +5171,30 @@ impl Load {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+        drop(progress);
+        self.stopped()
+    }
+
+    /// 02 §4.3 in a preview: a picture of `w`×`h` over the preview's pixel budget reads nothing
+    /// past its header (or, where no header was found, is not decoded) while the window is a
+    /// preview — it says so — and goes on once it is a viewer.
+    fn hold(&self, (w, h): (u32, u32)) -> Result<()> {
+        if u64::from(w) * u64::from(h) <= self.pixels {
+            return Ok(());
+        }
+        let mut progress = self.progress();
+        while self.preview.load(Ordering::SeqCst) && !self.cancel.load(Ordering::SeqCst) {
+            if progress.held.is_none() {
+                progress.held = Some(format!("image is {w}×{h}; Enter opens it"));
+                self.wake();
+            }
+            progress = self
+                .moved
+                .wait_timeout(progress, RETRY_LOOK)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        progress.held = None;
         drop(progress);
         self.stopped()
     }
@@ -5243,6 +5307,9 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
         progress.header = header.clone();
     }
     load.wake();
+    if let Some(header) = &header {
+        load.hold((header.width, header.height))?;
+    }
     // Before any pixel data: what going on will hold in memory.
     let decode = header.as_ref().map(|h| (h.need, h.upright()));
     if let Some(ask) = probe::ask_open(size, decode, load.budget) {
@@ -5397,14 +5464,14 @@ fn sketch(header: &probe::Header, at: u64, bytes: &Arc<RwLock<Vec<u8>>>, load: &
 fn decode_loaded(bytes: Vec<u8>, sha256: Option<[u8; 32]>, load: &Arc<Load>) -> Result<Loaded> {
     load.progress().decoding = true;
     load.wake();
-    let doc = Doc::decode_asking(
-        &bytes,
-        &|| load.stopped(),
-        &|need, size| match probe::ask_decode(need, size, load.budget) {
+    let doc = Doc::decode_asking(&bytes, &|| load.stopped(), &|need, size| {
+        // A header the walk did not find (06 §7.3): the preview's budget looked at here.
+        load.hold(size)?;
+        match probe::ask_decode(need, size, load.budget) {
             Some(ask) => load.ask(ask),
             None => Ok(()),
-        },
-    );
+        }
+    });
     #[cfg(test)]
     load.note_reserved(probe::largest_reserved());
     let doc = doc?;
@@ -5571,16 +5638,32 @@ impl Streaming {
         notices: Vec<String>,
         budget: u64,
     ) -> Result<Self> {
+        Self::on(input, origin, cache_root, hooks, notices, Load::new(budget))
+    }
+
+    /// [`Streaming::new`] with its loader's `load` (a preview's: [`Load::previewing`]).
+    fn on(
+        input: Input,
+        origin: Origin,
+        cache_root: &Path,
+        hooks: &Hooks,
+        notices: Vec<String>,
+        load: Arc<Load>,
+    ) -> Result<Self> {
         let (source, size) = match &input {
             Input::Stream(source) => (Some(source.clone()), source.size()),
             Input::Bytes(bytes) => (None, bytes.len() as u64),
         };
-        let load = Load::new(budget);
+        let preview = load.preview.load(Ordering::SeqCst);
         let worker = load.clone();
+        #[cfg(test)]
+        let title = origin.display();
         std::thread::Builder::new()
             .name("image-load".into())
             .spawn(move || {
                 let done = load_input(input, &worker);
+                #[cfg(test)]
+                note_loader_ended(&title, &done);
                 worker.progress().done = Some(done);
                 worker.wake();
             })
@@ -5601,7 +5684,7 @@ impl Streaming {
             failed: Arc::default(),
             tex: None,
             tex_in: 0,
-            preview: false,
+            preview,
             read_only: false,
             drawn: Drawn::Nothing,
             asked: false,
@@ -5771,6 +5854,14 @@ impl Streaming {
         let loaded = match done {
             Ok(loaded) => loaded,
             Err(e) if e.is::<Stopped>() => return,
+            // A preview's failure is its host's to show (the info card, 02 §4.2): it neither
+            // closes the window it is drawn in nor gives way to a hex window nobody shows.
+            Err(e) if self.preview => {
+                self.stop();
+                self.source = None;
+                *self.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("{e:#}"));
+                return;
+            }
             // Reached by ← / →: said in place, the arrows moving on (08 §4a).
             Err(e) if self.stepped => {
                 self.stop();
@@ -5841,8 +5932,8 @@ impl Streaming {
         parts.push(probe::size_text(self.size));
         if self.hex_opening.is_some() {
             parts.push("opening the hex view…".into());
-        } else if progress.ask.is_some() {
-            // It waits for an answer: nothing loads and nothing decodes.
+        } else if progress.ask.is_some() || progress.held.is_some() {
+            // It waits for an answer, or for the hand-over: nothing loads and nothing decodes.
         } else if progress.decoding {
             parts.push("decoding…".into());
         } else if !progress.probed {
@@ -5856,12 +5947,13 @@ impl Streaming {
 
     fn loading(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let (line, ask, warning, sketch, upright) = {
+        let (line, ask, held, warning, sketch, upright) = {
             let progress = self.load.progress();
             (
                 self.line(&progress),
                 // Its answer is given while the hex view opens: nothing more is asked.
                 progress.ask.filter(|_| self.hex_opening.is_none()),
+                progress.held.clone(),
                 progress.warning.clone(),
                 progress.sketch.clone(),
                 progress.header.as_ref().map(probe::Header::upright),
@@ -5883,7 +5975,10 @@ impl Streaming {
         // A stream can be shown as bytes instead (06 §7.3): the hex window reads only what it
         // shows.
         let hex_view = self.switch.is_some();
-        if let Some(ask) = ask {
+        if ask.is_some() && self.preview {
+            // 02 §4.3: a preview asks nothing — Enter opens it, and the viewer asks then.
+            lines.push((OVER_PREVIEW.to_string(), ui.visuals().text_color()));
+        } else if let Some(ask) = ask {
             let color = if ask.exceeds(physical) {
                 ui.visuals().error_fg_color
             } else {
@@ -5896,6 +5991,9 @@ impl Streaming {
                 (false, _) => "Continue (Enter) · Close (Esc)",
             };
             lines.push((format!("{} — {keys}", ask.line(physical)), color));
+        }
+        if let Some(held) = &held {
+            lines.push((held.clone(), ui.visuals().text_color()));
         }
         if let Some(warning) = warning {
             lines.push((warning, ui.visuals().error_fg_color));
@@ -6016,7 +6114,7 @@ impl Streaming {
                     }
                 }
             });
-        self.asked = ask.is_some();
+        self.asked = ask.is_some() || held.is_some();
         if probed && !self.first {
             if let Some(source) = &self.source {
                 source.mark(Mark::First);
@@ -6053,7 +6151,7 @@ impl super::Window for Streaming {
     /// The complete image; with `loading=1` (06 §11) the first frame with a picture from the
     /// stream — the thumbnail, else a picture of the bytes so far where the format gives one —
     /// or the size line where it gives none; and the memory line, which a scripted run cannot
-    /// answer.
+    /// answer, as a preview held at its budget (both read no more until the hand-over).
     fn ready(&self) -> bool {
         if let Some(image) = &self.image {
             return image.ready();
@@ -6086,12 +6184,33 @@ impl super::Window for Streaming {
         }
     }
 
+    /// The hand-over (`false`) wakes a loader held at its preview's budget: it reads on, or asks
+    /// its memory line, as the window does.
     fn set_preview(&mut self, on: bool) {
         self.preview = on;
         self.load.preview.store(on, Ordering::SeqCst);
+        self.load.moved.notify_all();
         if let Some(image) = &mut self.image {
             image.set_preview(on);
         }
+    }
+
+    /// The preview's host stops its read (the bar left its file, 02 §4.4): what it drew stays,
+    /// nothing more is asked of the stream. Whether a read was under way.
+    fn stop_reading(&mut self) -> bool {
+        let waits = {
+            let progress = self.load.progress();
+            progress.done.is_some() || progress.ask.is_some() || progress.held.is_some()
+        };
+        let reading = self.image.is_none()
+            && self.broken.is_none()
+            && !waits
+            && !self.load.cancel.load(Ordering::SeqCst)
+            && self.failure().is_none();
+        if reading {
+            self.stop();
+        }
+        reading
     }
 
     /// A file at a revision: the image window it becomes is told so (it has no save of its
@@ -6551,6 +6670,33 @@ pub fn embed_stream(
     })
 }
 
+/// [`embed_stream`] as a preview in the file browser (02 §4.2, M40): told it is one before its
+/// loader runs — the thumbnail, then the pictures of the bytes so far as they arrive, the whole
+/// image once it is in, read to its end while the bar rests; a picture over `pixels` (the
+/// preview's budget, 02 §4.3; `None`: lifted) and a file or a decode the window would ask about
+/// (06 §7.3) read nothing past their header and say `Enter opens it`. Its hand-over
+/// ([`super::Window::set_preview`] `false`) is the same window, reading on: the memory line is
+/// asked then, and `switch` is where it gives way to the hex window from then on.
+pub fn embed_stream_preview(
+    origin: Origin,
+    source: Source,
+    cache_root: &Path,
+    switch: HexSwitch,
+    pixels: Option<u64>,
+) -> Result<super::Embedded> {
+    let input = Input::Stream(source);
+    let load = Load::previewing(probe::BUDGET, pixels);
+    let hooks = Hooks::default();
+    let window =
+        Streaming::on(input, origin, cache_root, &hooks, Vec::new(), load)?.switching(Some(switch));
+    let (outcome, leftover) = (window.outcome.clone(), window.leftover.clone());
+    let journal_end = window.journal_end.clone();
+    Ok(super::Embedded {
+        window: Box::new(window),
+        settle: Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait)),
+    })
+}
+
 #[cfg(test)]
 mod edit_tests;
 
@@ -6566,8 +6712,10 @@ mod save_tests;
 #[cfg(test)]
 mod input_tests;
 
+/// Its fixtures (a stored-deflate PNG, a progressive JPEG with an Exif thumbnail) are the
+/// browser's preview tests' too (M40).
 #[cfg(test)]
-mod stream_tests;
+pub(crate) mod stream_tests;
 
 #[cfg(test)]
 mod robustness_tests;

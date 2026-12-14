@@ -77,7 +77,7 @@ fn shade(x: u32, y: u32) -> [u8; 3] {
 
 /// An RGB PNG written here: unfiltered rows in stored (uncompressed) deflate blocks, so a
 /// share of the bytes is the same share of the rows; Adam7 where asked.
-pub(super) fn png(w: u32, h: u32, interlaced: bool) -> Vec<u8> {
+pub(crate) fn png(w: u32, h: u32, interlaced: bool) -> Vec<u8> {
     let mut raw = Vec::new();
     let passes: &[(u32, u32, u32, u32)] = if interlaced {
         &[
@@ -186,7 +186,7 @@ fn dc(bx: u32, by: u32) -> i32 {
 /// whole frame, coarse — then one scan with `ac` more coefficients for every block, which is
 /// nearly all of the file. Its Huffman tables give every symbol a code of one length (4 bits
 /// for DC sizes, 8 for AC runs and sizes), so the coding is a table lookup.
-pub(super) fn progressive(w: u32, h: u32, ac: u32) -> Vec<u8> {
+pub(crate) fn progressive(w: u32, h: u32, ac: u32) -> Vec<u8> {
     assert!(w.is_multiple_of(8) && h.is_multiple_of(8));
     let mut out = vec![0xFF, 0xD8];
     segment(&mut out, 0xDB, &[[0u8].as_slice(), &[8u8; 64]].concat());
@@ -273,7 +273,7 @@ pub(super) fn baseline(w: u32, h: u32) -> Vec<u8> {
 }
 
 /// `jpeg` with `segments` (marker, payload) put right after its SOI.
-pub(super) fn with_segments(jpeg: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn with_segments(jpeg: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut out = jpeg[..2].to_vec();
     for (marker, payload) in segments {
         segment(&mut out, *marker, payload);
@@ -283,7 +283,7 @@ pub(super) fn with_segments(jpeg: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> 
 }
 
 /// An Exif APP1 payload: the orientation in IFD0, `thumb` as IFD1's JPEG, zeros up to `len`.
-pub(super) fn exif(thumb: &[u8], orientation: u16, len: usize) -> Vec<u8> {
+pub(crate) fn exif(thumb: &[u8], orientation: u16, len: usize) -> Vec<u8> {
     let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
     let entry = |tiff: &mut Vec<u8>, tag: u16, kind: u16, value: [u8; 4]| {
         tiff.extend_from_slice(&tag.to_be_bytes());
@@ -309,12 +309,12 @@ pub(super) fn exif(thumb: &[u8], orientation: u16, len: usize) -> Vec<u8> {
 }
 
 /// A thumbnail as a camera stores one: a small baseline JPEG, of a size no test image has.
-fn thumb() -> Vec<u8> {
+pub(crate) fn thumb() -> Vec<u8> {
     baseline(160, 104)
 }
 
 /// Where the frame header of `jpeg` ends, found the slow way: every segment by its length.
-fn sof_end(jpeg: &[u8]) -> u64 {
+pub(crate) fn sof_end(jpeg: &[u8]) -> u64 {
     let mut at = 2;
     loop {
         assert_eq!(jpeg[at], 0xFF, "a marker at {at}");
@@ -358,6 +358,11 @@ struct Fx {
 }
 
 fn fx_of(file: FakeFile, hooks: &Hooks, budget: u64) -> Fx {
+    fx_on(file, hooks, Load::new(budget))
+}
+
+/// [`fx_of`] with the loader's `load` (a preview's: [`Load::previewing`]).
+fn fx_on(file: FakeFile, hooks: &Hooks, load: Arc<Load>) -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let at = Stat {
         size: file.size,
@@ -398,7 +403,7 @@ fn fx_of(file: FakeFile, hooks: &Hooks, budget: u64) -> Fx {
     );
     let cache = tmp.path().join("cache");
     let input = Input::Stream(source.clone());
-    let win = Streaming::new(input, origin, &cache, hooks, Vec::new(), budget).unwrap();
+    let win = Streaming::on(input, origin, &cache, hooks, Vec::new(), load).unwrap();
     Fx {
         _tmp: tmp,
         source,
@@ -484,7 +489,7 @@ impl Fx {
     /// what is on its way is all there will be.
     fn drain(&mut self) {
         assert!(
-            self.asking() || self.loader_ended(),
+            self.asking() || self.held() || self.loader_ended(),
             "the loader may still ask: nothing can be said of what it will fetch"
         );
         for _ in 0..1_000_000 {
@@ -499,6 +504,11 @@ impl Fx {
     /// The loader waits at the memory line: it asks the stream for nothing until an answer.
     fn asking(&self) -> bool {
         self.win.load.progress().ask.is_some()
+    }
+
+    /// A preview's loader waits at its pixel budget: it asks nothing until the hand-over.
+    fn held(&self) -> bool {
+        self.win.load.progress().held.is_some()
     }
 
     /// The loader and its workers have ended, or the loader has handed in its result.
@@ -1350,26 +1360,80 @@ fn loading_1_waits_for_the_first_picture_where_the_format_gives_one() {
 }
 
 /// A preview (02 §4.2) of an image still loading: its lines over the picture, no rows of its
-/// own, and no key of its own — Enter does not continue past the memory line.
+/// own, and no key of its own. Where the window asks (06 §7.3's memory line) a preview asks
+/// nothing: it says `Enter opens it` (02 §4.3, M40) and reads no further — Enter does not
+/// continue it. The hand-over asks the memory line, and Continue goes on.
 #[test]
 fn a_preview_shows_its_lines_and_takes_no_keys() {
     let file = FakeFile::bytes(png(300, 200, false));
     let mut fx = fx_of(file, &Hooks::default(), 100_000);
     fx.win.set_preview(true);
-    fx.until("the memory line", |fx| fx.says("Continue (Enter)"));
+    fx.until("the preview's line", |fx| fx.says(OVER_PREVIEW));
     assert!(fx.says("300×200"), "{:?}", fx.painted());
+    assert!(
+        !fx.says("Continue"),
+        "a preview asks nothing: {:?}",
+        fx.painted()
+    );
+    assert!(fx.win.ready(), "nothing more comes until the hand-over");
     fx.key(Key::Enter);
     fx.key(Key::Escape);
-    // Neither key was the preview's: it still asks (Continue answers in the pass that takes
+    // Neither key was the preview's: it still waits (Continue answers in the pass that takes
     // the key), and it was not stopped.
     assert!(fx.asking() && !fx.win.load.cancel.load(Ordering::SeqCst));
     fx.drain();
     assert!(!fx.drv.closed() && fx.win.image.is_none());
     assert_eq!((fx.reserved(), fx.loaded()), (0, 0));
-    // The hand-over: the keys are the window's again.
+    // The hand-over: the window asks as it does, and the keys are its own again.
     fx.win.set_preview(false);
+    fx.until("the memory line", |fx| fx.says("Continue (Enter)"));
+    assert!(!fx.says(OVER_PREVIEW), "{:?}", fx.painted());
     fx.key(Key::Enter);
     fx.until("the image", |fx| fx.win.image.is_some());
+}
+
+/// 02 §4.3 in the streamed window (M40): a preview over its pixel budget reads nothing past its
+/// header — its size line and `image is W×H; Enter opens it` — and the hand-over reads on at
+/// once, its header not read again.
+#[test]
+fn a_preview_over_its_pixel_budget_waits_at_its_header_for_the_hand_over() {
+    let file = png(600, 400, false);
+    let size = file.len() as u64;
+    // As `embed_stream_preview` makes one: a preview before its loader runs, 0.2 Mpx at most.
+    let load = Load::previewing(probe::BUDGET, Some(200_000));
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.until("the held line", |fx| {
+        fx.says("image is 600×400; Enter opens it")
+    });
+    assert!(fx.says("600×400"), "{:?}", fx.painted());
+    assert!(
+        fx.win.ready(),
+        "held: nothing more comes until the hand-over"
+    );
+    fx.drain();
+    assert!(
+        fx.fetched() <= BLOCK,
+        "{}: its header's block",
+        fx.fetched()
+    );
+    assert_eq!(fx.loaded(), 0, "nothing of its body");
+    // The hand-over: the same window reads on.
+    fx.win.set_preview(false);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert!(!fx.says("Enter opens it"), "{:?}", fx.painted());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert!(
+        fx.fetched() <= size.div_ceil(BLOCK) * BLOCK,
+        "{} fetched for {size}: nothing twice",
+        fx.fetched()
+    );
+    // Within the budget, or with it lifted, nothing waits.
+    for pixels in [Some(240_000), None] {
+        let load = Load::previewing(probe::BUDGET, pixels);
+        let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+        fx.until("the image", |fx| fx.win.image.is_some());
+        assert!(fx.win.load.progress().held.is_none(), "{pixels:?}");
+    }
 }
 
 /// 06 §7.3 on a local image: a file already in memory whose decode is over the budget shows
