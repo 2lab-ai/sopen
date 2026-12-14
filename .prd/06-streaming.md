@@ -915,7 +915,11 @@ the page and drop the queued keys.
   - Only a live stream gives way: a stream that changed or failed while the image was read is
     what failed, and that is said as before.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
-  the reader and keeps nothing. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
+  the reader and keeps nothing. In the browser's preview (02 §4.3, M40) the bar leaving the file
+  stops the reader too — unless every byte is in — and the window keeps its stream until the
+  display commits: back on the file before that, a new reader reads it from its start again, the
+  blocks fetched before coming out of the stream's cache (§3, within its bound), not over the
+  network. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
   of it, as today's fetch gives it. No cache copy is made.
 - **A partial picture while it streams**, for the formats whose partial decode was measured
   (*view* §2.4, image 0.25.10, png 0.18.1, zune-jpeg 0.5.15). Each preview is a decode of the prefix
@@ -2006,7 +2010,9 @@ are not disjoint, and are sequenced instead.
      - The `.preview` root is gone (W8b). One an older sopen left is swept when a browser window
        opens (02 §4.4).
   3. **A cancelled preview** (the bar moves on) gives the connection back: its `Ranged` closes its
-     handle and returns the session (`into_connection()`), and the next preparation takes it — as
+     handle and returns the session (`into_connection()`) — an image's window whose read the bar's
+     leaving stopped once the display commits (M40: back before it, it reads on from the stream's
+     cache) — and the next preparation takes it — as
      its own `Ranged` when that preview streams, which is what `reopen(path)` is. So the window
      keeps its one preview session.
      - **How (W8a).** `Source` has no way to hand its transport back, and W8a does not change the

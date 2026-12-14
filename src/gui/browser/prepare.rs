@@ -1358,8 +1358,8 @@ pub struct Preview {
     when_failed: Option<Card>,
     /// A streamed image's way to the hex window, which its viewer takes over (06 §7.3).
     switch: Option<image::HexSwitch>,
-    /// Its window's read was stopped, the bar having left the file ([`Preview::stop_reading`]):
-    /// it is never handed over, and is prepared again when the bar comes back.
+    /// Its window's read was stopped, the bar having left the file ([`Preview::stop_reading`]),
+    /// and not resumed ([`Preview::resume_reading`]): it is never handed over.
     stopped: bool,
 }
 
@@ -1434,16 +1434,21 @@ impl Preview {
         self.stopped |= self.embedded.window.stop_reading();
     }
 
-    /// Its read was stopped ([`Preview::stop_reading`]): not a preview to hand over or to keep
-    /// once the bar is back on its file.
-    pub fn stopped(&self) -> bool {
-        self.stopped
+    /// The bar is back on its file before the display committed: a read the bar's leaving
+    /// stopped goes on in the same window, on the same stream, what it fetched before served by
+    /// the stream's cache (M40). Whether the preview reads on — else it is to be made again.
+    pub fn resume_reading(&mut self) -> bool {
+        if self.stopped && self.embedded.window.resume_reading() {
+            self.stopped = false;
+        }
+        !self.stopped
     }
 
-    /// A streamed image whose window found it cannot show the file (it does not decode, its
-    /// stream changed or failed) becomes its info card, the window's reason its last line — as
-    /// a preview read whole was its card (02 §4.2). Its stream goes with the window. Whether it
-    /// did now.
+    /// A streamed image whose window found it cannot show the file (it does not decode, or its
+    /// stream changed, closed or was reloaded under it — a stream that failed for a while is
+    /// waited for, its words on the picture, 06 §5) becomes its info card, the window's reason
+    /// its last line — as a preview read whole was its card (02 §4.2). Its stream goes with the
+    /// window. Whether it did now.
     pub fn failed_to_card(&mut self) -> bool {
         let Some(why) = self
             .when_failed

@@ -5120,6 +5120,27 @@ impl Load {
         })
     }
 
+    /// A loader to read on where `before` was stopped (its preview's bar came back, M40): the
+    /// same budgets, told the same of being a preview, and the header and the picture found so
+    /// far — on screen until it makes a newer one.
+    fn again(before: &Load) -> Arc<Self> {
+        let load = Self {
+            preview: AtomicBool::new(before.preview.load(Ordering::SeqCst)),
+            pixels: before.pixels,
+            #[cfg(test)]
+            hold_sketch: AtomicBool::new(before.hold_sketch.load(Ordering::SeqCst)),
+            ..Self::made(before.budget, before.waits)
+        };
+        {
+            let (was, mut now) = (before.progress(), load.progress());
+            now.probed = was.probed;
+            now.header = was.header.clone();
+            now.sketch = was.sketch.clone();
+            now.allowed = was.allowed;
+        }
+        Arc::new(load)
+    }
+
     fn made(budget: u64, waits: bool) -> Self {
         Self {
             budget,
@@ -5300,10 +5321,13 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
     {
         let mut progress = load.progress();
         progress.probed = true;
-        progress.sketch = header
-            .as_ref()
-            .and_then(|h| h.thumb.clone())
-            .map(|thumb| (Sketch::Thumb, Arc::new(thumb)));
+        // A loader reading on where one was stopped keeps the picture that one drew.
+        if progress.sketch.is_none() {
+            progress.sketch = header
+                .as_ref()
+                .and_then(|h| h.thumb.clone())
+                .map(|thumb| (Sketch::Thumb, Arc::new(thumb)));
+        }
         progress.header = header.clone();
     }
     load.wake();
@@ -5370,6 +5394,25 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
     load.stopped()?;
     let bytes = std::mem::take(&mut *bytes.write().unwrap_or_else(|p| p.into_inner()));
     decode_loaded(bytes, Some(hasher.finalize().into()), load)
+}
+
+/// Starts the loader of `input` on a worker of its own, its result handed to `load`; `title`
+/// names its file (tests: [`loader_stopped`]).
+fn start_loader(input: Input, load: &Arc<Load>, title: String) -> Result<()> {
+    let worker = load.clone();
+    #[cfg(not(test))]
+    let _ = title;
+    std::thread::Builder::new()
+        .name("image-load".into())
+        .spawn(move || {
+            let done = load_input(input, &worker);
+            #[cfg(test)]
+            note_loader_ended(&title, &done);
+            worker.progress().done = Some(done);
+            worker.wake();
+        })
+        .context("cannot start reading the image")?;
+    Ok(())
 }
 
 /// The first `end` bytes of a file still arriving, as a decoder reads them: each read looks at
@@ -5655,19 +5698,7 @@ impl Streaming {
             Input::Bytes(bytes) => (None, bytes.len() as u64),
         };
         let preview = load.preview.load(Ordering::SeqCst);
-        let worker = load.clone();
-        #[cfg(test)]
-        let title = origin.display();
-        std::thread::Builder::new()
-            .name("image-load".into())
-            .spawn(move || {
-                let done = load_input(input, &worker);
-                #[cfg(test)]
-                note_loader_ended(&title, &done);
-                worker.progress().done = Some(done);
-                worker.wake();
-            })
-            .context("cannot start reading the image")?;
+        start_loader(input, &load, origin.display())?;
         Ok(Self {
             title: origin.display(),
             parts: Some((origin, cache_root.to_path_buf(), notices)),
@@ -6196,11 +6227,17 @@ impl super::Window for Streaming {
     }
 
     /// The preview's host stops its read (the bar left its file, 02 §4.4): what it drew stays,
-    /// nothing more is asked of the stream. Whether a read was under way.
+    /// nothing more is asked of the stream. Whether a read was under way — one that has every
+    /// byte (only a picture of them or the decode left) asks nothing more, and goes on: stopped,
+    /// it would throw away what it fetched.
     fn stop_reading(&mut self) -> bool {
         let waits = {
             let progress = self.load.progress();
-            progress.done.is_some() || progress.ask.is_some() || progress.held.is_some()
+            progress.done.is_some()
+                || progress.ask.is_some()
+                || progress.held.is_some()
+                || progress.decoding
+                || progress.loaded >= self.size
         };
         let reading = self.image.is_none()
             && self.broken.is_none()
@@ -6211,6 +6248,28 @@ impl super::Window for Streaming {
             self.stop();
         }
         reading
+    }
+
+    /// The bar is back on its file before the display committed (02 §4.4): a read
+    /// [`Self::stop_reading`] stopped goes on in this window, on the same stream — a loader of its
+    /// own reads the file from its start again, what was fetched before coming out of the
+    /// stream's cache (within its bound) rather than over the network, and the picture drawn
+    /// stays until it makes a newer one. Whether it did.
+    fn resume_reading(&mut self) -> bool {
+        let stopped = self.image.is_none()
+            && self.broken.is_none()
+            && self.hex_opening.is_none()
+            && self.load.cancel.load(Ordering::SeqCst)
+            && self.failure().is_none();
+        let Some(source) = self.source.clone().filter(|_| stopped) else {
+            return false;
+        };
+        let load = Load::again(&self.load);
+        if start_loader(Input::Stream(source), &load, self.title.clone()).is_err() {
+            return false;
+        }
+        self.load = load;
+        true
     }
 
     /// A file at a revision: the image window it becomes is told so (it has no save of its

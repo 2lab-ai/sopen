@@ -221,6 +221,7 @@ fn reading(pane: &mut Pane, done: u64, total: u64) -> mpsc::Sender<Result<Previe
         done: Arc::new(AtomicU64::new(done)),
         total: Arc::new(AtomicU64::new(total)),
         pages: Pages::Source(None),
+        terminal: false,
         rx,
         worker: None,
     });

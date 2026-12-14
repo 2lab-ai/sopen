@@ -108,7 +108,8 @@ else; the browser asks it whenever an input changes. The only content it remembe
 - **Committing and the preview's lifecycle.** When the bar leaves a previewed file, its **preparation**
   (if still running) is cancelled at once, freeing the single preparation slot (§4.4), while the side
   keeps showing what the preview last drew — a finished preview stays as it is, a running one freezes
-  on its last progress frame with `…` — until the deadline commits the new target and the old preview
+  on its last progress frame with `…`, a remote image whose window still reads stops that read and
+  keeps its picture (M40, §4.3) — until the deadline commits the new target and the old preview
   is dropped. So two histories that reach the same bar and rest (the bar on file X after a preview of
   W, or after a git panel) keep their different displays until the deadline, then show the same
   thing.
@@ -263,12 +264,18 @@ bar does not have to move).
   In a terminal the handle's size decides the read budget too: an image that grew past 32 MiB
   between the stat and the open is the card, nothing of it read.
 - **A remote image the streamed window cannot show** (it does not decode, no picture format, its
-  stream changed or failed) is its info card, the window's reason its last line, the kind by its
+  stream changed, closed or was reloaded under it — a stream that failed for a while is waited
+  for, its words over the picture, 06 §5) is its info card, the window's reason its last line, the kind by its
   name: the preview never closes the browser's window nor gives way to a hex window there; Enter
   on the card opens the file from the start, as Enter on any card does (§4.4).
 - **The bar leaving a remote image still reading** stops its window's read at once — within the
   read step it is in, before the display commits — and the side keeps the picture it drew until
-  the commit; back on the file before the commit, it is prepared again (§4.4). The backend decides
+  the commit. One that has every byte (a picture of them or the decode left) is not stopped: it
+  asks for nothing more, and stopping it would throw its bytes away. Back on the file before the
+  commit (or the bar given back after an opening, git's focus or the editor's read), the same
+  window reads on through the same stream: what it fetched comes out of the stream's cache
+  (06 §3, within its 64 MiB), not over the network again, its picture kept meanwhile; only a
+  window that cannot read on is prepared again (§4.4). The backend decides
   the route on the frame (`gui::in_terminal`): a preview made for the other backend (a switch
   since) is made again, as a page file's is (10 T21).
 - **Remote text over 16 MiB streams** as text of any size does (06 §7.2, W5b): its preview
@@ -390,7 +397,8 @@ bar does not have to move).
     where it is, the picture it drew stays on screen, a preview held at its header (64
     megapixels) reads on, and one that said `Enter opens it` asks its memory line now (06 §7.3);
     it gives way to the hex window on the same stream as Enter's own window does. A preview whose
-    read the bar's leaving stopped is not handed over: Enter opens the file from the start.
+    read the bar's leaving stopped reads on once the bar is back, before Enter can reach it; one
+    that could not read on is never handed over stopped: Enter opens the file from the start.
   - **A terminal's remote image** was read whole through its stream, which closed then and gave
     the session back to the window: the viewer is the window the preview made, the file in memory,
     decoded once, nothing published into the cache. A local file was read in place and stays so.
@@ -434,7 +442,8 @@ P1 and the final acceptance run after the text-wrap branch has landed (§4.2).
   hangs (a stand-in `ffprobe` that sleeps) and leave the bar there → each shows its card or its bounded
   preview (`first 4 MiB`, `first 10 minutes`) within its budget, and no worker is left running.
 - P4. Put the bar on a 30 MiB remote image and move away at 40 % → its stream's requests stop
-  within one read step, before the display commits (M40: its window reads it), nothing is on disk, and the next preview starts only after the first worker ended (test with a
+  within one read step, before the display commits (M40: its window reads it); back on it before
+  the commit → it reads on in the same window, no byte crossing twice; nothing is on disk, and the next preview starts only after the first worker ended (test with a
   held worker: peak live preview workers = 1, peak preview SFTP sessions = 1). Twenty quick moves
   over remote images, text and binaries, and over remote videos and sounds: one session, never two
   at once — each dropped preview's stream gave it back — and nothing on disk. (A shutdown slower

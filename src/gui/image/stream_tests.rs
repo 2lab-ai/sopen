@@ -1436,6 +1436,71 @@ fn a_preview_over_its_pixel_budget_waits_at_its_header_for_the_hand_over() {
     }
 }
 
+/// M40, 02 §4.4: the bar leaving a preview whose file is all in — its loader only waiting for a
+/// picture of the bytes so far, then the decode — stops nothing: no request can go out any
+/// more, and stopped it would throw away every byte it fetched. The image comes whole, each
+/// block fetched once.
+#[test]
+fn a_preview_with_every_byte_in_is_not_stopped() {
+    let file = png(1500, 1000, false);
+    let size = file.len() as u64;
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    // A picture of the bytes so far is held: the loader, its file all read, waits for it.
+    fx.win.load.hold_sketch.store(true, Ordering::SeqCst);
+    fx.until("every byte", |fx| fx.loaded() == size);
+    assert!(fx.win.image.is_none(), "not decoded yet");
+    assert!(!fx.win.stop_reading(), "nothing more to read: not stopped");
+    assert!(!fx.win.load.cancel.load(Ordering::SeqCst));
+    fx.win.load.hold_sketch.store(false, Ordering::SeqCst);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert!(
+        fx.fetched() <= size.div_ceil(BLOCK) * BLOCK,
+        "{}",
+        fx.fetched()
+    );
+}
+
+/// M40, 02 §4.4: a preview stopped in the middle of its read (the bar left) and resumed (it
+/// came back before the display committed) reads on in the same window on the same stream: what
+/// was fetched before the stop — and what was on its way — comes out of the stream's cache, so
+/// no block is fetched twice, the picture it drew stays meanwhile, and the image comes whole.
+#[test]
+fn a_stopped_preview_resumed_fetches_nothing_again() {
+    let file = png(1500, 1000, false);
+    let size = file.len() as u64;
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    // The link serves a quarter of the file until a picture of it exists.
+    let (fetched, _) = fx.picture_by_a_quarter();
+    assert!(fetched < size, "mid-read: {fetched} of {size}");
+    // Pictures of the bytes so far are held from here, the resumed loader's too: what is drawn
+    // meanwhile is the one made before the stop.
+    fx.win.load.hold_sketch.store(true, Ordering::SeqCst);
+    assert!(fx.win.stop_reading(), "stopped mid-read");
+    fx.until("the loader's end", |fx| fx.workers_ended());
+    let drawn = fx.sketch().map(|(which, _)| which);
+    assert!(matches!(drawn, Some(Sketch::Partial { .. })), "{drawn:?}");
+    assert!(fx.win.resume_reading(), "resumed");
+    fx.until("its header and body read again", |fx| fx.loaded() == size);
+    assert_eq!(
+        fx.sketch().map(|(which, _)| which),
+        drawn,
+        "its picture stays"
+    );
+    fx.win.load.hold_sketch.store(false, Ordering::SeqCst);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert!(
+        fx.fetched() <= size.div_ceil(BLOCK) * BLOCK,
+        "{} fetched for {size}: a block fetched twice",
+        fx.fetched()
+    );
+    // Not resumed twice, nor once whole.
+    assert!(!fx.win.resume_reading());
+}
+
 /// 06 §7.3 on a local image: a file already in memory whose decode is over the budget shows
 /// the memory line before any pixel buffer is asked for; Continue decodes it.
 #[test]

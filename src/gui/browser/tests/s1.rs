@@ -126,6 +126,9 @@ struct Seen {
     closed: usize,
     /// Every read a stream sent, in order: its file, offset and length.
     asked: Vec<(String, u64, u32)>,
+    /// Bytes the kind sniff (`read_head`) read: with `bytes` and `streamed`, every byte of a
+    /// file that crossed, by any call.
+    heads: u64,
 }
 
 impl Seen {
@@ -166,7 +169,9 @@ impl RemoteFs for Watching {
         self.fs.realpath(p)
     }
     fn read_head(&mut self, p: &str, max: usize) -> Result<Vec<u8>> {
-        self.fs.read_head(p, max)
+        let head = self.fs.read_head(p, max)?;
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).heads += head.len() as u64;
+        Ok(head)
     }
     fn list_dir(&mut self, p: &str) -> Result<Vec<String>> {
         self.fs.list_dir(p)
@@ -830,34 +835,55 @@ fn p6_enter_during_a_previews_read_continues_that_read_as_the_opening() {
     fx.wait(|b| b.ready());
     fx.settle();
     let path = format!("{}/big.png", fx.root);
-    let (streams, connects, reads, streamed, mut asked) = {
-        let seen = seen.lock().unwrap();
-        let asked: Vec<(u64, u64)> = (seen.asked.iter())
-            .filter(|(p, _, _)| *p == path)
-            .map(|&(_, off, len)| (off, u64::from(len)))
-            .collect();
-        let (streams, reads) = (seen.streams.clone(), seen.reads.len());
-        (streams, seen.connects, reads, seen.streamed, asked)
-    };
+    let (streams, connects, (reads, heads), streamed, asked) = once_over(&seen, &path);
     assert_eq!(streams, std::slice::from_ref(&path), "the same read");
     assert_eq!(connects, 1, "one session");
-    assert_eq!(reads, 0, "no fetch (`read_to`)");
-    asked.sort_unstable();
-    let mut end = 0;
-    for &(off, len) in &asked {
-        assert!(off >= end, "{off:#x} asked twice: {asked:?}");
-        end = off + len;
-    }
+    assert_eq!(
+        (reads, heads),
+        (0, 0),
+        "no fetch (`read_to`), no sniff (`read_head`)"
+    );
+    assert_read_once(&asked);
     assert_eq!(streamed, size, "the file crossed once");
     assert_eq!(fx.b.preview.spawned(), 1, "the same worker");
     assert!(fx.label("Exit"), "the viewer's row");
     assert_eq!(fx.drv.pictures().len(), 1, "the file's viewer");
 }
 
+/// What the watched connections did for `path`: its streams, the connections made, the whole
+/// reads and the sniffs' bytes, every byte its streams brought, and every range they asked.
+type OnceOver = (Vec<String>, usize, (usize, u64), u64, Vec<(u64, u64)>);
+
+fn once_over(seen: &Shared, path: &str) -> OnceOver {
+    let seen = seen.lock().unwrap();
+    let asked = (seen.asked.iter())
+        .filter(|(p, _, _)| p == path)
+        .map(|&(_, off, len)| (off, u64::from(len)))
+        .collect();
+    let streams = seen.streams.clone();
+    (
+        streams,
+        seen.connects,
+        (seen.reads.len(), seen.heads),
+        seen.streamed,
+        asked,
+    )
+}
+
+/// No range of `asked` overlaps another: no byte was asked for twice.
+fn assert_read_once(asked: &[(u64, u64)]) {
+    let mut sorted = asked.to_vec();
+    sorted.sort_unstable();
+    let mut end = 0;
+    for &(off, len) in &sorted {
+        assert!(off >= end, "{off:#x} asked twice: {sorted:?}");
+        end = off + len;
+    }
+}
+
 /// P4, M40: the bar leaves a remote image whose window is reading it — a picture of the bytes
 /// so far on screen: that read stops at once, nothing asked past the step it was in though the
-/// display has not committed, and the side keeps the picture it drew; back on the file before
-/// the commit, the image is prepared again and read to its end.
+/// display has not committed, and the side keeps the picture it drew.
 #[test]
 fn p4_the_bar_leaving_a_streamed_image_stops_its_read_at_once() {
     let (mut fx, seen, gate) = watched("at:1048576:big.png");
@@ -887,27 +913,75 @@ fn p4_the_bar_leaving_a_streamed_image_stops_its_read_at_once() {
         fx.drv.idle(&mut fx.b, 1);
     }
     assert!(fx.b.preview.shown_window().is_some(), "not committed yet");
-    let (after, streamed) = {
+    let (after, streamed, others) = {
         let seen = seen.lock().unwrap();
-        (seen.asked_since(&path, sent), seen.streamed)
+        let others = (seen.reads.len(), seen.heads);
+        (seen.asked_since(&path, sent), seen.streamed, others)
     };
     assert!(after <= 256 << 10, "{after} bytes asked after the bar left");
     assert!(
         streamed < size,
         "the read stopped short: {streamed} of {size}"
     );
-    // Back on it before the commit: prepared again, and read to its end this time.
+    assert_eq!(
+        others,
+        (0, 0),
+        "no fetch (`read_to`), no sniff (`read_head`)"
+    );
+}
+
+/// M40, 02 §4.4: the bar leaves a remote image in the middle of its window's read and comes back
+/// before the display commits: the same window reads on through the same stream — what it had
+/// fetched comes out of the stream's cache — so over the whole down-then-up every byte of the
+/// file crossed once, on one stream, and nothing was prepared again.
+#[test]
+fn p4_back_on_a_stopped_image_before_the_commit_fetches_nothing_again() {
+    let (mut fx, seen, gate) = watched("at:1048576:big.png");
+    let size = big_picture(&fx);
+    fx.relist();
+    fx.select("big.png");
+    fx.drv.idle(&mut fx.b, REST);
+    gate.reached();
+    fx.picture_on_right("the bytes so far");
+    let path = format!("{}/big.png", fx.root);
+    let previewed = fx.b.preview.shown_window();
+    fx.key(Key::ArrowDown);
+    let title = format!("box:{path}");
+    until("the loader to stop", || {
+        crate::gui::image::loader_stopped(&title)
+    });
+    gate.release();
+    // What was on its way lands in the stream's cache meanwhile.
+    std::thread::sleep(Duration::from_millis(300));
+    fx.drv.idle(&mut fx.b, 1);
+    let before = seen.lock().unwrap().streamed;
+    assert!(before < size, "stopped mid-read: {before} of {size}");
+    // Back on it, fewer passes than the commit's since the bar left.
     fx.key(Key::ArrowUp);
     assert_eq!(fx.current(), "big.png");
-    fx.rest();
-    assert_eq!(fx.b.preview.spawned(), 2, "prepared again");
-    fx.picture_on_right("the image, whole");
-    let (streams, reads) = {
-        let seen = seen.lock().unwrap();
-        (seen.streams.clone(), seen.reads.len())
-    };
-    assert_eq!(streams, [path.clone(), path]);
-    assert_eq!(reads, 0, "no fetch (`read_to`)");
+    fx.wait(|b| b.ready());
+    fx.settle();
+    assert!(
+        fx.drv.pictures().iter().any(|r| r.left() >= 500.0),
+        "the image"
+    );
+    let (streams, connects, (reads, heads), streamed, asked) = once_over(&seen, &path);
+    eprintln!("down-then-up: {before} bytes before the stop, {streamed} in all, file {size}");
+    assert_eq!(
+        streamed, size,
+        "every byte crossed once over the down-then-up: {streamed} for a {size}-byte file \
+         ({before} before the stop)"
+    );
+    assert_eq!(fx.b.preview.shown_window(), previewed, "the same window");
+    assert_eq!(fx.b.preview.spawned(), 1, "nothing prepared again");
+    assert_eq!(streams, std::slice::from_ref(&path), "one stream");
+    assert_eq!(connects, 1, "one session");
+    assert_eq!(
+        (reads, heads),
+        (0, 0),
+        "no fetch (`read_to`), no sniff (`read_head`)"
+    );
+    assert_read_once(&asked);
 }
 
 /// M40, 02 §4.3's pixel budget in the streamed window: a remote image whose header says it is
@@ -1065,6 +1139,37 @@ fn m40_a_remote_image_preview_is_made_again_for_the_other_backend() {
     fx.settle();
     assert_eq!(fx.b.preview.spawned(), 3, "and again for the window");
     assert_eq!(seen.lock().unwrap().reads.len(), 0, "no fetch (`read_to`)");
+}
+
+/// M40 across a switch: a remote image's preparation running for the window when the terminal
+/// draws the side is cancelled at that pass — not made into the window's preview only to be
+/// dropped — and the preview is made again as the terminal makes it.
+#[test]
+fn m40_a_preparation_for_the_other_backend_is_cancelled_at_the_switch() {
+    // The preparation held where its stream opens: still running at the switch.
+    let (mut fx, _seen, gate) = watched("open:photo.png");
+    fx.select("photo.png");
+    fx.drv.idle(&mut fx.b, REST);
+    gate.reached();
+    assert!(!fx.b.preview.cancelling(), "the window's preparation runs");
+    let mut t = Driver::new(1000.0, 700.0);
+    crate::gui::mark_terminal(&t.ctx);
+    t.idle(&mut fx.b, 1);
+    assert!(
+        fx.b.preview.cancelling(),
+        "cancelled at the terminal's first pass"
+    );
+    gate.release();
+    t.until(&mut fx.b, 20, |b| b.ready());
+    t.idle(&mut fx.b, 2);
+    assert_eq!(fx.b.preview.spawned(), 2, "made again for the terminal");
+    let regions = crate::gui::cells::regions(&t.ctx);
+    let picture = regions.iter().find_map(|r| r.picture.as_ref());
+    assert_eq!(
+        picture.map(|p| p.pixels.dimensions()),
+        Some((64, 48)),
+        "{regions:?}"
+    );
 }
 
 /// P6 for streamed previews (06 §13): Enter on a previewed remote text file, and on a remote

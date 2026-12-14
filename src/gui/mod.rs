@@ -752,6 +752,13 @@ pub trait Window {
         false
     }
 
+    /// The bar is back on that file before the display committed: a read [`Window::stop_reading`]
+    /// stopped goes on, from what it already has. Whether it did (else the host makes the
+    /// preview again). The default has nothing to resume.
+    fn resume_reading(&mut self) -> bool {
+        false
+    }
+
     /// The window shows a file that has no place to be saved (`true`): a file at a revision or
     /// a diff, written to the cache's `.revisions` root (03 §6.2, §6.3). Its opener says so
     /// before the first pass. Save, Save copy, Save As and Export are off, the reason on hover

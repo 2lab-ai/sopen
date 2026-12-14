@@ -1955,9 +1955,11 @@ fn passes(drv: &mut Driver, win: &mut Host<'_>, what: &str, mut done: impl FnMut
     }
 }
 
-/// Passes of the preview until its first picture is on screen; what the stream had been given
-/// by then — counted from the stream's replies, never from `read_to`. A link that held its
-/// replies until its time ran out is said so, apart: what it fetched then says nothing.
+/// Passes of the preview until its first picture is on screen; what had crossed the
+/// connections by then, by every call that reads the file — the stream's replies, a sniff's
+/// head (`read_head`) and a whole read (`read_to`) — so a whole read by any of them before the
+/// picture is in the count. A link that held its replies until its time ran out is said so,
+/// apart: what it fetched then says nothing.
 fn first_picture(fx: &Fx, drv: &mut Driver, p: &mut Preview) -> u64 {
     let mut win = Host(&mut p.embedded.window);
     passes(drv, &mut win, "the first picture", |d| {
@@ -1968,7 +1970,12 @@ fn first_picture(fx: &Fx, drv: &mut Driver, p: &mut Preview) -> u64 {
         "the link held its replies for {HELD_FOR:?} and let them through: the route waited for \
          bytes past what it shows first"
     );
-    fx.counts.streamed.load(Ordering::Relaxed)
+    let c = &fx.counts;
+    let (streamed, heads) = (
+        c.streamed.load(Ordering::Relaxed),
+        c.heads.load(Ordering::Relaxed),
+    );
+    streamed + heads + c.content.load(Ordering::Relaxed)
 }
 
 /// 06 §12 V1 at the browser's Enter: a remote binary of the owner's size (24 GB, here sparse)
