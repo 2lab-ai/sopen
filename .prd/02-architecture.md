@@ -273,9 +273,14 @@ bar does not have to move).
   the commit. One that has every byte (a picture of them or the decode left) is not stopped: it
   asks for nothing more, and stopping it would throw its bytes away. Back on the file before the
   commit (or the bar given back after an opening, git's focus or the editor's read), the same
-  window reads on through the same stream: what it fetched comes out of the stream's cache
-  (06 §3, within its 64 MiB), not over the network again, its picture kept meanwhile; only a
-  window that cannot read on is prepared again (§4.4). The backend decides
+  window reads on through the same stream from where it stopped — the bytes it read, its reader
+  and its marks kept across the stop (06 §7.3) — so no range crosses twice at any size up to the
+  512 MiB, its picture kept until a later one is made; Enter in the pass the bar comes back in
+  hands it over reading on. A stream not live any more (the file changed or was replaced while
+  the bar was away) is let go and the preview made again (§4.4). **Memory:** a stopped preview
+  holds what it read until its display changes — the bar staying away (git's focus) on the same
+  display included — up to the 512 MiB, the order of the decoded picture a preview held before
+  M40. The backend decides
   the route on the frame (`gui::in_terminal`): a preview made for the other backend (a switch
   since) is made again, as a page file's is (10 T21).
 - **Remote text over 16 MiB streams** as text of any size does (06 §7.2, W5b): its preview
@@ -397,8 +402,9 @@ bar does not have to move).
     where it is, the picture it drew stays on screen, a preview held at its header (64
     megapixels) reads on, and one that said `Enter opens it` asks its memory line now (06 §7.3);
     it gives way to the hex window on the same stream as Enter's own window does. A preview whose
-    read the bar's leaving stopped reads on once the bar is back, before Enter can reach it; one
-    that could not read on is never handed over stopped: Enter opens the file from the start.
+    read the bar's leaving stopped reads on from where it stopped before it is handed over (Enter
+    in the pass the bar comes back in); one that cannot read on (its stream not live) is never
+    handed over stopped: Enter opens the file from the start.
   - **A terminal's remote image** was read whole through its stream, which closed then and gave
     the session back to the window: the viewer is the window the preview made, the file in memory,
     decoded once, nothing published into the cache. A local file was read in place and stays so.

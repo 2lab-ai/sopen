@@ -154,7 +154,12 @@ The first two paragraphs are this document. The third is 07.
   holds a hex screen 136 times over.
 - **64 MiB of RAM per stream** (1024 blocks). The least recently used block goes first.
 - **Protected from eviction:** the blocks inside any live reader's `[cursor − behind, cursor + ahead]`
-  (§4). The 64 MiB is a hard bound, and a window's protection yields to it.
+  (§4), and its readahead past the read it asked for, `[end, end + ahead]` — where §4's readahead
+  starts. Before M40 (2026-12-14) only the first was spared: a Bulk reader's blocks, inserted at
+  the cold end, were the next to go, so a read of a file larger than the cache lost the blocks
+  prefetched past its window before it got to them and fetched them again (a 275-block image on
+  a 96-block cache: 352 requests). The 64 MiB is a hard bound, and a window's protection yields
+  to it.
   - When the readers' protected windows together would pass 48 MiB, every reader's `ahead` and
     `behind` are scaled down to an equal share of that 48 MiB, but never below a floor of 256 KiB
     ahead and 64 KiB behind.
@@ -916,10 +921,16 @@ the page and drop the queued keys.
     what failed, and that is said as before.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
   the reader and keeps nothing. In the browser's preview (02 §4.3, M40) the bar leaving the file
-  stops the reader too — unless every byte is in — and the window keeps its stream until the
-  display commits: back on the file before that, a new reader reads it from its start again, the
-  blocks fetched before coming out of the stream's cache (§3, within its bound), not over the
-  network. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
+  stops the reader too — unless every byte is in — and keeps what it read: the bytes, the hash
+  so far, the marks passed and the reader itself, whose window keeps what was fetched ahead of
+  it in the cache (§3). The window keeps its stream until the display commits: back on the file
+  before that, on a stream still live, a new loader takes all of it and reads on from where the
+  stopped one was — no range crosses twice, at any size up to the memory line — the picture it
+  drew on screen until a later mark makes a newer one; a stream not live any more (the file
+  changed or was replaced meanwhile) is let go and the preview made again. **A stopped preview
+  holds what it read until its display changes**, the bar staying away included (git's focus,
+  an opening, the editor's read, on the same display): up to the 512 MiB the memory line
+  allows, the order of the decoded picture a preview held before M40. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
   of it, as today's fetch gives it. No cache copy is made.
 - **A partial picture while it streams**, for the formats whose partial decode was measured
   (*view* §2.4, image 0.25.10, png 0.18.1, zune-jpeg 0.5.15). Each preview is a decode of the prefix
@@ -2011,8 +2022,8 @@ are not disjoint, and are sequenced instead.
        opens (02 §4.4).
   3. **A cancelled preview** (the bar moves on) gives the connection back: its `Ranged` closes its
      handle and returns the session (`into_connection()`) — an image's window whose read the bar's
-     leaving stopped once the display commits (M40: back before it, it reads on from the stream's
-     cache) — and the next preparation takes it — as
+     leaving stopped once the display commits (M40: back before it, it reads on from where it
+     stopped, §7.3) — and the next preparation takes it — as
      its own `Ranged` when that preview streams, which is what `reopen(path)` is. So the window
      keeps its one preview session.
      - **How (W8a).** `Source` has no way to hand its transport back, and W8a does not change the

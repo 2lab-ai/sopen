@@ -365,23 +365,25 @@ impl Prefetcher {
         at.map_or((0, 0), |i| shares(&wants)[i])
     }
 
-    /// What eviction spares now.
+    /// What eviction spares now: each reader's window around its cursor, and its readahead,
+    /// which runs from the end of the read it last asked for ([`Prefetcher::access`]'s targets)
+    /// — so a block prefetched for it is not the next to go before it gets there (a Bulk
+    /// reader's cold insertion made it so, 06 §3). The read itself is held by its reader.
     pub fn protect(&self) -> Protect {
         let wants: Vec<(u64, u64)> = self.readers.values().map(|r| limits(r.kind)).collect();
         let scaled = shares(&wants);
-        Protect {
-            windows: self
-                .readers
-                .values()
-                .zip(scaled)
-                .map(|(r, (ahead, behind))| {
-                    (
-                        r.cursor.saturating_sub(behind) / BLOCK,
-                        r.cursor.saturating_add(ahead) / BLOCK,
-                    )
-                })
-                .collect(),
+        let mut windows = Vec::new();
+        for (r, (ahead, behind)) in self.readers.values().zip(scaled) {
+            let (from, to) = (
+                r.cursor.saturating_sub(behind),
+                r.cursor.saturating_add(ahead),
+            );
+            windows.push((from / BLOCK, to / BLOCK));
+            if let Some((_, end)) = r.ra.last.filter(|(_, end)| *end > r.cursor) {
+                windows.push((end / BLOCK, end.saturating_add(ahead) / BLOCK));
+            }
         }
+        Protect { windows }
     }
 
     /// Whether a reader is waiting for `block`.

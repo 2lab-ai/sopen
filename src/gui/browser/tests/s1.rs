@@ -984,6 +984,149 @@ fn p4_back_on_a_stopped_image_before_the_commit_fetches_nothing_again() {
     assert_read_once(&asked);
 }
 
+/// A key's press, as a keyboard sends it.
+fn press(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// M40 (the reviewers' SF2): Up and Enter in one pass — the list moves the bar back onto the
+/// stopped image and opens it before the preview host's pass could resume it — hand the same
+/// window over, reading on: one stream, no byte asked twice.
+#[test]
+fn p6_up_and_enter_in_one_pass_hand_the_stopped_window_over() {
+    let (mut fx, seen, gate) = watched("at:1048576:big.png");
+    let size = big_picture(&fx);
+    fx.relist();
+    fx.select("big.png");
+    fx.drv.idle(&mut fx.b, REST);
+    gate.reached();
+    fx.picture_on_right("the bytes so far");
+    let path = format!("{}/big.png", fx.root);
+    let previewed = fx.b.preview.shown_window().expect("the preview's window");
+    fx.key(Key::ArrowDown);
+    let title = format!("box:{path}");
+    until("the loader to stop", || {
+        crate::gui::image::loader_stopped(&title)
+    });
+    gate.release();
+    let keys = vec![press(Key::ArrowUp), press(Key::Enter)];
+    fx.drv.frame(&mut fx.b, keys, Modifiers::NONE);
+    assert_eq!(fx.current(), "big.png");
+    assert_eq!(
+        fx.viewer_window(),
+        Some(previewed),
+        "the stopped window, handed over"
+    );
+    fx.wait(|b| b.ready());
+    fx.settle();
+    let (streams, connects, (reads, heads), streamed, asked) = once_over(&seen, &path);
+    assert_eq!(streamed, size, "every byte crossed once");
+    assert_eq!(streams, std::slice::from_ref(&path), "one stream");
+    assert_eq!((connects, reads, heads), (1, 0, 0));
+    assert_read_once(&asked);
+    assert!(fx.label("Exit"), "the viewer's row");
+}
+
+/// M40 (the reviewers' SF3): the file changed on the remote while the bar was away — its stream
+/// saw it at its poll — so back on it the stopped window does not read on: the preview is made
+/// again on the file as it is now, as an open of it would show it, never the card of a change.
+#[test]
+fn p4_a_file_changed_while_the_bar_was_away_is_previewed_again() {
+    let (mut fx, seen, gate) = watched("at:1048576:big.png");
+    big_picture(&fx);
+    fx.relist();
+    fx.select("big.png");
+    fx.drv.idle(&mut fx.b, REST);
+    gate.reached();
+    fx.picture_on_right("the bytes so far");
+    let path = format!("{}/big.png", fx.root);
+    fx.key(Key::ArrowDown);
+    let title = format!("box:{path}");
+    until("the loader to stop", || {
+        crate::gui::image::loader_stopped(&title)
+    });
+    gate.release();
+    let stream =
+        fx.b.preview
+            .stream(&path)
+            .expect("the stopped preview's stream");
+    image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([x as u8, y as u8, 7]))
+        .save(&path)
+        .unwrap();
+    // The stream's poll sees it (every 2 s while the preview is drawn); no pass meanwhile, so
+    // the display does not commit.
+    until("the change, seen", || {
+        stream.source.state() != crate::stream::State::Live
+    });
+    drop(stream);
+    fx.key(Key::ArrowUp);
+    assert_eq!(fx.current(), "big.png");
+    fx.rest();
+    assert_eq!(fx.b.preview.spawned(), 2, "previewed again");
+    assert!(!fx.b.preview.shown_card(), "not the card of a change");
+    assert!(
+        fx.drv.pictures().iter().any(|r| r.left() >= 500.0),
+        "the picture"
+    );
+    let streams = seen.lock().unwrap().streams.clone();
+    assert_eq!(
+        streams,
+        [path.clone(), path],
+        "a stream of the file as it is now"
+    );
+}
+
+/// M40 (the reviewers' held-reply case): the bar leaves and comes straight back — the stopped
+/// loader still ending, the reply it waited for still held on the link — and Enter comes while
+/// the resumed window still waits for that reply: the same window, its picture kept, reads on
+/// to the end with no byte asked twice.
+#[test]
+fn p6_enter_on_a_window_resumed_at_once_reads_on_with_nothing_twice() {
+    let (mut fx, seen, gate) = watched("at:1048576:big.png");
+    let size = big_picture(&fx);
+    fx.relist();
+    fx.select("big.png");
+    fx.drv.idle(&mut fx.b, REST);
+    gate.reached();
+    fx.picture_on_right("the bytes so far");
+    let path = format!("{}/big.png", fx.root);
+    let previewed = fx.b.preview.shown_window().expect("the preview's window");
+    fx.key(Key::ArrowDown);
+    fx.key(Key::ArrowUp);
+    assert_eq!(fx.current(), "big.png");
+    assert_eq!(
+        fx.b.preview.shown_window(),
+        Some(previewed),
+        "resumed, not made again"
+    );
+    assert!(
+        fx.drv.pictures().iter().any(|r| r.left() >= 500.0),
+        "its picture kept"
+    );
+    fx.key(Key::Enter);
+    assert_eq!(
+        fx.viewer_window(),
+        Some(previewed),
+        "handed over while it reads"
+    );
+    assert_eq!(fx.drv.pictures().len(), 1, "its picture, the viewer's");
+    gate.release();
+    fx.wait(|b| b.ready());
+    fx.settle();
+    let (streams, connects, (reads, heads), streamed, asked) = once_over(&seen, &path);
+    assert_eq!(streamed, size, "every byte crossed once");
+    assert_eq!(streams, std::slice::from_ref(&path), "one stream");
+    assert_eq!((connects, reads, heads), (1, 0, 0));
+    assert_read_once(&asked);
+    assert_eq!(fx.b.preview.spawned(), 1);
+}
+
 /// M40, 02 §4.3's pixel budget in the streamed window: a remote image whose header says it is
 /// over 64 megapixels previews that header — `image is 30000×30000; Enter opens it` — having
 /// read its header's block; Enter hands that window over, which asks its memory line (with Hex

@@ -12,7 +12,7 @@
 //!   (M40: it reads past its preparation); the side keeps what it drew — a finished preview as it
 //!   is, a running one frozen with `…`, a stopped image with its picture so far — until the
 //!   display commits something else (back on the file before that, a stopped image reads on in
-//!   its window, from its stream's cache).
+//!   its window from where it stopped, on a stream that is still live).
 //! - **One preparation at a time** ([`Prep`]): the next starts only once the worker before it
 //!   has ended — its result came, or its channel closed — and was joined; a cancel flag alone
 //!   frees nothing. So the window has at most one preview worker and one preview session.
@@ -312,8 +312,8 @@ impl Host {
         }
         // M40: a remote image's preview reads in its window, past its preparation — the bar
         // leaving its file stops that read too, at once; what it drew stays until the commit.
-        // Back on the file before the commit, a stopped one reads on in the same window, from
-        // its stream's cache (else it is prepared again).
+        // Back on the file before the commit, a stopped one reads on in the same window from
+        // where it stopped (else — its file changed meanwhile — it is prepared again).
         let on = self.display.as_ref().map(|w| w.path.as_str());
         if let Some(Shown::Ready(preview)) = &mut self.shown {
             if bar != on {

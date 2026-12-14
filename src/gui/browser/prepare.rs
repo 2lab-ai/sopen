@@ -1435,8 +1435,9 @@ impl Preview {
     }
 
     /// The bar is back on its file before the display committed: a read the bar's leaving
-    /// stopped goes on in the same window, on the same stream, what it fetched before served by
-    /// the stream's cache (M40). Whether the preview reads on — else it is to be made again.
+    /// stopped goes on in the same window, on the same stream, from where it stopped (M40).
+    /// Whether the preview reads on — else (its stream not live: the file changed) it is to be
+    /// made again.
     pub fn resume_reading(&mut self) -> bool {
         if self.stopped && self.embedded.window.resume_reading() {
             self.stopped = false;
@@ -1500,10 +1501,13 @@ impl Preview {
     ///   and its `Origin` connects on its first use.
     /// - A local file was read in place and stays so.
     ///
-    /// An info card is not handed over, nor a preview whose read the bar's leaving stopped: it
-    /// comes back (Enter opens the file as from the list).
+    /// A preview whose read the bar's leaving stopped reads on first (Enter in the pass the bar
+    /// came back in, before the host's pass could resume it). An info card is not handed over,
+    /// nor a preview that could not read on: it comes back (Enter opens the file as from the
+    /// list).
     pub fn hand_over(mut self) -> std::result::Result<HandedOver, Box<Preview>> {
         self.failed_to_card();
+        self.resume_reading();
         if self.card.is_some() || self.stopped {
             return Err(Box::new(self));
         }
