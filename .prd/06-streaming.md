@@ -162,10 +162,10 @@ The first two paragraphs are this document. The third is 07.
   to it.
   - When the readers' protected windows together would pass 48 MiB, every reader's `ahead` and
     `behind` are scaled down to an equal share of that 48 MiB, but never below a floor of 256 KiB
-    ahead and 64 KiB behind. The share budgets the windows around the cursors; a reader's
-    readahead span past its read's end adds at most its (scaled) `ahead` on top, plus a block for
-    rounding, so what is spared can pass 48 MiB by up to the readers' `ahead`s together (and a
-    block each) — and the 64 MiB bound still wins: past it a spared block goes all the same, the
+    ahead and 64 KiB behind. The share budgets the windows around the cursors; a reader's readahead
+    span past its read's end adds at most its (scaled) `ahead` on top, plus up to two blocks for
+    rounding, so what is spared can pass 48 MiB by up to the readers' `ahead`s together (and two
+    blocks each) — and the 64 MiB bound still wins: past it a spared block goes all the same, the
     next in the cache's eviction order.
   - **A block a reader is waiting for is held by that reader, not by the cache.** A reader's
     wait is one span of at most 16 MiB (one read). The reader keeps its own reference to each
@@ -1100,7 +1100,7 @@ to every run on the file: the probe, playback, the paused frame, the waveform, S
   - Each reader keeps a floor of 256 KiB ahead and 64 KiB behind, whatever the share. So 64 readers
     need at most 20 MiB (arithmetic, not measured). A render's Bulk readers, two per input for a
     moment, ask for at most 48 MiB of windows, the shared budget (§3), their readahead spans past
-    each read's end at most their `ahead`s (and a block each, for rounding) more, within the
+    each read's end at most their `ahead`s (and two blocks each, for rounding) more, within the
     64 MiB bound (arithmetic, not measured).
   - **What a render fetches, mp4 and wav** (X1, a 310 MB 1080p mp4 at 4 Mbit/s with a key frame
     every 8.3 s, and a 106 MB wav):
