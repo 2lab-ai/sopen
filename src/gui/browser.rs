@@ -3563,6 +3563,41 @@ impl Browser {
         self.places_kept = on;
     }
 
+    /// The bar goes on `name` once the folder is first listed, without opening it — as `bar=`
+    /// does (02 §9), here for the browser a viewer of its own turned into (M40-esc).
+    pub(crate) fn bar_on(&mut self, name: String) {
+        self.bar_first = Some(name);
+    }
+
+    /// The window Esc turned into this browser (M40-esc), an image's, as the preview of its file
+    /// `name` in the folder it opened on ([`prepare::Preview::given`]): shown once the bar rests
+    /// on that file, so nothing it read is read again — `stopped`, a read it stopped reads on.
+    pub(crate) fn preview_given(&mut self, name: &str, window: Box<dyn Window>, stopped: bool) {
+        let want = preview::Want {
+            path: crate::remote::join(&self.opened_on, name),
+            name: name.to_string(),
+        };
+        // Its writes end with the walk's settles, which hold its own.
+        let settle = Box::new(|_| Some(Outcome::default()));
+        let embedded = Embedded { window, settle };
+        let given = prepare::Preview::given(embedded, stopped);
+        self.preview.give(want, given);
+    }
+
+    /// Tests: the side shows a ready preview ([`preview::Host::shown_window`]).
+    #[cfg(test)]
+    pub(crate) fn preview_shown(&self) -> bool {
+        self.preview.shown_window().is_some()
+    }
+
+    /// Tests: the active panel's folder, the entry under its bar, and whether a viewer is open.
+    #[cfg(test)]
+    pub(crate) fn on_screen(&self) -> (String, Option<String>, bool) {
+        let panel = &self.panels[self.active];
+        let bar = panel.current().map(|e| e.name.clone());
+        (panel.dir.clone(), bar, self.viewer.is_some())
+    }
+
     /// The window's [`Leftover`]: the terminal's switch finishes it for a browser it replaced or
     /// made.
     pub(crate) fn leftovers(&self) -> Leftovers {

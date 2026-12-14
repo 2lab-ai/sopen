@@ -315,6 +315,29 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   Wayland) opens as Enter would in the browser of this machine's folders (a folder in its list), and
   in a media window of its own replaces its file as `>` does when it is a video or a sound (`not a
   video or sound: open it from the browser` else).
+- **Esc's last meaning in a window of its own** (M40-esc; owner message 40 item 5, `xtools/ssot.md`):
+  in the image window, the media window and the hex window `--hex` opens, an Esc nothing else takes —
+  not a dialog's or a prompt's, the key help's, a popup's, a text field's (one that had the keyboard
+  at the end of the pass before), the span's, full screen's, a running or queued Save's, an export's,
+  the rectangle's, the selection's, the hex view's below-grid controls' — asks the file's close
+  prompt (Cancel stays) and then turns the window into the file browser on the folder of the file on
+  screen — after `←` / `→` or `<` / `>`, the stepped-to one; after a drop, the dropped file's on this
+  machine — the bar on the file (`bar=`: listed, not opened), titled after the folder, its size kept.
+  The browser's start comes from a maker `main.rs` gives the walk (`walk::Folder`), on a worker: a
+  remote one connects there while the window says `<host:/folder>: connecting…`; the file is held
+  undrawn, its player stopped, until the browser has its own connection. An image's window with
+  nothing to ask (`Window::become_preview`) is then that browser's preview of the file, with its
+  stream: nothing it read is fetched again — an image read whole previews with no new fetch; one
+  still loading has its read stopped as a preview's is (M40's `stop_reading`), what it read kept,
+  and reads on from that byte once the bar rests on it (`resume_reading`), 06 §8's "keeps nothing"
+  being a close's. Any other file (an edited image after its prompt, a video, a sound, the hex
+  window, a step still reading) is let go with its session, and its preview is made afresh — a
+  video's or a sound's reads the file again (M40-esc measured all of it: a 368 KiB MKV and a
+  31 KiB WAV over SFTP). A maker that fails says why in place, and Esc tries again. The image
+  still loading's memory line says `Folder (Esc)` there. Nothing of the run's state or
+  `SOPEN_KEYS` is given that browser. The binary dialog (and the hex window it becomes), the
+  address window and the editor `sopen <text file>` starts keep their Esc — the editor's ends
+  xtools (12 E33).
 
 ## 5. A switch: what it keeps
 
@@ -621,7 +644,7 @@ window's.
   rows (`keys.rs:500-503`) gain 1, 2, 3 and F9, so F1 lists them (04 §3 rule 4: one table).
 - **The image's 100 % key becomes `A`** (`0` contain ↔ fill, `A` actual pixels, `F` full screen: §4a); on its own the image window keeps
   `1` too, having no views (D12, D24). **The memory line** reads `Continue (Enter) · Hex view (2) · Close
-  (Esc)`, `H` its alias.
+  (Esc)`, `H` its alias — in a window of its own walking its folder, `Folder (Esc)` (§4a, M40-esc).
 - **Hidden** = not drawn and `set_shown(false)`; a stream's one visibility flag (`source.rs:1411-1415`)
   means the old view is hidden before the new one is shown. The media window has no `set_shown` and plays
   on its own thread (`media.rs:1724, 2259, 2306`): its `set_shown(false)` pauses. A video none of whose

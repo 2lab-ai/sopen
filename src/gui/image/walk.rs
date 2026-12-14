@@ -43,14 +43,22 @@ type Lister = Arc<dyn Fn(&str) -> Result<Vec<Entry>> + Send + Sync>;
 /// The image at an absolute path, made ready on a worker.
 type Opener = Arc<dyn Fn(&str) -> Ready + Send + Sync>;
 
+/// The file browser's start on a folder (M40-esc), over a connection of its own: on this
+/// machine (`true`), else on the walk's host. Made on a worker; `main.rs` gives it, so a walk
+/// never learns how to connect.
+pub type Folder = Arc<dyn Fn(&str, bool) -> Result<crate::gui::browser::Start> + Send + Sync>;
+
 /// How a window of its own reaches its folder: its entries, and another image of it — or
-/// another video or sound, each window given `media` (17 §5).
+/// another video or sound, each window given `media` (17 §5) — and the browser on it (`folder`,
+/// M40-esc) on its host (`host`, `[user@]host`; `None`: this machine).
 pub struct Walk {
     list: Lister,
     open: Opener,
     cache_root: PathBuf,
     hooks: Hooks,
     media: Option<crate::gui::media::Fresh>,
+    host: Option<String>,
+    folder: Option<Folder>,
 }
 
 impl Walk {
@@ -63,6 +71,8 @@ impl Walk {
             cache_root,
             hooks,
             media: None,
+            host: None,
+            folder: None,
         }
     }
 
@@ -75,6 +85,8 @@ impl Walk {
             cache_root,
             hooks,
             media: Some(fresh),
+            host: None,
+            folder: None,
         }
     }
 
@@ -87,6 +99,7 @@ impl Walk {
         hooks: Hooks,
     ) -> Walk {
         let (lists, fresh) = (dial.clone(), crate::gui::media::Fresh::new(None, &hooks));
+        let host = Some(label.clone());
         Walk {
             list: Arc::new(move |dir| lists()?.list_entries(dir)),
             open: Arc::new(move |abs| {
@@ -96,6 +109,8 @@ impl Walk {
             cache_root,
             hooks,
             media: Some(fresh),
+            host,
+            folder: None,
         }
     }
 
@@ -107,6 +122,29 @@ impl Walk {
         self
     }
 
+    /// A window of its own that does not walk — the hex window (`--hex`): no step, its last Esc
+    /// the browser on its file's folder on `host` (`None`: this machine), made by `folder`
+    /// (M40-esc).
+    pub fn still(host: Option<String>, hooks: Hooks, folder: Folder) -> Walk {
+        let still = "a window that does not walk";
+        Walk {
+            list: Arc::new(move |_| anyhow::bail!(still)),
+            open: Arc::new(move |abs| Ready::Broken(abs.to_string(), still.to_string())),
+            cache_root: PathBuf::new(),
+            hooks,
+            media: None,
+            host,
+            folder: Some(folder),
+        }
+    }
+
+    /// A walk whose last Esc opens the browser on the folder of the file on screen (M40-esc),
+    /// made by `folder`; `None` keeps that Esc doing nothing.
+    pub fn with_folder(mut self, folder: Option<Folder>) -> Walk {
+        self.folder = folder;
+        self
+    }
+
     /// A remote image's folder (`label`'s): listed over a connection `dial` makes, each image
     /// read through a stream of its own, nothing fetched first (06 §7.3).
     pub fn remote(
@@ -115,7 +153,7 @@ impl Walk {
         cache_root: PathBuf,
         hooks: Hooks,
     ) -> Walk {
-        let lists = dial.clone();
+        let (lists, host) = (dial.clone(), Some(label.clone()));
         Walk {
             list: Arc::new(move |dir| lists()?.list_entries(dir)),
             open: Arc::new(move |abs| {
@@ -134,6 +172,8 @@ impl Walk {
             cache_root,
             hooks,
             media: None,
+            host,
+            folder: None,
         }
     }
 }
@@ -267,6 +307,18 @@ enum Pending {
     Listing(i8, Receiver<Result<Vec<Entry>>>),
     /// The image it goes to being read: its path; the image before has left.
     Opening(String, Receiver<Ready>),
+    /// The browser's start on the folder of the file at the path, which its bar goes on, being
+    /// made — a remote one connecting (M40-esc); the file has left.
+    Folder(String, Receiver<Result<crate::gui::browser::Start>>),
+}
+
+/// Where the window goes once the close prompt of the file on screen is answered.
+enum After {
+    /// The file a step or a drop goes to — and whether it was dropped on the window (the walk
+    /// goes on in its folder on this machine).
+    File(String, bool),
+    /// The browser on the folder of the file on screen (M40-esc).
+    Folder,
 }
 
 /// The image window of its own that walks its folder: the image on screen, the folder as listed
@@ -278,9 +330,12 @@ pub struct Walking {
     walk: Walk,
     listed: Option<Vec<Entry>>,
     pending: Option<Pending>,
-    /// The image a step goes to once the close prompt of the one on screen is answered — and
-    /// whether it was dropped on the window (the walk goes on in its folder on this machine).
-    after: Option<(String, bool)>,
+    after: Option<After>,
+    /// The file has asked something (its prompt, its Save) since `after` was set: once it asks
+    /// no more, `after` goes — Cancel, or a Save that did not land. A close it answered "not
+    /// yet" without asking (the media window keeping its newest edits first, 07 §3) keeps
+    /// `after` until it closes by itself.
+    after_asked: bool,
     settles: Settles,
     /// The window's title, to follow the image at the next pass.
     title_due: Option<String>,
@@ -290,6 +345,17 @@ pub struct Walking {
     stepped: Option<String>,
     /// The window's context, as its last pass had it: what a worker wakes.
     ctx: Option<egui::Context>,
+    /// The file Esc left for its folder (M40-esc), held undrawn — its player stopped — until the
+    /// browser has a connection of its own; then let go, with its session.
+    leaving: Option<Box<dyn super::super::Window>>,
+    /// The file browser the window became on Esc (M40-esc): from then on the window is it.
+    browser: Option<Box<crate::gui::browser::Browser>>,
+    /// A text field had the keyboard at the end of the last pass: an Esc that took it away was
+    /// the field's (as the browser's `focused_before`).
+    field_before: bool,
+    /// The file `leaving` holds is its browser's preview (M40-esc: an image's, nothing read
+    /// again) — whether its read was stopped, to read on there.
+    previews: Option<bool>,
 }
 
 impl Walking {
@@ -308,10 +374,15 @@ impl Walking {
             listed: None,
             pending: None,
             after: None,
+            after_asked: false,
             settles: settles.clone(),
             title_due: None,
             stepped: None,
             ctx: None,
+            leaving: None,
+            browser: None,
+            field_before: false,
+            previews: None,
         };
         (walking, settles)
     }
@@ -366,8 +437,130 @@ impl Walking {
         if self.current.close_requested() {
             self.open(ctx, abs, dropped);
         } else {
-            self.after = Some((abs, dropped));
+            self.wait_for(After::File(abs, dropped));
         }
+    }
+
+    /// Where the window goes once the file on screen has closed — it answered "not yet".
+    fn wait_for(&mut self, after: After) {
+        self.after = Some(after);
+        self.after_asked = false;
+    }
+
+    /// What the window is: the file on screen, or the browser Esc made of it (M40-esc).
+    fn window(&self) -> &dyn super::super::Window {
+        match &self.browser {
+            Some(browser) => browser.as_ref(),
+            None => self.current.as_ref(),
+        }
+    }
+
+    fn window_mut(&mut self) -> &mut dyn super::super::Window {
+        match &mut self.browser {
+            Some(browser) => browser.as_mut(),
+            None => self.current.as_mut(),
+        }
+    }
+
+    /// Esc with nothing else left to do in the window (M40-esc): the file on screen leaves —
+    /// its close prompt answered first, Cancel keeping it — for the browser on its folder. An
+    /// image's with nothing to ask is that browser's preview of it: nothing it read is read
+    /// again ([`super::super::Window::become_preview`]).
+    fn esc(&mut self, ctx: &egui::Context) {
+        if let Some(stopped) = self.current.become_preview() {
+            self.leave_for_folder(ctx);
+            self.previews = Some(stopped);
+        } else if self.current.close_requested() {
+            self.leave_for_folder(ctx);
+        } else {
+            self.wait_for(After::Folder);
+        }
+    }
+
+    /// The file on screen has left for its folder (M40-esc) — the one a step still reads, if
+    /// one does: the browser's start is made on a worker (a remote one connects there), the
+    /// window saying so meanwhile; the file is held undrawn, its player stopped, until it comes.
+    fn leave_for_folder(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.walk.folder.clone() else {
+            return;
+        };
+        let abs = match &self.pending {
+            Some(Pending::Opening(abs, _)) => abs.clone(),
+            _ => self.abs.clone(),
+        };
+        let (dir, here) = (self.folder_of(&abs), self.walk.host.is_none());
+        let line = match here {
+            true => format!("opening {dir}…"),
+            false => format!("{}: connecting…", self.on_host(&dir)),
+        };
+        let mut viewer = std::mem::replace(&mut self.current, Box::new(Waiting::new(line)));
+        viewer.set_shown(false);
+        self.leaving = Some(viewer);
+        (self.after, self.previews) = (None, None);
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(folder(&dir, here));
+            wake.request_repaint();
+        });
+        self.pending = Some(Pending::Folder(abs, rx));
+    }
+
+    fn folder_of(&self, abs: &str) -> String {
+        crate::remote::split_parent(abs).0.to_string()
+    }
+
+    /// `abs` as the owner knows it: `host:/abs` on the walk's host.
+    fn on_host(&self, abs: &str) -> String {
+        match &self.walk.host {
+            Some(host) => format!("{host}:{abs}"),
+            None => abs.to_string(),
+        }
+    }
+
+    /// The browser's start is here (M40-esc): the window becomes the browser on its folder, the
+    /// bar on the file `abs` (listed, not opened), titled after the folder; the file it held and
+    /// its session go now. Nothing of the run's state or keys is given it; what it may still be
+    /// writing when the window closes is waited for with the files' writes ([`Settles`]).
+    fn browse(&mut self, ctx: &egui::Context, abs: &str, start: crate::gui::browser::Start) {
+        let title = match &start.label {
+            Some(label) => format!("{label}:{}", start.abs),
+            None => start.abs.clone(),
+        };
+        let mut browser = crate::gui::browser::Browser::new(start);
+        let name = crate::remote::split_parent(abs).1;
+        browser.bar_on(name.to_string());
+        browser.keep_places(!self.walk.hooks.scripted());
+        // An image's window is the preview of its file there, its session with it.
+        if let (Some(stopped), Some(window)) = (self.previews.take(), self.leaving.take()) {
+            browser.preview_given(name, window, stopped);
+        }
+        let left = browser.leftovers();
+        self.settles
+            .borrow_mut()
+            .push(Box::new(move |wait| match wait {
+                true => Some(left.finish()),
+                false => {
+                    left.settle();
+                    None
+                }
+            }));
+        self.browser = Some(Box::new(browser));
+        self.leaving = None;
+        self.title_due = Some(title);
+        ctx.request_repaint();
+    }
+
+    /// The browser's start could not be made (M40-esc): why, said in place of the file at `abs`
+    /// — Esc tries again, the arrows step on from it.
+    fn no_folder(&mut self, abs: String, why: String) {
+        let title = self.on_host(&self.folder_of(&abs));
+        self.current = Box::new(match self.walk.media {
+            Some(_) => Broken::typed(title, why),
+            None => Broken::new(title, why),
+        });
+        (self.leaving, self.previews) = (None, None);
+        self.abs = abs;
     }
 
     /// A file dropped on a media walk's window (17 §5; winit sends none on Wayland): a video or a
@@ -398,10 +591,12 @@ impl Walking {
     fn open(&mut self, ctx: &egui::Context, abs: String, dropped: bool) {
         if let Some(fresh) = self.walk.media.clone().filter(|_| dropped) {
             let (cache, hooks) = (self.walk.cache_root.clone(), self.walk.hooks.clone());
-            self.walk = Walk::local_media(cache, hooks).with_media(fresh);
+            let folder = self.walk.folder.clone();
+            self.walk = (Walk::local_media(cache, hooks).with_media(fresh)).with_folder(folder);
             self.listed = None;
         }
-        let mut waiting = Waiting::new(abs.clone());
+        self.after = None;
+        let mut waiting = Waiting::new(format!("opening {abs}…"));
         super::super::Window::keep(&mut waiting, self.current.kept());
         self.current = Box::new(waiting);
         let (open, wake, at) = (self.walk.open.clone(), ctx.clone(), abs.clone());
@@ -458,25 +653,71 @@ impl Walking {
                 self.abs = abs;
                 ctx.request_repaint();
             }
+            Some(Pending::Folder(abs, rx)) => match rx.try_recv() {
+                Ok(Ok(start)) => self.browse(ctx, &abs, start),
+                Ok(Err(e)) => self.no_folder(abs, format!("{e:#}")),
+                Err(mpsc::TryRecvError::Empty) => self.pending = Some(Pending::Folder(abs, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.no_folder(abs, "its connection stopped".to_string())
+                }
+            },
             None => {}
         }
     }
 }
 
+#[cfg(test)]
+impl Walking {
+    /// Tests: the browser Esc made of the window (M40-esc), once it is the window — its active
+    /// folder, the entry under its bar, and whether a viewer is open in it.
+    pub(crate) fn browsing(&self) -> Option<(String, Option<String>, bool)> {
+        self.browser.as_ref().map(|browser| browser.on_screen())
+    }
+}
+
+/// The loading window leaves its Esc to the walk around it, which opens the folder (M40-esc):
+/// said to the pass of the file on screen.
+#[derive(Clone, Copy)]
+struct EscToFolder;
+
+fn esc_to_folder_id() -> egui::Id {
+    egui::Id::unique("sopen-walk-esc-to-folder")
+}
+
+/// Whether this pass's window is a walk's file whose last Esc opens its folder (M40-esc): the
+/// image still loading leaves Esc to it, its read stopped by the walk's close (06 §8).
+pub(crate) fn esc_to_folder(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<EscToFolder>(esc_to_folder_id()).is_some())
+}
+
+/// A plain Esc press this pass's input still holds, taken — exact modifiers, as the browser's
+/// table matches keys, and not an auto-repeat: a held Esc that cleared the rectangle does not go
+/// on to the folder.
+fn esc_left(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let at = i.events.iter().position(|e| {
+            matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.is_none())
+        });
+        at.map(|at| i.events.remove(at)).is_some()
+    })
+}
+
 /// A file dropped on a media window of its own that is not a video or a sound (17 §5).
 pub const NOT_MEDIA: &str = "not a video or sound: open it from the browser";
 
-/// Black where the next image will be, while a worker reads it: `opening <path>…`, the view kept
-/// (`F` and Esc are full screen's), not ready.
+/// Black where the next image will be, while a worker reads it — `opening <path>…` — or where
+/// the browser will be while its start is made (M40-esc): the line, the view kept (`F` and Esc
+/// are full screen's), not ready.
 struct Waiting {
-    abs: String,
+    line: String,
     kept: crate::gui::Kept,
 }
 
 impl Waiting {
-    fn new(abs: String) -> Self {
+    fn new(line: String) -> Self {
         Self {
-            abs,
+            line,
             kept: crate::gui::Kept::default(),
         }
     }
@@ -494,7 +735,7 @@ impl super::super::Window for Waiting {
             super::super::full_screen(&ctx, super::super::Display::Current);
         }
         super::super::own_keys_shown(ui, &[], !self.kept.full);
-        let status = Status::info(format!("opening {}…", self.abs));
+        let status = Status::info(self.line.clone());
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| status.show(ui));
@@ -537,35 +778,68 @@ impl super::super::Window for Walking {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.ctx = Some(ctx.clone());
+        // Before anything else this pass: did this frame's Esc take the keyboard from a field?
+        let fields_esc = self.field_before && ctx.memory(|m| m.focused()).is_none();
         self.poll(&ctx);
-        // A step waiting on the close prompt: Cancel lets it go; its Save is waited for.
-        let asking = self.current.view_state() == crate::view_keys::State::Question;
-        if self.after.is_some() && !asking && self.current.hold() != crate::views::Hold::Saving {
-            self.after = None;
-        }
         if let Some(title) = self.title_due.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(crate::origin::title(&title)));
         }
+        // The browser Esc made of the window (M40-esc) is all of it from then on.
+        if let Some(browser) = &mut self.browser {
+            browser.ui(ui);
+            return;
+        }
+        // A step or the folder waiting on the file's close: once it has asked, Cancel lets it
+        // go; its Save is waited for; a close it answered without asking is waited for.
+        let asking = self.current.view_state() == crate::view_keys::State::Question;
+        if self.after.is_some() {
+            match asking || self.current.hold() == crate::views::Hold::Saving {
+                true => self.after_asked = true,
+                false if self.after_asked => self.after = None,
+                false => {}
+            }
+        }
         self.dropped(&ctx);
+        // The file's last Esc opens its folder (M40-esc), but while that is under way.
+        let to_folder =
+            self.walk.folder.is_some() && !matches!(self.pending, Some(Pending::Folder(..)));
+        // A popup open as the pass begins (a colour picker) closes on Esc without taking it.
+        let popup = egui::Popup::is_any_open(&ctx);
+        if to_folder {
+            ctx.data_mut(|d| d.insert_temp(esc_to_folder_id(), EscToFolder));
+        }
         self.current.ui(ui);
+        ctx.data_mut(|d| d.remove::<EscToFolder>(esc_to_folder_id()));
         if let Some(delta) = self.current.take_step() {
             self.step(&ctx, delta);
         }
+        // An Esc the pass left is the window's last — not one a question, a popup or a field
+        // had, before the pass or after it.
+        let free = !asking && !popup && !fields_esc;
+        let asked = self.current.view_state() == crate::view_keys::State::Question;
+        if to_folder && free && !asked && esc_left(&ctx) {
+            self.esc(&ctx);
+        }
+        self.field_before = ctx.text_edit_focused();
     }
 
     fn ready(&self) -> bool {
-        self.pending.is_none() && self.current.ready()
+        self.pending.is_none() && self.window().ready()
     }
 
     fn keys(&self) -> &'static [super::super::chrome::FKey] {
-        self.current.keys()
+        self.window().keys()
     }
 
-    /// The image's prompt answered (Save landed, Discard): a step waiting on it goes on, and the
-    /// window stays; else the image is asked as ever. A file a step or a drop opened that asked
-    /// to close because it cannot be shown after all (a video none of whose frames decode) stays,
-    /// its reason said in place ([`Broken`]), `<` / `>` still stepping (08 §4a).
+    /// The image's prompt answered (Save landed, Discard): a step waiting on it goes on, or the
+    /// folder an Esc asked for opens (M40-esc), and the window stays; else the image is asked as
+    /// ever. A file a step or a drop opened that asked to close because it cannot be shown after
+    /// all (a video none of whose frames decode) stays, its reason said in place ([`Broken`]),
+    /// `<` / `>` still stepping (08 §4a). The browser Esc made is asked as its own window is.
     fn close_requested(&mut self) -> bool {
+        if let Some(browser) = &mut self.browser {
+            return browser.close_requested();
+        }
         let failed = self.current.failure().filter(|_| self.walk.media.is_some());
         if let (Some(title), Some(why)) = (&self.stepped, failed) {
             let why = why
@@ -578,11 +852,17 @@ impl super::super::Window for Walking {
             return false;
         }
         let agreed = self.current.close_requested();
+        // The shell's pass: the worker wakes the window when the image is read.
+        let ctx = || self.ctx.clone().unwrap_or_default();
         match (agreed, self.after.take()) {
-            (true, Some((abs, dropped))) => {
-                // The shell's pass: the worker wakes the window when the image is read.
-                let ctx = self.ctx.clone().unwrap_or_default();
+            (true, Some(After::File(abs, dropped))) => {
+                let ctx = ctx();
                 self.open(&ctx, abs, dropped);
+                false
+            }
+            (true, Some(After::Folder)) => {
+                let ctx = ctx();
+                self.leave_for_folder(&ctx);
                 false
             }
             (agreed, _) => agreed,
@@ -590,35 +870,35 @@ impl super::super::Window for Walking {
     }
 
     fn view_state(&mut self) -> crate::view_keys::State {
-        self.current.view_state()
+        self.window_mut().view_state()
     }
 
     fn full_screen(&self) -> bool {
-        self.current.full_screen()
+        self.window().full_screen()
     }
 
     fn key_lines(&self) -> Vec<(String, String)> {
-        self.current.key_lines()
+        self.window().key_lines()
     }
 
     fn tell(&mut self, line: Status) {
-        self.current.tell(line);
+        self.window_mut().tell(line);
     }
 
     fn hold(&mut self) -> crate::views::Hold {
-        self.current.hold()
+        self.window_mut().hold()
     }
 
     fn discard(&mut self) {
-        self.current.discard();
+        self.window_mut().discard();
     }
 
     fn failure(&self) -> Option<String> {
-        self.current.failure()
+        self.window().failure()
     }
 
     fn saves_landed(&self) -> u64 {
-        self.current.saves_landed()
+        self.window().saves_landed()
     }
 }
 
@@ -1320,5 +1600,813 @@ mod tests {
         let heard = fixtures::tone_hz(&rec.since(from));
         assert!((heard - 660.0).abs() < 40.0, "its own stream: {heard} Hz");
         assert!(!says(&drv, "audio 2/"), "no stream named");
+    }
+
+    // ---- Esc opens the folder (M40-esc) ----
+
+    /// What a walk asked its browser maker: each folder, whether on this machine, and the
+    /// thread it was made on.
+    type Asked = Arc<Mutex<Vec<(String, bool, std::thread::ThreadId)>>>;
+
+    /// The browser's start on `dir` on this machine, as `main.rs` makes one, with no editor.
+    fn start_on(dir: &str, cache: &Path) -> crate::gui::browser::Start {
+        let connect: crate::gui::browser::Connect =
+            Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
+        crate::gui::browser::Start {
+            fs: Box::new(LocalFs::new()),
+            connect,
+            label: None,
+            destination: None,
+            abs: dir.to_string(),
+            cache: cache.to_path_buf(),
+            state_dir: cache.join("state"),
+            launch: Arc::new(|abs: &str, _| Ok(format!("opened {abs}"))),
+            git: None,
+        }
+    }
+
+    /// A browser maker on this machine whatever host it is asked for, and what it was asked.
+    fn folder_maker(cache: &Path) -> (Folder, Asked) {
+        let asked: Asked = Arc::default();
+        let (seen, cache) = (asked.clone(), cache.to_path_buf());
+        let folder: Folder = Arc::new(move |dir: &str, here: bool| {
+            let thread = std::thread::current().id();
+            seen.lock().unwrap().push((dir.to_string(), here, thread));
+            Ok(start_on(dir, &cache))
+        });
+        (folder, asked)
+    }
+
+    /// What the maker was asked: each folder and whether on this machine.
+    fn folders(asked: &Asked) -> Vec<(String, bool)> {
+        let asked = asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|(dir, here, _)| (dir.clone(), *here))
+            .collect()
+    }
+
+    /// Passes until the window is the browser, listed and settled.
+    fn until_browsing(drv: &mut Driver, w: &mut Walking) {
+        drv.until(w, 30, |w| w.browser.is_some() && w.ready());
+    }
+
+    /// The browser's active folder, the entry under its bar, and whether a viewer is open in it.
+    fn browsing(w: &Walking) -> (String, Option<String>, bool) {
+        w.browsing().expect("the browser")
+    }
+
+    /// One plain Esc, then two passes: the window is still the file, nothing asked of the maker.
+    fn esc_stays(drv: &mut Driver, w: &mut Walking, asked: &Asked, why: &str) {
+        drv.key(w, Key::Escape, Modifiers::NONE);
+        drv.idle(w, 2);
+        assert!(
+            w.browser.is_none() && w.pending.is_none(),
+            "{why}: the file stays"
+        );
+        assert!(folders(asked).is_empty(), "{why}: no folder asked for");
+    }
+
+    /// M40-esc in the image window of its own: Esc leaves full screen first, closes the key help
+    /// first and clears a rectangle first; with nothing else to do it turns the window into the
+    /// browser on the image's folder on this machine — its start made on a worker — the bar on
+    /// the image (listed, not opened), titled after the folder; the list's Esc is the browser's.
+    #[test]
+    fn esc_with_nothing_else_to_do_opens_the_images_folder() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, settles, mut drv) = walking(&dir, "2.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.key(&mut w, Key::F, Modifiers::NONE);
+        assert!(w.full_screen());
+        esc_stays(&mut drv, &mut w, &asked, "full screen");
+        assert!(!w.full_screen(), "full screen left");
+        drv.key(&mut w, Key::F1, Modifiers::NONE);
+        assert!(crate::gui::help::is_open(&drv.ctx), "the key help");
+        esc_stays(&mut drv, &mut w, &asked, "the key help");
+        assert!(!crate::gui::help::is_open(&drv.ctx), "the help closed");
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
+        drv.drag(&mut w, PointerButton::Primary, a, b);
+        esc_stays(&mut drv, &mut w, &asked, "the rectangle");
+        drv.take_viewport_commands();
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert_eq!(folders(&asked), [(dir.clone(), true)]);
+        let thread = asked.lock().unwrap()[0].2;
+        assert_ne!(thread, std::thread::current().id(), "made on a worker");
+        let titled = (drv.take_viewport_commands().into_iter())
+            .any(|c| matches!(c, egui::ViewportCommand::Title(t) if t == dir));
+        assert!(titled, "titled after the folder");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        drv.idle(&mut w, 2);
+        assert!(w.browser.is_some() && !drv.window_closed, "the list's Esc");
+        assert_eq!(folders(&asked).len(), 1);
+        drop(w);
+        let _ = settle_all(&settles, true);
+    }
+
+    /// M40-esc after ← / →: the folder opened is the stepped-to image's, the bar on it.
+    #[test]
+    fn esc_after_a_step_puts_the_bar_on_the_image_on_screen() {
+        for (key, landed) in [(Key::ArrowRight, "3.png"), (Key::ArrowLeft, "1.png")] {
+            let (tmp, dir) = folder();
+            let cache = tmp.path().join("cache");
+            let (maker, asked) = folder_maker(&cache);
+            let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+            let (mut w, _settles, mut drv) = walking(&dir, "2.png", walk, &cache);
+            drv.until(&mut w, 20, |w| w.ready());
+            step(&mut drv, &mut w, key);
+            assert_eq!(name(&w), landed);
+            drv.key(&mut w, Key::Escape, Modifiers::NONE);
+            until_browsing(&mut drv, &mut w);
+            let bar = Some(landed.to_string());
+            assert_eq!(browsing(&w), (dir.clone(), bar, false), "{key:?}");
+            assert_eq!(folders(&asked), [(dir.clone(), true)]);
+        }
+    }
+
+    /// M40-esc with an edit: Esc asks the close prompt; Esc there is the prompt's, Cancel stays
+    /// on the image with its edit; Discard goes on to the folder, the file as it was.
+    #[test]
+    fn esc_on_an_edited_image_asks_its_close_prompt_first() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
+        drv.drag(&mut w, PointerButton::Primary, a, b);
+        drv.key(&mut w, Key::C, Modifiers::NONE);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        assert!(
+            matches!(w.after, Some(After::Folder)),
+            "the folder waits on it"
+        );
+        esc_stays(&mut drv, &mut w, &asked, "the prompt's Esc");
+        assert!(drv.find_text("Discard").is_none() && w.after.is_none());
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut w, "Cancel");
+        drv.idle(&mut w, 2);
+        assert!(w.browser.is_none() && w.pending.is_none() && w.after.is_none());
+        assert_eq!(
+            w.current.hold(),
+            crate::views::Hold::Unsaved,
+            "Cancel stays"
+        );
+        assert!(folders(&asked).is_empty());
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut w, "Discard");
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("1.png".to_string()), false)
+        );
+        assert!(!drv.window_closed, "the window stays");
+        let kept = image::open(format!("{dir}/1.png")).unwrap();
+        assert_eq!(kept.width(), 40, "Discard: the file as it was");
+    }
+
+    /// M40-esc: an Esc that takes the keyboard from a text field (the block size) is the
+    /// field's; the next opens the folder.
+    #[test]
+    fn esc_leaving_a_text_field_is_the_fields() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.click_text(&mut w, "16");
+        assert!(drv.ctx.text_edit_focused(), "editing the block size");
+        esc_stays(&mut drv, &mut w, &asked, "the field");
+        assert!(!drv.ctx.text_edit_focused(), "the field let go");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("1.png".to_string()), false)
+        );
+    }
+
+    /// M40-esc on a local image asking about its memory (06 §7.3, still loading): the line says
+    /// Esc opens the folder, and it does — the window the folder's preview of the image, still
+    /// asking nothing as a preview; and where the line's Hex view (H) was taken, the hex view's
+    /// last Esc opens the folder too, the hex window gone with its loader.
+    #[test]
+    fn esc_at_the_memory_line_and_in_its_hex_view_opens_the_folder() {
+        for hex in [false, true] {
+            let (tmp, dir) = folder();
+            let cache = tmp.path().join("cache");
+            let (maker, asked) = folder_maker(&cache);
+            let abs = format!("{dir}/1.png");
+            let bytes = std::fs::read(&abs).unwrap();
+            let mut fs = LocalFs::new();
+            let at = fs.stat(&abs).unwrap();
+            let origin = Origin::new(Box::new(fs), None, None, abs, at);
+            let file = ImageFile::new(origin, bytes, &cache);
+            let window = asking(file, &Hooks::default(), Vec::new(), 1).unwrap();
+            let load = Arc::downgrade(&window.load);
+            let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+            let OwnHost { window, .. } = own_host(window, &Hooks::default(), Some(walk));
+            let Own::Walking(w) = window else {
+                panic!("a local file's window of its own walks its folder");
+            };
+            let mut w = *w;
+            let mut drv = Driver::new(900.0, 600.0);
+            drv.as_shell();
+            until_said(
+                &mut drv,
+                &mut w,
+                "Continue (Enter) · Hex view (H) · Folder (Esc)",
+            );
+            if hex {
+                drv.key(&mut w, Key::H, Modifiers::NONE);
+                // The hex view's first row: the PNG's bytes after its first.
+                until_shown(&mut drv, &mut w, "the hex view", |drv| {
+                    drv.find_text("50 4E 47 0D 0A 1A 0A").is_some()
+                });
+                // Its Go to field's Esc is the field's (Cmd/Ctrl+G gives it the keyboard).
+                drv.key(&mut w, Key::G, crate::gui::testkit::command(false));
+                drv.idle(&mut w, 1);
+                assert!(drv.ctx.text_edit_focused(), "Go to has the typing");
+                esc_stays(&mut drv, &mut w, &asked, "the Go to field");
+                assert!(!drv.ctx.text_edit_focused(), "Go to let go");
+            }
+            drv.key(&mut w, Key::Escape, Modifiers::NONE);
+            until_browsing(&mut drv, &mut w);
+            let bar = Some("1.png".to_string());
+            assert_eq!(browsing(&w), (dir.clone(), bar, false), "hex: {hex}");
+            assert_eq!(folders(&asked), [(dir.clone(), true)], "hex: {hex}");
+            assert!(!drv.window_closed);
+            match hex {
+                false => {
+                    drv.until(&mut w, 30, |w| {
+                        w.browser.as_ref().is_some_and(|b| b.preview_shown())
+                    });
+                    assert!(load.upgrade().is_some(), "the preview is the window");
+                }
+                true => assert!(load.upgrade().is_none(), "the loader is gone"),
+            }
+        }
+    }
+
+    /// M40-esc over SFTP (this machine's `sftp-server`): Esc on a remote video opens its folder
+    /// on its host through a start made on a worker — `connecting…` said meanwhile, the window
+    /// still drawn and the video's stream still held — and once the browser has its own
+    /// connection the video and its stream are let go: no session of the walk's is left. A
+    /// video is not handed to the browser's preview (M40-esc's brief): what the preview reads of
+    /// it again is measured on the browser's own metered connections and printed.
+    #[test]
+    fn esc_on_a_remote_file_connects_on_a_worker_and_lets_its_stream_go() {
+        if SftpRemote::local_server().is_none() {
+            assert!(
+                std::env::var_os("SOPEN_REQUIRE_SFTP_SERVER").is_none(),
+                "SOPEN_REQUIRE_SFTP_SERVER is set but there is no sftp-server"
+            );
+            return;
+        }
+        for name in ["d.mkv", "e.wav"] {
+            esc_on_a_remote_media_file(name);
+        }
+    }
+
+    /// [`esc_on_a_remote_file_connects_on_a_worker_and_lets_its_stream_go`] on `name` of
+    /// [`clips`].
+    fn esc_on_a_remote_media_file(name: &str) {
+        let Some((tmp, dir)) = clips() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let meter = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let dial = meter.connect(|| {
+            let server = SftpRemote::local_server().expect("sftp-server");
+            Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+        });
+        // The browser's start, on a connection of its own, waits for the test's word.
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let asked: Asked = Arc::default();
+        let (seen, browser_cache) = (asked.clone(), cache.clone());
+        let browsed = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let server = browsed.connect(|| {
+            let server = SftpRemote::local_server().expect("sftp-server");
+            Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+        });
+        let maker: Folder = Arc::new(move |folder: &str, here: bool| {
+            let thread = std::thread::current().id();
+            seen.lock()
+                .unwrap()
+                .push((folder.to_string(), here, thread));
+            let _ = gate.lock().unwrap().recv();
+            let mut start = start_on(folder, &browser_cache);
+            start.fs = server()?;
+            start.connect = server.clone();
+            start.label = Some("box".to_string());
+            Ok(start)
+        });
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let abs = format!("{dir}/{name}");
+        let (origin, probed) = crate::gui::media::read_remote(&dial, "box", &abs).unwrap();
+        let first = crate::gui::media::walked(origin, probed, &cache, &fresh);
+        let walk = Walk::remote_media(dial, "box".to_string(), cache, Hooks::default());
+        let walk = walk.with_media(fresh).with_folder(Some(maker));
+        let (mut w, settles) = Walking::new(first.window, abs.clone(), walk, first.settle);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        let held = meter.live.load(SeqCst);
+        assert!(held >= 1, "the file's stream: {held}");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_said(&mut drv, &mut w, &format!("box:{dir}: connecting…"));
+        drv.idle(&mut w, 3);
+        assert!(
+            w.browser.is_none(),
+            "the start is not made on the window's pass"
+        );
+        assert_eq!(
+            meter.live.load(SeqCst),
+            held,
+            "held until the browser has its own"
+        );
+        go.send(()).unwrap();
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(browsing(&w), (dir.clone(), Some(name.to_string()), false));
+        assert_eq!(folders(&asked), [(dir.clone(), false)], "on the host");
+        assert_ne!(asked.lock().unwrap()[0].2, std::thread::current().id());
+        let began = std::time::Instant::now();
+        while meter.live.load(SeqCst) != 0 {
+            assert!(
+                began.elapsed() < crate::gui::testkit::HANG,
+                "the stream kept"
+            );
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drv.until(&mut w, 30, |w| {
+            w.browser.as_ref().is_some_and(|b| b.preview_shown()) && w.ready()
+        });
+        let again = browsed.reads_of(&abs);
+        let bytes: u64 = again.iter().map(|(_, len)| u64::from(*len)).sum();
+        let size = std::fs::metadata(&abs).unwrap().len();
+        eprintln!(
+            "M40-esc: the browser's preview of {name} ({size} bytes) read {} ranges, {bytes} \
+             bytes again after the swap",
+            again.len()
+        );
+        drop(w);
+        let _ = settle_all(&settles, true);
+    }
+
+    /// M40-esc in the media window of its own: a selection's Esc clears it; then Esc opens the
+    /// video's folder, the bar on it, and the video playing stops — no sound once the window is
+    /// the browser.
+    #[test]
+    fn esc_in_the_media_window_clears_the_selection_then_opens_the_folder() {
+        let Some((tmp, dir)) = clips() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let rec = Recorder::new();
+        let fresh = Fresh::with(Sink::Recording(rec), own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, settles) = media_walking(&format!("{dir}/a.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        drv.key(&mut w, Key::Space, Modifiers::NONE);
+        let from = rec.written();
+        drv.until(&mut w, 20, |_| rec.written() >= from + 9_600);
+        for key in [Key::I, Key::ArrowRight, Key::O] {
+            drv.key(&mut w, key, Modifiers::NONE);
+        }
+        esc_stays(&mut drv, &mut w, &asked, "the selection");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("a.mkv".to_string()), false)
+        );
+        let at = rec.written();
+        for _ in 0..30 {
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rec.written(), at, "no sound left playing");
+        drop(w);
+        let _ = settle_all(&settles, true);
+    }
+
+    /// M40-esc after a drop on a remote media walk: the dropped file is this machine's, so the
+    /// folder opened is its folder here, the bar on it — never the first file's host.
+    #[test]
+    fn esc_after_a_drop_opens_the_dropped_files_folder_here() {
+        let Some((tmp, dir)) = clips() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let dial: super::super::super::browser::Connect =
+            Arc::new(|| anyhow::bail!("no host in this test"));
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let walk = Walk::remote_media(dial, "box".to_string(), cache.clone(), Hooks::default());
+        let walk = walk.with_folder(Some(maker));
+        let (mut w, _settles) = media_walking(&format!("{dir}/a.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        let other = dir.replace("/clips", "/other");
+        drv.drop_file(&mut w, Path::new(&format!("{other}/z.mkv")));
+        drv.until(&mut w, 30, |w| name(w) == "z.mkv" && w.ready());
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (other.clone(), Some("z.mkv".to_string()), false)
+        );
+        assert_eq!(folders(&asked), [(other, true)]);
+    }
+
+    /// M40-esc: an Esc that closes a popup (the background colour's picker, no rectangle drawn)
+    /// is the popup's; the next opens the folder.
+    #[test]
+    fn esc_closing_a_popup_is_the_popups() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        let row = drv.find_text("Background").expect("the label").center().y;
+        let swatch = (drv.rects().into_iter())
+            .find(|(r, fill, _)| *fill == Color32::WHITE && (r.center().y - row).abs() < 3.0)
+            .expect("the white background swatch")
+            .0;
+        drv.click(&mut w, swatch.center());
+        drv.idle(&mut w, 1);
+        assert!(egui::Popup::is_any_open(&drv.ctx), "the picker");
+        esc_stays(&mut drv, &mut w, &asked, "the picker");
+        assert!(!egui::Popup::is_any_open(&drv.ctx), "the picker closed");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("1.png".to_string()), false)
+        );
+    }
+
+    /// M40-esc in the media window with an edit: Esc asks the close prompt, Cancel stays with the
+    /// edit, Discard goes on to the folder.
+    #[test]
+    fn esc_on_an_edited_video_asks_its_close_prompt_first() {
+        let Some((tmp, dir)) = clips() else {
+            return;
+        };
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let fresh = Fresh::with(Sink::Null, own_volume(), None);
+        let walk = Walk::local_media(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles) = media_walking(&format!("{dir}/a.mkv"), walk, &fresh, &cache);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| w.ready());
+        for key in [Key::I, Key::ArrowRight, Key::O, Key::Delete] {
+            drv.key(&mut w, key, Modifiers::NONE);
+        }
+        assert_eq!(w.current.hold(), crate::views::Hold::Unsaved, "an edit");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut w, "Cancel");
+        drv.until(&mut w, 30, |w| w.after.is_none());
+        drv.idle(&mut w, 2);
+        assert!(
+            w.browser.is_none() && folders(&asked).is_empty(),
+            "Cancel stays"
+        );
+        assert_eq!(
+            w.current.hold(),
+            crate::views::Hold::Unsaved,
+            "its edits kept"
+        );
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut w, "Discard");
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("a.mkv".to_string()), false)
+        );
+        assert!(!drv.window_closed);
+    }
+
+    /// A file whose close answers "not yet" without asking anything, then closes by itself a
+    /// few passes later — as the media window keeping its newest edits first does (07 §3,
+    /// `MediaWindow::go`).
+    struct NotYet {
+        countdown: Option<u8>,
+        kept: bool,
+    }
+
+    impl super::super::super::Window for NotYet {
+        fn ui(&mut self, ui: &mut egui::Ui) {
+            match self.countdown {
+                Some(0) => {
+                    self.countdown = None;
+                    super::super::super::request_close(ui.ctx());
+                }
+                Some(n) => self.countdown = Some(n - 1),
+                None => {}
+            }
+            ui.ctx().request_repaint();
+        }
+
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn close_requested(&mut self) -> bool {
+            match self.countdown {
+                None if !self.kept => {
+                    self.kept = true;
+                    self.countdown = Some(3);
+                    false
+                }
+                _ => true,
+            }
+        }
+    }
+
+    /// M40-esc: a close the file answers "not yet" without asking goes on to the folder once the
+    /// file closes by itself; the Esc never closes the window.
+    #[test]
+    fn esc_on_a_file_that_closes_later_opens_the_folder_then() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let file = NotYet {
+            countdown: None,
+            kept: false,
+        };
+        let settle = Box::new(|_| Some(Outcome::default()));
+        let abs = format!("{dir}/2.png");
+        let (mut w, _settles) = Walking::new(Box::new(file), abs, walk, settle);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.idle(&mut w, 1);
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        let began = std::time::Instant::now();
+        while !drv.window_closed && !(w.browser.is_some() && w.ready()) {
+            assert!(began.elapsed() < crate::gui::testkit::HANG, "never went on");
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!drv.window_closed, "Esc closed the window");
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert_eq!(folders(&asked), [(dir, true)]);
+    }
+
+    /// M40-esc: a browser maker that fails says why in place of the file — the window stays —
+    /// and Esc tries again.
+    #[test]
+    fn a_folder_that_cannot_open_is_said_in_place_and_esc_tries_again() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (counted, browser_cache) = (tries.clone(), cache.clone());
+        let maker: Folder = Arc::new(move |folder: &str, _| match counted.fetch_add(1, SeqCst) {
+            0 => anyhow::bail!("the host refused"),
+            _ => Ok(start_on(folder, &browser_cache)),
+        });
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles, mut drv) = walking(&dir, "2.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_said(&mut drv, &mut w, "the host refused");
+        assert!(w.browser.is_none() && w.leaving.is_none(), "said in place");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert_eq!(tries.load(SeqCst), 2);
+    }
+
+    /// M40-esc while a step still reads the next image: Esc opens the folder with the bar on the
+    /// image the step went to, and what the read brings later is dropped.
+    #[test]
+    fn esc_while_a_step_reads_opens_the_folder_at_the_stepped_to_image() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (reads, read_cache) = (gate.clone(), cache.clone());
+        walk.open = Arc::new(move |abs| {
+            let _ = reads.lock().unwrap().recv();
+            read_local(abs, &read_cache)
+        });
+        let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.key(&mut w, Key::ArrowRight, Modifiers::NONE);
+        let opening = format!("opening {dir}/2.png…");
+        until_said(&mut drv, &mut w, &opening);
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert_eq!(folders(&asked), [(dir.clone(), true)]);
+        go.send(()).unwrap();
+        drv.idle(&mut w, 3);
+        assert!(
+            w.browsing().is_some_and(|(_, _, viewer)| !viewer),
+            "the read dropped"
+        );
+    }
+
+    /// M40-esc: F1's Esc line in the image window of its own says its last Esc — the file
+    /// browser on its folder; hosted, it stays as it was.
+    #[test]
+    fn the_image_help_says_the_last_esc_opens_the_folder() {
+        let esc = |one: bool| {
+            (super::super::key_lines(one).into_iter())
+                .find(|(k, _)| k == "Esc")
+                .map(|(_, w)| w)
+                .unwrap_or_default()
+        };
+        let folder = "else the file browser on its folder, the bar on this image";
+        assert!(esc(true).ends_with(folder), "{}", esc(true));
+        assert_eq!(esc(false), "Leave full screen; else clear the rectangle");
+    }
+
+    /// M40-esc: Esc on a remote image read whole (over this machine's `sftp-server`, as `sopen
+    /// host:img` opens it) hands its window to the browser as the image's preview — once the
+    /// browser shows it, not one byte of the file is fetched again, on the window's stream or the
+    /// browser's connections, and no session of the walk's is left open.
+    #[test]
+    fn esc_on_a_remote_image_read_whole_previews_it_with_no_new_fetch() {
+        if SftpRemote::local_server().is_none() {
+            assert!(
+                std::env::var_os("SOPEN_REQUIRE_SFTP_SERVER").is_none(),
+                "SOPEN_REQUIRE_SFTP_SERVER is set but there is no sftp-server"
+            );
+            return;
+        }
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let meter = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let dial = meter.connect(|| {
+            let server = SftpRemote::local_server().expect("sftp-server");
+            Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+        });
+        // The browser's connections are the host's, metered apart: a preview it prepared afresh
+        // would read the file through them.
+        let browsed = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let browser_dial = browsed.connect(|| {
+            let server = SftpRemote::local_server().expect("sftp-server");
+            Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+        });
+        let browser_cache = cache.clone();
+        let maker: Folder = Arc::new(move |folder: &str, _| {
+            let mut start = start_on(folder, &browser_cache);
+            start.fs = browser_dial()?;
+            start.connect = browser_dial.clone();
+            start.label = Some("box".to_string());
+            Ok(start)
+        });
+        let abs = format!("{dir}/2.png");
+        let opened = super::super::super::streamed::standalone(
+            dial().unwrap(),
+            "box",
+            &abs,
+            Kind::Image,
+            0,
+            dial.clone(),
+        );
+        let Ok(super::super::super::streamed::Standalone::Image {
+            origin,
+            source,
+            switch,
+        }) = opened
+        else {
+            panic!("a remote image's stream");
+        };
+        let hooks = Hooks::default();
+        let window = Streaming::new(
+            Input::Stream(source),
+            origin,
+            &cache,
+            &hooks,
+            Vec::new(),
+            1 << 30,
+        );
+        let window = window.unwrap().switching(Some(switch));
+        let walk = Walk::remote(dial, "box".to_string(), cache.clone(), hooks.clone());
+        let walk = walk.with_folder(Some(maker));
+        let OwnHost {
+            window, settles, ..
+        } = own_host(window, &hooks, Some(walk));
+        let Own::Walking(mut w) = window else {
+            panic!("a walk given: the window walks its folder");
+        };
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        until_shown(&mut drv, &mut w, "the image", |drv| {
+            drv.text_starting_with("24×24").is_some()
+        });
+        drv.until(&mut *w, 20, |w| w.ready());
+        let read = meter.reads_of(&abs).len();
+        assert!(read > 0, "the window read the file");
+        drv.key(&mut *w, Key::Escape, Modifiers::NONE);
+        drv.until(&mut *w, 30, |w| {
+            w.browser.as_ref().is_some_and(|b| b.preview_shown()) && w.ready()
+        });
+        for _ in 0..30 {
+            drv.idle(&mut *w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert_eq!(meter.reads_of(&abs).len(), read, "the file fetched again");
+        assert!(browsed.reads_of(&abs).is_empty(), "prepared again");
+        // Read whole, the image holds no session: none of the walk's is left open.
+        assert_eq!(meter.live.load(SeqCst), 0, "a session nothing uses");
+        // Enter: the preview is the viewer, nothing read for it; an edit asks the viewer's close
+        // prompt; Discard back to the list; the window closes and every write is settled.
+        drv.key(&mut *w, Key::Enter, Modifiers::NONE);
+        drv.until(&mut *w, 30, |w| {
+            w.browsing().is_some_and(|(_, _, v)| v) && w.ready()
+        });
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(2.0), picture.center());
+        drv.drag(&mut *w, PointerButton::Primary, a, b);
+        drv.key(&mut *w, Key::C, Modifiers::NONE);
+        drv.until(&mut *w, 20, |w| w.ready());
+        assert_eq!(meter.reads_of(&abs).len(), read, "read for the viewer");
+        assert!(browsed.reads_of(&abs).is_empty(), "opened again");
+        drv.key(&mut *w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut *w, "Discard");
+        drv.until(&mut *w, 30, |w| w.browsing().is_some_and(|(_, _, v)| !v));
+        drv.key(&mut *w, Key::W, crate::gui::testkit::command(false));
+        until_closed(&mut drv, &mut w);
+        drop(w);
+        let _ = settle_all(&settles, true);
+        assert_eq!(
+            image::open(&abs).unwrap().width(),
+            24,
+            "Discard: the file as it was"
+        );
+    }
+
+    /// M40-esc, `SOPEN_KEYS='Esc,Down'` (the image window of its own plays them): its Esc opens
+    /// the folder, and the keys it had left go with it — the browser plays none (the bar stays on
+    /// the image) and settles, its preview the image.
+    #[test]
+    fn a_played_esc_leaves_no_key_to_the_browser() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, _asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let abs = format!("{dir}/2.png");
+        let Ready::Decoded(parts) = read_local(&abs, &cache) else {
+            panic!("2.png decodes");
+        };
+        let (file, doc) = *parts;
+        let mut image =
+            ImageWindow::new(file, doc, Selection::default(), DEFAULT_BLOCK, Vec::new());
+        let keys = crate::gui::browser::parse_keys("Esc,Down").unwrap();
+        image.script = keys.into();
+        let settle = Box::new(|_| Some(Outcome::default()));
+        let (mut w, _settles) = Walking::new(Box::new(image), abs, walk, settle);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 30, |w| {
+            w.browser.as_ref().is_some_and(|b| b.preview_shown()) && w.ready()
+        });
+        drv.idle(&mut w, 10);
+        assert_eq!(browsing(&w), (dir, Some("2.png".to_string()), false));
     }
 }

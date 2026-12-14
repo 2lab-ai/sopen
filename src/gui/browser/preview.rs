@@ -169,6 +169,12 @@ pub(super) struct Host {
     opened_on: Option<String>,
     /// A page view the engine refused in this window: page files preview as their source.
     page_failed: Option<crate::gui::web::Unavailable>,
+    /// A preview given for a file before the display shows it (M40-esc: the window Esc turned
+    /// into this browser), and whether the bar has been on that file: shown, instead of a
+    /// preparation, once the display commits the file; dropped, its stream with it, once the bar
+    /// is on another file, or has left this one.
+    given: Option<(Want, Preview)>,
+    given_seen: bool,
     /// The engine refused the preview's page in the last pass: for the window to say.
     refused: Option<crate::gui::web::Unavailable>,
     #[cfg(test)]
@@ -192,6 +198,8 @@ impl Host {
             budget: Box::new(Budget::preview),
             opened_on: None,
             page_failed: None,
+            given: None,
+            given_seen: false,
             refused: None,
             #[cfg(test)]
             spawned: 0,
@@ -201,6 +209,11 @@ impl Host {
     /// The folder the browser was opened on (09 §3.1's root).
     pub fn set_opened_on(&mut self, folder: String) {
         self.opened_on = Some(folder);
+    }
+
+    /// `preview` is the file `want`'s, given (M40-esc): shown once the display commits it.
+    pub fn give(&mut self, want: Want, preview: Preview) {
+        (self.given, self.given_seen) = (Some((want, preview)), false);
     }
 
     /// The engine refused the preview's page (09 §4) since the last call: why. The preview shows
@@ -355,6 +368,24 @@ impl Host {
             }
         }
         self.follow_backend(ctx);
+        // A preview given for the file the display commits is shown as if it was prepared; the
+        // bar on another file, or gone from this one, drops it.
+        if let Some((want, _)) = &self.given {
+            let on = bar == Some(want.path.as_str());
+            self.given_seen |= on;
+            if !on && (self.given_seen || bar.is_some()) {
+                self.given = None;
+            }
+        }
+        let given = self
+            .given
+            .as_ref()
+            .map(|(w, _)| Some(w) == self.display.as_ref());
+        if given == Some(true) && self.shown.is_none() && self.prep.is_none() {
+            let (_, preview) = self.given.take().expect("looked at above");
+            self.shown = Some(Shown::Ready(Box::new(preview)));
+            self.drawn = true;
+        }
         // The next starts only now: the worker before it has ended. And only for a file the
         // bar is still on.
         let wanted = self

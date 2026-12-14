@@ -39,6 +39,7 @@ size:
 | `⌘S` or `F5` | Save. A remote file is copied on its own server, your changed bytes are written into the copy, and the copy replaces the original: a 4-byte change to a 24 GB file sends 4 bytes, not the file. The bytes it replaced are kept in a local undo file (named in the result), which the hex editor offers back as **Load as edits**. A server without `copy-data` (OpenSSH before 9.0) has a file of up to 256 MiB rewritten through this machine; above that, or without room on the server for the copy, Save is refused before anything moves and offers **Write in place…** (not atomic, and it says so) or **Save As…**. A local file is first backed up locally (path printed), then overwritten in place, as image Save does. If the file changed since it was opened, nothing is written and your edits stay. While a Save runs nothing is edited; `Esc` stops a remote Save before it replaces anything |
 | `⇧⌘S` | Save copy: `<name>.edited.<ext>` next to the original |
 | `⌥⌘S` or `F7` | Save As: the edited file to a new file on this machine (never over an existing one), the unchanged bytes read from the remote on the way |
+| `Esc` | in the window `--hex` opens, once nothing else takes it (a field, a running Save): the window becomes the file browser on the file's folder, the bar on the file (unsaved edits ask first). The hex window the dialog opens does not |
 
 A remote file above 256 MiB cannot have its whole content checked before a Save: sopen checks its
 size, modification time and the bytes under your edits, and the first Save asks once, since a

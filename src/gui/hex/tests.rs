@@ -1526,7 +1526,7 @@ fn the_state_hook_and_autosave() {
     assert_eq!(doc.changed_count(), 3);
     assert_eq!(doc.undo().map(|c| c.at), Some(0x13), "a step per byte");
     assert_eq!(doc.changed_count(), 2);
-    let outcome = super::open(file, &hooks, Vec::new()).unwrap();
+    let outcome = super::open(file, &hooks, Vec::new(), None).unwrap();
     assert!(outcome.saved && outcome.refused.is_none());
     let mut want = FIXTURE.to_vec();
     want[1..3].copy_from_slice(b"AB");
@@ -1535,15 +1535,15 @@ fn the_state_hook_and_autosave() {
 
     // Past the end: an error, nothing written.
     let (file, hooks) = open("patch=0x14:0000");
-    let err = super::open(file, &hooks, Vec::new()).unwrap_err();
+    let err = super::open(file, &hooks, Vec::new(), None).unwrap_err();
     assert!(err.to_string().contains("past the end"), "{err}");
     let (file, hooks) = open("at=21");
-    assert!(super::open(file, &hooks, Vec::new()).is_err());
+    assert!(super::open(file, &hooks, Vec::new(), None).is_err());
 
     // Changed after the fetch: refused, the remote keeps the other bytes.
     let (file, hooks) = open("patch=0:00");
     std::fs::write(&remote, b"another writer").unwrap();
-    let outcome = super::open(file, &hooks, Vec::new()).unwrap();
+    let outcome = super::open(file, &hooks, Vec::new(), None).unwrap();
     assert!(outcome.conflict);
     let refused = outcome.refused.unwrap();
     assert!(refused.contains("changed since it was opened"), "{refused}");
@@ -3591,6 +3591,65 @@ fn a_cursor_from_the_state_is_wholly_on_screen() {
 // ---------------------------------------------------------------------------------------------
 // Over a stream (06 §7.1; §12 V1–V3, V11): the window on a Source over the Fake, its engine
 // stepped by hand on simulated time, so every bound is in bytes and requests, never in seconds.
+
+/// M40-esc, `--hex`: the hex window of its own turns into the browser on its file's folder on
+/// an Esc nothing else takes — the bar on the file, listed, not opened — while the Go to
+/// field's Esc is the field's.
+#[test]
+fn esc_in_the_hex_window_of_its_own_opens_its_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(tmp.path()).unwrap().join("bin");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a.bin"), FIXTURE).unwrap();
+    std::fs::write(dir.join("b.bin"), FIXTURE).unwrap();
+    let path = dir.join("b.bin");
+    let dir = dir.to_str().unwrap().to_string();
+    let abs = path.to_str().unwrap().to_string();
+    let mut fs = LocalFs::new();
+    let at = fs.stat(&abs).unwrap();
+    let origin = Origin::new(Box::new(fs), None, None, abs.clone(), at);
+    let cache = tmp.path().join("cache");
+    let file = HexFile::open(origin, &path, None, &cache).unwrap();
+    let asked: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = asked.clone();
+    let folder: crate::gui::image::walk::Folder = Arc::new(move |folder: &str, here: bool| {
+        seen.lock().unwrap().push((folder.to_string(), here));
+        let connect: crate::gui::browser::Connect =
+            Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
+        Ok(crate::gui::browser::Start {
+            fs: Box::new(LocalFs::new()),
+            connect,
+            label: None,
+            destination: None,
+            abs: folder.to_string(),
+            cache: cache.clone(),
+            state_dir: cache.join("state"),
+            launch: Arc::new(|abs: &str, _| Ok(format!("opened {abs}"))),
+            git: None,
+        })
+    });
+    let (mut w, settles) = own(window_for(file), abs, None, &Hooks::default(), folder);
+    let mut drv = Driver::new(900.0, 600.0);
+    drv.as_shell();
+    drv.idle(&mut w, 2);
+    drv.key(&mut w, Key::G, command(false));
+    drv.idle(&mut w, 1);
+    assert!(drv.ctx.text_edit_focused(), "Go to has the typing");
+    drv.key(&mut w, Key::Escape, Modifiers::NONE);
+    drv.idle(&mut w, 2);
+    assert!(
+        w.browsing().is_none() && asked.lock().unwrap().is_empty(),
+        "the field's"
+    );
+    drv.key(&mut w, Key::Escape, Modifiers::NONE);
+    drv.until(&mut w, 30, |w| w.browsing().is_some() && w.ready());
+    let bar = Some("b.bin".to_string());
+    assert_eq!(w.browsing(), Some((dir.clone(), bar, false)));
+    assert_eq!(*asked.lock().unwrap(), [(dir, true)]);
+    assert!(!drv.window_closed);
+    drop(w);
+    let _ = crate::gui::image::walk::settle_all(&settles, true);
+}
 
 mod stream {
     use super::*;
@@ -8823,7 +8882,7 @@ mod stream {
             autosave: true,
             ..Hooks::default()
         };
-        let outcome = open(file, &hooks, Vec::new()).unwrap();
+        let outcome = open(file, &hooks, Vec::new(), None).unwrap();
         assert!(outcome.saved && outcome.refused.is_none());
         let mut want = body.clone();
         (want[0x20000], want[0x20001]) = (0xBE, 0xEF);
@@ -9556,7 +9615,7 @@ mod stream {
             autosave: true,
             ..Hooks::default()
         };
-        let outcome = open(file, &hooks, Vec::new());
+        let outcome = open(file, &hooks, Vec::new(), None);
         let failed = match outcome {
             Ok(outcome) => outcome.refused.is_some() && !outcome.saved,
             Err(_) => true,

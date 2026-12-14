@@ -1772,6 +1772,8 @@ fn open_binary(
         size,
         local: fetched.is_some() || matches!(place, Place::Local(_)),
     };
+    // `--hex`: the hex window of its own turns into the browser on its last Esc (M40-esc).
+    let folder = hex.then(|| folder_for(&place, dirs));
     let (fs, reconnect, label) = place.into_parts(dirs);
     let source = gui::binary::FileSource::new(fs, reconnect, label, abs, &dirs.cache, fetched)
         .sniffed(sniff);
@@ -1784,6 +1786,7 @@ fn open_binary(
         &mut Meter::default(),
         Box::new(gui::binary::NativeChooser),
         &mut |window| gui::binary::run_on_screen(window, &hooks),
+        folder,
     )?;
     if let Some(ms) = out.fetch_ms {
         rec.fetch_ms = ms;
@@ -1854,8 +1857,9 @@ fn open_in_window(
         return Ok(());
     }
     let known = place.display(abs);
+    let folder = folder_for(&place, dirs);
     let origin = place.into_origin(abs, at, dirs);
-    let outcome = open_copy(kind, origin, &local, &known, dirs, &hooks, notices)?;
+    let outcome = open_copy(kind, origin, &local, &known, dirs, &hooks, notices, folder)?;
     rec.action = Some(outcome.action());
     rec.conflict = outcome.conflict;
     match outcome.refused {
@@ -1889,6 +1893,7 @@ fn open_streamed(
     rec: &mut Record,
     hooks: &gui::Hooks,
 ) -> Result<()> {
+    let folder = folder_for(&place, dirs);
     let Place::Remote(spec, conn) = place else {
         bail!("{abs} is on this machine: it is read in place, not streamed");
     };
@@ -1913,7 +1918,7 @@ fn open_streamed(
                 dirs.cache.clone(),
                 hooks.clone(),
             );
-            let (switch, walk) = (Some(switch), Some(walk));
+            let (switch, walk) = (Some(switch), Some(walk.with_folder(Some(folder))));
             gui::image::open_stream(origin, source, &dirs.cache, hooks, Vec::new(), switch, walk)?
         }
         gui::streamed::Standalone::Media { origin, source } => {
@@ -1924,7 +1929,8 @@ fn open_streamed(
                 dirs.cache.clone(),
                 hooks.clone(),
             );
-            gui::media::open_stream(origin, source, &dirs.cache, &dirs.state, hooks, Some(walk))?
+            let walk = Some(walk.with_folder(Some(folder)));
+            gui::media::open_stream(origin, source, &dirs.cache, &dirs.state, hooks, walk)?
         }
         gui::streamed::Standalone::NotMedia { size } => {
             // A `.ts` ffprobe does not read as media: the binary dialog, as any other file, on
@@ -1943,9 +1949,33 @@ fn open_streamed(
     }
 }
 
+/// How a window of its own on a file of `place` opens the file browser on a folder at its last
+/// Esc (M40-esc): the browser's start over a connection of its own — to the file's host, or on
+/// this machine (`here`: a file dropped on the window is this machine's) — made on the walk's
+/// worker, as [`tui_on`]'s `fresh` makes a browser later.
+fn folder_for(place: &Place, dirs: &Dirs) -> gui::image::walk::Folder {
+    let remote = match place {
+        Place::Remote(spec, _) => Some(spec.clone()),
+        Place::Local(_) => None,
+    };
+    let dirs = dirs.clone();
+    std::sync::Arc::new(move |folder: &str, here: bool| {
+        let place = match remote.as_ref().filter(|_| !here) {
+            Some(spec) => {
+                let fs = SftpRemote::connect(spec, &dirs.state).map_err(refusal_said)?;
+                Place::Remote(spec.clone(), Box::new(fs))
+            }
+            None => Place::Local(LocalFs::new()),
+        };
+        Ok(browser_for(place, folder, &dirs))
+    })
+}
+
 /// The image or media window on `local` — the file itself, or its copy in sopen's cache — of
 /// the file its owner knows as `known` (`host:/abs`, or the local path), which is how every
 /// error from here names it: each message is built with that name, never with the copy's path.
+/// `folder`: the browser its last Esc opens (M40-esc).
+#[allow(clippy::too_many_arguments)]
 fn open_copy(
     kind: Kind,
     origin: gui::Origin,
@@ -1954,16 +1984,25 @@ fn open_copy(
     dirs: &Dirs,
     hooks: &gui::Hooks,
     notices: Vec<String>,
+    folder: gui::image::walk::Folder,
 ) -> Result<gui::Outcome> {
     let cache = &dirs.cache;
     if kind == Kind::Image {
         let bytes = std::fs::read(local).with_context(|| format!("cannot read {known}"))?;
         let file = gui::image::ImageFile::new(origin, bytes, cache);
-        gui::image::open(file, hooks, notices)
+        gui::image::open(file, hooks, notices, Some(folder))
     } else {
         // Names the file by its origin, which is `known`; its place kept in the state folder
         // (17 §5's resume).
-        gui::media::open(origin, local, cache, &dirs.state, hooks, notices)
+        gui::media::open(
+            origin,
+            local,
+            cache,
+            &dirs.state,
+            hooks,
+            notices,
+            Some(folder),
+        )
     }
 }
 
@@ -2432,8 +2471,18 @@ mod tests {
                 cache: cache.clone(),
                 state: tmp.path().join("state"),
             };
-            let e = open_copy(kind, origin, &copy, &known, &dirs, &hooks, Vec::new())
-                .expect_err("nothing to open");
+            let folder = folder_for(&Place::Local(LocalFs::new()), &dirs);
+            let e = open_copy(
+                kind,
+                origin,
+                &copy,
+                &known,
+                &dirs,
+                &hooks,
+                Vec::new(),
+                folder,
+            )
+            .expect_err("nothing to open");
             let said = format!("{e:#}");
             assert!(
                 !said.contains(cache.to_str().unwrap()),
@@ -3082,6 +3131,25 @@ mod tests {
         let start = browser_start(Box::new(LocalFs::new()), connect, launch, None, "/x", &dirs);
         assert_eq!((start.label, start.destination), (None, None));
         assert_eq!(start.state_dir, dirs.state);
+    }
+
+    /// M40-esc: the browser a window of its own on a local file turns into on its last Esc is
+    /// made on the folder asked for, on this machine. (A remote file's connects to its host, by
+    /// `SftpRemote::connect` as the start of `sopen host:path` does; `here` — a file dropped from
+    /// this machine — makes this machine's.)
+    #[test]
+    fn a_windows_folder_is_made_where_its_file_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            cache: tmp.path().join("c"),
+            state: tmp.path().join("s"),
+        };
+        let folder = folder_for(&Place::Local(LocalFs::new()), &dirs);
+        for here in [true, false] {
+            let start = folder("/x", here).unwrap();
+            assert_eq!((start.abs.as_str(), start.label), ("/x", None));
+            assert_eq!(start.state_dir, dirs.state);
+        }
     }
 
     #[test]

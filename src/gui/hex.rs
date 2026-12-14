@@ -1274,8 +1274,14 @@ fn apply_state(doc: &mut HexDoc, hooks: &Hooks) -> Result<(Cursor, VecDeque<(u64
 }
 
 /// Opens the hex window, or the windowless `SOPEN_AUTOSAVE` run. `notices` (where earlier
-/// copies' unsaved edits went) are shown whole in the window's rows.
-pub fn open(file: HexFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outcome> {
+/// copies' unsaved edits went) are shown whole in the window's rows. `folder`: the browser its
+/// last Esc opens on the file's folder (M40-esc, `--hex`).
+pub fn open(
+    file: HexFile,
+    hooks: &Hooks,
+    notices: Vec<String>,
+    folder: Option<super::image::walk::Folder>,
+) -> Result<Outcome> {
     let mut doc = HexDoc::of(&file);
     let (cursor, waiting) = apply_state(&mut doc, hooks)?;
     if hooks.autosave {
@@ -1289,6 +1295,10 @@ pub fn open(file: HexFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outcom
         return autosave(file, &mut doc, hooks);
     }
     let title = file.origin.display();
+    let (abs, host) = (
+        file.origin.abs.clone(),
+        file.origin.label().map(str::to_string),
+    );
     if !file.can_replace() {
         eprintln!("sopen: {CANNOT_REPLACE}");
     }
@@ -1307,11 +1317,36 @@ pub fn open(file: HexFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outcom
     window.shoot_loading = hooks.state.loading;
     window.save_as_hook = save_as_hook();
     window.scripted = hooks.screenshot.is_some();
-    let run = super::run_window(&title, WINDOW, window, hooks);
+    let (run, browsed) = match folder {
+        Some(folder) => {
+            let (walking, settles) = own(window, abs, host, hooks, folder);
+            let run = super::run_window(&title, WINDOW, walking, hooks);
+            (run, super::image::walk::settle_all(&settles, true))
+        }
+        None => (
+            super::run_window(&title, WINDOW, window, hooks),
+            Outcome::default(),
+        ),
+    };
     finish(&leftover, &outcome);
     run?;
-    let outcome = outcome.lock().unwrap().clone();
+    let mut outcome = outcome.lock().unwrap().clone();
+    outcome.merge(browsed);
     Ok(outcome)
+}
+
+/// The hex window of its own on `abs` (on `host`; `None`: this machine), its last Esc opening
+/// the browser on the file's folder through `folder` (M40-esc): a walk with no step. Its own
+/// writes end as before ([`finish`]); the browser's, with the walk's settles.
+fn own(
+    window: HexWindow,
+    abs: String,
+    host: Option<String>,
+    hooks: &Hooks,
+    folder: super::image::walk::Folder,
+) -> (super::image::walk::Walking, super::image::walk::Settles) {
+    let walk = super::image::walk::Walk::still(host, hooks.clone(), folder);
+    super::image::walk::Walking::new(Box::new(window), abs, walk, Box::new(|_| None))
 }
 
 /// The hex window for a file the binary dialog opened (the same window switches to it).

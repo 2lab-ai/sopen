@@ -557,7 +557,10 @@ too, where F3 closes it as ⌘W does.
   viewer goes only once it says yes; Esc then shows the list with the bar where it was, and
   closing the window closes it. Cancel keeps the viewer. A save or export still running when a
   viewer goes is waited for before sopen exits, its result printed, as its own window's opener
-  does. An opening still running when the window closes is stopped.
+  does. An opening still running when the window closes is stopped. A window of its own — the
+  image, media or `--hex` window `sopen <file>` opens — goes through the same close question on
+  the Esc nothing else takes and then becomes the file browser on the file's folder, the bar on the
+  file (08 §4a, M40-esc); the editor `sopen <text file>` starts still ends xtools on Esc (12 E33).
 - F4 in a viewer edits its file in xtools's editor at the viewer's place (12 §6.2), and Esc
   comes back to the viewer (with a selection shown, the first Esc only ends it, 12 E41); Shift+F4
   opens it in the external editor, the viewer staying.

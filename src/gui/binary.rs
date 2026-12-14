@@ -1548,7 +1548,8 @@ impl FileOutcome {
 /// A file sopen has no window for, or any file with `--hex` (spec §6a): the dialog — the hex
 /// window (the default) or Save to… — or, with `--hex` or `SOPEN_CHOICE`, that answer without
 /// it. With no display the local copy's path is printed, as before the dialog existed. `run`
-/// shows the dialog window ([`run_on_screen`]; tests drive it instead).
+/// shows the dialog window ([`run_on_screen`]; tests drive it instead). `folder`: the browser the
+/// hex window `--hex` opens turns into on its last Esc (M40-esc); the dialog keeps its Esc.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::print_stdout)] // The binary route (`main.rs`'s `open_binary`): never under the TUI.
 pub fn open_file(
@@ -1560,6 +1561,7 @@ pub fn open_file(
     meter: &mut dyn Meter,
     chooser: Box<dyn Chooser>,
     run: &mut dyn FnMut(BinaryWindow) -> Result<()>,
+    folder: Option<super::image::walk::Folder>,
 ) -> Result<FileOutcome> {
     let choice = if hex_flag {
         Some(Choice::Hex)
@@ -1645,7 +1647,7 @@ pub fn open_file(
         Some(Choice::Hex) if hex_flag || hooks.autosave => {
             let opened = source.open_hex(&mut |_, _| {})?;
             out.fetch_ms = opened.fetch_ms;
-            out.hex(hex::open(opened.file, hooks, opened.notices)?);
+            out.hex(hex::open(opened.file, hooks, opened.notices, folder)?);
         }
         // The dialog; with SOPEN_CHOICE=hex already answered (the hex window is opened at once,
         // in the dialog's window, which then becomes it: a remote file as a stream).

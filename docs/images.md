@@ -30,7 +30,7 @@ it, dragging inside moves it), then:
 | `⌘X` | cut: copy the rectangle, then fill it with the background colour; the rest of the picture is untouched |
 | `⌘V` | paste into the rectangle: a picture as the toolbar's **Paste** choice says (**Stretch**, the default, to the rectangle's size; **Fit** keeps its aspect, centred, the rest in the background colour; **1:1** unscaled at the rectangle's top-left, cut off at its edges), text in the **Text** colour, wrapped to the rectangle's width and as large as fits. With no rectangle a picture goes 1:1 at the top-left, text at the top-left in letters a tenth of the image's height, and what was pasted becomes the rectangle |
 | `R` / `L` | turn the picture 90° clockwise / counter-clockwise — an edit (unsaved, undoable, kept); the status row says `90°`, `180°` or `270°`; turned back (`R` then `L`, four `R`) it is the file again. A rectangle drawn before goes |
-| `Esc` | clear the rectangle |
+| `Esc` | leave full screen; else clear the rectangle; else, in a window of its own (`sopen <image>`), the window becomes the file browser on the image's folder, the bar on the image (unsaved edits ask first; a remote image's folder is listed on its host) |
 | `⌘Z` / `⇧⌘Z` (Ctrl on Linux) | undo / redo |
 | `⌘S` or `F5` | Save: the original is first backed up locally (path printed), then overwritten in place in the same format (PNG, WebP, BMP, TIFF lossless; JPEG quality 95). A server without `posix-rename@openssh.com` cannot replace a file safely: Save is off there, Save copy works. While it runs nothing is edited; `Esc` stops it before the original is replaced |
 | `⇧⌘S` | Save copy: `<name>.edited.<ext>` next to the original |

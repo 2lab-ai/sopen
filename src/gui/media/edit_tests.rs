@@ -1012,7 +1012,7 @@ fn the_state_hook_edits_and_saves_without_a_window() {
     };
     let cache = tmp.path().join("cache");
     let state = tmp.path().join("state");
-    let outcome = open(origin, &path, &cache, &state, &hooks, Vec::new()).unwrap();
+    let outcome = open(origin, &path, &cache, &state, &hooks, Vec::new(), None).unwrap();
     assert!(outcome.saved);
     assert_eq!(order(&path), [1760, 440]);
     let probe = ffmpeg::probe(&tools, &path).unwrap();

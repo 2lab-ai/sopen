@@ -924,7 +924,10 @@ the page and drop the queued keys.
   - Only a live stream gives way: a stream that changed or failed while the image was read is
     what failed, and that is said as before.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
-  the reader and keeps nothing. In the browser's preview (02 §4.3, M40) the bar leaving the file
+  the reader and keeps nothing — but in an image window of its own walking its folder, whose Esc
+  turns it into the file browser there (08 §4a, M40-esc): the window is then that browser's
+  preview of the file, its read stopped as a preview's below and read on from there. In the
+  browser's preview (02 §4.3, M40) the bar leaving the file
   stops the reader too — unless every byte is in — and keeps what it read: the bytes, the hash
   so far, the marks whose picture landed (one the stop cut short is made again) and the reader
   itself, whose window keeps what was fetched ahead of it in the cache (§3). The stop and the
@@ -1252,7 +1255,7 @@ None blocks a window before it shows.
 
 | Action | Reads | Progress | Cancel |
 |---|---|---|---|
-| Image decode (§7.3) | the whole file, Bulk reader, into memory | bytes / size, with previews | Esc, or closing: the reader stops, nothing is kept |
+| Image decode (§7.3) | the whole file, Bulk reader, into memory | bytes / size, with previews | Esc, or closing: the reader stops, nothing is kept (a window of its own's Esc: kept for the browser's preview it becomes, M40-esc) |
 | "Save to…" (§7.5) | the whole file into the private staging file | the dialog's bytes / size | Esc, Cancel and closing (before W8a: none) |
 | Waveform (§7.4) | every byte of an audio-only file, Bulk reader | the waveform fills in | closing kills the decoder and drops its reader |
 | Text Go to past the prefix (§7.2) | from the last mark to the line | `indexing… X of Y` | Esc |
