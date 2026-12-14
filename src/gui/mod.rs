@@ -124,6 +124,11 @@ impl Origin {
         self.fs.can_replace()
     }
 
+    /// `[user@]host` of a remote file, `None` for a local one.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
     /// Host label used in cache and backup paths (a remote labelled `local` apart from this
     /// machine: `cache::host_key`).
     pub fn host(&self) -> &str {
@@ -757,6 +762,18 @@ pub trait Window {
     /// preview again). The default has nothing to resume.
     fn resume_reading(&mut self) -> bool {
         false
+    }
+
+    /// Esc turns the window of its own into the file browser on its file's folder (M40-esc) —
+    /// at once, or once its close prompt was answered: a window that can be that browser's
+    /// preview of the file — an image's showing its file's picture and writing nothing (its
+    /// edits saved, or dropped by Discard) — becomes it now, so nothing it read is read again:
+    /// a preview as the browser makes one, a read still under way stopped and what it read kept
+    /// for the preview to read on from. `Some(stopped)`: it is one, `stopped` whether it stopped
+    /// a read. `None` (the default): it cannot be one — before its prompt, asked to close as
+    /// ever; after it, let go.
+    fn become_preview(&mut self) -> Option<bool> {
+        None
     }
 
     /// The window shows a file that has no place to be saved (`true`): a file at a revision or

@@ -134,3 +134,40 @@ fn a_replay_that_cannot_finish_applies_nothing() {
     assert_eq!(doc.img, before);
     assert!(!doc.dirty() && !doc.can_undo());
 }
+
+/// M40-esc's Discard of a window that lives on (`Doc::back_to_file`): Undo back to the file's
+/// picture — the file as opened, or as a Save left it — with what Redo had gone, and an edit
+/// after it journalled from the file; a line that no longer reaches the file (the history's
+/// bound) is left as it was.
+#[test]
+fn back_to_file_undoes_to_the_files_picture_or_leaves_the_line() {
+    let original = bytes_of(ImageFormat::Png);
+    let opened = Doc::decode(&original).unwrap();
+    // Two edits, back to the file as opened.
+    let mut doc = Doc::decode(&original).unwrap();
+    doc.pixelize([0, 0, 50, 50], 7).unwrap();
+    doc.crop([2, 3, 100, 70]).unwrap();
+    assert!(doc.back_to_file());
+    assert_eq!(doc.img, opened.img, "the file's picture");
+    assert!(!doc.dirty() && !doc.can_redo(), "clean, nothing to redo");
+    // An edit after it is journalled from the file: that edit alone.
+    doc.pixelize([0, 0, 10, 10], 4).unwrap();
+    assert_eq!(doc.journal_edits().map(<[Edit]>::len), Some(1));
+    // A Save, an edit, back to the picture the Save wrote.
+    let mut doc = Doc::decode(&original).unwrap();
+    doc.crop([2, 3, 100, 70]).unwrap();
+    doc.mark_saved(doc.rev());
+    let saved = doc.img.clone();
+    doc.pixelize([0, 0, 50, 50], 7).unwrap();
+    assert!(doc.back_to_file());
+    assert_eq!(doc.img, saved, "the saved picture");
+    assert!(!doc.dirty());
+    // The history's bound passed: the file's picture is off the line — left as it was.
+    let mut doc = Doc::decode(&original).unwrap();
+    for _ in 0..=HISTORY_STEPS {
+        doc.pixelize([0, 0, 50, 50], 7).unwrap();
+    }
+    let (img, rev) = (doc.img.clone(), doc.rev());
+    assert!(!doc.back_to_file());
+    assert_eq!((doc.img == img, doc.rev()), (true, rev), "untouched");
+}

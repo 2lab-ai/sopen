@@ -1808,6 +1808,7 @@ impl Route {
                 (drive.take().expect("one window"))(&mut drv, &mut win);
                 Ok(())
             },
+            None,
         )
         .unwrap()
     }
@@ -1990,6 +1991,7 @@ fn w8a_the_hex_flag_streams_and_its_save_is_the_origins_first_use() {
         &mut NoMeter,
         Box::new(Picks(None, Arc::default())),
         &mut |_| panic!("no window with SOPEN_AUTOSAVE"),
+        None,
     )
     .unwrap();
     assert_eq!(out.action, Some("save"));
@@ -2372,6 +2374,7 @@ fn autosave_without_an_answer_is_an_error_not_a_window() {
         &mut NoMeter,
         Box::new(Picks(None, Arc::default())),
         &mut |_| panic!("a window was opened"),
+        None,
     )
     .unwrap_err();
     assert!(err.to_string().contains("need SOPEN_CHOICE=hex"), "{err}");

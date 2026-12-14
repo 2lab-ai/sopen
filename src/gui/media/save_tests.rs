@@ -1134,7 +1134,7 @@ fn an_autosave_keeps_no_journal_and_leaves_one_link() {
         let copy = tmp.path().join("copy.wav");
         std::fs::copy(&path, &copy).unwrap();
         let state = tmp.path().join("state");
-        let outcome = open(origin, &copy, &cache, &state, &hooks, Vec::new()).unwrap();
+        let outcome = open(origin, &copy, &cache, &state, &hooks, Vec::new(), None).unwrap();
         assert!(outcome.saved, "{side:?}");
         assert_eq!(order(&path), [1320, 1760, 440]);
         let edits = walk(&cache.join(".edits"));

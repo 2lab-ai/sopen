@@ -38,7 +38,7 @@ in as it is read. If no audio device can be opened the video plays silently and 
 | `Delete` / `Backspace` | remove the selection without keeping it |
 | `⌘V` | paste what was copied or cut at the playhead, or over the selection |
 | `M` | audio, mono file: Mono → Stereo — left and right are both the one channel (`M` again: mono); `M` alone, not `⇧M` (the mute) |
-| `Esc` | leave the span (`⇧F`), then full screen, then clear the crop rectangle, then the selection |
+| `Esc` | leave the span (`⇧F`), then full screen, then clear the crop rectangle, then the selection; then, in a window of its own (`sopen <video or sound>`), the window becomes the file browser on the file's folder, the bar on the file (unsaved edits ask first; playing stops) |
 | `⌘Z` / `⇧⌘Z` | undo / redo |
 | `⌘S` or `F5` | Save: the edit is rendered (video: H.264 + AAC; audio: its own codec) and written over the original in the same format — refused, nothing rendered, if the file changed since it was opened. The original is kept first: a local file as a local backup (path printed); a remote one on its own server, as a hidden hard link beside it (`.<name>.sopen-backup-<time>`, named in the result — not a copy: a program that still has the original open can change it; delete it when you no longer need it). Then the window plays the saved file. `Esc` stops a Save before the original is replaced |
 | `⌥⌘S` or `F7` | Save As: render the edit into a new file on this machine (never over an existing one) |

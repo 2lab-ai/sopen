@@ -71,6 +71,11 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
   a window sends Shift+3 as its digit key with Shift and the text, and a digit with Shift is no view
   key; a terminal sends the text alone). The table has no viewer row for a letter or for any of these
   keys (`keys.rs:616-624`), so none collides.
+- **Esc in a window of its own** (M40-esc, 08 §4a) is its window's too: after every Esc meaning the
+  window has (a dialog or prompt, the key help, a field, full screen and the span, a Save, an export,
+  the rectangle, the selection), the image, media and `--hex` windows `sopen <file>` opens become the
+  file browser on the file's folder, the bar on the file, its close prompt asked first. The table's
+  viewer row (Esc, F3: back to the list) is the browser's viewer's, unchanged.
 
 ## 3. Matching keys
 

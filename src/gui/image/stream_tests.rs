@@ -706,6 +706,393 @@ fn v14_a_progressive_jpeg_shows_its_thumbnail_then_the_whole_frame_coarse_and_es
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
+/// M40-esc: an image still loading in a window of its own walking its folder on its host — read
+/// through its stream, a quarter of it in — stops its read on Esc, and the window becomes the
+/// browser on the file's folder, the bar on it, instead of closing; the window is that file's
+/// preview there, what it read kept: the preview reads on, on the same stream, to the end of
+/// the file, asking for no range it had asked for before the Esc. The bar on another file lets
+/// the preview go, with its stream.
+#[test]
+fn esc_on_an_image_still_loading_stops_its_read_and_opens_its_folder() {
+    let file = png(3000, 2000, false);
+    let size = file.len() as u64;
+    let mut fx = fx(file);
+    let _ = fx.picture_by_a_quarter();
+    let buffer = fx.win.load.progress().buffer.clone();
+    assert!(buffer.upgrade().is_some(), "the file is being read");
+    let load = Arc::downgrade(&fx.win.load);
+    // Held by the window alone (and the switch around it): gone with it.
+    let alive = Arc::downgrade(&fx.win.failed);
+    // The browser's start: a folder here holding `m.img`, whatever folder it is asked for.
+    let shown = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(shown.path()).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    std::fs::write(format!("{dir}/m.img"), b"").unwrap();
+    std::fs::write(format!("{dir}/n.img"), b"").unwrap();
+    let asked: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let (seen, list, cache) = (asked.clone(), dir.clone(), shown.path().join("cache"));
+    let maker: walk::Folder = Arc::new(move |folder: &str, here: bool| {
+        seen.lock().unwrap().push((folder.to_string(), here));
+        let connect: crate::gui::browser::Connect =
+            Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
+        Ok(crate::gui::browser::Start {
+            fs: Box::new(LocalFs::new()),
+            connect,
+            label: None,
+            destination: None,
+            abs: list.clone(),
+            cache: cache.clone(),
+            state_dir: cache.join("state"),
+            launch: Arc::new(|abs: &str, _| Ok(format!("opened {abs}"))),
+            git: None,
+        })
+    });
+    let dial: crate::gui::browser::Connect = Arc::new(|| anyhow::bail!("no step in this test"));
+    let cache = shown.path().join("cache");
+    let walk = walk::Walk::remote(dial, "host".into(), cache, Hooks::default());
+    let walk = walk.with_folder(Some(maker));
+    // The read so far: the preview reads on from at least here.
+    let stop = fx.loaded();
+    let Fx {
+        win,
+        mut drv,
+        mut engine,
+        control,
+        ..
+    } = fx;
+    let OwnHost {
+        window, settles, ..
+    } = own_host(win, &Hooks::default(), Some(walk));
+    let Own::Walking(mut w) = window else {
+        panic!("a walk given: the window walks its folder");
+    };
+    drv.as_shell();
+    let sent = control.sent().len();
+    drv.key(&mut *w, Key::Escape, Modifiers::NONE);
+    // Passes, and the replies on their way, until the browser is on screen and its preview has
+    // asked for the file's last byte.
+    let reaches_the_end = |control: &FakeControl| {
+        control.sent()[sent..]
+            .iter()
+            .any(|s| matches!(s.asked, Asked::Read { off, len } if off + u64::from(len) >= size))
+    };
+    let began = Instant::now();
+    let done = |w: &walk::Walking| w.browsing().is_some() && w.ready() && reaches_the_end(&control);
+    while !done(&w) {
+        assert!(!drv.window_closed, "Esc closed the window");
+        assert!(
+            began.elapsed() < HANG,
+            "the browser never read on to the end"
+        );
+        drv.idle(&mut *w, 1);
+        engine.pump();
+        if engine.transport().map_or(0, |r| r.pending()) > 0 {
+            let _ = engine.step(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let bar = Some("m.img".to_string());
+    assert_eq!(w.browsing(), Some((dir.clone(), bar, false)));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [("/".to_string(), false)],
+        "its host's"
+    );
+    let ranges = |sent: &[crate::remote::SentRecord]| -> Vec<(u64, u64)> {
+        (sent.iter())
+            .filter_map(|s| match s.asked {
+                Asked::Read { off, len } => Some((off, off + u64::from(len))),
+                _ => None,
+            })
+            .collect()
+    };
+    let all = control.sent();
+    let (before, after) = (ranges(&all[..sent]), ranges(&all[sent..]));
+    assert!(
+        after.iter().all(|(off, _)| *off >= stop),
+        "read again below the stop at {stop}: {after:?}"
+    );
+    let again: Vec<_> = (after.iter())
+        .filter(|(a, b)| before.iter().any(|(c, d)| a < d && c < b))
+        .collect();
+    assert!(again.is_empty(), "asked for again: {again:?}");
+    assert!(load.upgrade().is_none(), "the stopped loader is gone");
+    assert!(alive.upgrade().is_some(), "the preview is the window");
+    // The bar on n.img: once the side shows it, the preview — the window and its stream — goes.
+    drv.key(&mut *w, Key::ArrowDown, Modifiers::NONE);
+    let began = Instant::now();
+    while alive.upgrade().is_some() {
+        assert!(began.elapsed() < HANG, "the preview was kept");
+        drv.idle(&mut *w, 1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(w.browsing().and_then(|b| b.1).as_deref(), Some("n.img"));
+    assert!(!drv.window_closed);
+    drop(w);
+    let _ = walk::settle_all(&settles, true);
+    assert!(buffer.upgrade().is_none(), "the bytes read are still held");
+}
+
+/// An image of its own on the Fake's stream, walking its folder on its host, about to be handed
+/// to the browser by Esc (M40-esc): the browser lists `dir`, a folder here holding `names`
+/// (empty files), whatever folder the walk asks for.
+struct HandOver {
+    w: Box<walk::Walking>,
+    settles: walk::Settles,
+    drv: Driver,
+    engine: Engine,
+    /// Held by the window alone (and the switch around it): gone with it.
+    alive: std::sync::Weak<Mutex<Option<String>>>,
+    /// The buffer the file is read into: gone once its loader has ended.
+    buffer: std::sync::Weak<RwLock<Vec<u8>>>,
+    dir: String,
+    _shown: tempfile::TempDir,
+}
+
+fn handed(fx: Fx, hooks: &Hooks, names: &[&str]) -> HandOver {
+    let alive = Arc::downgrade(&fx.win.failed);
+    let buffer = fx.win.load.progress().buffer.clone();
+    let shown = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(shown.path()).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    for name in names {
+        std::fs::write(format!("{dir}/{name}"), b"").unwrap();
+    }
+    let (list, cache) = (dir.clone(), shown.path().join("cache"));
+    let maker: walk::Folder = Arc::new(move |_: &str, _| {
+        let connect: crate::gui::browser::Connect =
+            Arc::new(|| Ok(Box::new(LocalFs::new()) as Box<dyn RemoteFs + Send>));
+        Ok(crate::gui::browser::Start {
+            fs: Box::new(LocalFs::new()),
+            connect,
+            label: None,
+            destination: None,
+            abs: list.clone(),
+            cache: cache.clone(),
+            state_dir: cache.join("state"),
+            launch: Arc::new(|abs: &str, _| Ok(format!("opened {abs}"))),
+            git: None,
+        })
+    });
+    let dial: crate::gui::browser::Connect = Arc::new(|| anyhow::bail!("no step in this test"));
+    let walk = walk::Walk::remote(
+        dial,
+        "host".into(),
+        shown.path().join("cache"),
+        hooks.clone(),
+    );
+    let walk = walk.with_folder(Some(maker));
+    let Fx {
+        win, drv, engine, ..
+    } = fx;
+    let OwnHost {
+        window, settles, ..
+    } = own_host(win, hooks, Some(walk));
+    let Own::Walking(w) = window else {
+        panic!("a walk given: the window walks its folder");
+    };
+    let mut handed = HandOver {
+        w,
+        settles,
+        drv,
+        engine,
+        alive,
+        buffer,
+        dir,
+        _shown: shown,
+    };
+    handed.drv.as_shell();
+    handed
+}
+
+impl HandOver {
+    /// A pass, and one reply if one is on its way.
+    fn pass(&mut self) {
+        self.drv.idle(&mut *self.w, 1);
+        self.engine.pump();
+        if self.engine.transport().map_or(0, |r| r.pending()) > 0 {
+            let _ = self.engine.step(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    /// Passes until `done`, or the window closed.
+    fn until(&mut self, what: &str, done: impl Fn(&HandOver) -> bool) {
+        let began = Instant::now();
+        while !done(self) && !self.drv.window_closed {
+            assert!(began.elapsed() < HANG, "{what}: not within {HANG:?}");
+            self.pass();
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        self.drv.key(&mut *self.w, key, Modifiers::NONE);
+    }
+
+    /// The preview's loader has read the file and ended, and some passes went by for the window
+    /// to take what it made.
+    fn until_loaded(&mut self) {
+        self.until("the browser, its preview loaded", |h| {
+            h.w.browsing().is_some() && h.buffer.upgrade().is_none()
+        });
+        for _ in 0..30 {
+            self.pass();
+        }
+    }
+
+    fn says(&self, needle: &str) -> bool {
+        (self.drv.texts().iter()).any(|(_, _, t)| t.contains(needle))
+    }
+
+    fn end(self) {
+        let HandOver { w, settles, .. } = self;
+        drop(w);
+        let _ = walk::settle_all(&settles, true);
+    }
+}
+
+/// The run's `SOPEN_STATE` as hooks: `ops` and nothing else.
+fn state_of(ops: Vec<crate::gui::Op>) -> Hooks {
+    Hooks {
+        state: crate::gui::State {
+            ops,
+            ..Default::default()
+        },
+        ..Hooks::default()
+    }
+}
+
+/// M40-esc: an image still loading, handed to the browser as its file's preview, is a preview as
+/// the browser makes one — the run's state is not played into it (`op=crop` with no rectangle
+/// would fail there, and a failure must not close the browser's window).
+#[test]
+fn a_loading_hand_over_plays_none_of_the_runs_state() {
+    let hooks = state_of(vec![crate::gui::Op::Crop]);
+    let mut fx = fx_of(
+        FakeFile::bytes(png(3000, 2000, false)),
+        &hooks,
+        probe::BUDGET,
+    );
+    let _ = fx.picture_by_a_quarter();
+    let mut h = handed(fx, &hooks, &["m.img"]);
+    h.key(Key::Escape);
+    h.until_loaded();
+    assert!(!h.drv.window_closed, "the browser's window closed");
+    assert!(h
+        .w
+        .browsing()
+        .is_some_and(|(_, bar, _)| bar.as_deref() == Some("m.img")));
+    h.end();
+}
+
+/// M40-esc: an image still loading, handed over, then Enter on its preview: the viewer holds no
+/// edit of the run's state (`op=r` would be one) — it closes without asking.
+#[test]
+fn a_loading_hand_over_brings_no_state_into_the_viewer() {
+    let hooks = state_of(vec![crate::gui::Op::TurnRight]);
+    let mut fx = fx_of(
+        FakeFile::bytes(png(3000, 2000, false)),
+        &hooks,
+        probe::BUDGET,
+    );
+    let _ = fx.picture_by_a_quarter();
+    let mut h = handed(fx, &hooks, &["m.img"]);
+    h.key(Key::Escape);
+    h.until_loaded();
+    h.key(Key::Enter);
+    h.until("the viewer", |h| {
+        h.w.browsing().is_some_and(|(_, _, viewer)| viewer) && h.w.ready()
+    });
+    assert!(h.w.close_requested(), "a prompt for an edit nobody made");
+    h.end();
+}
+
+/// M40-esc: a preview given before its picture's header is known never resizes the browser's
+/// window when the header comes (a window of its own sizes itself to its picture).
+#[test]
+fn a_preview_handed_over_before_its_header_keeps_the_windows_size() {
+    let fx = fx(png(3000, 2000, false));
+    let mut h = handed(fx, &Hooks::default(), &["m.img"]);
+    h.pass();
+    h.key(Key::Escape);
+    h.until("the browser", |h| h.w.browsing().is_some());
+    let _ = h.drv.take_viewport_commands();
+    h.until_loaded();
+    let resized: Vec<_> = (h.drv.take_viewport_commands().into_iter())
+        .filter(|c| matches!(c, egui::ViewportCommand::InnerSize(_)))
+        .collect();
+    assert!(
+        resized.is_empty(),
+        "the browser's window resized: {resized:?}"
+    );
+    h.end();
+}
+
+/// M40-esc: a preview given whose file does not decode — still loading at Esc — shows its
+/// failure on the side's info card; the browser's window stays.
+#[test]
+fn a_handed_over_preview_that_fails_shows_its_card() {
+    let mut h = handed(fx(png_claiming(300, 200)), &Hooks::default(), &["m.img"]);
+    h.key(Key::Escape);
+    h.until("the card", |h| {
+        h.w.browsing().is_some() && h.w.preview_card()
+    });
+    assert!(!h.drv.window_closed, "the browser's window closed");
+    h.end();
+}
+
+/// M40-esc: Esc on an image whose file is gone from its folder by then: the browser's listing
+/// has no such file, so the window given as its preview is let go — its stream with it — and the
+/// status row says so plainly (no `SOPEN_STATE` asked for the bar).
+#[test]
+fn a_preview_given_for_a_file_gone_is_let_go_at_the_listing() {
+    let mut fx = fx(png(3000, 2000, false));
+    let _ = fx.picture_by_a_quarter();
+    let mut h = handed(fx, &Hooks::default(), &[]);
+    h.key(Key::Escape);
+    h.until("the window let go", |h| {
+        h.w.browsing().is_some() && h.alive.upgrade().is_none()
+    });
+    assert!(!h.drv.window_closed);
+    h.pass();
+    assert!(!h.says("SOPEN_STATE"), "the status names a hook nobody set");
+    assert!(
+        h.says("m.img is no longer in"),
+        "the status says nothing of it"
+    );
+    let _ = &h.dir;
+    h.end();
+}
+
+/// M40-esc: a preview's failure never closes the window it is drawn in — its host shows it on
+/// the info card — whatever path fails it.
+#[test]
+fn a_previews_failure_never_closes_its_window() {
+    let mut fx = fx(png(64, 48, false));
+    fx.win.set_preview(true);
+    let ctx = fx.drv.ctx.clone();
+    fx.win.fail(&ctx, "it broke".to_string());
+    fx.drv.idle(&mut fx.win, 2);
+    assert!(!fx.drv.closed(), "the window it is drawn in closed");
+    assert_eq!(fx.win.failure().as_deref(), Some("it broke"));
+}
+
+/// M40-esc: Esc on an image whose folder cannot be listed by then: the window given as its
+/// preview is let go — its stream with it — at the failed listing.
+#[test]
+fn a_preview_given_in_a_folder_that_cannot_be_listed_is_let_go() {
+    let mut fx = fx(png(3000, 2000, false));
+    let _ = fx.picture_by_a_quarter();
+    let mut h = handed(fx, &Hooks::default(), &[]);
+    std::fs::remove_dir(&h.dir).unwrap();
+    h.key(Key::Escape);
+    h.until("the window let go", |h| {
+        h.w.browsing().is_some() && h.alive.upgrade().is_none()
+    });
+    assert!(!h.drv.window_closed);
+    h.end();
+}
+
 /// V14: a 3000×2000 plain PNG shows at least 10 % of its rows by 25 % fetched.
 #[test]
 fn v14_a_plain_png_shows_its_rows_so_far() {

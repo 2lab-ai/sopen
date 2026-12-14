@@ -608,6 +608,29 @@ fn pl_step_the_typed_keys_ask_the_host() {
     assert_eq!(win.plays, 0, "nothing played");
 }
 
+/// M40-esc: F1's Esc line in the media window of its own says its last Esc — the file browser
+/// on its folder — after what Esc does first; hosted, the browser's help says its Esc.
+#[test]
+fn the_help_says_the_last_esc_opens_the_folder() {
+    let esc = |video: bool, one: bool| {
+        (key_lines(video, one).into_iter())
+            .find(|(k, _)| k == "Esc")
+            .map(|(_, w)| w)
+    };
+    for video in [true, false] {
+        let said = esc(video, true).expect("the Esc line");
+        assert!(
+            said.starts_with("Leave full screen; else stop the export"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("else the file browser on its folder, the bar on this file"),
+            "{said}"
+        );
+        assert_eq!(esc(video, false), None, "hosted");
+    }
+}
+
 /// F1's lines (17 §7 A8, one text in both backends): `< · >` and dropping a file — said to be
 /// the window's and not Wayland's — and Shift+L's names the selection's loop.
 #[test]

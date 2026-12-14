@@ -485,6 +485,14 @@ impl Trail {
         self.at = self.at.saturating_sub(1);
     }
 
+    /// What Redo had goes, as an edit cuts it.
+    fn cut(&mut self) {
+        if self.known() && self.ops.len() > self.at - self.first {
+            self.era += 1;
+            self.ops.truncate(self.at - self.first);
+        }
+    }
+
     fn redo(&mut self) {
         self.at += 1;
     }
@@ -1586,6 +1594,23 @@ impl Doc {
         true
     }
 
+    /// Its edits dropped, the window living on (M40-esc: the browser's preview of its file after
+    /// the close prompt's Discard): Undo back to the file's picture, where the line of edits still
+    /// holds it, and what Redo had goes — nothing decoded, nothing read. Whether it got there; a
+    /// line that does not reach the file (its history's bound, a Save of unknown outcome) is
+    /// left as it was.
+    pub fn back_to_file(&mut self) -> bool {
+        let on_line = self.undo.iter().any(|(_, shape)| *shape == Shape::FILE);
+        let reaches = self.shape == Shape::FILE || on_line;
+        if self.unknown || self.read_only.is_some() || !reaches {
+            return false;
+        }
+        while self.shape != Shape::FILE && self.undo() {}
+        self.redo.clear();
+        self.trail.cut();
+        true
+    }
+
     /// The current image encoded like the original: same format, PNG/WebP/BMP/TIFF lossless,
     /// JPEG quality 95, ICC profile and Exif kept where the format carries them.
     pub fn encode(&self) -> Result<Encoded> {
@@ -1941,10 +1966,22 @@ fn keys_hook() -> Result<std::collections::VecDeque<super::browser::Play>> {
 
 /// Opens the image: the window, or the windowless `SOPEN_AUTOSAVE` run.
 /// `notices` (where earlier copies' unsaved edits went) are shown whole in the window's rows.
-pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outcome> {
+/// `folder`: how a local image's window opens the browser on its folder on its last Esc
+/// (M40-esc).
+pub fn open(
+    file: ImageFile,
+    hooks: &Hooks,
+    notices: Vec<String>,
+    folder: Option<walk::Folder>,
+) -> Result<Outcome> {
+    // ← / → walk a local image's folder in this window (08 §4a).
+    let walk = (file.origin.is_local()).then(|| {
+        let walk = walk::Walk::local(file.cache_root.clone(), hooks.clone());
+        (file.origin.abs.clone(), walk.with_folder(folder))
+    });
     let (file, mut doc, notices) = match decoded_or_asking(file, hooks, notices, probe::BUDGET)? {
         Start::Decoded(parts) => *parts,
-        Start::Asking(window) => return run_streaming(*window, hooks, None),
+        Start::Asking(window) => return run_streaming(*window, hooks, walk.map(|(_, w)| w)),
     };
     let mut sel = Selection::default();
     let mut block = DEFAULT_BLOCK;
@@ -1962,8 +1999,6 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
     if !file.can_replace() {
         eprintln!("sopen: {CANNOT_REPLACE}");
     }
-    // ← / → walk a local image's folder in this window (08 §4a).
-    let walk = (file.origin.is_local()).then(|| (file.origin.abs.clone(), file.cache_root.clone()));
     let mut window = ImageWindow::new(file, doc, sel, block, notices);
     window.ask_close = hooks.state.ask_close;
     window.restore_first = hooks.state.restore;
@@ -1977,9 +2012,8 @@ pub fn open(file: ImageFile, hooks: &Hooks, notices: Vec<String>) -> Result<Outc
         (w as f32 + 2.0 * super::chrome::CELL.x).clamp(640.0, 1400.0),
         (h as f32 + 121.0).clamp(420.0, 940.0),
     ];
-    if let Some((abs, cache_root)) = walk {
+    if let Some((abs, walk)) = walk {
         let first = Box::new(move |wait| settle(&leftover, &journal_end, &outcome, wait));
-        let walk = walk::Walk::local(cache_root, hooks.clone());
         let (walking, settles) = walk::Walking::new(Box::new(window), abs, walk, first);
         let run = super::run_window(&title, size, walking, hooks);
         // Never exit with a write in flight without its outcome on the terminal, nor before
@@ -4663,6 +4697,27 @@ impl super::Window for ImageWindow {
         }
     }
 
+    /// Showing its file's picture and writing nothing — clean, a Save landed, or its edits
+    /// dropped by the close prompt's Discard (or kept by Save copy), Undo taking it back to the
+    /// file's picture with nothing decoded or read — it is the preview from now on (M40-esc): its
+    /// journal goes as a close takes it, the window living on (07 §3); its keys left unplayed,
+    /// and what it was told for its run or its close, go.
+    fn become_preview(&mut self) -> Option<bool> {
+        let busy = self.job.is_some() || self.queued.is_some() || self.saving_as.is_some();
+        // Edits nobody answered for are the close prompt's to ask about.
+        let asks = self.doc.unsaved() && !self.close_ok;
+        if busy || self.prompt || asks || (self.doc.dirty() && !self.doc.back_to_file()) {
+            return None;
+        }
+        if let Err(e) = self.keeper.remove() {
+            eprintln!("sopen: {e:#}");
+        }
+        (self.script, self.script_gap) = (Default::default(), 0);
+        (self.close_ok, self.ask_close, self.restore_first) = (false, false, false);
+        self.set_preview(true);
+        Some(false)
+    }
+
     fn close_requested(&mut self) -> bool {
         if self.close_ok || self.preview {
             return true;
@@ -4723,9 +4778,17 @@ fn turned_text(quarters: u8) -> String {
 }
 
 /// The image window's keys that are not F-keys, for its key help (F1, 08 §4a): the view's,
-/// the folder's arrows, the rectangle's. `one`: a window of its own (1 is 100 % there).
+/// the folder's arrows, the rectangle's. `one`: a window of its own (1 is 100 % there; its last
+/// Esc opens the folder, M40-esc).
 fn key_lines(one: bool) -> Vec<(String, String)> {
     let mut lines = zoom::key_lines(one);
+    let esc = match one {
+        true => {
+            "Leave full screen; else clear the rectangle; else the file browser on its folder, \
+             the bar on this image"
+        }
+        false => "Leave full screen; else clear the rectangle",
+    };
     lines.extend(
         [
             ("← →", "The folder's previous, next image (around the ends)"),
@@ -4738,7 +4801,7 @@ fn key_lines(one: bool) -> Vec<(String, String)> {
                 "R · L",
                 "Turn 90° clockwise · counter-clockwise (an edit; Save writes it)",
             ),
-            ("Esc", "Leave full screen; else clear the rectangle"),
+            ("Esc", esc),
         ]
         .map(|(k, w)| (k.to_string(), w.to_string())),
     );
@@ -5958,7 +6021,11 @@ impl Streaming {
     fn fail(&mut self, ctx: &egui::Context, why: String) {
         *self.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
         self.source = None;
-        super::request_close(ctx);
+        // A preview's failure is its host's to show (the info card, 02 §4.2): it never closes
+        // the window it is drawn in (M40-esc: a window of its own become one).
+        if !self.preview {
+            super::request_close(ctx);
+        }
     }
 
     /// Gives way to the hex window (06 §7.3): Hex view (`why` `None`), or a file that does not
@@ -6220,13 +6287,18 @@ impl Streaming {
             } else {
                 ui.visuals().warn_fg_color
             };
-            // In the browser's viewer Hex view is view 2, H its alias (08 §8).
+            // In the browser's viewer Hex view is view 2, H its alias (08 §8). In a window of
+            // its own walking its folder, Esc opens the folder (M40-esc).
             let keys = match (hex_view, self.in_viewer) {
-                (true, true) => "Continue (Enter) · Hex view (2) · Close (Esc)",
-                (true, false) => "Continue (Enter) · Hex view (H) · Close (Esc)",
-                (false, _) => "Continue (Enter) · Close (Esc)",
+                (true, true) => "Continue (Enter) · Hex view (2)",
+                (true, false) => "Continue (Enter) · Hex view (H)",
+                (false, _) => "Continue (Enter)",
             };
-            lines.push((format!("{} — {keys}", ask.line(physical)), color));
+            let esc = match walk::esc_to_folder(&ctx) {
+                true => "Folder (Esc)",
+                false => "Close (Esc)",
+            };
+            lines.push((format!("{} — {keys} · {esc}", ask.line(physical)), color));
         }
         if let Some(held) = &held {
             lines.push((held.clone(), ui.visuals().text_color()));
@@ -6258,8 +6330,10 @@ impl Streaming {
             }
             if leave {
                 self.kept.full = !self.kept.full;
-            } else if super::plain_key(&ctx, Key::Escape) {
-                // Esc stops the read and keeps nothing (06 §8).
+            } else if !walk::esc_to_folder(&ctx) && super::plain_key(&ctx, Key::Escape) {
+                // Esc stops the read and keeps nothing (06 §8). In a window of its own walking
+                // its folder Esc is left to the walk: the window becomes the browser's preview of
+                // the file there, its read stopped as a preview's, kept (M40-esc).
                 self.stop();
                 super::request_close(&ctx);
             }
@@ -6502,6 +6576,26 @@ impl super::Window for Streaming {
         }
         self.load = load;
         true
+    }
+
+    /// Its image, once it has one, decides; still loading, it is the preview now — its read,
+    /// stopped as a preview's is, kept for the preview to read on from (M40-esc). Not one that
+    /// failed, or gives way to the hex window.
+    fn become_preview(&mut self) -> Option<bool> {
+        let can = match &mut self.image {
+            Some(image) => image.become_preview().is_some(),
+            None => self.broken.is_none() && self.hex_opening.is_none() && self.failure().is_none(),
+        };
+        if !can {
+            return None;
+        }
+        // A preview as the browser makes one (`embed_stream_preview`): none of the run's hooks
+        // or keys, not a window of its own (it never sizes the window it is drawn in), and the
+        // `R` / `L` pressed while it loaded gone, as base's Esc kept nothing (06 §8).
+        (self.hooks, self.standalone, self.sized, self.turns) = (Hooks::default(), false, true, 0);
+        self.script.clear();
+        self.set_preview(true);
+        Some(self.stop_reading())
     }
 
     /// A file at a revision: the image window it becomes is told so (it has no save of its
@@ -6777,7 +6871,9 @@ impl Switching {
         match made {
             Ok(mut window) => {
                 super::Window::set_read_only(&mut window, read_only);
-                if self.hooks.window_size.is_none() {
+                // Hosted (M40-esc: the browser's viewer, after Enter on the preview it was
+                // given), the window is the host's: not resized.
+                if self.hooks.window_size.is_none() && !super::hosted(ctx) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                         super::hex::WINDOW.into(),
                     ));
@@ -6809,8 +6905,55 @@ impl super::Window for Switching {
             (None, Some(image)) => image.ui(ui),
             (None, None) => {}
         }
-        if self.hex.is_none() {
+        // A preview (M40-esc: the browser's, given this window) never gives way to the hex
+        // window here: its host's viewer does, on Enter.
+        let previewing = self.image.as_ref().is_some_and(|image| image.preview);
+        if self.hex.is_none() && !previewing {
             self.swap(&ctx);
+        }
+    }
+
+    // The browser Esc made of the window takes its image as its file's preview (M40-esc): the
+    // preview's hooks are the image's; the hex window it gave way to is never one.
+    fn become_preview(&mut self) -> Option<bool> {
+        let previews = match (&mut self.hex, &mut self.image) {
+            (None, Some(image)) => image.become_preview(),
+            _ => None,
+        };
+        // The hex window it may still give way to is made with none of the run's hooks either.
+        if previews.is_some() {
+            self.hooks = Hooks::default();
+        }
+        previews
+    }
+
+    fn set_preview(&mut self, on: bool) {
+        if let Some(image) = &mut self.image {
+            image.set_preview(on);
+        }
+    }
+
+    fn stop_reading(&mut self) -> bool {
+        self.image
+            .as_mut()
+            .is_some_and(|image| image.stop_reading())
+    }
+
+    fn resume_reading(&mut self) -> bool {
+        self.image
+            .as_mut()
+            .is_some_and(|image| image.resume_reading())
+    }
+
+    fn set_shown(&mut self, shown: bool) {
+        if let Some(image) = &mut self.image {
+            image.set_shown(shown);
+        }
+    }
+
+    fn set_in_viewer(&mut self, in_viewer: bool) {
+        if let Some(image) = &mut self.image {
+            image.set_in_viewer(in_viewer);
         }
     }
 

@@ -1398,6 +1398,38 @@ impl Preview {
         self.terminal
     }
 
+    /// An image's window of its own, given to the browser Esc made of it as its file's preview
+    /// (M40-esc, [`crate::gui::Window::become_preview`]): a preview already, made in a window;
+    /// `stopped`, its read was stopped and reads on once the bar is on its file
+    /// ([`Preview::resume_reading`]). Should its window find it cannot show the file, it is
+    /// `name`'s info card with the reason, as a streamed image's preview is.
+    pub fn given(embedded: Embedded, name: &str, stopped: bool) -> Self {
+        let card = Card {
+            name: name.to_string(),
+            kind: Some(Kind::Image),
+            size: None,
+            mtime: None,
+            link: None,
+            why: String::new(),
+            what: None,
+        };
+        Self {
+            embedded,
+            card: None,
+            // Held undrawn while the browser was made: told so, it is told again once drawn.
+            shown: false,
+            lease: None,
+            kind: Kind::Image,
+            page: PageSeen::default(),
+            shared: Shared::default(),
+            made_under: Pages::Source(None),
+            terminal: false,
+            when_failed: Some(card),
+            switch: None,
+            stopped,
+        }
+    }
+
     /// It is an image's preview, or an image's card ([`Previewed::image`]).
     pub fn image(&self) -> bool {
         self.kind == Kind::Image

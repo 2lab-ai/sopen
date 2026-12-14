@@ -113,9 +113,9 @@ pub(crate) const PLAYS_IN_THE_WINDOW: &str = "F12 plays it in the window";
 /// The media window's keys that are not F-keys, for its key help (F1, 08 §4a): a video's view
 /// keys first, then playback's — the player's of 17 §5 among them, each one a terminal delivers
 /// too, and dropping a file, which only a window gets (said so, and not on Wayland, where winit
-/// sends no dropped file). `one`: a window of its own (1 is 100 % there). One text in both
-/// backends (T27): Space's two meanings, a terminal's on a remote screen [`PLAYS_IN_THE_WINDOW`]
-/// (X7-video).
+/// sends no dropped file). `one`: a window of its own (1 is 100 % there; its last Esc opens the
+/// folder, M40-esc). One text in both backends (T27): Space's two meanings, a terminal's on a
+/// remote screen [`PLAYS_IN_THE_WINDOW`] (X7-video).
 fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
     // A sound's window moves between displays too (17 §4); a video's says so with its view.
     let mut lines = match video {
@@ -167,6 +167,16 @@ fn key_lines(video: bool, one: bool) -> Vec<(String, String)> {
         lines.push((
             "R · L".to_string(),
             "Turn the picture 90° clockwise · counter-clockwise (an edit; Save writes it)"
+                .to_string(),
+        ));
+    }
+    // A window of its own's last Esc opens the folder (M40-esc); hosted, the browser's help says
+    // its Esc.
+    if one {
+        lines.push((
+            "Esc".to_string(),
+            "Leave full screen; else stop the export or the Save, clear the rectangle, then the \
+             selection; else the file browser on its folder, the bar on this file"
                 .to_string(),
         ));
     }
@@ -1394,7 +1404,8 @@ fn apply_state(timeline: &mut Timeline, media: &Media, hooks: &Hooks) -> Result<
 /// Opens the media file: the window, or the windowless `SOPEN_AUTOEXPORT` / `SOPEN_AUTOSAVE`
 /// run. `notices` (where earlier copies' unsaved edits went) are shown whole in the window's
 /// rows. `state`: sopen's state folder, where the file's place is kept (17 §5's resume). A file
-/// on this machine walks its folder with `<` / `>` (17 §5).
+/// on this machine walks its folder with `<` / `>` (17 §5), and its last Esc opens the browser
+/// there through `folder` (M40-esc).
 pub fn open(
     origin: Origin,
     local: &Path,
@@ -1402,6 +1413,7 @@ pub fn open(
     state: &Path,
     hooks: &Hooks,
     notices: Vec<String>,
+    folder: Option<super::image::walk::Folder>,
 ) -> Result<Outcome> {
     let (_, name) = origin.parent();
     sweep(cache);
@@ -1409,8 +1421,10 @@ pub fn open(
     let shown = origin.display();
     let media = Media::unplanned(&ffmpeg::resolve()?, &Input::path(local), &name, &shown)?;
     let fresh = Fresh::new(Some(state.to_path_buf()), hooks);
-    let walk = (origin.is_local())
-        .then(|| super::image::walk::Walk::local_media(cache.to_path_buf(), hooks.clone()));
+    let walk = (origin.is_local()).then(|| {
+        super::image::walk::Walk::local_media(cache.to_path_buf(), hooks.clone())
+            .with_folder(folder)
+    });
     open_media(origin, media, cache, hooks, notices, (fresh, walk))
 }
 
