@@ -1806,9 +1806,11 @@ impl Browser {
                     self.list_errors[i] = Some(format!("{e:#}"));
                 }
                 // A folder that cannot be listed shows no file: a preview given for one goes,
-                // with its stream (M40-esc).
+                // with its stream, and the bar it asked for goes with the folder — the next
+                // folder listed (its parent, after Backspace) is not where it was (M40-esc).
                 if active {
                     self.preview.drop_given();
+                    (self.bar_first, self.bar_given) = (None, false);
                 }
                 // `edit=` (12 §11): a folder that cannot be listed may still hold a file that
                 // can be read — the command line's start opens it by its path.

@@ -2699,4 +2699,39 @@ mod tests {
         );
         assert_eq!(folders(&asked), [(dir, true)]);
     }
+
+    /// M40-esc: Esc on an image whose folder cannot be listed by then — the bar it asked for
+    /// belonged to that folder. Up to the parent (Backspace), which holds a file of the same
+    /// name: the bar is on the folder it came from, not on that file, and nothing says the file
+    /// "is no longer in" the parent.
+    #[test]
+    fn a_folder_that_cannot_be_listed_takes_its_bar_with_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, _asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let (mut w, _settles, mut drv) = walking(&dir, "2.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        let parent = crate::remote::split_parent(&dir).0.to_string();
+        std::fs::copy(format!("{dir}/2.png"), format!("{parent}/2.png")).unwrap();
+        let shut = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+        shut(0o000).unwrap();
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        drv.until(&mut w, 30, |w| w.browser.is_some() && w.ready());
+        drv.key(&mut w, Key::Backspace, Modifiers::NONE);
+        drv.until(&mut w, 30, |w| {
+            w.browsing().is_some_and(|(at, _, _)| at == parent) && w.ready()
+        });
+        drv.idle(&mut w, 2);
+        let (_, bar, _) = browsing(&w);
+        let gone = says(&drv, "is no longer in");
+        shut(0o755).unwrap();
+        assert_eq!(
+            bar.as_deref(),
+            Some("pics"),
+            "the bar went to the parent's file"
+        );
+        assert!(!gone, "said of a folder the file was never in");
+    }
 }
