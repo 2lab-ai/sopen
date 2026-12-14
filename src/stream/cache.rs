@@ -12,8 +12,8 @@ pub const BLOCK: u64 = 64 * 1024;
 /// RAM per stream: 1024 blocks.
 pub const CACHE_BYTES: u64 = 64 << 20;
 /// What the readers' protected windows may take together before each is scaled down. Each
-/// reader's readahead span past its read's end is spared on top, at most its `ahead` more; the
-/// bound ([`CACHE_BYTES`]) wins over both (06 §3).
+/// reader's readahead span past its read's end is spared on top, at most its `ahead` more plus a
+/// block for rounding; the bound ([`CACHE_BYTES`]) wins over both (06 §3).
 pub const PROTECTED_BYTES: u64 = 48 << 20;
 /// A scaled window never goes below these.
 pub const FLOOR_AHEAD: u64 = 256 << 10;
@@ -23,7 +23,8 @@ pub const FLOOR_BEHIND: u64 = 64 << 10;
 #[derive(Debug, Default, Clone)]
 pub struct Protect {
     /// The readers' `[cursor − behind, cursor + ahead]`, and each one's readahead span past the
-    /// read it asked for, `[end, end + ahead]` (06 §3).
+    /// read it asked for, `[end, end + ahead]` (06 §3) — in whole blocks, so a span spares up to a
+    /// block more than its bytes.
     pub windows: Vec<(u64, u64)>,
 }
 

@@ -5114,9 +5114,14 @@ struct Load {
     #[cfg(test)]
     linger: AtomicBool,
     /// Tests: 1, the read's last step waits before it counts (2 while it waits) until a stop's
-    /// look has been taken ([`Streaming::stop_reading`] lets it go).
+    /// look has been taken ([`Streaming::stop_reading`] lets it go); 3, it waits on past that look
+    /// until the test sets 0.
     #[cfg(test)]
     last_step: std::sync::atomic::AtomicU8,
+    /// Tests: 1, the loader waits once its read is whole, before the stop and the decode are
+    /// decided (2 while it waits), until the test sets 0.
+    #[cfg(test)]
+    decision: std::sync::atomic::AtomicU8,
 }
 
 impl Load {
@@ -5218,6 +5223,8 @@ impl Load {
             linger: AtomicBool::new(false),
             #[cfg(test)]
             last_step: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            decision: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -5384,6 +5391,9 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
     }
     let mut step = vec![0u8; READ_STEP];
     let mut at = bytes.read().unwrap_or_else(|p| p.into_inner()).len() as u64;
+    // What it has counts from the moment it has it: the stopped loader's last step may have
+    // landed after this one copied its count ([`Load::again`]), and a stop's look goes by it.
+    load.progress().loaded = at;
     while at < size {
         let want = READ_STEP.min((size - at) as usize);
         let n = match read_through(&mut reader, at, &mut step[..want], load) {
@@ -5422,7 +5432,7 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
                 .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
-            while load.last_step.load(Ordering::SeqCst) == 2 {
+            while load.last_step.load(Ordering::SeqCst) >= 2 {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -5435,6 +5445,16 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
         }
         if let Some(header) = header.as_ref().filter(|h| reached && h.has_partials()) {
             sketch(header, at, &bytes, load);
+        }
+    }
+    #[cfg(test)]
+    if load
+        .decision
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        while load.decision.load(Ordering::SeqCst) == 2 {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     // A picture still being made reads the bytes: it ends first.

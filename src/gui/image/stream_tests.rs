@@ -1727,6 +1727,46 @@ fn a_stop_whose_look_came_before_the_last_step_keeps_every_byte() {
     assert_eq!(fx.fetched(), size);
 }
 
+/// M40 (the third review's must-fix): a loader made to read on while the stopped one's last step
+/// was still to count (its count copied short) takes every byte, and counts them as it takes
+/// them: a stop before its decode takes nothing, the file crosses once and the image comes.
+#[test]
+fn a_loader_that_takes_every_byte_counts_them_at_once() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.source.bound_cache(96);
+    let first = fx.win.load.clone();
+    first.last_step.store(1, Ordering::SeqCst);
+    fx.until("the last step, held", |_| {
+        first.last_step.load(Ordering::SeqCst) == 2
+    });
+    // Held past the stop's look, so the next loader copies a count short of the file.
+    first.last_step.store(3, Ordering::SeqCst);
+    assert!(fx.win.stop_reading(), "stopped: its look saw bytes missing");
+    assert!(
+        fx.win.resume_reading(),
+        "resumed before the last step counted"
+    );
+    let next = fx.win.load.clone();
+    assert!(next.progress().loaded < size, "its count copied short");
+    next.decision.store(1, Ordering::SeqCst);
+    first.last_step.store(0, Ordering::SeqCst);
+    fx.until("every byte taken, before the decision", |_| {
+        next.decision.load(Ordering::SeqCst) == 2
+    });
+    assert!(
+        !fx.win.stop_reading(),
+        "a stop with every byte in takes nothing"
+    );
+    next.decision.store(0, Ordering::SeqCst);
+    drop((first, next));
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert_eq!(asked_once(&fx), size, "the ranges asked: the file, once");
+    assert_eq!(fx.fetched(), size);
+}
+
 /// M40 (the second review's SF1): once every byte is in, a preview's stop is not taken — the decode
 /// is decided under the same lock — so its host's stop finds nothing to stop, and the image comes.
 #[test]
