@@ -467,11 +467,9 @@ impl Walking {
     /// image's with nothing to ask is that browser's preview of it: nothing it read is read
     /// again ([`super::super::Window::become_preview`]).
     fn esc(&mut self, ctx: &egui::Context) {
-        if let Some(stopped) = self.current.become_preview() {
-            self.leave_for_folder(ctx);
-            self.previews = Some(stopped);
-        } else if self.current.close_requested() {
-            self.leave_for_folder(ctx);
+        let previews = self.current.become_preview();
+        if previews.is_some() || self.current.close_requested() {
+            self.leave_for_folder(ctx, previews);
         } else {
             self.wait_for(After::Folder);
         }
@@ -480,7 +478,8 @@ impl Walking {
     /// The file on screen has left for its folder (M40-esc) — the one a step still reads, if
     /// one does: the browser's start is made on a worker (a remote one connects there), the
     /// window saying so meanwhile; the file is held undrawn, its player stopped, until it comes.
-    fn leave_for_folder(&mut self, ctx: &egui::Context) {
+    /// `previews`: the file became its preview there (`Window::become_preview`).
+    fn leave_for_folder(&mut self, ctx: &egui::Context, previews: Option<bool>) {
         let Some(folder) = self.walk.folder.clone() else {
             return;
         };
@@ -496,7 +495,7 @@ impl Walking {
         let mut viewer = std::mem::replace(&mut self.current, Box::new(Waiting::new(line)));
         viewer.set_shown(false);
         self.leaving = Some(viewer);
-        (self.after, self.previews) = (None, None);
+        (self.after, self.previews) = (None, previews);
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -615,7 +614,11 @@ impl Walking {
                 Ok(Ok(mut entries)) => {
                     panel::sort(&mut entries);
                     self.listed = Some(entries);
-                    self.go(ctx, delta);
+                    // An Esc pressed since, waiting on the close prompt, is the owner's last
+                    // word: the step is not taken in its place (M40-esc).
+                    if !matches!(self.after, Some(After::Folder)) {
+                        self.go(ctx, delta);
+                    }
                 }
                 Ok(Err(e)) => {
                     let line = format!("cannot list {}: {e:#}", self.dir());
@@ -672,6 +675,11 @@ impl Walking {
     /// folder, the entry under its bar, and whether a viewer is open in it.
     pub(crate) fn browsing(&self) -> Option<(String, Option<String>, bool)> {
         self.browser.as_ref().map(|browser| browser.on_screen())
+    }
+
+    /// Tests: the browser's side shows an info card for its preview.
+    pub(crate) fn preview_card(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| b.preview_card())
     }
 }
 
@@ -860,9 +868,12 @@ impl super::super::Window for Walking {
                 self.open(&ctx, abs, dropped);
                 false
             }
+            // As Esc's own way: a file that can be its preview there is (a Save landed, or
+            // Discard took it back to the file's picture).
             (true, Some(After::Folder)) => {
                 let ctx = ctx();
-                self.leave_for_folder(&ctx);
+                let previews = self.current.become_preview();
+                self.leave_for_folder(&ctx, previews);
                 false
             }
             (agreed, _) => agreed,
@@ -2169,7 +2180,8 @@ mod tests {
         drv.idle(&mut w, 1);
         drv.key(&mut w, Key::Escape, Modifiers::NONE);
         let began = std::time::Instant::now();
-        while !drv.window_closed && !(w.browser.is_some() && w.ready()) {
+        let went_on = |w: &Walking| w.browser.is_some() && w.ready();
+        while !drv.window_closed && !went_on(&w) {
             assert!(began.elapsed() < crate::gui::testkit::HANG, "never went on");
             drv.idle(&mut w, 1);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2351,6 +2363,7 @@ mod tests {
         );
         assert_eq!(meter.reads_of(&abs).len(), read, "the file fetched again");
         assert!(browsed.reads_of(&abs).is_empty(), "prepared again");
+        nothing_through(&browsed);
         // Read whole, the image holds no session: none of the walk's is left open.
         assert_eq!(meter.live.load(SeqCst), 0, "a session nothing uses");
         // Enter: the preview is the viewer, nothing read for it; an edit asks the viewer's close
@@ -2408,5 +2421,282 @@ mod tests {
         });
         drv.idle(&mut w, 10);
         assert_eq!(browsing(&w), (dir, Some("2.png".to_string()), false));
+    }
+
+    /// [`remote_image`]'s window: the walk, its settles, the driver, the window's meter, the
+    /// browser's (its preview prepared afresh would read through it) and the file's path.
+    struct RemoteImage {
+        w: Box<Walking>,
+        settles: Settles,
+        drv: Driver,
+        meter: Arc<crate::gui::testkit::Meter>,
+        browsed: Arc<crate::gui::testkit::Meter>,
+        abs: String,
+    }
+
+    /// The remote image `2.png` of [`folder`] in a window of its own as `sopen host:img` opens it
+    /// (over this machine's `sftp-server`), read whole. `None` without an `sftp-server`.
+    fn remote_image(tmp: &tempfile::TempDir, dir: &str) -> Option<RemoteImage> {
+        if SftpRemote::local_server().is_none() {
+            assert!(
+                std::env::var_os("SOPEN_REQUIRE_SFTP_SERVER").is_none(),
+                "SOPEN_REQUIRE_SFTP_SERVER is set but there is no sftp-server"
+            );
+            return None;
+        }
+        let cache = tmp.path().join("cache");
+        let server = || {
+            let server = SftpRemote::local_server().expect("sftp-server");
+            Ok(Box::new(server) as Box<dyn RemoteFs + Send>)
+        };
+        let meter = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let dial = meter.connect(server);
+        let browsed = crate::gui::testkit::Meter::new(u64::MAX, u64::MAX);
+        let (browser_dial, browser_cache) = (browsed.connect(server), cache.clone());
+        let maker: Folder = Arc::new(move |folder: &str, _| {
+            let mut start = start_on(folder, &browser_cache);
+            start.fs = browser_dial()?;
+            start.connect = browser_dial.clone();
+            start.label = Some("box".to_string());
+            Ok(start)
+        });
+        let abs = format!("{dir}/2.png");
+        let opened = super::super::super::streamed::standalone(
+            dial().unwrap(),
+            "box",
+            &abs,
+            Kind::Image,
+            0,
+            dial.clone(),
+        );
+        let Ok(super::super::super::streamed::Standalone::Image {
+            origin,
+            source,
+            switch,
+        }) = opened
+        else {
+            panic!("a remote image's stream");
+        };
+        let hooks = Hooks::default();
+        let input = Input::Stream(source);
+        let window = Streaming::new(input, origin, &cache, &hooks, Vec::new(), 1 << 30);
+        let window = window.unwrap().switching(Some(switch));
+        let walk = Walk::remote(dial, "box".to_string(), cache, hooks.clone());
+        let walk = walk.with_folder(Some(maker));
+        let OwnHost {
+            window, settles, ..
+        } = own_host(window, &hooks, Some(walk));
+        let Own::Walking(mut w) = window else {
+            panic!("a walk given: the window walks its folder");
+        };
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        until_shown(&mut drv, &mut w, "the image", |drv| {
+            drv.text_starting_with("24×24").is_some()
+        });
+        drv.until(&mut *w, 20, |w| w.ready());
+        Some(RemoteImage {
+            w,
+            settles,
+            drv,
+            meter,
+            browsed,
+            abs,
+        })
+    }
+
+    /// A rectangle twice as tall as it is wide over the picture on screen, cropped to: an edit
+    /// that changes the picture's shape.
+    fn crop_a_tall_strip(drv: &mut Driver, w: &mut Walking) {
+        let picture = *drv.pictures().first().expect("the picture");
+        let a = picture.left_top() + Vec2::splat(2.0);
+        let b = egui::pos2(picture.center().x, picture.bottom() - 2.0);
+        drv.drag(w, PointerButton::Primary, a, b);
+        drv.key(w, Key::C, Modifiers::NONE);
+        drv.until(w, 20, |w| w.ready());
+    }
+
+    /// The width over the height of the one picture the last pass drew.
+    fn shape_on_screen(drv: &Driver) -> f32 {
+        let pictures = drv.pictures();
+        assert_eq!(pictures.len(), 1, "one picture: {pictures:?}");
+        pictures[0].width() / pictures[0].height()
+    }
+
+    /// Nothing crossed the browser's connections: no stream read, no whole read, no kind sniff.
+    fn nothing_through(browsed: &crate::gui::testkit::Meter) {
+        assert_eq!(browsed.totals(), (0, 0, 0, 0), "read through the browser");
+        assert_eq!(browsed.heads.load(SeqCst), 0, "sniffed through the browser");
+    }
+
+    /// The preview handed over by a close prompt is a window as good as before: Enter makes it
+    /// the viewer, an edit there is kept in a journal (07 §3), and closing the window asks its
+    /// prompt first — Discard lets it close.
+    fn edit_in_the_viewer(drv: &mut Driver, w: &mut Walking, cache: &Path, abs: &str) {
+        drv.key(w, Key::Enter, Modifiers::NONE);
+        drv.until(w, 30, |w| {
+            w.browsing().is_some_and(|(_, _, v)| v) && w.ready()
+        });
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(1.0), picture.center());
+        drv.drag(w, PointerButton::Primary, a, b);
+        drv.key(w, Key::P, Modifiers::NONE);
+        drv.until(w, 20, |w| w.ready());
+        drv.key(w, Key::W, crate::gui::testkit::command(false));
+        until_labelled(drv, w, "Discard");
+        let journals = || super::super::edit_tests::journal_dirs_of(cache, "box", Path::new(abs));
+        let began = std::time::Instant::now();
+        while journals().is_empty() {
+            assert!(
+                began.elapsed() < crate::gui::testkit::HANG,
+                "the viewer's edit was never kept"
+            );
+            drv.idle(w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drv.click_text(w, "Discard");
+        until_closed(drv, w);
+    }
+
+    /// Passes until the browser is the window, its preview on screen, and a few more.
+    fn until_previewed(drv: &mut Driver, w: &mut Walking) {
+        drv.until(w, 60, |w| {
+            w.browser.as_ref().is_some_and(|b| b.preview_shown()) && w.ready()
+        });
+        for _ in 0..30 {
+            drv.idle(w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// M40-esc, Esc's close prompt answered Discard on a remote image read whole: the window is
+    /// the browser's preview of its file as read — the edit dropped, the picture the file's shape
+    /// again — and nothing of the file is read again, by the window or the browser.
+    #[test]
+    fn discard_at_escs_prompt_previews_the_file_as_read() {
+        let (tmp, dir) = folder();
+        let Some(RemoteImage {
+            mut w,
+            settles,
+            mut drv,
+            meter,
+            browsed,
+            abs,
+        }) = remote_image(&tmp, &dir)
+        else {
+            return;
+        };
+        let read = meter.reads_of(&abs).len();
+        crop_a_tall_strip(&mut drv, &mut w);
+        drv.key(&mut *w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut *w, "Discard");
+        until_previewed(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert!(browsed.reads_of(&abs).is_empty(), "prepared again");
+        assert_eq!(meter.reads_of(&abs).len(), read, "read again");
+        nothing_through(&browsed);
+        let shape = shape_on_screen(&drv);
+        assert!((shape - 1.0).abs() < 0.05, "not the file's square: {shape}");
+        edit_in_the_viewer(&mut drv, &mut w, &tmp.path().join("cache"), &abs);
+        drop(w);
+        let _ = settle_all(&settles, true);
+        assert_eq!(
+            image::open(&abs).unwrap().width(),
+            24,
+            "Discard: the file as it was"
+        );
+    }
+
+    /// M40-esc, Esc's close prompt answered Save on a remote image read whole: once the Save has
+    /// landed the window is the browser's preview of the file it saved, and nothing of the file is
+    /// read again for it.
+    #[test]
+    fn save_at_escs_prompt_previews_the_saved_file() {
+        let (tmp, dir) = folder();
+        let Some(RemoteImage {
+            mut w,
+            settles,
+            mut drv,
+            meter,
+            browsed,
+            abs,
+        }) = remote_image(&tmp, &dir)
+        else {
+            return;
+        };
+        let read = meter.reads_of(&abs).len();
+        crop_a_tall_strip(&mut drv, &mut w);
+        drv.key(&mut *w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text_on_top(&mut *w, "Save");
+        until_previewed(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("2.png".to_string()), false)
+        );
+        assert!(browsed.reads_of(&abs).is_empty(), "prepared again");
+        assert_eq!(meter.reads_of(&abs).len(), read, "read again");
+        let saved = image::open(&abs).unwrap();
+        assert!(saved.width() < saved.height(), "saved cropped");
+        let shape = shape_on_screen(&drv);
+        let file = saved.width() as f32 / saved.height() as f32;
+        assert!(
+            (shape - file).abs() < 0.05,
+            "not the saved file's: {shape} vs {file}"
+        );
+        nothing_through(&browsed);
+        edit_in_the_viewer(&mut drv, &mut w, &tmp.path().join("cache"), &abs);
+        drop(w);
+        let _ = settle_all(&settles, true);
+    }
+
+    /// M40-esc: Esc on an edited image while the first `→`'s listing is still on its way: once
+    /// the listing comes, the step does not take the place of the folder Esc asked for — Discard
+    /// opens the folder, not the next image.
+    #[test]
+    fn a_late_listing_leaves_the_folder_esc_asked_for() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, asked) = folder_maker(&cache);
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        walk.list = Arc::new(move |dir| {
+            let _ = gate.lock().unwrap().recv();
+            LocalFs::new().list_entries(dir)
+        });
+        let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
+        drv.until(&mut w, 20, |w| w.ready());
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
+        drv.drag(&mut w, PointerButton::Primary, a, b);
+        drv.key(&mut w, Key::C, Modifiers::NONE);
+        drv.until(&mut w, 20, |w| w.ready());
+        drv.key(&mut w, Key::ArrowRight, Modifiers::NONE);
+        assert!(matches!(w.pending, Some(Pending::Listing(..))), "listing");
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        go.send(()).unwrap();
+        drv.until(&mut w, 20, |w| w.pending.is_none());
+        drv.idle(&mut w, 2);
+        drv.click_text(&mut w, "Discard");
+        let began = std::time::Instant::now();
+        let stepped = |w: &Walking| w.ready() && name(w) != "1.png";
+        while w.browser.is_none() && !stepped(&w) {
+            assert!(began.elapsed() < crate::gui::testkit::HANG, "nothing came");
+            drv.idle(&mut w, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(name(&w), "1.png", "stepped instead of the folder");
+        until_browsing(&mut drv, &mut w);
+        assert_eq!(
+            browsing(&w),
+            (dir.clone(), Some("1.png".to_string()), false)
+        );
+        assert_eq!(folders(&asked), [(dir, true)]);
     }
 }

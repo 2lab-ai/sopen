@@ -325,17 +325,26 @@ in the image and the video viewer (below); the displays and the player are PL-SP
   machine — the bar on the file (`bar=`: listed, not opened), titled after the folder, its size kept.
   The browser's start comes from a maker `main.rs` gives the walk (`walk::Folder`), on a worker: a
   remote one connects there while the window says `<host:/folder>: connecting…`; the file is held
-  undrawn, its player stopped, until the browser has its own connection. An image's window with
-  nothing to ask (`Window::become_preview`) is then that browser's preview of the file, with its
-  stream: nothing it read is fetched again — an image read whole previews with no new fetch; one
-  still loading has its read stopped as a preview's is (M40's `stop_reading`), what it read kept,
-  and reads on from that byte once the bar rests on it (`resume_reading`), 06 §8's "keeps nothing"
-  being a close's. Any other file (an edited image after its prompt, a video, a sound, the hex
-  window, a step still reading) is let go with its session, and its preview is made afresh — a
-  video's or a sound's reads the file again (M40-esc measured all of it: a 368 KiB MKV and a
-  31 KiB WAV over SFTP). A maker that fails says why in place, and Esc tries again. The image
-  still loading's memory line says `Folder (Esc)` there. Nothing of the run's state or
-  `SOPEN_KEYS` is given that browser. The binary dialog (and the hex window it becomes), the
+  undrawn, its player stopped, until the browser has its own connection. An image's window that
+  shows its file's picture and writes nothing (`Window::become_preview`) is then that browser's
+  preview of the file, with its stream: nothing it read is fetched again — an image read whole
+  previews with no new fetch; one still loading has its read stopped as a preview's is (M40's
+  `stop_reading`), what it read kept, and reads on from that byte once the bar rests on it
+  (`resume_reading`), 06 §8's "keeps nothing" being a close's. Through Esc's close prompt too: a
+  Save that landed hands over the picture it saved; Discard drops the edits by Undo back to the
+  file's picture (`Doc::back_to_file`: nothing decoded or read), where the window's bounded history
+  still holds it — else the window is let go and the preview made afresh. A handed-over window is
+  a preview as the browser makes one (`embed_stream_preview`): none of the run's `SOPEN_STATE` or
+  `SOPEN_KEYS`, never sizing the window, `R` / `L` pressed while it loaded dropped; a failure is
+  its info card, never a close of the browser's window; one whose file the listing does not show
+  (gone, or the folder cannot be listed) is let go with its stream, the status row saying
+  `<name> is no longer in <folder>`. Any other file (a video, a sound, the hex window, a step
+  still reading) is let go with its session, and its preview is made afresh — a video's or a
+  sound's reads the file again (M40-esc measured all of it: a 368 KiB MKV and a 31 KiB WAV over
+  SFTP). A first step's listing that lands while Esc's prompt is up does not take the folder's
+  place. A maker that fails says why in place, and Esc tries again. The image still loading's
+  memory line says `Folder (Esc)` there. Nothing of the run's state or `SOPEN_KEYS` is given that
+  browser. The binary dialog (and the hex window it becomes), the
   address window and the editor `sopen <text file>` starts keep their Esc — the editor's ends
   xtools (12 E33).
 

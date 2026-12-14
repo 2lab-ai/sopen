@@ -216,6 +216,12 @@ impl Host {
         (self.given, self.given_seen) = (Some((want, preview)), false);
     }
 
+    /// The file a preview was given for is not in its folder (it went, or the folder cannot be
+    /// listed): the preview goes, its stream with it.
+    pub fn drop_given(&mut self) {
+        self.given = None;
+    }
+
     /// The engine refused the preview's page (09 §4) since the last call: why. The preview shows
     /// the source in its place already.
     pub fn take_refused(&mut self) -> Option<crate::gui::web::Unavailable> {

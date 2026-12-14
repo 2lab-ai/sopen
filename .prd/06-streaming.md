@@ -926,7 +926,9 @@ the page and drop the queued keys.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
   the reader and keeps nothing — but in an image window of its own walking its folder, whose Esc
   turns it into the file browser there (08 §4a, M40-esc): the window is then that browser's
-  preview of the file, its read stopped as a preview's below and read on from there. In the
+  preview of the file, its read stopped as a preview's below and read on from there — a preview
+  as the browser makes one, so `R` / `L` pressed while it loaded are dropped at that Esc, as Esc
+  kept nothing before. In the
   browser's preview (02 §4.3, M40) the bar leaving the file
   stops the reader too — unless every byte is in — and keeps what it read: the bytes, the hash
   so far, the marks whose picture landed (one the stop cut short is made again) and the reader

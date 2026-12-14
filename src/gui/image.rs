@@ -485,6 +485,14 @@ impl Trail {
         self.at = self.at.saturating_sub(1);
     }
 
+    /// What Redo had goes, as an edit cuts it.
+    fn cut(&mut self) {
+        if self.known() && self.ops.len() > self.at - self.first {
+            self.era += 1;
+            self.ops.truncate(self.at - self.first);
+        }
+    }
+
     fn redo(&mut self) {
         self.at += 1;
     }
@@ -1583,6 +1591,23 @@ impl Doc {
             .push((std::mem::replace(&mut self.img, next), shape));
         self.trail.redo();
         self.rev += 1;
+        true
+    }
+
+    /// Its edits dropped, the window living on (M40-esc: the browser's preview of its file after
+    /// the close prompt's Discard): Undo back to the file's picture, where the line of edits still
+    /// holds it, and what Redo had goes — nothing decoded, nothing read. Whether it got there; a
+    /// line that does not reach the file (its history's bound, a Save of unknown outcome) is
+    /// left as it was.
+    pub fn back_to_file(&mut self) -> bool {
+        let on_line = self.undo.iter().any(|(_, shape)| *shape == Shape::FILE);
+        let reaches = self.shape == Shape::FILE || on_line;
+        if self.unknown || self.read_only.is_some() || !reaches {
+            return false;
+        }
+        while self.shape != Shape::FILE && self.undo() {}
+        self.redo.clear();
+        self.trail.cut();
         true
     }
 
@@ -4672,18 +4697,23 @@ impl super::Window for ImageWindow {
         }
     }
 
-    /// Clean and writing nothing, it is the preview from now on: its journal goes as a close
-    /// takes it, the window living on (07 §3), and its keys left unplayed go with its run
-    /// (M40-esc).
+    /// Showing its file's picture and writing nothing — clean, a Save landed, or its edits
+    /// dropped by the close prompt's Discard (or kept by Save copy), Undo taking it back to the
+    /// file's picture with nothing decoded or read — it is the preview from now on (M40-esc): its
+    /// journal goes as a close takes it, the window living on (07 §3); its keys left unplayed,
+    /// and what it was told for its run or its close, go.
     fn become_preview(&mut self) -> Option<bool> {
         let busy = self.job.is_some() || self.queued.is_some() || self.saving_as.is_some();
-        if self.doc.unsaved() || busy || self.prompt {
+        // Edits nobody answered for are the close prompt's to ask about.
+        let asks = self.doc.unsaved() && !self.close_ok;
+        if busy || self.prompt || asks || (self.doc.dirty() && !self.doc.back_to_file()) {
             return None;
         }
         if let Err(e) = self.keeper.remove() {
             eprintln!("sopen: {e:#}");
         }
         (self.script, self.script_gap) = (Default::default(), 0);
+        (self.close_ok, self.ask_close, self.restore_first) = (false, false, false);
         self.set_preview(true);
         Some(false)
     }
@@ -5991,7 +6021,11 @@ impl Streaming {
     fn fail(&mut self, ctx: &egui::Context, why: String) {
         *self.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
         self.source = None;
-        super::request_close(ctx);
+        // A preview's failure is its host's to show (the info card, 02 §4.2): it never closes
+        // the window it is drawn in (M40-esc: a window of its own become one).
+        if !self.preview {
+            super::request_close(ctx);
+        }
     }
 
     /// Gives way to the hex window (06 §7.3): Hex view (`why` `None`), or a file that does not
@@ -6555,6 +6589,10 @@ impl super::Window for Streaming {
         if !can {
             return None;
         }
+        // A preview as the browser makes one (`embed_stream_preview`): none of the run's hooks
+        // or keys, not a window of its own (it never sizes the window it is drawn in), and the
+        // `R` / `L` pressed while it loaded gone, as base's Esc kept nothing (06 §8).
+        (self.hooks, self.standalone, self.sized, self.turns) = (Hooks::default(), false, true, 0);
         self.script.clear();
         self.set_preview(true);
         Some(self.stop_reading())
@@ -6869,7 +6907,8 @@ impl super::Window for Switching {
         }
         // A preview (M40-esc: the browser's, given this window) never gives way to the hex
         // window here: its host's viewer does, on Enter.
-        if self.hex.is_none() && !self.image.as_ref().is_some_and(|image| image.preview) {
+        let previewing = self.image.as_ref().is_some_and(|image| image.preview);
+        if self.hex.is_none() && !previewing {
             self.swap(&ctx);
         }
     }
@@ -6877,10 +6916,15 @@ impl super::Window for Switching {
     // The browser Esc made of the window takes its image as its file's preview (M40-esc): the
     // preview's hooks are the image's; the hex window it gave way to is never one.
     fn become_preview(&mut self) -> Option<bool> {
-        match (&mut self.hex, &mut self.image) {
+        let previews = match (&mut self.hex, &mut self.image) {
             (None, Some(image)) => image.become_preview(),
             _ => None,
+        };
+        // The hex window it may still give way to is made with none of the run's hooks either.
+        if previews.is_some() {
+            self.hooks = Hooks::default();
         }
+        previews
     }
 
     fn set_preview(&mut self, on: bool) {

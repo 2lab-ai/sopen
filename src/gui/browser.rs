@@ -1033,6 +1033,9 @@ pub(crate) struct Browser {
     /// `SOPEN_STATE` `bar=NAME`: the bar goes on it once the folder is first listed, without
     /// opening it (a preview's receipt; 02 §9).
     bar_first: Option<String>,
+    /// `bar_first` is the file a window of its own turned into this browser showed (M40-esc,
+    /// [`Browser::bar_on`]), not `SOPEN_STATE`'s.
+    bar_given: bool,
     /// `SOPEN_STATE` `at=OFFSET`: where the first text viewer opened in this browser starts (the
     /// row that byte is in at the top) — the one `open=` opens, or else the first the owner
     /// opens; taken by it, so no later viewer gets it.
@@ -1236,6 +1239,7 @@ impl Browser {
             painted: false,
             open_first: None,
             bar_first: None,
+            bar_given: false,
             open_at: None,
             open_enc: None,
             open_loading: false,
@@ -1801,6 +1805,11 @@ impl Browser {
                 for i in panels {
                     self.list_errors[i] = Some(format!("{e:#}"));
                 }
+                // A folder that cannot be listed shows no file: a preview given for one goes,
+                // with its stream (M40-esc).
+                if active {
+                    self.preview.drop_given();
+                }
                 // `edit=` (12 §11): a folder that cannot be listed may still hold a file that
                 // can be read — the command line's start opens it by its path.
                 let unopened = active && self.open_first.is_none();
@@ -1868,6 +1877,12 @@ impl Browser {
                 // `edit=` (12 §11): an entry the listing does not show opens by its path; a
                 // read that finds nothing says why.
                 None if open == 2 => self.edit_start(ctx, crate::remote::join(&dir, &name)),
+                // The file the window showed went before the listing (M40-esc): the preview it
+                // was given goes, with its stream, and the status row says so plainly.
+                None if open == 0 && std::mem::take(&mut self.bar_given) => {
+                    self.status = Status::info(format!("{name} is no longer in {dir}"));
+                    self.preview.drop_given();
+                }
                 None => {
                     let key = ["bar", "open", "edit"][open];
                     self.status = Status::error(format!("SOPEN_STATE {key}: no {name} in {dir}"));
@@ -3566,7 +3581,7 @@ impl Browser {
     /// The bar goes on `name` once the folder is first listed, without opening it — as `bar=`
     /// does (02 §9), here for the browser a viewer of its own turned into (M40-esc).
     pub(crate) fn bar_on(&mut self, name: String) {
-        self.bar_first = Some(name);
+        (self.bar_first, self.bar_given) = (Some(name), true);
     }
 
     /// The window Esc turned into this browser (M40-esc), an image's, as the preview of its file
@@ -3580,7 +3595,7 @@ impl Browser {
         // Its writes end with the walk's settles, which hold its own.
         let settle = Box::new(|_| Some(Outcome::default()));
         let embedded = Embedded { window, settle };
-        let given = prepare::Preview::given(embedded, stopped);
+        let given = prepare::Preview::given(embedded, name, stopped);
         self.preview.give(want, given);
     }
 
@@ -3588,6 +3603,12 @@ impl Browser {
     #[cfg(test)]
     pub(crate) fn preview_shown(&self) -> bool {
         self.preview.shown_window().is_some()
+    }
+
+    /// Tests: the side shows its file's info card ([`preview::Host::shown_card`]).
+    #[cfg(test)]
+    pub(crate) fn preview_card(&self) -> bool {
+        self.preview.shown_card()
     }
 
     /// Tests: the active panel's folder, the entry under its bar, and whether a viewer is open.
