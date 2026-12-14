@@ -902,3 +902,38 @@ on the way wrote no part here; this part carries them.
 | ID | Status | What | Who |
 |---|---|---|---|
 | PL-SPEC | ✅ done 2026-12-06 | Scope item 12 (message 34 and the engine choice): the player spec, `../17-player.md` — displays, the player features the ffmpeg programs allow, keys against sopen's edit keys, six units | orchestrator |
+
+## R1 (part 24) — a remote image previews through its stream (M40-route), 2026-12-14 to 12-15
+
+Message 40 item 2 (message 17 again), part 1 of 3, shipped as #247 (merge `d1697f7`).
+
+- **Built**: a remote image previews through the streamed image window (the first picture from the bytes
+  that have arrived, later pictures as the read goes on); the window's limit 512 MiB, over 64 megapixels
+  only the header and `image is W×H; Enter opens it`; Enter hands over the live window, nothing fetched
+  twice; the bar leaving stops the read and keeps what was read, a return or Enter reads on from there;
+  the cache spares each reader's readahead span (an 18 MB file on a 96-block cache: 352 requests and
+  23,052,998 bytes before, each block asked once after). A terminal still reads an image whole, with its
+  32 MiB card. 02 §4.3 / §4.4 and 06 §3 / §6 / §7.3 / §8 / §13 say it; 06 §8 lists every route that
+  still reads a whole remote file before its first screen, with its reason.
+- **Review**: gpt6-reviewer and opus `code-reviewer`, five rounds (0–4). Round 1 (gpt6 REJECT): a resume
+  restarted at byte 0. Round 3 (gpt6 REJECT): a loader resumed before the stopped one's last step copied a
+  short byte count and, taking every byte, never counted them. Round 4: both APPROVE, no must-fix; their
+  two wording notes fixed in the last commit. Each round's new tests failed on the round before; each fix
+  has a mutant a test kills; each new timing test passed 30/30 beside a full-suite load run.
+- **Gates**: macOS lib 4659 passed, cli 128, 0 failed (round 4); Linux on the merged tree lib 4669
+  passed, 0 failed, `gui::image::stream_tests` 0/3 failed more; CI 7/7.
+- **Deploy**: preview `preview-2026-12-14-1716-d1697f7b40f6`, `sopen 0.1.0 (preview d1697f7b40f6)` on
+  the Mac and the laptop. The preview build's macOS jobs were not taken by a runner three times
+  (capacity); the third rerun built.
+- **Receipt** (the installed build, a window on the Mac, the laptop's files over SFTP, a fresh cache per
+  run; scripted screenshots wait for the complete image): `big.png` 60,596,743 bytes, 6000×4000 — before
+  (`4b983be`) the card `over the preview limit: Enter opens it` and no picture, after the picture in the
+  preview, complete at 7,724 ms; `mid.png` 16,668,807 bytes, 3000×2200 — complete at 2,055 ms before and
+  2,367 ms after. A picture before the whole file has arrived cannot be caught by the screenshot hook; the
+  byte-counting stream tests show it.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-route | ✅ done 2026-12-15 | Message 40 item 2 (message 17 again), part 1 of 3: a remote image previews through the streamed window (its thumbnail and partial pictures as it arrives), up to 512 MiB, then the header line; Enter takes that window over live, nothing read twice; 02 §4.2's image row rewritten; 06 lists every route that still reads a whole file before its first screen, with its reason. Tests count the bytes fetched before the first picture (the old ones counted only `read_to`) | coder |
