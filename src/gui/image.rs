@@ -5105,6 +5105,18 @@ struct Load {
     /// Tests: a picture of the bytes so far waits here before it is made.
     #[cfg(test)]
     hold_sketch: AtomicBool,
+    /// Tests: the loader panics as it starts (a loader that never says it ended, but for its
+    /// guard).
+    #[cfg(test)]
+    panics: AtomicBool,
+    /// Tests: the loader's thread waits here once its loader has returned, before it says it
+    /// ended (a successor waiting on it meanwhile).
+    #[cfg(test)]
+    linger: AtomicBool,
+    /// Tests: 1, the read's last step waits before it counts (2 while it waits) until a stop's
+    /// look has been taken ([`Streaming::stop_reading`] lets it go).
+    #[cfg(test)]
+    last_step: std::sync::atomic::AtomicU8,
 }
 
 impl Load {
@@ -5152,28 +5164,39 @@ impl Load {
     }
 
     /// What the stopped loader this one reads on from had read, once it has ended — its stop
-    /// wakes it at once — taken from it. `None`: this one starts afresh (that one was stopped
-    /// before the file's body, or none came before). Stopped meanwhile, this one keeps it.
+    /// wakes it at once — taken from it; one that ended with nothing kept hands on the one it
+    /// was itself waiting for. `None`: this one starts afresh (it was stopped before the file's
+    /// body, or none came before). Stopped meanwhile, this one keeps what it took, or the one it
+    /// waits for, for the loader after it — at its own stop, not when that one ends.
     fn carried(&self) -> Result<Option<ReadSoFar>> {
-        let before = self.before.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(before) = before else {
-            return Ok(None);
-        };
-        let mut progress = before.progress();
-        while !progress.ended {
-            progress = before
-                .moved
-                .wait_timeout(progress, RETRY_LOOK)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+        let mut before = self.before.lock().unwrap_or_else(|p| p.into_inner()).take();
+        while let Some(was) = before {
+            let mut progress = was.progress();
+            while !progress.ended {
+                if self.cancel.load(Ordering::SeqCst) {
+                    drop(progress);
+                    *self.before.lock().unwrap_or_else(|p| p.into_inner()) = Some(was);
+                    bail!(Stopped);
+                }
+                progress = was
+                    .moved
+                    .wait_timeout(progress, RETRY_LOOK)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
+            let kept = progress.kept.take();
+            drop(progress);
+            match kept {
+                Some(kept) if self.stopped().is_err() => {
+                    self.progress().kept = Some(kept);
+                    bail!(Stopped);
+                }
+                Some(kept) => return Ok(Some(kept)),
+                None => before = was.before.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            }
         }
-        let kept = progress.kept.take();
-        drop(progress);
-        if self.stopped().is_err() {
-            self.progress().kept = kept;
-            bail!(Stopped);
-        }
-        Ok(kept)
+        self.stopped()?;
+        Ok(None)
     }
 
     fn made(budget: u64, waits: bool) -> Self {
@@ -5189,6 +5212,12 @@ impl Load {
             before: Mutex::default(),
             #[cfg(test)]
             hold_sketch: AtomicBool::new(false),
+            #[cfg(test)]
+            panics: AtomicBool::new(false),
+            #[cfg(test)]
+            linger: AtomicBool::new(false),
+            #[cfg(test)]
+            last_step: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -5312,6 +5341,10 @@ fn read_through(reader: &mut Reader, off: u64, buf: &mut [u8], load: &Load) -> R
 /// The loader: the header, the memory line where one is due, the whole file with pictures of
 /// it on the way, the decode. Runs on a worker; `Err(Stopped)` when it was stopped.
 fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
+    #[cfg(test)]
+    if load.panics.load(Ordering::SeqCst) {
+        panic!("a loader that panics (a test's)");
+    }
     let source = match input {
         Input::Bytes(bytes) => {
             // The size and the thumbnail, as a stream's window has them while it asks.
@@ -5358,13 +5391,17 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
             // Stopped in a preview (its bar left): what it read is kept for the loader that
             // reads on, until the window goes.
             Err(e) if e.is::<Stopped>() && load.preview.load(Ordering::SeqCst) => {
-                load.progress().kept = Some(ReadSoFar {
-                    header,
-                    bytes,
-                    reader,
-                    hasher,
-                    mark,
-                });
+                keep_read(
+                    load,
+                    ReadSoFar {
+                        header,
+                        bytes,
+                        reader,
+                        hasher,
+                        mark,
+                    },
+                    size,
+                );
                 return Err(e);
             }
             Err(e) => return Err(e),
@@ -5378,6 +5415,17 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
             .unwrap_or_else(|p| p.into_inner())
             .extend_from_slice(&step[..n]);
         at += n as u64;
+        #[cfg(test)]
+        if at == size
+            && load
+                .last_step
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            while load.last_step.load(Ordering::SeqCst) == 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         load.progress().loaded = at;
         load.wake();
         let mut reached = false;
@@ -5389,17 +5437,52 @@ fn load_input(input: Input, load: &Arc<Load>) -> Result<Loaded> {
             sketch(header, at, &bytes, load);
         }
     }
-    drop(reader);
-    drop(source);
     // A picture still being made reads the bytes: it ends first.
     let mut progress = load.progress();
     while progress.previewing {
         progress = load.moved.wait(progress).unwrap_or_else(|p| p.into_inner());
     }
+    // Every byte is in. A stop and the decode are decided under the lock a preview's host looks
+    // at the read and stops it under ([`Streaming::stop_reading`]): a stop whose look came first
+    // — the read still under way an instant before it ended — keeps the bytes for the loader that
+    // reads on; after this, the host sees every byte in and stops nothing.
+    if load.cancel.load(Ordering::SeqCst) {
+        drop(progress);
+        if load.preview.load(Ordering::SeqCst) {
+            keep_read(
+                load,
+                ReadSoFar {
+                    header,
+                    bytes,
+                    reader,
+                    hasher,
+                    mark,
+                },
+                size,
+            );
+        }
+        bail!(Stopped);
+    }
     drop(progress);
-    load.stopped()?;
+    drop(reader);
+    drop(source);
     let bytes = std::mem::take(&mut *bytes.write().unwrap_or_else(|p| p.into_inner()));
     decode_loaded(bytes, Some(hasher.finalize().into()), load)
+}
+
+/// Keeps what a loader stopped in a preview read of its `size`-byte file, for the loader that
+/// reads on (M40) — freed with the window when its display changes. A mark counts as passed only
+/// up to the picture that landed: one a stop cut short (or a mark skipped while a picture was
+/// being made) is made again at the next step of the read.
+fn keep_read(load: &Load, mut read: ReadSoFar, size: u64) {
+    let mut progress = load.progress();
+    let landed = match &progress.sketch {
+        Some((Sketch::Partial { at }, _)) => *at,
+        _ => 0,
+    };
+    let marks = PREVIEW_MARKS.iter().take(read.mark);
+    read.mark = marks.filter(|m| landed * 100 >= size * **m).count();
+    progress.kept = Some(read);
 }
 
 /// What a stream's loader has read so far, and how it goes on: what a loader stopped in a
@@ -5489,19 +5572,29 @@ fn start_loader(input: Input, load: &Arc<Load>, title: String) -> Result<()> {
     let worker = load.clone();
     #[cfg(not(test))]
     let _ = title;
+    /// Says the loader ended however it ends — a panic too — so a loader waiting on it
+    /// ([`Load::carried`]) is never left waiting.
+    struct Ended(Arc<Load>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.progress().ended = true;
+            self.0.moved.notify_all();
+            self.0.wake();
+        }
+    }
     std::thread::Builder::new()
         .name("image-load".into())
         .spawn(move || {
+            let ended = Ended(worker.clone());
             let done = load_input(input, &worker);
             #[cfg(test)]
             note_loader_ended(&title, &done);
-            {
-                let mut progress = worker.progress();
-                progress.done = Some(done);
-                progress.ended = true;
+            #[cfg(test)]
+            while worker.linger.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            worker.moved.notify_all();
-            worker.wake();
+            worker.progress().done = Some(done);
+            drop(ended);
         })
         .context("cannot start reading the image")?;
     Ok(())
@@ -6323,19 +6416,43 @@ impl super::Window for Streaming {
     /// byte (only a picture of them or the decode left) asks nothing more, and goes on: stopped,
     /// it would throw away what it fetched.
     fn stop_reading(&mut self) -> bool {
-        let waits = {
-            let progress = self.load.progress();
-            progress.done.is_some()
-                || progress.ask.is_some()
-                || progress.held.is_some()
-                || progress.decoding
-                || progress.loaded >= self.size
-        };
+        let failed = self.failure().is_some();
+        // Decided and set under the lock the loader moves from its read to its decode under:
+        // a stop never cuts a decode short, and one that comes as the read ends keeps it.
+        let progress = self.load.progress();
+        let waits = progress.done.is_some()
+            || progress.ask.is_some()
+            || progress.held.is_some()
+            || progress.decoding
+            || progress.loaded >= self.size;
         let reading = self.image.is_none()
             && self.broken.is_none()
             && !waits
             && !self.load.cancel.load(Ordering::SeqCst)
-            && self.failure().is_none();
+            && !failed;
+        if reading {
+            self.load.cancel.store(true, Ordering::SeqCst);
+        }
+        drop(progress);
+        #[cfg(test)]
+        if self
+            .load
+            .last_step
+            .compare_exchange(2, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            // Tests: the read's last step lands, and its loader decides, between this look and
+            // the stop below.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let progress = self.load.progress();
+                if progress.ended || progress.decoding {
+                    break;
+                }
+                drop(progress);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         if reading {
             self.stop();
         }

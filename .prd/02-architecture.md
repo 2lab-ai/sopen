@@ -271,7 +271,8 @@ bar does not have to move).
 - **The bar leaving a remote image still reading** stops its window's read at once — within the
   read step it is in, before the display commits — and the side keeps the picture it drew until
   the commit. One that has every byte (a picture of them or the decode left) is not stopped: it
-  asks for nothing more, and stopping it would throw its bytes away. Back on the file before the
+  asks for nothing more, and stopping it would throw its bytes away; one stopped as its last
+  bytes land keeps them all (06 §7.3). Back on the file before the
   commit (or the bar given back after an opening, git's focus or the editor's read), the same
   window reads on through the same stream from where it stopped — the bytes it read, its reader
   and its marks kept across the stop (06 §7.3) — so no range crosses twice at any size up to the

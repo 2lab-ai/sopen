@@ -13,6 +13,7 @@ use crate::remote::{
 };
 use crate::stream::{Engine, Opening, Settings, BLOCK};
 use eframe::egui::Modifiers;
+use std::task::Poll;
 use std::time::Instant;
 
 /// Only catches a hang.
@@ -1645,6 +1646,305 @@ fn a_resumed_preview_never_draws_an_earlier_picture() {
         "pictures by bytes: {seen:?}"
     );
     assert!(fx.win.load.progress().partials <= 1, "{seen:?}");
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+}
+
+/// The file of a test that stops its preview: noise rows in stored blocks, 18 MiB, 275 blocks.
+fn big() -> (Vec<u8>, u64) {
+    let file = png(3000, 2000, false);
+    let size = file.len() as u64;
+    (file, size)
+}
+
+/// Passes and replies until `done`, at most `secs` seconds — a bound of its own, for a test that
+/// shows a loader does not wait on forever.
+fn within(fx: &mut Fx, secs: u64, what: &str, mut done: impl FnMut(&Fx) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done(fx) {
+        assert!(Instant::now() < deadline, "{what}: not within {secs} s");
+        fx.drv.idle(&mut fx.win, 1);
+        if !fx.reply() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// M40 (the second review's SF1): a stop that comes as the read ends — its host saw the read under
+/// way an instant before the last step landed, so the stop lands with every byte in (here: the
+/// loader parked after its read, waiting for a picture it holds, when the stop is set) — keeps
+/// every byte for the loader that reads on: resumed and handed over, past the cache's bound, no
+/// range was asked twice and the bytes that crossed are the file's size.
+#[test]
+fn a_stop_as_the_read_ends_keeps_every_byte() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.source.bound_cache(96);
+    fx.win.load.hold_sketch.store(true, Ordering::SeqCst);
+    fx.until("every byte", |fx| fx.loaded() == size);
+    // The stop, set as `stop_reading` set it when its look at the read came first.
+    fx.win.stop();
+    fx.until("the stopped loader's end", |fx| fx.workers_ended());
+    fx.win.load.hold_sketch.store(false, Ordering::SeqCst);
+    assert!(fx.win.resume_reading(), "resumed");
+    fx.win.set_preview(false);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert_eq!(asked_once(&fx), size, "the ranges asked: the file, once");
+    assert_eq!(fx.fetched(), size);
+}
+
+/// M40 (the second review's SF1), the interleaving itself: the bar leaves as the read's last
+/// step lands — the host looks (bytes still missing), then the last step counts and the loader
+/// decides, then the host stops. The host looks and flags the stop under the one lock the loader
+/// decides under, so the loader sees the stop and keeps every byte: resumed and handed over, past
+/// the cache's bound, no range asked twice and the file's size crossed.
+#[test]
+fn a_stop_whose_look_came_before_the_last_step_keeps_every_byte() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.source.bound_cache(96);
+    fx.win.load.last_step.store(1, Ordering::SeqCst);
+    fx.until("the last step, held", |fx| {
+        fx.win.load.last_step.load(Ordering::SeqCst) == 2
+    });
+    assert!(fx.win.stop_reading(), "stopped: its look saw bytes missing");
+    fx.until("the stopped loader's end", |fx| fx.workers_ended());
+    let kept = fx
+        .win
+        .load
+        .progress()
+        .kept
+        .as_ref()
+        .map(|k| k.bytes.read().unwrap().len());
+    assert_eq!(kept, Some(size as usize), "every byte kept");
+    assert!(fx.win.resume_reading(), "resumed");
+    fx.win.set_preview(false);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert_eq!(asked_once(&fx), size, "the ranges asked: the file, once");
+    assert_eq!(fx.fetched(), size);
+}
+
+/// M40 (the second review's SF1): once every byte is in, a preview's stop is not taken — the decode
+/// is decided under the same lock — so its host's stop finds nothing to stop, and the image comes.
+#[test]
+fn a_stop_once_the_decode_is_decided_is_not_taken() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.until("the decode", |fx| {
+        fx.win.load.progress().decoding || fx.win.image.is_some()
+    });
+    assert!(!fx.win.stop_reading(), "not stopped once it decodes");
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.fetched(), size);
+}
+
+/// M40 (the second review's SF2): a loader reading on from one that never ends (here a stopped one
+/// whose loader never ran) does not wait for it past its own stop: stopped, it ends within the
+/// wait's look, and hands the one it waited on to the loader after it.
+#[test]
+fn a_loader_waiting_on_one_that_never_ends_ends_at_its_own_stop() {
+    let never = Load::previewing(probe::BUDGET, None);
+    let load = Load::again(&never);
+    let fx = fx_on(
+        FakeFile::bytes(png(300, 200, false)),
+        &Hooks::default(),
+        load,
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    fx.win.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fx.workers_ended() {
+        assert!(
+            Instant::now() < deadline,
+            "the loader waits on past its stop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let handed = fx.win.load.before.lock().unwrap().clone();
+    assert!(
+        handed.is_some_and(|b| Arc::ptr_eq(&b, &never)),
+        "the one it waited on"
+    );
+}
+
+/// M40 (the second review's SF2): a loader whose predecessor's thread panicked is not left waiting
+/// on it: that thread says it ended however it ends, and the loader after it reads the file from
+/// its start.
+#[test]
+fn a_loader_after_one_that_panicked_reads_the_file() {
+    let file = png(300, 200, false);
+    let before = Load::previewing(probe::BUDGET, None);
+    before.panics.store(true, Ordering::SeqCst);
+    let load = Load::again(&before);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    let input = Input::Stream(fx.source.clone());
+    start_loader(input, &before, "a loader that panics".into()).unwrap();
+    within(&mut fx, 20, "the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+}
+
+/// M40, 06 §3 (the second review's NTH1): an Interactive reader beside the window's read of a file
+/// larger than the cache keeps its window: what it showed is still there when it looks again — no
+/// request for it — though the Bulk reader's readahead past its read's end is spared too.
+#[test]
+fn a_reader_beside_a_read_past_the_cache_keeps_its_window() {
+    let (file, size) = big();
+    let mut fx = fx(file);
+    fx.source.bound_cache(96);
+    let mut screen = fx.source.reader(ReaderKind::Interactive);
+    let at = size / 2;
+    let mut look = |fx: &mut Fx| loop {
+        match screen.try_read(at, 4096) {
+            Poll::Ready(read) => return read.unwrap(),
+            Poll::Pending => {
+                fx.drv.idle(&mut fx.win, 1);
+                if !fx.reply() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    };
+    let shown = look(&mut fx);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    let asked = fx.requests();
+    assert_eq!(look(&mut fx), shown);
+    assert_eq!(fx.requests(), asked, "its screen asked for again");
+}
+
+/// M40 (the second review's NTH2): stopped, resumed, and stopped again while the resumed (middle)
+/// loader still waited for the first one's read (that one not yet ended): the middle one ends at
+/// its stop with nothing taken and hands the first on — resumed once more and handed over, past the
+/// cache's bound, no range asked twice, the file's size crossed.
+#[test]
+fn a_read_stopped_twice_before_it_was_taken_is_handed_on() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    fx.source.bound_cache(96);
+    fx.until("past the cache", |fx| fx.loaded() >= 192 * BLOCK);
+    let first = fx.win.load.clone();
+    // The first loader lingers after its stop: its read is not there to take yet.
+    first.linger.store(true, Ordering::SeqCst);
+    assert!(fx.win.stop_reading(), "stopped");
+    assert!(fx.win.resume_reading(), "resumed");
+    let middle = fx.win.load.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let soon = |what: &str| {
+        assert!(Instant::now() < deadline, "{what}: not within 5 s");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    while middle.before.lock().unwrap().is_some() {
+        soon("the middle loader's wait for the first");
+    }
+    assert!(fx.win.stop_reading(), "stopped again, as it waits");
+    while !middle.progress().ended {
+        soon("the middle loader's end at its stop");
+    }
+    assert!(
+        middle.progress().kept.is_none(),
+        "the middle one took nothing"
+    );
+    assert!(fx.win.resume_reading(), "resumed again");
+    first.linger.store(false, Ordering::SeqCst);
+    drop((first, middle));
+    fx.until("further on", |fx| fx.loaded() > 196 * BLOCK);
+    fx.win.set_preview(false);
+    fx.until("the image", |fx| fx.win.image.is_some());
+    assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
+    assert_eq!(asked_once(&fx), size, "the ranges asked: the file, once");
+    assert_eq!(fx.fetched(), size);
+}
+
+/// M40 (02 §4.3's memory rule): a stopped preview's read — its buffer — is held until its window
+/// goes (its display changes), and freed then; here handed on (the second review's NTH2): stopped,
+/// resumed, and stopped again while the middle loader waited for the first, so the read waits in
+/// the first loader, which only the middle one holds.
+#[test]
+fn a_stopped_previews_read_is_freed_with_its_window() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file), &Hooks::default(), load);
+    fx.until("a part", |fx| fx.loaded() > size / 3);
+    let buffer = fx.win.load.progress().buffer.clone();
+    let first = fx.win.load.clone();
+    first.linger.store(true, Ordering::SeqCst);
+    assert!(fx.win.stop_reading(), "stopped");
+    assert!(fx.win.resume_reading(), "resumed");
+    let middle = fx.win.load.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let soon = |what: &str| {
+        assert!(Instant::now() < deadline, "{what}: not within 5 s");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    while middle.before.lock().unwrap().is_some() {
+        soon("the middle loader's wait for the first");
+    }
+    assert!(fx.win.stop_reading(), "stopped again, as it waits");
+    while !middle.progress().ended {
+        soon("the middle loader's end at its stop");
+    }
+    first.linger.store(false, Ordering::SeqCst);
+    // Both loaders' threads gone: the first is held by this test and the middle one, the middle
+    // one by this test and the window.
+    while Arc::strong_count(&first) > 2 || Arc::strong_count(&middle) > 2 {
+        soon("the loaders' threads' end");
+    }
+    assert!(
+        middle.progress().kept.is_none(),
+        "the middle one took nothing"
+    );
+    assert!(
+        first.progress().kept.is_some(),
+        "the read waits in the first"
+    );
+    drop((first, middle));
+    assert!(buffer.upgrade().is_some(), "held while its display stays");
+    let Fx { win, .. } = fx;
+    drop(win);
+    assert!(buffer.upgrade().is_none(), "freed with its window");
+}
+
+/// M40 (the second review's NIT): the picture a stop cut short is made after the resume: a mark
+/// counts as passed only up to the picture that landed.
+#[test]
+fn a_picture_a_stop_cut_short_is_made_after_the_resume() {
+    let (file, size) = big();
+    let load = Load::previewing(probe::BUDGET, None);
+    let mut fx = fx_on(FakeFile::bytes(file.clone()), &Hooks::default(), load);
+    let quiet = |fx: &Fx| !fx.win.load.progress().previewing;
+    fx.run("the 25 % picture", quiet, |fx| fx.partial().is_some());
+    let (first, _) = fx.partial().unwrap();
+    // The 50 % picture is held when the stop comes: it never lands.
+    fx.win.load.hold_sketch.store(true, Ordering::SeqCst);
+    fx.until("the 50 % picture, under way", |fx| {
+        fx.win.load.progress().previewing
+    });
+    assert!(fx.win.stop_reading(), "stopped");
+    fx.until("the stopped loader's end", |fx| fx.workers_ended());
+    assert_eq!(
+        fx.partial().map(|p| p.0),
+        Some(first),
+        "the 50 % picture never landed"
+    );
+    fx.win.load.hold_sketch.store(false, Ordering::SeqCst);
+    assert!(fx.win.resume_reading(), "resumed");
+    let mut seen = vec![first];
+    fx.run("the image", quiet, |fx| {
+        if let Some((at, _)) = fx.partial() {
+            if seen.last() != Some(&at) {
+                seen.push(at);
+            }
+        }
+        fx.win.image.is_some()
+    });
+    assert!(
+        seen.iter().any(|at| *at > first && at * 4 < size * 3),
+        "a picture before the 75 % mark, the one the stop cut short: {seen:?}"
+    );
     assert_eq!(fx.image().file.lock().unwrap().original(), file.as_slice());
 }
 

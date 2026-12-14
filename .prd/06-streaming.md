@@ -162,7 +162,10 @@ The first two paragraphs are this document. The third is 07.
   to it.
   - When the readers' protected windows together would pass 48 MiB, every reader's `ahead` and
     `behind` are scaled down to an equal share of that 48 MiB, but never below a floor of 256 KiB
-    ahead and 64 KiB behind.
+    ahead and 64 KiB behind. The share budgets the windows around the cursors; a reader's
+    readahead span past its read's end adds at most its (scaled) `ahead` on top, so what is
+    spared can pass 48 MiB by up to the readers' `ahead`s together — and the 64 MiB bound still
+    wins: past it a spared block goes all the same, the least recently used first.
   - **A block a reader is waiting for is held by that reader, not by the cache.** A reader's
     wait is one span of at most 16 MiB (one read). The reader keeps its own reference to each
     block of the span that is there: those the cache has when the wait begins, and each one that
@@ -922,8 +925,11 @@ the page and drop the queued keys.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
   the reader and keeps nothing. In the browser's preview (02 §4.3, M40) the bar leaving the file
   stops the reader too — unless every byte is in — and keeps what it read: the bytes, the hash
-  so far, the marks passed and the reader itself, whose window keeps what was fetched ahead of
-  it in the cache (§3). The window keeps its stream until the display commits: back on the file
+  so far, the marks whose picture landed (one the stop cut short is made again) and the reader
+  itself, whose window keeps what was fetched ahead of it in the cache (§3). The stop and the
+  decode are decided under one lock: a stop that lands as the last bytes come keeps them all for
+  the loader that reads on, and once the decode has begun no stop reaches it. The window keeps its
+  stream until the display commits: back on the file
   before that, on a stream still live, a new loader takes all of it and reads on from where the
   stopped one was — no range crosses twice, at any size up to the memory line — the picture it
   drew on screen until a later mark makes a newer one; a stream not live any more (the file
@@ -1092,7 +1098,8 @@ to every run on the file: the probe, playback, the paused frame, the waveform, S
     passes), and fails the render if the count went up, whatever ffmpeg's status (§9).
   - Each reader keeps a floor of 256 KiB ahead and 64 KiB behind, whatever the share. So 64 readers
     need at most 20 MiB (arithmetic, not measured). A render's Bulk readers, two per input for a
-    moment, ask for at most 48 MiB of windows, which is the protected total (§3) (arithmetic, not
+    moment, ask for at most 48 MiB of windows, the shared budget (§3), their readahead spans past
+    each read's end at most their `ahead`s more, within the 64 MiB bound (arithmetic, not
     measured).
   - **What a render fetches, mp4 and wav** (X1, a 310 MB 1080p mp4 at 4 Mbit/s with a key frame
     every 8.3 s, and a 106 MB wav):
