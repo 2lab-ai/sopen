@@ -8,8 +8,11 @@
 //!
 //! - **What the side shows** is the browser's committed display ([`super::view`]): [`Host::sync`]
 //!   is told it on every pass, with the file the bar is on right now. The bar leaving a file
-//!   cancels its preparation at once; the side keeps what it drew — a finished preview as it
-//!   is, a running one frozen with `…` — until the display commits something else.
+//!   cancels its preparation at once, and stops the read of a remote image's streamed window
+//!   (M40: it reads past its preparation); the side keeps what it drew — a finished preview as it
+//!   is, a running one frozen with `…`, a stopped image with its picture so far — until the
+//!   display commits something else (back on the file before that, a stopped image reads on in
+//!   its window from where it stopped, on a stream that is still live).
 //! - **One preparation at a time** ([`Prep`]): the next starts only once the worker before it
 //!   has ended — its result came, or its channel closed — and was joined; a cancel flag alone
 //!   frees nothing. So the window has at most one preview worker and one preview session.
@@ -64,6 +67,8 @@ pub(super) struct Prep {
     pub total: Arc<AtomicU64>,
     /// The answer of [`Pages::here`] it runs under.
     pages: Pages,
+    /// It runs for a terminal ([`PreviewRequest::terminal`]).
+    terminal: bool,
     rx: Receiver<Result<Previewed>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -235,6 +240,12 @@ impl Host {
         }
     }
 
+    /// Tests: the side shows an info card.
+    #[cfg(test)]
+    pub fn shown_card(&self) -> bool {
+        matches!(&self.shown, Some(Shown::Ready(p)) if p.card().is_some())
+    }
+
     /// Tests: a preparation is there and was told to stop.
     #[cfg(test)]
     pub fn cancelling(&self) -> bool {
@@ -299,6 +310,23 @@ impl Host {
                 prep.cancel.store(true, Ordering::Relaxed);
             }
         }
+        // M40: a remote image's preview reads in its window, past its preparation — the bar
+        // leaving its file stops that read too, at once; what it drew stays until the commit.
+        // Back on the file before the commit, a stopped one reads on in the same window from
+        // where it stopped (else — its file changed meanwhile — it is prepared again).
+        let on = self.display.as_ref().map(|w| w.path.as_str());
+        if let Some(Shown::Ready(preview)) = &mut self.shown {
+            if bar != on {
+                preview.stop_reading();
+            } else if !preview.resume_reading() {
+                self.shown = None;
+                self.last_progress.clear();
+            }
+        }
+        // One whose window found it cannot show its file is its info card from now on.
+        if let Some(Shown::Ready(preview)) = &mut self.shown {
+            preview.failed_to_card();
+        }
         if display != self.display {
             // Committed: the old preview is dropped (its stream with it).
             self.shown = None;
@@ -359,6 +387,9 @@ impl Host {
         let opened_on = self.opened_on.clone();
         let pages = Pages::here(ctx, &want.name, opened_on, self.page_failed.as_ref());
         let under = pages.clone();
+        // M40: a remote image previews through the streamed image window in a window; a
+        // terminal keeps the whole read (10 §8) — decided on the frame, as the pages are.
+        let terminal = crate::gui::in_terminal(ctx);
         let (d, t, stop, limits, waker, path) = (
             done.clone(),
             total.clone(),
@@ -380,6 +411,7 @@ impl Host {
                 back: &back,
                 wake: &wake,
                 began,
+                terminal,
             };
             let result = prepare::preview_paged(
                 req,
@@ -410,6 +442,7 @@ impl Host {
             done,
             total,
             pages: under,
+            terminal,
             rx,
             worker: Some(worker),
         });
@@ -422,19 +455,45 @@ impl Host {
     }
 
     /// Whether `previewed`, of the file named `name`, was prepared as `ctx`'s backend prepares
-    /// it: any file but a page file, or a page file under the same [`Pages::here`] answer (a
-    /// window's page or source, a terminal's source: 10 T21).
+    /// it: any file but a page file or a remote image, a page file under the same
+    /// [`Pages::here`] answer (a window's page or source, a terminal's source: 10 T21), a remote
+    /// image for the same backend (M40: streamed in a window, read whole in a terminal).
     pub fn fits(&self, ctx: &egui::Context, name: &str, previewed: &Previewed) -> bool {
-        !crate::kind::page_file(name) || *previewed.made_under() == self.pages_here(ctx, name)
+        let page =
+            !crate::kind::page_file(name) || *previewed.made_under() == self.pages_here(ctx, name);
+        let image = !(self.label.is_some() && previewed.image())
+            || previewed.made_in_terminal() == crate::gui::in_terminal(ctx);
+        page && image
     }
 
     /// 10 T21: a page file's preview is the one `ctx`'s backend makes. One made under another
     /// answer (the backend switched since) is dropped, and a preparation under it stopped, so
     /// the preview is made again here — what Enter hands over is what an open here would make.
+    /// The same for a remote image's preview made for the other backend (M40: the streamed image
+    /// window in a window, a whole read in a terminal, whose cells the streamed window does not
+    /// paint, 10 §8) — by what the preview is, whatever the list's name says (a link) — and for
+    /// a preparation running for the other backend, by its file's name.
     fn follow_backend(&mut self, ctx: &egui::Context) {
         let Some(want) = self.display.as_ref() else {
             return;
         };
+        let terminal = crate::gui::in_terminal(ctx);
+        let remote = self.label.is_some();
+        if let Some(Shown::Ready(preview)) = &self.shown {
+            if remote && preview.image() && preview.made_in_terminal() != terminal {
+                self.shown = None;
+                self.framed = None;
+                self.last_progress.clear();
+            }
+        }
+        // A preparation of a remote image (by its name) for the other backend is stopped too:
+        // what it made would be dropped above the moment it was shown.
+        let image = |p: &&Prep| crate::kind::by_extension(&p.want.name) == Some(Kind::Image);
+        let other = |p: &&Prep| remote && p.terminal != terminal && image(p);
+        if let Some(prep) = self.prep.as_ref().filter(other) {
+            prep.cancel.store(true, Ordering::Relaxed);
+            self.framed = None;
+        }
         if !crate::kind::page_file(&want.name) {
             return;
         }
@@ -489,7 +548,7 @@ impl Host {
     /// editor's whole read is lent — the preview is not taken: it stays as it is, so a read that
     /// fails or is cancelled leaves it so, and it goes as any preview does once the editor opens
     /// (its stream's session back to the window, 06 §13). `None`: no preview of it is ready, or
-    /// it reads through none (a local file, an image read whole).
+    /// it reads through none (a local file, an image a terminal's preview read whole).
     pub fn stream(&self, path: &str) -> Option<prepare::Stream> {
         let shows = self.display.as_ref().is_some_and(|w| w.path == path);
         match &self.shown {

@@ -154,10 +154,19 @@ The first two paragraphs are this document. The third is 07.
   holds a hex screen 136 times over.
 - **64 MiB of RAM per stream** (1024 blocks). The least recently used block goes first.
 - **Protected from eviction:** the blocks inside any live reader's `[cursor − behind, cursor + ahead]`
-  (§4). The 64 MiB is a hard bound, and a window's protection yields to it.
+  (§4), and its readahead past the read it asked for, `[end, end + ahead]` — where §4's readahead
+  starts. Before M40 (2026-12-14) only the first was spared: a Bulk reader's blocks, inserted at
+  the cold end, were the next to go, so a read of a file larger than the cache lost the blocks
+  prefetched past its window before it got to them and fetched them again (a 275-block image on
+  a 96-block cache: 352 requests). The 64 MiB is a hard bound, and a window's protection yields
+  to it.
   - When the readers' protected windows together would pass 48 MiB, every reader's `ahead` and
     `behind` are scaled down to an equal share of that 48 MiB, but never below a floor of 256 KiB
-    ahead and 64 KiB behind.
+    ahead and 64 KiB behind. The share budgets the windows around the cursors; a reader's readahead
+    span past its read's end adds at most its (scaled) `ahead` on top, plus up to two blocks for
+    rounding, so what is spared can pass 48 MiB by up to the readers' `ahead`s together (and two
+    blocks each) — and the 64 MiB bound still wins: past it a spared block goes all the same, the
+    next in the cache's eviction order.
   - **A block a reader is waiting for is held by that reader, not by the cache.** A reader's
     wait is one span of at most 16 MiB (one read). The reader keeps its own reference to each
     block of the span that is there: those the cache has when the wait begins, and each one that
@@ -430,9 +439,10 @@ window on that host shares that one budget.
   hidden Page is stale (08 D25) and closes with its connection. A view the image gives way to by
   `H` reads the image's stream (no session more). A viewer handed over by the preview (02 §4.4)
   is the same: its views share the stream the preview read through (the window's preview
-  session, the viewer's from the hand-over) and its `Origin`'s save session; a handed-over
-  image, read whole, has no stream, and the first view made after it opens one, kept from then
-  on (08 §6) — the image holding none, the count stays 1.
+  session, the viewer's from the hand-over) and its `Origin`'s save session — a window's image
+  too, whose streamed window reads on through it (M40); an image a terminal's preview read whole
+  has no stream, and the first view made after it opens one, kept from then on (08 §6) — the
+  image holding none, the count stays 1.
 
 | Holder | Channels while it lives |
 |---|---|
@@ -914,7 +924,20 @@ the page and drop the queued keys.
   - Only a live stream gives way: a stream that changed or failed while the image was read is
     what failed, and that is said as before.
 - **Then the whole file streams** into memory through a Bulk reader, with progress and Esc. Esc stops
-  the reader and keeps nothing. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
+  the reader and keeps nothing. In the browser's preview (02 §4.3, M40) the bar leaving the file
+  stops the reader too — unless every byte is in — and keeps what it read: the bytes, the hash
+  so far, the marks whose picture landed (one the stop cut short is made again) and the reader
+  itself, whose window keeps what was fetched ahead of it in the cache (§3). The stop and the
+  decode are decided under one lock: a stop that lands as the last bytes come keeps them all for
+  the loader that reads on, and once the decode has begun no stop reaches it. The window keeps its
+  stream until the display commits: back on the file
+  before that, on a stream still live, a new loader takes all of it and reads on from where the
+  stopped one was — no range crosses twice, at any size up to the memory line — the picture it
+  drew on screen until a later mark makes a newer one; a stream not live any more (the file
+  changed or was replaced meanwhile) is let go and the preview made again. **A stopped preview
+  holds what it read until its display changes**, the bar staying away included (git's focus,
+  an opening, the editor's read, on the same display): up to the 512 MiB the memory line
+  allows, the order of the decoded picture a preview held before M40. The read hashes as it goes, so 01 §5's SHA-256 baseline comes out
   of it, as today's fetch gives it. No cache copy is made.
 - **A partial picture while it streams**, for the formats whose partial decode was measured
   (*view* §2.4, image 0.25.10, png 0.18.1, zune-jpeg 0.5.15). Each preview is a decode of the prefix
@@ -1076,8 +1099,9 @@ to every run on the file: the probe, playback, the paused frame, the waveform, S
     passes), and fails the render if the count went up, whatever ffmpeg's status (§9).
   - Each reader keeps a floor of 256 KiB ahead and 64 KiB behind, whatever the share. So 64 readers
     need at most 20 MiB (arithmetic, not measured). A render's Bulk readers, two per input for a
-    moment, ask for at most 48 MiB of windows, which is the protected total (§3) (arithmetic, not
-    measured).
+    moment, ask for at most 48 MiB of windows, the shared budget (§3), their readahead spans past
+    each read's end at most their `ahead`s (and two blocks each, for rounding) more, within the
+    64 MiB bound (arithmetic, not measured).
   - **What a render fetches, mp4 and wav** (X1, a 310 MB 1080p mp4 at 4 Mbit/s with a key frame
     every 8.3 s, and a 106 MB wav):
     - One cut: 1.00–1.05 × the kept bytes.
@@ -1246,6 +1270,21 @@ Left as whole fetches, with the fetch now pipelined (§2):
   button is "a later change" there. Streaming adds nothing to it except the pipelined fetch.
 - **`--app`, the terminal editor (01 §3) and the no-display fallback (01 A6).** Each hands a local
   file to a program that reads it whole.
+
+**Every route that still reads a whole remote file before its first screen** (M40, 2026-12-14,
+after owner message 40 — "Png? 일부 파일들 스트리밍 안하고 다운로드 전체 받아서 처리하고 있음"
+— repeated §1's contract; listed, not changed). The browser's preview of an image in a window
+streams since M40 (02 §4.3); these do not, each for its reason:
+
+| Route | Where | Why it reads the whole file first |
+|---|---|---|
+| the no-display fallback (01 A6): an image, a video or a sound with no display, and the binary dialog's file with none | `main.rs` `open_in_window` → `fetch_to_cache`; `gui/binary.rs` `FileSource::local_path` → `make_local` | nothing is shown: its local copy's path is printed for another program |
+| `--app` | `main.rs` `open_in_app` → `fetch_to_cache` | it hands a local file to a program that reads it whole, the copy claimed for the session |
+| the terminal editor (01 §3) | `main.rs` `open_in_editor` → `fetch_to_cache` | the same, to `$VISUAL` / `$EDITOR` |
+| `sopen cut`, `sopen stems` | `main.rs` `run_cut`, `run_stems` → `fetch_to_cache` | no viewer: ffmpeg and the separation read the whole source (above) |
+| xtools's editor (F4) | `gui/browser/editing.rs` `read_whole` | its piece table, baseline hash and guarded Save need every byte (12 E14); through the opening's stream, at most 256 MiB, with progress and Esc |
+| a terminal's preview of a remote image | `gui/browser/prepare.rs` `read_streamed_image` | a terminal draws the picture once it is decoded whole (10 §8): at most 32 MiB, else the card — M40-term moves it |
+| a terminal's image viewer | `gui/term.rs` (the streamed window is egui's: a hand-off box) | the picture is drawn only once whole — M40-term moves it |
 
 ## 9. Robustness and security
 
@@ -1900,7 +1939,7 @@ needed for hex or for text that fits W5a's index: so W8a routed those first, and
 | Route | What the hex window shows (any size) | Text of any size | Image | Video, audio |
 |---|---|---|---|---|
 | the browser's Enter or F3 on a remote file | stream | stream (W5b's index past 16 MiB) | stream: the header, then the file read whole into memory; Hex view on the same stream | stream, through the byte server's URLs; a `.ts` ffprobe does not read as media is the hex window on the same stream |
-| the browser's preview of a remote file | stream | stream | stream, read whole: over 32 MiB the info card from the stat, over 64 megapixels the card from the header | stream: the first frame, or the waveform's first 10 minutes, whatever the file's size |
+| the browser's preview of a remote file | stream | stream | stream: in a window the image window as a preview (M40) — the thumbnail and the pictures of the bytes so far, read to its end while the bar rests; over 512 MiB its header and `Enter opens it`, over 64 megapixels its header and `image is W×H; Enter opens it`; in a terminal read whole, over 32 MiB the info card from the stat, over 64 megapixels the card from the header | stream: the first frame, or the waveform's first 10 minutes, whatever the file's size |
 | standalone `sopen host:/file` | the dialog; its "Open in hex editor" streams | VS Code or Zed, which read it their own way (01 §3): sopen streams nothing | stream, in a window of its own that becomes the hex window in place | stream; a `.ts` ffprobe does not read as media goes to the dialog |
 | the binary dialog's Enter, `SOPEN_CHOICE=hex` | stream | — (the dialog is for files of no other kind) | — | — |
 | `--hex SOURCE`, any kind of file | stream | stream, as bytes in the hex window | stream, as bytes in the hex window | stream, as bytes in the hex window |
@@ -1967,7 +2006,9 @@ are not disjoint, and are sequenced instead.
        - An image, whose preview is still read whole (through its stream, into memory: its
          decode needs every byte), keeps the gate, decided from the stat and its name, with
          nothing read. A file over the budget whose name does not say its kind is
-         sniffed first (at most 8 KiB), since only its kind says whether it streams.
+         sniffed first (at most 8 KiB), since only its kind says whether it streams. (Since M40,
+         2026-12-14, only in a terminal: a window's image preview is the image window reading
+         as it shows, its bound the memory line's 512 MiB, 02 §4.3.)
        - What a streamed preview fetches is bounded by what it shows: one block for hex rows; for
          text the first block and its index pass, 4 MiB in all. Both are far under 32 MiB.
      - The other budgets are unchanged: 4 MiB of text index, 64 Mpx of image, 5 s and 10 minutes.
@@ -1988,7 +2029,9 @@ are not disjoint, and are sequenced instead.
      - The `.preview` root is gone (W8b). One an older sopen left is swept when a browser window
        opens (02 §4.4).
   3. **A cancelled preview** (the bar moves on) gives the connection back: its `Ranged` closes its
-     handle and returns the session (`into_connection()`), and the next preparation takes it — as
+     handle and returns the session (`into_connection()`) — an image's window whose read the bar's
+     leaving stopped once the display commits (M40: back before it, it reads on from where it
+     stopped, §7.3) — and the next preparation takes it — as
      its own `Ranged` when that preview streams, which is what `reopen(path)` is. So the window
      keeps its one preview session.
      - **How (W8a).** `Source` has no way to hand its transport back, and W8a does not change the

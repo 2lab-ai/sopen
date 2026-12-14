@@ -1452,6 +1452,13 @@ impl Source {
         self.shared.lock().stats.cuts += 1;
     }
 
+    /// Tests: the block cache holds at most `blocks` blocks from now on (a file larger than the
+    /// cache, on a small one).
+    #[cfg(test)]
+    pub(crate) fn bound_cache(&self, blocks: usize) {
+        self.shared.lock().cache = BlockCache::with_blocks(blocks);
+    }
+
     #[cfg(test)]
     pub(crate) fn core(&self) -> MutexGuard<'_, Core> {
         self.shared.lock()

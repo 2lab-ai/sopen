@@ -133,8 +133,9 @@ audio](video-audio.md) and [the hex editor](binary.md#the-hex-editor). `2` shows
 the hex editor, `1` its own view again, as it was; there the hex editor opens viewing: digits and
 letters are not typed until `Enter` (or `Insert`) starts editing, and `Esc` ends it. Leaving a
 viewer, or switching from a view, with unsaved changes asks first, as its own window does. A remote file is not downloaded: it shows as soon as
-its first part arrives and the rest is read as you move (an image is read whole into memory first,
-with its progress; `Esc` stops that).
+its first part arrives and the rest is read as you move (an image is read into memory as it shows
+— its size and thumbnail first, then the picture as it arrives — with its progress; `Esc` stops
+that).
 
 ## The text viewer
 

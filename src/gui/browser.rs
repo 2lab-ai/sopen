@@ -2117,7 +2117,8 @@ impl Browser {
         let made = view_set::Made {
             embedded: viewer.embedded,
             hold: viewer.hold,
-            switch: None,
+            // A streamed image's way to the hex window (M40), as Enter's own window has it.
+            switch: viewer.switch,
         };
         self.view(ctx, made, abs, false, views);
     }
