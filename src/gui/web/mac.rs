@@ -23,6 +23,12 @@
 //!   was killed is swept at the next start ([`sweep`]). Nothing loads in a file view
 //!   before the list is on its controller (a load waits), and a list that does not compile fails
 //!   the view: nothing is ever loaded uncontained.
+//! - **A page from a session** (`Opened::Held`, 16 §6.1): an address view with a rule list of its
+//!   own — everything blocked but the tunnel's origin (and its `ws:`), `data:` and `blob:`
+//!   ([`held_rules`]), compiled into the same folder under an identifier of the origin's — and
+//!   held to that origin as a file view is to its scheme: its main frame, its subframes (a
+//!   subframe out goes by the list, counted), a click out refused and said. Nothing loads before
+//!   its list is on its controller, and a list that does not compile fails the view.
 //! - **Navigation** (§3.4, §7): a file view's main frame stays in its scheme; a link out — or any
 //!   other navigation out — is cancelled and said ([`Event::Refused`]); subframes go by the rules.
 //!   An address window's main frame stays in its origin. A response the engine cannot show is
@@ -125,9 +131,9 @@ pub(super) enum Glue {
     Call(RequestId, &'static str),
 }
 
-/// Where the rule list stands: compiled once per process, on the first engine.
+/// Where a rule list stands: compiled once per process — the file views' on the first engine, a
+/// held view's on its first view (one not in [`RULE_LISTS`] is not started).
 enum Rules {
-    Unstarted,
     /// Compiling: the views waiting for it.
     Compiling(Vec<Weak<Inner>>),
     Ready(Retained<WKContentRuleList>),
@@ -135,7 +141,11 @@ enum Rules {
 }
 
 thread_local! {
-    static RULE_LIST: RefCell<Rules> = const { RefCell::new(Rules::Unstarted) };
+    /// Each rule list by its identifier ([`RULES_ID`], [`held_rules`]'s).
+    static RULE_LISTS: RefCell<HashMap<String, Rules>> = RefCell::new(HashMap::new());
+    /// The rule-list store in this process's folder, once made (or why not).
+    static STORE: RefCell<Option<Result<Retained<WKContentRuleListStore>, String>>> =
+        const { RefCell::new(None) };
     /// Every view not closed, by its key (the wake carries the key, never a pointer).
     static PAGES: RefCell<HashMap<u64, Weak<Inner>>> = RefCell::new(HashMap::new());
     static NEXT_KEY: Cell<u64> = const { Cell::new(0) };
@@ -187,24 +197,45 @@ impl WebKit {
             crate::debug!("page view: a file view's scripts stay off ({SCRIPTS_UNCONTAINED})");
             opening.scripts = false;
         }
-        let rules = match &opening.content {
-            Opened::Page { .. } if ruled => RULE_LIST.with(|r| match &*r.borrow() {
-                Rules::Failed(why) => Err(format!("the content rule list did not compile: {why}")),
-                Rules::Ready(list) => Ok(Some(list.clone())),
-                Rules::Unstarted | Rules::Compiling(_) => Ok(None),
-            })?,
+        let rules_id = match &opening.content {
+            Opened::Page { .. } if ruled => Some(RULES_ID.to_string()),
+            Opened::Held { origin: address } => {
+                let (id, json) = held_rules(address)
+                    .ok_or_else(|| format!("not a tunnel's origin: {address}"))?;
+                compile_list(mtm, &id, &json);
+                Some(id)
+            }
             _ => None,
+        };
+        let rules = match &rules_id {
+            Some(id) => RULE_LISTS.with(|r| match r.borrow().get(id) {
+                Some(Rules::Failed(why)) => {
+                    Err(format!("the content rule list did not compile: {why}"))
+                }
+                Some(Rules::Ready(list)) => Ok(Some(list.clone())),
+                _ => Ok(None),
+            })?,
+            None => None,
         };
         let key = NEXT_KEY.with(|n| {
             n.set(n.get() + 1);
             n.get()
         });
-        let inner = autoreleasepool(|_| Inner::new(mtm, key, opening, ruled));
+        let needs_rules = rules_id.is_some();
+        // A held view only on a store without server preconnect, never the plain store
+        // ([`held_store`]).
+        let store = match &opening.content {
+            Opened::Held { .. } => {
+                Some(held_store(mtm).ok_or_else(|| NO_PRECONNECT_SWITCH.to_string())?)
+            }
+            _ => None,
+        };
+        let inner = autoreleasepool(|_| Inner::new(mtm, key, opening, needs_rules, store));
         if let Some(list) = rules {
             inner.rules_ready(&list);
-        } else if inner.needs_rules {
-            RULE_LIST.with(|r| {
-                if let Rules::Compiling(waiting) = &mut *r.borrow_mut() {
+        } else if let Some(id) = rules_id {
+            RULE_LISTS.with(|r| {
+                if let Some(Rules::Compiling(waiting)) = r.borrow_mut().get_mut(&id) {
                     waiting.push(Rc::downgrade(&inner));
                 }
             });
@@ -225,6 +256,12 @@ impl Engine for WebKit {
 
     fn uncontained(&self, scripts: bool) -> Option<String> {
         scripts.then(|| SCRIPTS_UNCONTAINED.to_string())
+    }
+
+    /// Held by its rule list, its scope and a store without server preconnect (measured:
+    /// `m40_url_a_held_page_reaches_nothing_but_its_origin`) — where this WebKit has that switch.
+    fn held(&self) -> Option<String> {
+        (!preconnect_switch()).then(|| NO_PRECONNECT_SWITCH.to_string())
     }
 
     fn open(&self, opening: Opening) -> Result<Box<dyn View>, String> {
@@ -319,38 +356,59 @@ extern "C" fn remove_rules_dir() {
     }
 }
 
-/// The rule list compiles into this process's folder, once; the views waiting get it when it
-/// is ready, on the main thread.
+/// The file views' rule list compiles into this process's folder, once; the views waiting get
+/// it when it is ready, on the main thread.
 fn compile(mtm: MainThreadMarker) {
-    let started = RULE_LIST.with(|r| {
+    compile_list(mtm, RULES_ID, RULES);
+}
+
+/// The rule-list store in this process's own folder, made once; why not, at every ask.
+fn store(mtm: MainThreadMarker) -> Result<Retained<WKContentRuleListStore>, String> {
+    STORE.with(|store| {
+        store
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let dir = make_rules_dir(&std::env::temp_dir())
+                    .map_err(|e| format!("the rule-list folder: {e}"))?;
+                if RULES_DIR.set(dir.clone()).is_ok() {
+                    // SAFETY: a plain function, run once at exit.
+                    unsafe { libc::atexit(remove_rules_dir) };
+                }
+                let url = NSURL::fileURLWithPath_isDirectory(
+                    &NSString::from_str(&dir.to_string_lossy()),
+                    true,
+                );
+                // SAFETY: the URL names a folder of sopen's own.
+                unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }
+                    .ok_or_else(|| "no rule-list store".to_string())
+            })
+            .clone()
+    })
+}
+
+/// The rule list `json` compiles under `id` into the store, once per process; the views waiting
+/// get it when it is ready, on the main thread.
+fn compile_list(mtm: MainThreadMarker, id: &str, json: &str) {
+    let started = RULE_LISTS.with(|r| {
         let mut r = r.borrow_mut();
-        if !matches!(*r, Rules::Unstarted) {
+        if r.contains_key(id) {
             return false;
         }
-        *r = Rules::Compiling(vec![]);
+        r.insert(id.to_string(), Rules::Compiling(vec![]));
         true
     });
     if !started {
         return;
     }
-    let dir = match make_rules_dir(&std::env::temp_dir()) {
-        Ok(dir) => dir,
-        Err(e) => {
-            finish_compile(Err(format!("the rule-list folder: {e}")));
+    let store = match store(mtm) {
+        Ok(store) => store,
+        Err(why) => {
+            finish_compile(id, Err(why));
             return;
         }
     };
-    if RULES_DIR.set(dir.clone()).is_ok() {
-        // SAFETY: a plain function, run once at exit.
-        unsafe { libc::atexit(remove_rules_dir) };
-    }
-    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
-    // SAFETY: the URL names a folder of sopen's own.
-    let Some(store) = (unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }) else {
-        finish_compile(Err("no rule-list store".to_string()));
-        return;
-    };
-    let done = RcBlock::new(|list: *mut WKContentRuleList, error: *mut NSError| {
+    let named = id.to_string();
+    let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
         // SAFETY: WebKit hands a list or an error, each valid for the call.
         let list = unsafe { Retained::retain(list) };
         let outcome = list.ok_or_else(|| {
@@ -360,26 +418,26 @@ fn compile(mtm: MainThreadMarker) {
                 |e| e.localizedDescription().to_string(),
             )
         });
-        finish_compile(outcome);
+        finish_compile(&named, outcome);
     });
     // SAFETY: the identifier, the JSON and the block are valid; the block runs on the main thread.
     unsafe {
         store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
-            Some(&NSString::from_str(RULES_ID)),
-            Some(&NSString::from_str(RULES)),
+            Some(&NSString::from_str(id)),
+            Some(&NSString::from_str(json)),
             Some(&done),
         );
     }
 }
 
-fn finish_compile(outcome: Result<Retained<WKContentRuleList>, String>) {
-    let waiting = RULE_LIST.with(|r| {
+fn finish_compile(id: &str, outcome: Result<Retained<WKContentRuleList>, String>) {
+    let waiting = RULE_LISTS.with(|r| {
         let next = match &outcome {
             Ok(list) => Rules::Ready(list.clone()),
             Err(why) => Rules::Failed(why.clone()),
         };
-        match std::mem::replace(&mut *r.borrow_mut(), next) {
-            Rules::Compiling(waiting) => waiting,
+        match r.borrow_mut().insert(id.to_string(), next) {
+            Some(Rules::Compiling(waiting)) => waiting,
             _ => vec![],
         }
     });
@@ -391,10 +449,93 @@ fn finish_compile(outcome: Result<Retained<WKContentRuleList>, String>) {
     }
 }
 
-/// What a view keeps to: its scheme host (a file view) or its origin (an address window).
+/// Why a WebKit without [`preconnect_switch`] shows no page from a session (16 §7, fails closed).
+const NO_PRECONNECT_SWITCH: &str =
+    "this WebKit has no switch for its server preconnect, which reaches outside a page from a \
+     sopen ssh session";
+
+/// Whether this WebKit has the private switch [`held_store`] turns off: its class and the three
+/// selectors answer.
+fn preconnect_switch() -> bool {
+    use objc2::runtime::AnyClass;
+    use objc2::ClassType;
+    let Some(class) = AnyClass::get(c"_WKWebsiteDataStoreConfiguration") else {
+        return false;
+    };
+    // SAFETY: `instancesRespondToSelector:` is NSObject's, asked of two classes.
+    unsafe {
+        let answers =
+            |class: &AnyClass, sel| -> bool { msg_send![class, instancesRespondToSelector: sel] };
+        answers(class, sel!(initNonPersistentConfiguration))
+            && answers(class, sel!(setAllowsServerPreconnect:))
+            && answers(WKWebsiteDataStore::class(), sel!(_initWithConfiguration:))
+    }
+}
+
+/// A held view's data store: non-persistent, as every view's, and without WebKit's server
+/// preconnect — measured: with it, a script's click on a link out of the origin, refused by the
+/// navigation policy, made a bare TCP connection to the link's host and port first; without it,
+/// none. WebKit's own private configuration (`_WKWebsiteDataStoreConfiguration`,
+/// `allowsServerPreconnect`); `None` where this WebKit does not answer those selectors or makes
+/// no store — then no page from a session is shown ([`NO_PRECONNECT_SWITCH`]), never on the
+/// plain store.
+fn held_store(mtm: MainThreadMarker) -> Option<Retained<WKWebsiteDataStore>> {
+    use objc2::rc::Allocated;
+    use objc2::runtime::{AnyClass, AnyObject};
+    if !preconnect_switch() {
+        crate::debug!("page view: {NO_PRECONNECT_SWITCH}");
+        return None;
+    }
+    let class = AnyClass::get(c"_WKWebsiteDataStoreConfiguration")?;
+    // SAFETY: the selectors answer ([`preconnect_switch`]); the configuration's init and the
+    // store's init take and give objects of the types declared here.
+    unsafe {
+        let config: Allocated<AnyObject> = msg_send![class, alloc];
+        let config: Option<Retained<AnyObject>> = msg_send![config, initNonPersistentConfiguration];
+        let config = config?;
+        let () = msg_send![&*config, setAllowsServerPreconnect: false];
+        let store = WKWebsiteDataStore::alloc(mtm);
+        msg_send![store, _initWithConfiguration: &*config]
+    }
+}
+
+/// A held view's rule list for the tunnel's `origin` (`http://127.0.0.1:<port>`, or `https`),
+/// and its identifier: everything blocked, then that origin — WebKit writes the port of a
+/// tunnel's address in every URL (never the scheme's own: the tunnel's port is at least 1024)
+/// and a `/` after it, which the filter takes, so `:<port>0` and `:<port>@other` do not match —
+/// its WebSocket (`ws:` for `http`, `wss:` for `https`, the same host and port: a dev server's
+/// reload), `data:` and `blob:` let through. `None` for any other origin.
+pub(super) fn held_rules(address: &str) -> Option<(String, String)> {
+    let own = origin(address)?;
+    let ws = match own.scheme.as_str() {
+        "http" => "ws",
+        "https" => "wss",
+        _ => return None,
+    };
+    let port = own.port.filter(|&p| p >= 1024)?;
+    if own.host != "127.0.0.1" {
+        return None;
+    }
+    let host = own.host.replace('.', "\\\\.");
+    let json = format!(
+        r#"[
+{{"trigger":{{"url-filter":".*"}},"action":{{"type":"block"}}}},
+{{"trigger":{{"url-filter":"^{scheme}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^{ws}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^data:"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^blob:"}},"action":{{"type":"ignore-previous-rules"}}}}
+]"#,
+        scheme = own.scheme
+    );
+    Some((format!("sopen-held-{}-{port}", own.scheme), json))
+}
+
+/// What a view keeps to: its scheme host (a file view), its origin (an address window), or the
+/// tunnel's origin in every frame (a page from a session).
 enum Scope {
     Page(Host),
     Address(Option<Origin>),
+    Held(Option<Origin>),
 }
 
 /// `scheme://host:port`, lower-cased, the port explicit.
@@ -442,6 +583,9 @@ impl Scope {
         match self {
             Scope::Page(host) => host.path_of(url).is_some() || (!main && in_process(url)),
             Scope::Address(own) => !main || (own.is_some() && origin(url) == *own),
+            Scope::Held(own) => {
+                (own.is_some() && origin(url) == *own) || (!main && in_process(url))
+            }
         }
     }
 
@@ -451,12 +595,13 @@ impl Scope {
             Scope::Page(host) => host
                 .path_of(url)
                 .map_or_else(|| url.to_string(), |p| decoded(p.trim_start_matches('/'))),
-            Scope::Address(_) => url.to_string(),
+            Scope::Address(_) | Scope::Held(_) => url.to_string(),
         }
     }
 }
 
-/// `data:`, `blob:` and `about:` — what a subframe of a file view may show besides the scheme.
+/// `data:`, `blob:` and `about:` — what a subframe of a file view (or of a page from a session)
+/// may show besides the scheme (its origin).
 fn in_process(url: &str) -> bool {
     let scheme = url.split_once(':').map_or("", |(s, _)| s);
     ["data", "blob", "about"]
@@ -512,7 +657,8 @@ pub(super) struct Inner {
     /// A file view's requests (gone once closed) and the tasks WebKit gave for them.
     table: RefCell<Option<Table>>,
     tasks: RefCell<HashMap<RequestId, Retained<Task>>>,
-    /// A file view loads nothing until its rule list is on its controller.
+    /// A file view, or a page from a session, loads nothing until its rule list is on its
+    /// controller.
     needs_rules: bool,
     ruled: Cell<bool>,
     /// The load waiting for the rule list.
@@ -543,15 +689,21 @@ fn wake(key: u64) {
 }
 
 impl Inner {
-    fn new(mtm: MainThreadMarker, key: u64, opening: Opening, ruled: bool) -> Rc<Inner> {
+    fn new(
+        mtm: MainThreadMarker,
+        key: u64,
+        opening: Opening,
+        needs_rules: bool,
+        store: Option<Retained<WKWebsiteDataStore>>,
+    ) -> Rc<Inner> {
         let (scope, table) = match opening.content {
             Opened::Page { host, server } => {
                 let table = Table::new(host.clone(), server, Mode::Push, move || wake(key));
                 (Scope::Page(host), Some(table))
             }
             Opened::Address { origin: address } => (Scope::Address(origin(&address)), None),
+            Opened::Held { origin: address } => (Scope::Held(origin(&address)), None),
         };
-        let needs_rules = table.is_some() && ruled;
         // SAFETY (this function's WebKit calls): main-thread objects made and configured on it.
         let controller = unsafe { WKUserContentController::new(mtm) };
         Rc::new_cyclic(|me: &Weak<Inner>| {
@@ -562,7 +714,10 @@ impl Inner {
                 handler
             });
             unsafe {
-                config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                let store = store
+                    .clone()
+                    .unwrap_or_else(|| WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                config.setWebsiteDataStore(&store);
                 config.setUserContentController(&controller);
                 config
                     .defaultWebpagePreferences()

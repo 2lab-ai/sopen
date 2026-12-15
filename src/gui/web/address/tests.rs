@@ -1088,3 +1088,169 @@ fn x6_tp4_the_address_windows_page_is_placed_at_its_regions_cells() {
         "placed at the region: {placed:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// A page from a `sopen B` session (16 §6.1, owner message 40 item 9).
+
+/// A held window on the tunnel's address `http://127.0.0.1:49999/app?t=x`, B's own
+/// `http://127.0.0.1:18437/app?t=x` shown; its clicked links go to a recording opener (which it
+/// must never call); `said` is what the tunnel says of its last relay.
+fn held_rig(said: Arc<Mutex<Option<String>>>) -> Rig {
+    let mut r = rig("http://127.0.0.1:49999/app?t=x");
+    let win = std::mem::replace(
+        &mut r.win,
+        AddressWindow::new(
+            parsed("http://127.0.0.1:1/"),
+            Box::new(|_| {}),
+            Arc::new(|_: &Url| Ok(())),
+            None,
+            false,
+            Rc::default(),
+        ),
+    );
+    r.win = win.held(FromSession {
+        dest: "box".into(),
+        shown: "http://127.0.0.1:18437/app?…".into(),
+        theirs: "http://127.0.0.1:18437".into(),
+        said: Box::new(move || said.lock().unwrap().clone()),
+    });
+    r
+}
+
+/// The view is opened held to the tunnel's origin, scripts on; a clicked link out is said and
+/// opened nowhere — not the system browser, not any app; what B's page shows is B's address
+/// (the document, a navigation away), its outside requests counted on the bar; the failure
+/// lines name no `--browser`, and a failed relay's reason is the tunnel's.
+#[test]
+fn m40_url_a_page_from_a_session_is_held_and_hands_nothing_off() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let said: Arc<Mutex<Option<String>>> = Arc::default();
+    let mut r = held_rig(said.clone());
+    r.idle(1);
+    assert_eq!(
+        fake.held_views(),
+        [(0, "http://127.0.0.1:49999".to_string())]
+    );
+    assert_eq!(
+        fake.calls(0)[..2],
+        [
+            Did::Open {
+                page: false,
+                preview: false,
+                scripts: true
+            },
+            Did::Load("http://127.0.0.1:49999/app?t=x".into())
+        ]
+    );
+    assert!(r.shows("http://127.0.0.1:18437/app?…"), "{:?}", r.texts());
+    let events = fake.events(0);
+    for link in [
+        "https://example.com/p?token=abc",
+        "http://127.0.0.1:5173/",
+        "file:///etc/passwd",
+    ] {
+        events.send(Event::Refused {
+            target: link.into(),
+            clicked: true,
+        });
+        r.idle(1);
+        let line = format!(
+            "{}: not opened — the system browser is not offered for a page opened from box",
+            crate::url::redacted(link)
+        );
+        assert!(r.shows(&line), "{link}: {:?}", r.texts());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    r.idle(1);
+    assert!(r.opened.lock().unwrap().is_empty(), "nothing opened");
+    events.send(Event::Document("http://127.0.0.1:49999/next?q=1".into()));
+    events.send(Event::Blocked(3));
+    r.idle(1);
+    assert!(r.shows("http://127.0.0.1:18437/next?…"), "{:?}", r.texts());
+    assert!(
+        r.shows("scripts ON · 3 outside requests blocked"),
+        "{:?}",
+        r.texts()
+    );
+    events.send(Event::Refused {
+        target: "http://127.0.0.1:49999/x".into(),
+        clicked: false,
+    });
+    r.idle(1);
+    assert!(
+        r.shows("http://127.0.0.1:18437/x: a navigation away from http://127.0.0.1:18437, refused"),
+        "{:?}",
+        r.texts()
+    );
+    *said.lock().unwrap() = Some(
+        "box did not forward 127.0.0.1:18437: nothing listens there, or its sshd forwards no TCP"
+            .into(),
+    );
+    for (why, line) in [
+        (
+            "The network connection was lost. (NSURLErrorDomain -1005)",
+            "cannot load http://127.0.0.1:18437/app?…: box did not forward 127.0.0.1:18437: \
+             nothing listens there, or its sshd forwards no TCP — Cmd/Ctrl+R tries again",
+        ),
+        (
+            "x (NSURLErrorDomain -1202)",
+            "the certificate of http://127.0.0.1:18437/app?… is not trusted, and this window \
+             takes no other",
+        ),
+        (
+            "x (NSURLErrorDomain -1012)",
+            "http://127.0.0.1:18437/app?… asks for a login, which this window does not give",
+        ),
+        (
+            "x (NSURLErrorDomain -1206)",
+            "http://127.0.0.1:18437/app?… asks for a client certificate, which this window does \
+             not give",
+        ),
+    ] {
+        events.send(Event::Failed(why.into()));
+        r.idle(1);
+        assert!(r.shows(line), "{why}: {:?}", r.texts());
+    }
+    *said.lock().unwrap() = None;
+    events.send(Event::Failed(
+        "Could not connect to the server. (NSURLErrorDomain -1004)".into(),
+    ));
+    r.idle(1);
+    assert!(
+        r.shows(
+            "cannot load http://127.0.0.1:18437/app?…: Could not connect to the server. \
+             (NSURLErrorDomain -1004) — Cmd/Ctrl+R tries again"
+        ),
+        "{:?}",
+        r.texts()
+    );
+    for text in r.texts() {
+        assert!(!text.contains("--browser"), "{text}");
+        assert!(
+            !text.contains("49999"),
+            "the tunnel's port is never shown: {text}"
+        );
+    }
+}
+
+/// An engine that does not hold a page from a session to its tunnel (WebKitGTK until measured)
+/// shows none: `held_here` says why, and a window asked for one makes no view — its run fails,
+/// never the system browser.
+#[test]
+fn m40_url_an_engine_that_does_not_hold_one_shows_none() {
+    let fake = FakeEngine::native();
+    fake.install();
+    fake.set_unheld(Some("not measured here"));
+    assert_eq!(
+        held_here(),
+        Err(Unavailable::NotContained("not measured here".into()))
+    );
+    let mut r = held_rig(Arc::default());
+    r.idle(1);
+    assert_eq!(fake.views(), 0, "no view");
+    assert!(r.win.report.borrow().failed.is_some());
+    assert!(r.opened.lock().unwrap().is_empty());
+    fake.set_unheld(None);
+    assert_eq!(held_here(), Ok(()));
+}

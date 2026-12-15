@@ -56,6 +56,18 @@ pub const STOP_SIGNALS: [libc::c_int; 4] =
 /// of this process but its three streams. `cmd` is used up: a start is never repeated on it. Like
 /// std's, the child is never waited for or killed when it is dropped.
 pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    start_with(cmd, streams, own_session, None)
+}
+
+/// [`start`], and `hold` (a descriptor of this process, open until the start returns) handed
+/// on as the child's descriptor 3 — a pipe whose end the child watches (the tunnel's relays,
+/// `origin::tunnel`: their guard kills its ssh once this process is gone).
+pub fn start_with(
+    cmd: Command,
+    streams: Streams,
+    own_session: bool,
+    hold: Option<std::os::fd::RawFd>,
+) -> io::Result<Child> {
     if let Some(dir) = cmd.get_current_dir() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -75,7 +87,20 @@ pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Ch
             ),
         ));
     }
-    imp::start(cmd, streams, own_session)
+    // A copy above the three streams and 3 itself, so the move to 3 never meets its own number
+    // (a `dup2` onto itself would keep close-on-exec set).
+    let hold = match hold {
+        // SAFETY: fcntl(2) on a descriptor the caller keeps open; the copy is owned here.
+        Some(fd) => match unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) } {
+            -1 => return Err(io::Error::last_os_error()),
+            // SAFETY: a descriptor fcntl just made.
+            copy => {
+                Some(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(copy) })
+            }
+        },
+        None => None,
+    };
+    imp::start(cmd, streams, own_session, hold)
 }
 
 #[cfg(target_os = "macos")]
@@ -170,7 +195,12 @@ mod imp {
         }
     }
 
-    pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    pub fn start(
+        cmd: Command,
+        streams: Streams,
+        own_session: bool,
+        hold: Option<OwnedFd>,
+    ) -> io::Result<Child> {
         let env = environment(&cmd);
         let program = c_string(cmd.get_program())?;
         let args: Vec<CString> = cmd.get_args().map(c_string).collect::<io::Result<_>>()?;
@@ -185,6 +215,10 @@ mod imp {
             .collect::<io::Result<_>>()?;
 
         let mut actions = Actions::new()?;
+        if let Some(hold) = hold {
+            actions.dup2(hold.as_raw_fd(), 3)?;
+            actions.keep(hold);
+        }
         let mut kept: [Option<OwnedFd>; 3] = [None, None, None];
         let wanted = [streams.stdin, streams.stdout, streams.stderr];
         for (fd, stream) in wanted.into_iter().enumerate() {
@@ -503,8 +537,15 @@ mod imp {
     /// std's, as before this module: the fork handler that traps is macOS's.
     pub type Child = std::process::Child;
 
-    pub fn start(mut cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    pub fn start(
+        mut cmd: Command,
+        streams: Streams,
+        own_session: bool,
+        hold: Option<std::os::fd::OwnedFd>,
+    ) -> io::Result<Child> {
+        use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
+        let held = hold.as_ref().map(|fd| fd.as_raw_fd());
         let stdio = |s: Stream| -> io::Result<Stdio> {
             Ok(match s {
                 Stream::Null => Stdio::null(),
@@ -524,6 +565,12 @@ mod imp {
         // `pre_exec` requires.
         unsafe {
             cmd.pre_exec(move || {
+                // The hold as descriptor 3 (a number above 3, so `dup2` clears close-on-exec).
+                if let Some(fd) = held {
+                    if libc::dup2(fd, 3) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 // Nothing blocked, whatever the starting thread blocks.
                 let mut none = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
                 libc::sigemptyset(none.as_mut_ptr());
@@ -539,7 +586,9 @@ mod imp {
                 Ok(())
             });
         }
-        cmd.spawn()
+        let child = cmd.spawn();
+        drop(hold);
+        child
     }
 }
 

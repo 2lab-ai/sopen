@@ -117,10 +117,15 @@ How it differs from `ssh B`:
   session); `/etc/motd` is printed, PAM's messages and "Last login" are not.
 
 What B can do through the session — open B's own existing files in sopen's windows on your screen,
-where you may edit them and save them back to B — and what it cannot:
+where you may edit them and save them back to B, and show a page B serves on its own loopback
+(`sopen http://127.0.0.1:5173/` in the session: your screen shows the page as B reaches it, in
+sopen's address window, through a tunnel over the session that closes with the window) — and what
+it cannot:
 
-- no address, `host:path` or `--app` (refused; sopen installed on B names `--here`, which does
-  them on B), and none of your machine's files (`origin:path` is refused);
+- no other address, `host:path` or `--app` (refused; sopen installed on B names `--here`, which
+  does them on B), and none of your machine's files (`origin:path` is refused);
+- a page from B reaches nothing on your machine but its tunnel: other addresses it asks for are
+  blocked (counted on the window's bar), a link out is not opened, never your browser;
 - no editor outside sopen, no other app, no browser, no git on your machine;
 - at most four opens at once and 30 a minute; a file not there yet is refused — `sopen --here`
   makes a new text file on B, in its editor, where sopen is installed there and runs on a terminal;

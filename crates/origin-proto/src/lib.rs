@@ -9,15 +9,19 @@
 //!
 //! The protocol is one JSON line each way: `{"v":1,"op":"hello"}` → `{"label":…,"started":…}`;
 //! `{"v":1,"op":"open","paths":[…],"flags":[…]}` → `{"started":true}` or `{"ok":false,"msg":…}`,
-//! then `{"ended":<code>}`. A request is at most [`MAX_REQUEST`] bytes, which wins over the
-//! counts of [`MAX_PATHS`] and [`MAX_PATH_BYTES`].
+//! then `{"ended":<code>}`; `{"v":1,"op":"address","scheme":…,"host":…,"port":…,"path":…}` — an
+//! address on B's own loopback, [`address`]'s one copy of what goes through — answered as an
+//! `open` is. A request is at most [`MAX_REQUEST`] bytes, which wins over the counts of
+//! [`MAX_PATHS`] and [`MAX_PATH_BYTES`].
 
+pub mod address;
 pub mod client;
 mod json;
 mod message;
 mod path;
 pub mod session;
 
+pub use address::{Address, AddressProblem, Scheme};
 pub use message::{
     ended_code, ended_line, exit_code, parse_hello, parse_open_answer, parse_request, read_line,
     Answer, Flags, Line, Refusal, Request, VERSION,
@@ -36,7 +40,7 @@ pub const MAX_PATHS: usize = 16;
 pub const MAX_PATH_BYTES: usize = 4096;
 
 /// The rate limits A's handler enforces (16 §7) — data here, enforced by SS-wrap: children alive
-/// at once for one session.
+/// at once for one session (an `address` is one child, as one file is).
 pub const MAX_CHILDREN: usize = 4;
 
 /// Opens A starts in any minute for one session (16 §7).

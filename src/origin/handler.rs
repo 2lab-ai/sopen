@@ -15,9 +15,14 @@
 //! session or another — are removed. The child goes to A's home itself (`--from-origin`):
 //! `spawn` sets no working folder.
 //!
+//! **An address** (`address`, 16 §6, owner message 40 item 9) — B's own loopback, checked again
+//! by `parse_request` — is one child: `<sopen> --here --from-origin <B> --address --
+//! <scheme>://<host>:<port><path>` ([`address_child_args`]), started, logged and waited for as a
+//! file's; there is nothing to stat. The child opens the tunnel and the window (`origin::tunnel`).
+//!
 //! **Limits** (16 §7): at most `MAX_CHILDREN` alive and `MAX_OPENS_PER_MINUTE` started in any
-//! minute for this session, a request's paths counted one each; B's Ctrl+C closes the connection
-//! only, never A's window.
+//! minute for this session, a request's paths counted one each and an address as one; B's Ctrl+C
+//! closes the connection only, never A's window.
 
 use crate::remote::RemoteFs;
 use origin_proto::{
@@ -225,6 +230,7 @@ pub fn connection(handler: &Handler, stream: &UnixStream) {
             },
         ),
         Ok(Request::Open { paths, flags }) => open(handler, stream, paths, flags),
+        Ok(Request::Address(address)) => show(handler, stream, &address),
     }
 }
 
@@ -244,14 +250,40 @@ fn open(handler: &Handler, stream: &UnixStream, paths: Vec<String>, flags: Flags
         return answer(stream, &Answer::Refused(refusal));
     }
     answer(stream, &Answer::Started);
+    let children = paths
+        .iter()
+        .map(|path| child_args(&handler.dest, path, flags))
+        .collect();
+    run_children(handler, stream, children);
+}
+
+/// An `address` (checked by `parse_request`): one child, its window held to the tunnel's
+/// origin; nothing to stat.
+fn show(handler: &Handler, stream: &UnixStream, address: &origin_proto::Address) {
+    if let Err(refusal) = handler.take(1, Instant::now()) {
+        return answer(stream, &Answer::Refused(refusal.to_string()));
+    }
+    answer(stream, &Answer::Started);
+    run_children(
+        handler,
+        stream,
+        vec![address_child_args(&handler.dest, address)],
+    );
+}
+
+/// Starts a child for each of `children` (its words after the program; each taken from the
+/// limits already), waits for them all, and answers `ended` with one code.
+fn run_children(handler: &Handler, stream: &UnixStream, children: Vec<Vec<String>>) {
+    let n = children.len();
     let (tx, rx) = mpsc::channel();
     // Children whose wait got no thread: waited for here, once the others are started.
     let mut here = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        match spawn_child(handler, path, flags) {
+    for (i, args) in children.iter().enumerate() {
+        match spawn_child(handler, args) {
             Ok(child) => here.extend(wait_for(handler, child, i, tx.clone())),
             Err(e) => {
-                crate::debug!("cannot start sopen for {}:{path}: {e}", handler.dest);
+                let what = args.last().map_or("", String::as_str);
+                crate::debug!("cannot start sopen for {}: {e}", crate::url::redacted(what));
                 let _ = tx.send((i, 1));
             }
         }
@@ -379,14 +411,29 @@ pub fn child_args(dest: &str, path: &str, flags: Flags) -> Vec<String> {
     args
 }
 
-/// Starts the child for `path` with its log.
-fn spawn_child(handler: &Handler, path: &str, flags: Flags) -> io::Result<crate::spawn::Child> {
+/// The address child's words after the program (16 §6.1): `--address` holds the run to an
+/// address on B's loopback, given whole as [`origin_proto::Address::url`] writes it — the child
+/// reads it back and checks it again.
+pub fn address_child_args(dest: &str, address: &origin_proto::Address) -> Vec<String> {
+    [
+        "--here",
+        "--from-origin",
+        dest,
+        crate::origin::ADDRESS_FLAG,
+        "--",
+        &address.url(),
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+/// Starts a child with `args` (after the program) and its log.
+fn spawn_child(handler: &Handler, args: &[String]) -> io::Result<crate::spawn::Child> {
     use crate::spawn::{Stream, Streams};
     let log = new_log(&handler.state_dir)?;
     sweep_logs(&handler.state_dir, KEEP_LOGS);
     let mut cmd = std::process::Command::new(&handler.program);
-    cmd.args(child_args(&handler.dest, path, flags))
-        .env(CONTROL_ENV, &handler.control);
+    cmd.args(args).env(CONTROL_ENV, &handler.control);
     let fd = log.as_raw_fd();
     let streams = Streams {
         stdin: Stream::Null,

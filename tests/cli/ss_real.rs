@@ -144,6 +144,8 @@ fn s(path: &Path) -> &str {
 enum Event {
     Hello,
     Open(Vec<String>, Flags),
+    /// An `address` (16 §6, owner message 40 item 9).
+    Address(origin_proto::Address),
 }
 
 /// A stand-in A at `socket`: `hello` gets `label`, an `open` `started` then `ended` with `code`.
@@ -169,8 +171,12 @@ fn stand_in(socket: &Path, label: &str, started: u64, code: i64) -> mpsc::Receiv
                         let _ = tx.send(Event::Hello);
                         Answer::Hello { label, started }.to_line()
                     }
-                    Ok(Request::Open { paths, flags }) => {
-                        let _ = tx.send(Event::Open(paths, flags));
+                    Ok(request @ (Request::Open { .. } | Request::Address(_))) => {
+                        let _ = tx.send(match request {
+                            Request::Open { paths, flags } => Event::Open(paths, flags),
+                            Request::Address(address) => Event::Address(address),
+                            Request::Hello => unreachable!(),
+                        });
                         format!(
                             "{}{}",
                             Answer::Started.to_line(),
@@ -201,6 +207,7 @@ fn opened(rx: &mpsc::Receiver<Event>) -> Vec<(Vec<String>, Flags)> {
         .into_iter()
         .filter_map(|event| match event {
             Event::Open(paths, flags) => Some((paths, flags)),
+            Event::Address(address) => panic!("an address, not a file: {address:?}"),
             Event::Hello => None,
         })
         .collect()
@@ -448,11 +455,21 @@ fn ss_real_what_the_session_cannot_carry_is_refused_naming_here() {
     ];
     let only = format!("sopen: {}\n", session::only_this_machine_here("studio"));
     let app = format!("sopen: {}\n", session::no_app_through("studio"));
-    let cases: [(&[&str], &str); 5] = [
+    let browser = format!("sopen: {}\n", session::no_browser_through("studio"));
+    let user = format!(
+        "sopen: {} — {}\n",
+        session::address_with_user("studio"),
+        session::HERE
+    );
+    // An address on this machine's loopback goes through (owner message 40 item 9:
+    // `ss_real_an_address_on_this_machines_loopback_goes_to_a`); any other is refused.
+    let cases: [(&[&str], &str); 7] = [
         (&["box:/x"], &only),
         (&["localhost:/etc/hosts"], &only),
-        (&["--browser", "https://example.com/"], &only),
-        (&["http://127.0.0.1:9/"], &only),
+        (&["https://example.com/"], &only),
+        (&["http://example.com:9/"], &only),
+        (&["http://me:pw@127.0.0.1:9/"], &user),
+        (&["--browser", "http://127.0.0.1:9/"], &browser),
         (&["--app", "sopen-test-no-such-app", "a.txt"], &app),
     ];
     for (via, extra) in [("SOPEN_ORIGIN_SOCK", s(&sock)), ("SOPEN_TARGET", "origin")] {
@@ -468,12 +485,104 @@ fn ss_real_what_the_session_cannot_carry_is_refused_naming_here() {
             );
             assert_eq!(text(&out.stderr), want, "{via} {args:?}");
             assert_eq!(text(&out.stdout), "", "{via} {args:?}");
+            assert!(!text(&out.stderr).contains("pw@"), "{via} {args:?}");
         }
     }
     assert_eq!(opened(&a), [], "A was never asked to open");
     assert_eq!(opened(&scanned), [], "A was never asked to open");
     assert!(!browsed.exists(), "the browser never ran");
     assert!(!b.ssh_ran(), "ssh never ran");
+}
+
+/// A stand-in A at `socket` that answers `hello` and refuses every other request with `msg`.
+fn refusing(socket: &Path, msg: &'static str) {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let answer = match origin_proto::parse_request(line.trim_end().as_bytes()) {
+                    Ok(Request::Hello) => Answer::Hello {
+                        label: "studio".into(),
+                        started: 100,
+                    },
+                    _ => Answer::Refused(msg.to_string()),
+                };
+                let _ = out.write_all(answer.to_line().as_bytes());
+            });
+        }
+    });
+}
+
+/// 16 §4, owner message 40 item 9: inside the session `sopen <address on this machine's
+/// loopback>` goes to A as one `address` — the session by `SOPEN_ORIGIN_SOCK` or `origin` — the
+/// fragment kept here, the query shown as `?…`; A's code is the exit code. An A older than the
+/// op (its refusal of the op's keys) is said as such, exit 1.
+#[test]
+fn ss_real_an_address_on_this_machines_loopback_goes_to_a() {
+    let b = B::new();
+    let sock = b.env_sock("e.sock");
+    let a = stand_in(&sock, "studio", 100, 0);
+    let scanned = stand_in(&b.scanned(1), "studio", 100, 0);
+    let browsed = b.base.join("browser-ran");
+    let browser = b.base.join("browser");
+    write_stub(
+        &browser,
+        format!("#!/bin/sh\n: > '{}'\n", browsed.display()),
+    );
+    let quiet = [
+        ("SOPEN_BROWSER", s(&browser)),
+        ("SOPEN_WEB", "off"),
+        ("DISPLAY", ":99"),
+    ];
+    for (via, value, seen_by) in [
+        ("SOPEN_ORIGIN_SOCK", s(&sock), &a),
+        ("SOPEN_TARGET", "origin", &scanned),
+    ] {
+        let mut env = vec![(via, value)];
+        env.extend(quiet);
+        let out = b.sopen(&["http://127.0.0.1:18437/app?token=secret#frag"], &env);
+        assert_eq!(out.status.code(), Some(0), "{via}: {}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            "opened http://127.0.0.1:18437/app?… on studio\n",
+            "{via}"
+        );
+        let asked: Vec<Event> = seen(seen_by)
+            .into_iter()
+            .filter(|e| *e != Event::Hello)
+            .collect();
+        assert_eq!(
+            asked,
+            [Event::Address(origin_proto::Address {
+                scheme: origin_proto::Scheme::Http,
+                host: "127.0.0.1".into(),
+                port: 18437,
+                path: "/app?token=secret".into(),
+            })],
+            "{via}"
+        );
+    }
+    assert!(!browsed.exists(), "the browser never ran");
+    assert!(!b.ssh_ran(), "ssh never ran");
+
+    let old = b.env_sock("o.sock");
+    refusing(&old, session::OLDER_FIELD);
+    let mut env = vec![("SOPEN_ORIGIN_SOCK", s(&old))];
+    env.extend(quiet);
+    let out = b.sopen(&["http://localhost:3000/"], &env);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stderr),
+        "sopen: studio's sopen is older than this one: update it there to open an address from \
+         here\n"
+    );
 }
 
 /// 16 §4, §7: `origin` is never a source — `origin:path` is refused, nothing run; a host really
@@ -646,7 +755,7 @@ fn holding(socket: &Path, opened: mpsc::Sender<Vec<String>>, closed: mpsc::Sende
                         let _ = std::io::Read::read_to_end(&mut reader, &mut rest);
                         let _ = closed.send(());
                     }
-                    Err(_) => {}
+                    Ok(Request::Address(_)) | Err(_) => {}
                 }
             });
         }

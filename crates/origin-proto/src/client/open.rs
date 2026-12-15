@@ -1,15 +1,16 @@
-//! An open sent to A (16 §4): each path resolved on B, one `open`, connected until A's `ended`.
-//! What the protocol cannot carry is refused here before A is asked anything — A checks again
-//! whatever B sent. [`open`] is the client's whole run; a real sopen, which finds its session by
-//! its own order (`forward::choose`), uses [`request`] and [`ask`] — the same steps.
+//! An open sent to A (16 §4): each path resolved on B, one `open`, connected until A's `ended`;
+//! or an address on B's own loopback, one `address` ([`crate::address`]), the same way. What the
+//! protocol cannot carry is refused here before A is asked anything — A checks again whatever B
+//! sent. [`open`] is the client's whole run; a real sopen, which finds its session by its own
+//! order (`forward::choose`), uses [`request`], [`address_request`] and [`ask`] — the same steps.
 
 use super::discover::{self, Found};
 use super::is_foreign;
 use super::{print, say, Context};
 use crate::session;
 use crate::{
-    ended_line, exit_code, parse_open_answer, read_line, Answer, Flags, Line, PathProblem, Refusal,
-    Request, MAX_PATHS, MAX_REQUEST, OPEN_ANSWER_TIMEOUT,
+    address, ended_line, exit_code, parse_open_answer, read_line, Address, AddressProblem, Answer,
+    Flags, Line, PathProblem, Refusal, Request, MAX_PATHS, MAX_REQUEST, OPEN_ANSWER_TIMEOUT,
 };
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write as _};
@@ -20,7 +21,14 @@ use std::time::Instant;
 
 /// Opens `paths` on A; the exit code.
 pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
-    // `host:path` or an address: this sopen opens only this machine's files, said with the label.
+    // An `http(s)://` address: on B's loopback it goes to A alone (16 §4); else refused below.
+    if paths
+        .iter()
+        .any(|path| path.to_str().and_then(address::parse).is_some())
+    {
+        return open_address(ctx, paths, flags);
+    }
+    // `host:path`: this sopen opens only this machine's files, said with the label.
     if paths
         .iter()
         .any(|path| path.to_str().is_some_and(is_foreign))
@@ -50,6 +58,63 @@ pub fn open(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
     };
     discover::hint(ctx, &found);
     ask(&found, &line)
+}
+
+/// An address among `paths` (16 §4): on B's loopback, alone and without `--hex`, it is sent as
+/// one `address`; A's window closing ends the run with A's code. Anything else is refused with
+/// its sentence (exit 2), the session's label in it, A asked nothing: an address that does not
+/// go through first ([`address_request`]), then one beside anything else ([`session::ADDRESS_ALONE`]).
+fn open_address(ctx: &Context, paths: &[OsString], flags: Flags) -> u8 {
+    let found = match discover::discover(ctx) {
+        Ok(found) => found,
+        Err(missing) => {
+            say(&missing.to_string());
+            return 1;
+        }
+    };
+    discover::hint(ctx, &found);
+    let mut asked = None;
+    for parsed in paths
+        .iter()
+        .filter_map(|path| path.to_str().and_then(address::parse))
+    {
+        match address_request(parsed, &found.label) {
+            Ok(request) => asked = asked.or(Some(request)),
+            Err(sentence) => {
+                say(&sentence);
+                return 2;
+            }
+        }
+    }
+    match asked {
+        Some((line, shown)) if paths.len() == 1 && !flags.hex => ask_address(&found, &line, &shown),
+        _ => {
+            say(session::ADDRESS_ALONE);
+            2
+        }
+    }
+}
+
+/// The `address` request's line for `parsed` ([`address::parse`]'s reading of B's argument) and
+/// the address as it is shown; else the sentence it is refused with (exit 2) — another host or
+/// scheme: [`session::only_this_machine`]; a user or password: [`session::address_with_user`];
+/// any other rule of the session's: [`session::address_refused`].
+pub fn address_request(
+    parsed: Result<Address, AddressProblem>,
+    label: &str,
+) -> Result<(String, String), String> {
+    let refused = |problem| match problem {
+        AddressProblem::Host | AddressProblem::Scheme => session::only_this_machine(label),
+        AddressProblem::UserInfo => session::address_with_user(label),
+        problem => session::address_refused(problem),
+    };
+    let address = parsed.map_err(refused)?;
+    let shown = address.shown();
+    match Request::Address(address).to_line() {
+        Ok(line) => Ok((line, shown)),
+        Err(Refusal::Address(problem)) => Err(refused(problem)),
+        Err(refusal) => Err(refusal.to_string()),
+    }
 }
 
 /// The `open` request's line for `paths` (local paths of B's, not `host:path` — the caller has
@@ -90,6 +155,28 @@ pub fn request(paths: &[OsString], flags: Flags) -> Result<String, u8> {
 /// fixed sentence, A's code as the exit code. Ctrl+C here ends this process with the default
 /// signal disposition: the connection closes, and A's window stays (16 §6.1 "The end").
 pub fn ask(found: &Found, line: &str) -> u8 {
+    ask_for(found, line, None)
+}
+
+/// [`ask`] for an `address` request ([`address_request`]): `opened <shown> on <label>` for 0;
+/// an A older than the op — which refuses it with [`session::OLDER_FIELD`] or
+/// [`session::OLDER_OP`] — is said as such ([`session::older_origin`]), exit 1.
+pub fn ask_address(found: &Found, line: &str, shown: &str) -> u8 {
+    ask_for(found, line, Some(shown))
+}
+
+/// What B says for A's refusal of a request: an address's `shown` with an older A's sentence is
+/// [`session::older_origin`]; anything else A's own sentence.
+pub fn refused_line(label: &str, msg: &str, address: Option<&str>) -> String {
+    match address {
+        Some(_) if msg == session::OLDER_FIELD || msg == session::OLDER_OP => {
+            session::older_origin(label)
+        }
+        _ => msg.to_string(),
+    }
+}
+
+fn ask_for(found: &Found, line: &str, address: Option<&str>) -> u8 {
     let label = &found.label;
     let deadline = Instant::now() + OPEN_ANSWER_TIMEOUT;
     let late = || {
@@ -143,11 +230,14 @@ pub fn ask(found: &Found, line: &str) -> u8 {
                 reader.get_mut().until = None;
             }
             Some(Answer::Refused(msg)) => {
-                say(&msg);
+                say(&refused_line(label, &msg, address));
                 return 1;
             }
             Some(Answer::Ended(code)) => {
-                let text = ended_line(label, code);
+                let text = match address {
+                    Some(shown) if code == 0 => session::opened_address(shown, label),
+                    _ => ended_line(label, code),
+                };
                 if code == 0 {
                     print(&text);
                 } else {

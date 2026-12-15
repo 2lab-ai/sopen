@@ -97,6 +97,10 @@ pub enum Content {
     Page { server: Box<dyn scheme::Server> },
     /// An address window's page (§7): `origin` is `scheme://host[:port]`; no `sopen-page` scheme.
     Address { origin: String },
+    /// A page from a `sopen B` session (16 §6.1): an address window held to `origin`, the
+    /// tunnel's — every frame and every request, by a rule list as a file view's — where the
+    /// engine holds one ([`Engine::held`]); scripts as an address window's.
+    Held { origin: String },
 }
 
 /// How a view starts.
@@ -115,6 +119,8 @@ pub enum Opened {
     },
     /// An address window's page.
     Address { origin: String },
+    /// A page from a session, held to the tunnel's `origin` ([`Content::Held`]).
+    Held { origin: String },
 }
 
 /// [`Engine::open`]'s arguments.
@@ -220,6 +226,9 @@ pub trait Engine {
     /// (`false`; R10: file views show the source) or on (`true`; R1: F2 is off); `None` when
     /// every channel is contained.
     fn uncontained(&self, scripts: bool) -> Option<String>;
+    /// Why this backend does not hold a page from a session to the tunnel's origin
+    /// ([`Content::Held`], 16 §6.1); `None` when it does.
+    fn held(&self) -> Option<String>;
     /// A new view, not in a window yet and hidden.
     fn open(&self, opening: Opening) -> Result<Box<dyn View>, String>;
     /// The macOS key monitor on (with the first view in a window) or off (with the last).
@@ -531,6 +540,15 @@ impl Web {
             }
             Content::Address { origin } => {
                 let opened = Opened::Address {
+                    origin: origin.clone(),
+                };
+                (opened, None, Some(origin), !settings.preview)
+            }
+            Content::Held { origin } => {
+                if let Some(why) = engine.held() {
+                    return Err(Unavailable::NotContained(why));
+                }
+                let opened = Opened::Held {
                     origin: origin.clone(),
                 };
                 (opened, None, Some(origin), !settings.preview)

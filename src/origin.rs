@@ -5,16 +5,23 @@
 //! - [`login`]: the steps on the master — `ssh -G`, the probe ([`probe`]), the run folder and
 //!   the install ([`install`]), A's listener and the forward, the session with BOOT, the end
 //!   (16 §3).
-//! - [`handler`]: what A answers B and the child it starts for an open (16 §6, §7).
+//! - [`handler`]: what A answers B and the child it starts for an open or an address (16 §6,
+//!   §7).
 //! - The child's own mode, `--from-origin` ([`begin_from_origin`]): B's files through the
 //!   session's master only, xtools's windows only — no hand-off off sopen, no git, no F-key
-//!   switch — and the title `[from <B>] ` (16 §6).
+//!   switch — and the title `[from <B>] ` (16 §6). With [`ADDRESS_FLAG`] it shows an address on
+//!   B's loopback instead, through [`tunnel`] (16 §6.1).
 
 pub mod handler;
 pub mod install;
 pub mod login;
 pub mod probe;
 pub mod route;
+pub mod tunnel;
+
+/// The child's flag for an address on B's loopback (16 §6.1, hidden): `--here --from-origin
+/// <B> --address -- <scheme>://<host>:<port><path>`.
+pub const ADDRESS_FLAG: &str = "--address";
 
 use anyhow::{bail, Result};
 use std::os::fd::AsFd as _;

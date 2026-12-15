@@ -57,7 +57,8 @@ const EXIT_CONFLICT: u8 = 3;
         (Ctrl-C) or its window there is closed.\n\n\
         `sopen ssh B [COMMAND…]` — or `sopen B`, when B is a Host alias in ~/.ssh/config and \
         nothing is at ./B — logs in to B as `ssh B` does, on sopen's own ssh master; inside \
-        that session `sopen FILE` on B opens FILE on this machine and waits for its window. \
+        that session `sopen FILE` on B opens FILE on this machine and waits for its window, \
+        and `sopen http://127.0.0.1:PORT/` shows the page B serves there, through the session. \
         B needs no sopen: the first session puts a small client under \
         ~/.local/share/sopen/remote there; a sopen installed on B follows the session too \
         (--here keeps a run on B), and --target origin reaches it from a shell started \
@@ -173,6 +174,11 @@ struct Cli {
         conflicts_with_all = ["app", "tui", "target", "browser", "hold_until_eof", "state_stdin", "selftest_audio", "raise_window", "fkeys_watchdog"]
     )]
     from_origin: Option<String>,
+    /// Internal (`sopen B`'s child for an address on B's loopback, `.prd/16-sopen-ssh.md`
+    /// §6.1): with --from-origin, SOURCE is that address, shown in sopen's address window through
+    /// a tunnel over the session's master, held to the tunnel.
+    #[arg(long, hide = true, requires = "from_origin", conflicts_with_all = ["hex", "gui"])]
+    address: bool,
     /// Internal: the holder's state folder (with --fkeys-watchdog).
     #[arg(
         long,
@@ -359,7 +365,11 @@ fn main() -> ExitCode {
         }),
         None => with_dirs().and_then(|dirs| {
             if let Some(dest) = &cli.from_origin {
-                from_origin(dest, cli.source.as_deref().unwrap_or_default())?;
+                let source = cli.source.as_deref().unwrap_or_default();
+                if cli.address {
+                    return from_origin_address(dest, source, dirs);
+                }
+                from_origin(dest, source)?;
             }
             run_source(
                 cli.source.as_deref().unwrap_or_default(),
@@ -439,6 +449,87 @@ fn from_origin(dest: &str, source: &str) -> Result<()> {
         _ => bail!(own()),
     }
     window_here(gui::display_available())
+}
+
+/// `--from-origin <B> --address` (16 §6.1, owner message 40 item 9): this run shows an address
+/// on B's loopback for B's session. SOURCE is read back by `origin_proto::address`'s rule — the
+/// handler built it from a request it checked; this run checks it again and takes only that
+/// form. Then a tunnel of its own on this machine's loopback, every connection relayed through
+/// the session's master ([`sopen::origin::tunnel`]), and the address window on it, held to the
+/// tunnel's origin; the window closed, the tunnel closes, exit 0. No display, or an engine that
+/// does not hold such a page: exit 1, never another route (not the system browser).
+fn from_origin_address(dest: &str, source: &str, dirs: &Dirs) -> Result<u8> {
+    use gui::web::address::{self, FromSession};
+    use sopen::origin::tunnel::{Spec, Tunnel};
+    let control = std::env::var_os(sopen::origin::handler::CONTROL_ENV).map(PathBuf::from);
+    sopen::origin::begin_from_origin(dest, control)?;
+    let address = match origin_proto::address::parse(source) {
+        Some(Ok(address)) if address.url() == source => address,
+        _ => bail!(Usage(format!(
+            "--from-origin {dest} --address opens an address on {dest}'s own loopback              (http://127.0.0.1:PORT/…)"
+        ))),
+    };
+    let spec = Spec {
+        ssh: "ssh".into(),
+        connection: remote::connection_args(dest, &dirs.state)?,
+        dest: dest.to_string(),
+        target: address.forward_target(),
+    };
+    if tunnel_only() {
+        return tunnel_alone(spec, address.port);
+    }
+    window_here(gui::display_available())?;
+    address::held_here().map_err(|why| {
+        anyhow::anyhow!("{why}: a page from {dest} opens only in sopen's own window")
+    })?;
+    let tunnel = Tunnel::open(spec, address.port).context("the tunnel")?;
+    let scheme = address.scheme.word();
+    let view = format!("{scheme}://127.0.0.1:{}{}", tunnel.port(), address.path);
+    let url = match sopen::url::parse(&view) {
+        Some(Ok(url)) => url,
+        _ => bail!("the tunnel's address does not read back"),
+    };
+    let from = FromSession {
+        dest: dest.to_string(),
+        shown: address.shown(),
+        theirs: format!("{scheme}://{}:{}", address.host, address.port),
+        said: Box::new(tunnel.teller()),
+    };
+    sopen::debug!(
+        "{} through the tunnel on port {}",
+        address.shown(),
+        tunnel.port()
+    );
+    address::run_held(&url, from, &gui::Hooks::from_env()?)?;
+    drop(tunnel);
+    Ok(0)
+}
+
+/// The test hook `SOPEN_TEST_TUNNEL_ONLY=1`, read by a debug build only (the tests'; a release
+/// build never does): the address child opens its tunnel and no window ([`tunnel_alone`]).
+fn tunnel_only() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SOPEN_TEST_TUNNEL_ONLY").is_some_and(|v| v == "1")
+}
+
+/// [`tunnel_only`]'s run: the tunnel opened, `sopen-test-tunnel <port>` on the standard output,
+/// then held until the input ends — each line of it asks what the relays said last, answered
+/// `sopen-test-tunnel-said <line>` (or `none`); the tunnel closed, `sopen-test-tunnel-closed`,
+/// exit 0.
+fn tunnel_alone(spec: sopen::origin::tunnel::Spec, first: u16) -> Result<u8> {
+    use std::io::BufRead as _;
+    let mut tunnel = sopen::origin::tunnel::Tunnel::open(spec, first).context("the tunnel")?;
+    let mut out = std::io::stdout();
+    sopen::url::write_cue(&mut out, &format!("sopen-test-tunnel {}", tunnel.port()));
+    for line in std::io::stdin().lock().lines() {
+        if line.is_err() {
+            break;
+        }
+        let said = tunnel.said().unwrap_or_else(|| "none".to_string());
+        sopen::url::write_cue(&mut out, &format!("sopen-test-tunnel-said {said}"));
+    }
+    tunnel.close();
+    sopen::url::write_cue(&mut out, "sopen-test-tunnel-closed");
+    Ok(0)
 }
 
 /// The exit code: a forwarded run's own, else 0, or 1 / 3 with the error on one stderr line —
@@ -740,8 +831,10 @@ fn run_source(
     let hostname = forward::hostname();
     let flags = origin_proto::Flags { hex, gui };
     let host = match chosen {
-        Choice::Session(found) => return to_session(Some(found), source, app_name, flags, rec),
-        Choice::Origin => return to_session(None, source, app_name, flags, rec),
+        Choice::Session(found) => {
+            return to_session(Some(found), source, app_name, flags, false, rec)
+        }
+        Choice::Origin => return to_session(None, source, app_name, flags, false, rec),
         Choice::Host(host) if !forward::is_here(&host, hostname.as_deref()) => host,
         Choice::Here | Choice::Host(_) => {
             if gui {
@@ -805,18 +898,15 @@ fn run_url(
     let chosen = forward::choose(here, flag, this_session, forward::target_env, config_target)?;
     let hostname = forward::hostname();
     let host = match chosen {
-        // The session carries no address (16 §4): refused there, as `host:path` is.
+        // The session carries an address on this machine's loopback (16 §4, owner message 40
+        // item 9): A shows it in sopen's own window; any other is refused there.
         Choice::Session(found) => {
-            return to_session(
-                Some(found),
-                source,
-                None,
-                origin_proto::Flags::default(),
-                rec,
-            )
+            let flags = origin_proto::Flags::default();
+            return to_session(Some(found), source, None, flags, browser, rec);
         }
         Choice::Origin => {
-            return to_session(None, source, None, origin_proto::Flags::default(), rec)
+            let flags = origin_proto::Flags::default();
+            return to_session(None, source, None, flags, browser, rec);
         }
         Choice::Host(host) if !forward::is_here(&host, hostname.as_deref()) => host,
         Choice::Here | Choice::Host(_) => {
@@ -870,14 +960,19 @@ fn this_session() -> Result<Option<Found>> {
 /// `origin_proto::client`'s one copy: `found`, the session that answered, or (`origin` as the
 /// target) `SOPEN_ORIGIN_SOCK`'s, else the scan's, with its tmux hint; then B's own path resolved,
 /// one `open`, connected until A's `ended`, `opened on <label>` or the fixed sentence, A's code
-/// the exit code. What the protocol cannot carry is refused as the client refuses it, `--here`
-/// named as the way to do it here (exit 2): `--app`, an address, `host:path`. So B makes A do
-/// nothing but open B's own files in sopen's windows (16 §7).
+/// the exit code. An address on this machine's own loopback (`origin_proto::address`, the one
+/// copy of that rule) is one `address` instead — A shows it in sopen's address window through a
+/// tunnel over the session — `opened <address> on <label>` for 0. What the protocol cannot carry
+/// is refused as the client refuses it, `--here` named as the way to do it here (exit 2):
+/// `--app`, `--browser`, another address, one with a user or password, `host:path`. So B makes
+/// A do nothing but open B's own files, and show the pages B serves itself, in sopen's windows
+/// (16 §7).
 fn to_session(
     found: Option<Found>,
     source: &str,
     app_name: Option<&str>,
     flags: origin_proto::Flags,
+    browser: bool,
     rec: &mut Record,
 ) -> Result<u8> {
     let found = match found {
@@ -894,7 +989,18 @@ fn to_session(
     if app_name.is_some() {
         bail!(Usage(origin_proto::session::no_app_through(&found.label)));
     }
-    // `host:path` or an address: not this machine's file (16 §4). By sopen's own reading of
+    // An address: on this machine's loopback, to A as one `address`; else refused (16 §4).
+    if let Some(parsed) = origin_proto::address::parse(source) {
+        if browser {
+            bail!(Usage(origin_proto::session::no_browser_through(
+                &found.label
+            )));
+        }
+        let (line, shown) = open::address_request(parsed, &found.label)
+            .map_err(|sentence| Usage(format!("{sentence} — {}", origin_proto::session::HERE)))?;
+        return Ok(open::ask_address(&found, &line, &shown));
+    }
+    // `host:path`: not this machine's file (16 §4). By sopen's own reading of
     // SOURCE — what it would have opened here, it sends.
     let local = sopen::url::parse(source).is_none()
         && matches!(target::parse(source), Ok(Target::Local(_)));

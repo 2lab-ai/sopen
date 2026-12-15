@@ -7,7 +7,8 @@ tags: [sopen, ssh, origin, target]
 # 16 — `sopen B` / `sopen ssh B`: B's sopen opens on the machine you came from
 
 Status: shipped (2026-12-03) — SS-client #228, SS-wrap #229 with its fix #230, SS-real #231, then
-SS-docs. This is the contract the code implements. It replaced 11 (origin by `ForwardAgent`, planned,
+SS-docs; M40-url (owner message 40 item 9, 2026-12-11, `xtools/ssot.md`) adds an address on B's own
+loopback (§4, §6 `address`, §6.1 "An address", §7). This is the contract the code implements. It replaced 11 (origin by `ForwardAgent`, planned,
 never built; retired 2026-12-03, its text in git history) as the way B reaches A; the rules 11 had for
 the child A runs and for the end are §6.1 here, as built. The owner's words (message 32, 2026-12-01, verbatim in `origin/ssot.md`): "ssh b 대신에 sopen b 하면 b에 ssh
 된거랑 똑같은데 단시 b안에서의 sopen이 강제로 --target에 a로 하게 해줘 … b에서 sopen을 설치 하지 않아도
@@ -113,10 +114,29 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   path> --target origin FILE`. It resolves each path on B
   (`realpath`), sends one `open`, stays connected until A's `ended`, prints `opened on <label>` (or the
   fixed sentence for the code) and exits with A's code (0, 1, 3; 2 usage; signal → 1). Ctrl+C or a
-  dropped session closes the connection only: A's window stays (§6.1 "The end"). `host:path` or a
-  URL: `this sopen opens only this machine's files (on <label>)`, exit 2. What it does not do
-  (`--here`, another `--target`, subcommands) it hands to B's real sopen (§3.2's rule), else says it
-  only opens.
+  dropped session closes the connection only: A's window stays (§6.1 "The end"). **An address on
+  B's own loopback** (owner message 40 item 9) — `http://` or `https://` (any case), the host
+  `localhost` (any case), a dotted quad in `127.0.0.0/8` of plain decimal octets or `[::1]` (any
+  spelling of `::1`), written plainly — given alone (and without `--hex`; `--gui` changes nothing:
+  it opens in a window), is sent as one `address` (§6): A shows it on its screen in sopen's address
+  window, the page as B reaches it, through a tunnel over the session (§6.1 "An address"); B waits
+  as for a file and says `opened <address> on <label>` (the address as `url::redacted` shows it:
+  a query as `?…`; the fragment stays on B, never sent) or the fixed sentence, A's code the exit
+  code. `host:path` or any other address: `this sopen opens only this machine's files and
+  addresses on its own loopback (on <label>)`, exit 2; an address with a user or password: `an
+  address with a user or password does not go through the session to <label>` (nothing of it
+  sent), exit 2; one the session's rules refuse (a `\`, `//` first, past 2048 bytes …): `the
+  address <why>, which the session does not carry`, exit 2; an address beside a file or another
+  address, or with `--hex`: the usage sentence, exit 2. **Why only B's loopback** (decided,
+  2026-12-15): it is the owner's case — a page B serves itself, a dev server — and A reaches it
+  through `ssh -W` over the master, B's sshd connecting on B; any other host would need A to
+  resolve B's names and forward to them (a proxy), and the Host header and the origin the page
+  sees would change. The one copy of this rule is `origin_proto::address`, which the client, B's
+  real sopen and A's reader (and A's child, again) all run. An A older than the `address` op
+  refuses it with the sentence it gives any request with keys it does not take (§6); B says
+  `<label>'s sopen is older than this one: update it there to open an address from here`, exit 1.
+  What it does not do (`--here`, another `--target`, subcommands) it hands to B's real sopen
+  (§3.2's rule), else says it only opens.
 - **`--target origin` the client always answers itself**, in a session or not (env, else the scan),
   never handing it to a real sopen. So the session's first line can print one complete command for a
   shell started before it, whatever sopen B has: `from a shell started before this session:
@@ -138,8 +158,12 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   for one — so a sopen on B's own desktop is never pulled to A. Order (01 §4a, `forward::choose`):
   `--here` > `--target` > **the session** > `SOPEN_TARGET` > config `target`. So
   inside the session every plain open goes to A; `--here` keeps it on B; an explicit `--target` is the
-  owner's own word. What the protocol cannot carry is refused as the client refuses it, with
-  `--here` named as the way to do it on B: an address (URL), `host:path`, `--app`; `--tui`'s F12
+  owner's own word. An address on B's loopback goes to A as the client sends it (`to_session`,
+  the same `origin_proto::client::open` steps), `--browser` beside it refused (`--browser does not
+  go through the session to <label>, which shows an address only in sopen's own window — sopen
+  --here --browser opens it on this machine`, exit 2). What the protocol cannot carry is refused as
+  the client refuses it, with `--here` named as the way to do it on B: any other address (URL), one
+  with a user or password, `host:path`, `--app`; `--tui`'s F12
   switch to the GUI skips the session and otherwise works as today (01 §4a's order, then the display,
   10 T11). A file that does not exist yet is refused as the client refuses it, `--here` named (no
   new-text-file route through the session; `--here` makes one on B) — named only where `--here` would
@@ -187,6 +211,22 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS �
   (`no such file on <B>`, the limits'), and B says `opened on <label>` or `sopen on <label> ended with
   status N` itself from the code; the child's own output stays in A's log, never sent to B (it can
   name A's paths).
+- `{"v":1,"op":"address","scheme":"http"|"https","host":"<word>","port":<1–65535>,"path":"/…"}` →
+  as `open`'s answers (`started`, then `ended`; refusals fixed sentences). Structured, so A never
+  reads an authority B wrote: `host` one of the loopback words exactly — `localhost`, `[::1]` or a
+  plain dotted quad in `127.0.0.0/8` (B puts any case of `localhost` and any spelling of `::1` so);
+  `path` from its `/`, the query kept, no fragment, UTF-8, no control or bidi control, no white
+  space, no `\`, no `#`, not `//` first, at most 2048 bytes. Every key belongs to its op: `paths`
+  or `flags` beside `address`, or an address key beside `hello` or `open`, is `Field`'s refusal; a
+  missing or mistyped one `Unreadable`'s; a rule broken `the address <why>`. `to_line` refuses
+  what `parse_request` refuses. It counts as one open against §7's limits; nothing is stat'ed.
+  **Version skew**: `parse_request` reads the keys before the op, so every A shipped before this op
+  answers it `the request has a field this sopen does not take` (`Refusal::Field`); one that read
+  the keys and not the op would say `only hello and open are asked of this sopen` (`Refusal::Op`).
+  Both sentences are pinned in `origin_proto::session` (`OLDER_FIELD`, `OLDER_OP`) and held, by a
+  test, to the base commit's own reader (`older_message.rs`, its git blob id checked) and to this
+  one's; B, answered either to an address, says A is older (§4), exit 1. An older B is untouched:
+  it refuses an address as before (its sentence, exit 2).
 - A stats each path over SFTP first ("no such file" at once), then runs **the child (§6.1)** for
   each: `<sopen> --here --from-origin <B> [--hex|--gui] -- B:/abs` — new session (`setsid`), stdin
   `/dev/null`, cwd A's home, stdout and stderr to a 0600 file of its own in A's state dir,
@@ -248,6 +288,74 @@ The rules 11 (retired) set for the child and for the end, as the code keeps them
   no F-key watchdog.
 - Images, media, folders and the binary dialog are sopen's own windows, as any run's.
 
+**An address** (`address`, owner message 40 item 9; `src/origin/tunnel.rs`, `main.rs`
+`from_origin_address`, `gui::web::address::run_held`). One child: `<sopen> --here --from-origin
+<B> --address -- <scheme>://<host>:<port><path>` (`handler::address_child_args`), started, logged
+and waited for as a file's child. `--address` (hidden) needs `--from-origin`; the file child still
+refuses an address SOURCE (review round 1's rule), and the address child takes only the form the
+handler writes — read back by `origin_proto::address::parse` and checked again (A never trusts B's
+check), its port written; anything else exit 2.
+- **The tunnel** (`origin::tunnel`): a listener of the child's own on `127.0.0.1` only, at B's
+  port when it is free here and at least 1024, else `forward::tunnel_ports`' random dynamic ports
+  (never one below 1024). Free means nothing listens on it on `127.0.0.1`, `0.0.0.0`, `::1` or `::`:
+  the listener is bound without `SO_REUSEADDR` and `::1` is bound first as a probe (measured on
+  macOS: with `SO_REUSEADDR` — std's bind sets it — a bind of `127.0.0.1:P` succeeds over another
+  program's `0.0.0.0:P` or `[::]:P` listener and takes its loopback connections; without it, it
+  fails; a listener on `::1` alone does not stop it, hence the probe). Each accepted connection is
+  relayed by `ssh -S <ctl> <MASTER_ONLY_OPTIONS> -W <host>:<port> <B>` — through the session's
+  master and nothing else, B's sshd connecting on B (measured, OpenSSH 10.3: the page through the
+  master; the master gone, `Connection closed by UNKNOWN port 65535` and no connection to sshd);
+  at most 16 relays at once (`tunnel::MAX_RELAYS`; a page opens several; twelve `-W` through one
+  master measured fine), past them a connection waits in the backlog. Never `-O forward -L`: a
+  forward belongs to the master and would outlive the window. The relay's input and output are
+  pipes of the child's, copied to and from the connection by two threads — never the connection
+  itself, which the mux client would hand to the master (`SCM_RIGHTS`) and the master keep: so
+  when the child ends, the window closed or the child killed (SIGKILL included), the master reads
+  the pipes' end, ends the channel's input towards B, the page's server closes its connection and
+  the relay's ssh ends by itself (measured, `m40_url_a_killed_child_leaves_nothing_and_failures_are_said`;
+  a mux client killed while its channel is open instead leaves B's end of the connection open —
+  measured — so a relay's ssh is killed only after its input has ended, 3 s on, as a last resort).
+  For a page's server that keeps a half-closed connection and writes nothing, the ssh would stay
+  (measured: until that server closed): each relay's ssh runs under an `sh` guard (`tunnel::GUARD`,
+  a session of its own) that watches a pipe whose write end only the child holds — once the child
+  is gone, killed included, the guard gives the ssh 3 s to end by itself and kills it (measured).
+  The listener dies with the child. Nothing on A outlives the window: no listener, no ssh, no
+  forward. `sopen B` ending first leaves the window, as a file's (below): its relays need the
+  master, which the window's channels keep only while a connection is open — once the master is
+  gone a load fails, `the session to <B> has ended`, and the listener stays until the window
+  closes.
+- **`localhost` and `[::1]` on B**: A's view always loads `127.0.0.1:<A's port>`, whatever word B
+  wrote — A's listener answers that address only, and `localhost` on A also resolves to `::1`. So
+  the page's origin and Host header are `127.0.0.1:<A's port>` (the decided alternative's cost,
+  Tensions); B's sshd resolves B's own word.
+- **The window** (`address::run_held`): the address window (09 §7) on the tunnel's address, its
+  view held to the tunnel's origin in every frame and every request — a rule list of its own
+  (block `.*`, then `^<scheme>://127\.0\.0\.1:<port>/`, its WebSocket `ws:`/`wss:` at the same
+  host and port, `data:`, `blob:`), compiled per origin; the main frame and every subframe kept to
+  that origin (a subframe's `data:`, `blob:`, `about:` too), a subframe out left to the list,
+  counted (`Content::Held`, macOS `Scope::Held`). B's address is what it shows — the title
+  `[from <B>] xtools — <address>`, the bar's document, the lines — never the tunnel's port.
+  Outside requests blocked are counted on the bar (`N outside requests blocked`), so a page that
+  needs another port of B's does not just look broken. A link clicked out (or a script's click) is
+  refused and said, `<link>: not opened — the system browser is not offered for a page opened
+  from <B>` — never A's browser or any app (`url::open` refuses in a `--from-origin` run too).
+  Scripts as an address window's (on, `scripts ON` in the warn colour, F2). Its own
+  non-persistent data store (09 §2.5): nothing kept, nothing shared, and no server preconnect
+  (§7, "The click"). Its failure lines name no
+  `--browser`: `cannot load <address>: <why> — Cmd/Ctrl+R tries again`, where `<why>` is the
+  tunnel's when a relay failed — `<B> did not forward <host>:<port>: nothing listens there, or its
+  sshd forwards no TCP` (measured: a closed port and `AllowTcpForwarding no` give the same words
+  through a mux client, `Stdio forwarding request failed: Session open refused by peer`), or `the
+  session to <B> has ended`; a certificate `the certificate of <address> is not trusted, and this
+  window takes no other`; a login or a client certificate `… asks for a login, which this window
+  does not give`.
+- **No other route**: no display here, or an engine that does not hold such a page (WebKitGTK
+  until it is measured, §7), is exit 1 with its line — never the system browser.
+- **§6.1 carries over whole**: `--here`, the session of its own and the log; master-only ssh; the
+  F-key switch off (`gui::fkeys_for_run` returns for a `--from-origin` run; the address child never
+  calls it); no git; no hand-off off sopen; the title; the end — `ended` once the window closes, B
+  ending first leaving A's window as it is.
+
 **The end.**
 - The handler waits for every child of an `open`; once all have ended it sends `ended` with one
   code — the first non-zero child's, else 0; a child that could not be started or waited for counts
@@ -263,13 +371,36 @@ The rules 11 (retired) set for the child and for the end, as the code keeps them
 ## 7. Limits (threat model: root or the same uid on B can use the socket)
 
 - What B can make A do: open B's own files on A's screen, in sopen's own windows (where the owner may
-  edit them and save them back to B, as with `sopen B:/path`) — nothing else. Ops
-  `hello`, `open`; flags `hex`, `gui`; never `--app`, a URL, `--browser`, `--target`, `--here`, env,
-  cwd or a host.
+  edit them and save them back to B, as with `sopen B:/path`), and show a page B serves on its own
+  loopback, in sopen's own address window held to the tunnel's origin (owner message 40 item 9) —
+  nothing else. Ops `hello`, `open`, `address`; flags `hex`, `gui`; never `--app`, another host's
+  URL, `--browser`, `--target`, `--here`, env, cwd or a host.
+- **A page from B** (§6.1 "An address"): it reaches the tunnel's origin and nothing else on A —
+  measured on macOS (`m40_url_a_held_page_reaches_nothing_but_its_origin`, a second loopback server
+  here standing for A's own): an image, a stylesheet, an iframe, a `fetch`, a WebSocket,
+  preconnect and prefetch hints, a form posted out, a redirect of the main frame or of an image, a
+  script's `location`, a link on the page, a script's click on a link out — no connection; a
+  navigation out refused and said. **The click**: with WebKit's default store a script's click on a
+  link out, refused by the policy, made a bare TCP connection to the link's host and port first
+  (measured: one connection, no request — WV-B measured the same for an address window's click out
+  on Linux); so a held view's non-persistent store is made from WebKit's private
+  `_WKWebsiteDataStoreConfiguration` with `allowsServerPreconnect` off (`mac.rs` `held_store`),
+  and the same click then made none (measured, five runs of five). A WebKit that does not answer
+  those selectors shows no page from a session (`Engine::held`, exit 1 — failing closed, never the
+  plain store); the owner's own click is not measured. Its residuals, the limit
+  they are: **WebRTC** is not contained on macOS (09 §3.3, R1), and a page from B runs scripts;
+  **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
+  every process on A while the window is up, as any `ssh -L`. **Linux**: WebKitGTK shows no page
+  from a session (exit 1, `Engine::held`) until its containment is measured as WV-B's was — the
+  filter, a dead proxy that lets only the tunnel's port through (GLib's `ignore_hosts` takes a
+  `host:port`), and the commit's check are the plan, not measured.
+- Addresses: §6's `address` rules — B's loopback words only, port 1–65535, path ≤ 2048 bytes with
+  no control, space, `\`, `#` and not `//` first; A's port never below 1024, never one something
+  listens on, on `127.0.0.1` only.
 - Paths: absolute, UTF-8, ≤ 4096 bytes, no NUL, no C0/C1 or bidi/format controls (§6.1's list), no
   `/../`, not `//` first (A writes `B:/abs`, and `B://host/x` would be an address to A for a B
   named `http`; review round 1); ≤ 16 per request (and the 8 KiB cap).
-- Rate: ≤ 4 children alive, ≤ 30 opens a minute; 2 s to read a request; errors never show A's paths or
+- Rate: ≤ 4 children alive, ≤ 30 opens a minute (an address one, as a file); 2 s to read a request; errors never show A's paths or
   environment.
 - The socket: 0600 in a 0700 dir on B; A's listener in A's 0700 state dir; a compromised B cannot point
   the forward elsewhere (OpenSSH connects only the registered target).
@@ -332,3 +463,13 @@ All four have shipped; their PRs and receipts are in `origin/loop.done.md`.
   for fish by `-C` after its config; for bash and zsh — whose startup files BOOT cannot follow without
   touching the owner's — a plain `sopen` inside the session is B's own sopen whenever its startup puts
   that first, and reaches A only once that sopen has SS-real; the first line says so meanwhile.
+- **The tunnel as the view's own HTTP proxy vs a loopback listener the view loads (M40-url,
+  decided 2026-12-15).** A proxy would keep the origin, the Host header and `localhost` as B wrote
+  them, A's port would never be B's choice, and on Linux it would also catch the bare connections
+  09 §7 measured past the policy. Not taken: on macOS it needs `WKWebsiteDataStore`'s
+  `proxyConfigurations` (macOS 14, `nw_proxy_config_t`), which the repo's `objc2-web-kit` 0.3.2
+  leaves out (its `translation-config.toml`), and whether either engine sends a loopback host
+  through a per-view proxy is not measured. Taken: a listener on `127.0.0.1` that the view loads,
+  so the page's origin and Host header are `127.0.0.1:<A's port>` — a dev server that checks its
+  Host against `localhost` alone refuses it — and a click out's bare connection is held off by a
+  private WebKit switch rather than by the proxy (§7).

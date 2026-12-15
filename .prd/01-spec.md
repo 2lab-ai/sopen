@@ -621,7 +621,9 @@ named), which is never sent elsewhere. `origin` as a target — `--target origin
 "origin"` — is that session wherever it is named: `SOPEN_ORIGIN_SOCK`'s, else the one a scan of this machine's
 session folders finds (16 §4), never a host; a host really named `origin` is `user@origin` or another alias, and
 `origin:path` is never a source (exit 2; 16 §7). Through the session go only this machine's existing files, to
-sopen's windows on the machine the session came from: an address, `host:path` and `--app` are refused there,
+sopen's windows on the machine the session came from, and an `http(s)://` address on this machine's own loopback
+(owner message 40 item 9), shown there in sopen's address window held to a tunnel over the session (16 §6.1): any
+other address, one with a user or password, `--browser` beside one, `host:path` and `--app` are refused there,
 `--here` named (exit 2). The session, `SOPEN_TARGET` and the config file are read only when they are the ones
 deciding, so a broken file, an unreadable variable or a silent session does not stop `--here` or `--target`, and
 `cut` and `stems` read none of them. HOST is `[user@]host` — an ssh alias or a

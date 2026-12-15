@@ -212,6 +212,8 @@ fn write_exec(path: &Path, contents: &[u8]) {
 enum Event {
     Hello,
     Open(Vec<String>, Flags),
+    /// An `address` (16 §6), as A read it.
+    Address(origin_proto::Address),
     /// B closed the connection of an open A still held.
     Closed,
 }
@@ -259,8 +261,12 @@ fn stand_in(socket: &Path, label: &str, started: u64, reply: Reply) -> mpsc::Rec
                         let answer = Answer::Hello { label, started };
                         let _ = out.write_all(answer.to_line().as_bytes());
                     }
-                    Ok(Request::Open { paths, flags }) => {
-                        let _ = tx.send(Event::Open(paths, flags));
+                    Ok(request @ (Request::Open { .. } | Request::Address(_))) => {
+                        let _ = tx.send(match request {
+                            Request::Open { paths, flags } => Event::Open(paths, flags),
+                            Request::Address(address) => Event::Address(address),
+                            Request::Hello => unreachable!(),
+                        });
                         match reply {
                             Reply::Write(bytes) => {
                                 let _ = out.write_all(bytes.as_bytes());
@@ -304,6 +310,19 @@ fn dead_socket(path: &Path) {
 /// Everything a stand-in saw, once the run that talked to it has ended.
 fn seen(rx: &mpsc::Receiver<Event>) -> Vec<Event> {
     rx.try_iter().collect()
+}
+
+/// The addresses a stand-in was asked, once the run that asked has ended; `None` once anything
+/// was opened as a file (the channel read as [`opened`] reads it).
+fn addressed(rx: &mpsc::Receiver<Event>) -> Vec<origin_proto::Address> {
+    seen(rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Address(address) => Some(address),
+            Event::Open(..) => panic!("a file was opened"),
+            _ => None,
+        })
+        .collect()
 }
 
 fn opened(rx: &mpsc::Receiver<Event>) -> Vec<(Vec<String>, Flags)> {
@@ -488,6 +507,7 @@ fn ctrl_c_closes_the_connection_only() {
         match a.recv_timeout(HANG_GUARD).expect("the open reached A") {
             Event::Open(..) => break,
             Event::Hello => continue,
+            Event::Address(_) => panic!("an address, not the open"),
             Event::Closed => panic!("closed before the open"),
         }
     }
@@ -505,11 +525,23 @@ fn ctrl_c_closes_the_connection_only() {
 
 #[test]
 fn host_path_and_addresses_are_refused_with_the_label() {
-    for args in [
-        &["box:/x"][..],
-        &["a.txt", "https://example.com/"],
-        &["origin:~/A.mp3"],
-    ] {
+    let only = "sopen: this sopen opens only this machine's files and addresses on its own \
+                loopback (on studio)\n";
+    let user = "sopen: an address with a user or password does not go through the session to \
+                studio\n";
+    let alone = format!("sopen: {}\n", session::ADDRESS_ALONE);
+    let cases: [(&[&str], &str); 9] = [
+        (&["box:/x"], only),
+        (&["a.txt", "https://example.com/"], only),
+        (&["https://example.com/"], only),
+        (&["http://example.com:8000/"], only),
+        (&["origin:~/A.mp3"], only),
+        (&["http://me:secret@127.0.0.1:8000/"], user),
+        (&["a.txt", "http://127.0.0.1:8000/"], &alone),
+        (&["http://127.0.0.1:8000/", "http://localhost:9/"], &alone),
+        (&["--hex", "http://127.0.0.1:8000/"], &alone),
+    ];
+    for (args, want) in cases {
         let rig = Rig::new();
         let socket = rig.base.join("e.sock");
         let a = stand_in(&socket, "studio", 100, ended(0));
@@ -518,11 +550,94 @@ fn host_path_and_addresses_are_refused_with_the_label() {
         cmd.env("SOPEN_ORIGIN_SOCK", &socket);
         let out = run(cmd, args);
         assert_eq!(out.code(), Some(2), "{args:?}: {}", out.stderr);
-        assert_eq!(
-            out.stderr,
-            "sopen: this sopen opens only this machine's files (on studio)\n"
+        assert_eq!(out.stderr, want, "{args:?}");
+        assert!(!out.stderr.contains("secret"), "{args:?}");
+        let asked = seen(&a);
+        assert!(
+            asked.iter().all(|e| *e == Event::Hello),
+            "A was asked nothing: {args:?} {asked:?}"
         );
-        assert_eq!(opened(&a), []);
+    }
+}
+
+/// 16 §4, owner message 40 item 9: an address on B's own loopback is sent to A as one `address`
+/// — the host's word, the port, the path with its query, never the fragment — and the run ends
+/// with A's code, `opened <address> on <label>` for 0 (the query shown as `?…`).
+#[test]
+fn an_address_on_this_machines_loopback_goes_to_a() {
+    let cases = [
+        (
+            "http://127.0.0.1:18437/app?token=secret#frag",
+            ("127.0.0.1", 18437, "/app?token=secret"),
+            "opened http://127.0.0.1:18437/app?… on studio\n",
+        ),
+        (
+            "HTTPS://LocalHost",
+            ("localhost", 443, "/"),
+            "opened https://localhost:443/ on studio\n",
+        ),
+        (
+            "http://[::1]:3000",
+            ("[::1]", 3000, "/"),
+            "opened http://[::1]:3000/ on studio\n",
+        ),
+    ];
+    for (arg, (host, port, path), stdout) in cases {
+        let rig = Rig::new();
+        let socket = rig.base.join("e.sock");
+        let a = stand_in(&socket, "studio", 100, ended(0));
+        let mut cmd = rig.client(&[]);
+        cmd.env("SOPEN_ORIGIN_SOCK", &socket);
+        let out = run(cmd, &["--gui", arg]);
+        assert_eq!(out.code(), Some(0), "{arg}: {}", out.stderr);
+        assert_eq!(out.stdout, stdout, "{arg}");
+        let got = addressed(&a);
+        assert_eq!(got.len(), 1, "{arg}: one address, no open");
+        assert_eq!(
+            (got[0].host.as_str(), got[0].port, got[0].path.as_str()),
+            (host, port, path)
+        );
+    }
+    // A's code and its sentence, as for a file.
+    let rig = Rig::new();
+    let socket = rig.base.join("e.sock");
+    let _a = stand_in(&socket, "studio", 100, ended(1));
+    let mut cmd = rig.client(&[]);
+    cmd.env("SOPEN_ORIGIN_SOCK", &socket);
+    let out = run(cmd, &["http://127.0.0.1:9/"]);
+    assert_eq!(out.code(), Some(1));
+    assert_eq!(out.stderr, "sopen: sopen on studio ended with status 1\n");
+}
+
+/// 16 §6, version skew: an A older than the `address` op refuses it with the sentence every
+/// such A gives a request with keys it does not take (or, an A that read them, an unknown op's);
+/// the client says A is older, exit 1 — any other refusal is A's own sentence.
+#[test]
+fn an_older_a_is_said_as_such() {
+    let older = "sopen: studio's sopen is older than this one: update it there to open an \
+                 address from here\n";
+    for (msg, stderr) in [
+        (session::OLDER_FIELD, older.to_string()),
+        (session::OLDER_OP, older.to_string()),
+        (
+            "more than 30 opens in a minute — wait a moment",
+            "sopen: more than 30 opens in a minute — wait a moment\n".to_string(),
+        ),
+    ] {
+        let rig = Rig::new();
+        let socket = rig.base.join("e.sock");
+        let _a = stand_in(
+            &socket,
+            "studio",
+            100,
+            Reply::Write(Answer::Refused(msg.to_string()).to_line()),
+        );
+        let mut cmd = rig.client(&[]);
+        cmd.env("SOPEN_ORIGIN_SOCK", &socket);
+        let out = run(cmd, &["http://127.0.0.1:18437/"]);
+        assert_eq!(out.code(), Some(1), "{msg}: {}", out.stderr);
+        assert_eq!(out.stderr, stderr, "{msg}");
+        assert_eq!(out.stdout, "");
     }
 }
 
@@ -676,7 +791,8 @@ fn what_the_client_does_not_do_goes_to_the_real_sopen() {
     assert_eq!(out.code(), Some(2));
     assert_eq!(
         out.stderr,
-        "sopen: this sopen only opens files: sopen [--hex|--gui] PATH…\n"
+        "sopen: this sopen only opens files and addresses on this machine's loopback: sopen \
+         [--hex|--gui] PATH…, sopen http://127.0.0.1:PORT/…\n"
     );
     assert_eq!(seen(&a), []);
 }
@@ -955,7 +1071,8 @@ fn two_copies_of_the_client_never_run_each_other() {
     assert_eq!(out.code(), Some(2), "{}", out.stderr);
     assert_eq!(
         out.stderr,
-        "sopen: this sopen only opens files: sopen [--hex|--gui] PATH…\n"
+        "sopen: this sopen only opens files and addresses on this machine's loopback: sopen \
+         [--hex|--gui] PATH…, sopen http://127.0.0.1:PORT/…\n"
     );
     let out = run(rig.command(&copy, &[&first, &second]), &["a.txt"]);
     assert_eq!(out.code(), Some(1), "{}", out.stderr);
@@ -1107,7 +1224,8 @@ fn padded_copies_of_the_client_never_run_themselves_or_each_other() {
         assert_eq!(out.code(), Some(2), "{}", out.stderr);
         assert_eq!(
             out.stderr,
-            "sopen: this sopen only opens files: sopen [--hex|--gui] PATH…\n"
+            "sopen: this sopen only opens files and addresses on this machine's loopback: sopen \
+         [--hex|--gui] PATH…, sopen http://127.0.0.1:PORT/…\n"
         );
     }
 }

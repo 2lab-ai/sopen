@@ -274,6 +274,20 @@ fn wv_a_ats_and_plain_http() {
     webkit("ats");
 }
 
+/// 16 §6.1, owner message 40 item 9 (must-fix 1): a page from a session, held to the tunnel's
+/// origin (`Opened::Held`), reaches nothing else — a second loopback server here, as A's own
+/// would be, sees no connection: not for an image, a stylesheet, an iframe, a `fetch`, a
+/// WebSocket, the hints that connect without a request, a form posted to it, a redirect of the
+/// main frame or of an image to it, a script's `location`, a link on the page. A click on a link
+/// to it is refused and said, and no request reaches it — but WebKit connects first (16 §7's
+/// measured residual: a bare connection). The page's own subresource, `fetch` and WebSocket
+/// reach the origin (the list lets it through). The control: the same page in an address window
+/// (09 §7, no list) gets requests to its second server.
+#[test]
+fn m40_url_a_held_page_reaches_nothing_but_its_origin() {
+    webkit("held");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The scenarios (the child, on its main thread).
 
@@ -303,6 +317,7 @@ fn scenario(name: &str) {
         "menu" => menu(mtm),
         "closing" => closing(mtm),
         "ats" => ats(mtm),
+        "held" => held(mtm),
         other => panic!("no scenario {other}"),
     });
 }
@@ -1262,6 +1277,144 @@ fn ats(mtm: MainThreadMarker) {
     );
 }
 
+fn held(mtm: MainThreadMarker) {
+    let rig = Rig::new(mtm);
+    let engine = WebKit::start(mtm);
+    let outside = Http::start();
+    let o = outside.port;
+    let site = Origin::start(o);
+    let p = site.port;
+    let own = format!("http://127.0.0.1:{p}");
+    let open = |rig: &Rig, content: Opened| {
+        let (events, rx) = Events::new();
+        let page = engine
+            .open_page(Opening {
+                content,
+                preview: false,
+                scripts: true,
+                events,
+            })
+            .unwrap();
+        let mut shown = Shown::new(page, Host::new(), rx);
+        shown.show(rig, rig.full());
+        shown
+    };
+    let mut view = open(
+        &rig,
+        Opened::Held {
+            origin: own.clone(),
+        },
+    );
+    // Its own store: nothing kept (09 §2.5).
+    let store = unsafe { view.web().configuration().websiteDataStore() };
+    assert!(
+        !unsafe { store.isPersistent() },
+        "a held view keeps nothing"
+    );
+    view.page.load(&format!("{own}/page"));
+    view.until("the page finished", |e| e.contains(&Event::Finished));
+    wait("the page's own requests reach the origin", PATIENCE, || {
+        let log = site.log();
+        ["GET /own.css ", "GET /own-fetch ", "GET /own-ws "]
+            .iter()
+            .all(|want| log.iter().any(|l| l.starts_with(want)))
+    });
+    view.until("its outside requests blocked", |e| {
+        e.iter().any(|e| matches!(e, Event::Blocked(n) if *n >= 4))
+    });
+    spin(1.5, || false);
+    assert_eq!(outside.accepted(), 0, "the page: {:?}", outside.log());
+    let blocked = view.seen.iter().rev().find_map(|e| match e {
+        Event::Blocked(n) => Some(*n),
+        _ => None,
+    });
+    let step = |view: &mut Shown, path: &str, what: &str| {
+        view.page.load(&format!("{own}{path}"));
+        wait(what, PATIENCE, || {
+            site.log()
+                .iter()
+                .any(|l| l.starts_with(&format!("GET {path} ")))
+        });
+        spin(1.5, || false);
+        view.drain_events();
+    };
+    for (path, what) in [
+        ("/form", "a form posted out"),
+        ("/redirect", "a redirect of the main frame"),
+        ("/image-redirect", "a redirect of an image"),
+        ("/assign", "a script's location out"),
+        ("/anchor", "a link out on the page"),
+    ] {
+        step(&mut view, path, what);
+        assert_eq!(outside.accepted(), 0, "{what}: {:?}", outside.log());
+    }
+    // A click on a link out is refused by the policy and said, and — the held view's store
+    // without server preconnect (`held_store`) — WebKit does not connect to the link's host
+    // first: with preconnect on (the address window's store) it did, a bare connection, no
+    // request (measured: one for a script's click).
+    for (path, what) in [
+        ("/click", "a script's click on a link out"),
+        ("/detached", "a detached link's click"),
+    ] {
+        step(&mut view, path, what);
+        assert_eq!(outside.accepted(), 0, "{what}: {:?}", outside.log());
+    }
+    let bare = outside.accepted();
+    let refused: Vec<&Event> = view
+        .seen
+        .iter()
+        .filter(|e| matches!(e, Event::Refused { .. }))
+        .collect();
+    println!(
+        "held: the origin's log {:?}; blocked {blocked:?}; refused {refused:?}; a click out: \
+         {bare} bare connections, no request",
+        site.log()
+    );
+    for (target, clicked) in [
+        ("post", false),
+        ("redirected", false),
+        ("assigned", false),
+        ("clicked", true),
+        ("detached", true),
+    ] {
+        let target = format!("http://127.0.0.1:{o}/{target}");
+        assert!(
+            view.seen.contains(&Event::Refused {
+                target: target.clone(),
+                clicked
+            }),
+            "{target} refused and said: {:?}",
+            view.seen
+        );
+    }
+    view.page.close();
+
+    // The control: the same page in an address window (no list) gets its requests to a second
+    // server of its own through.
+    let fresh = Http::start();
+    let control_site = Origin::start(fresh.port);
+    let theirs = format!("http://127.0.0.1:{}", control_site.port);
+    let mut control = open(
+        &rig,
+        Opened::Address {
+            origin: theirs.clone(),
+        },
+    );
+    control.page.load(&format!("{theirs}/page"));
+    wait(
+        "the control's requests reach the second server",
+        PATIENCE,
+        || fresh.log().len() >= 2,
+    );
+    println!(
+        "held: the control (an address window, no list) made {} connections to the second \
+         server: {:?}",
+        fresh.accepted(),
+        fresh.log()
+    );
+    control.page.close();
+}
+
 // ---------------------------------------------------------------------------------------------
 // The child's stage.
 
@@ -1854,6 +2007,183 @@ impl Http {
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
+}
+
+/// The tunnel's stand-in for [`held`]: an HTTP server on 127.0.0.1 whose pages ask the second
+/// server at `other` for everything a page can, logging each request's first line (and a
+/// WebSocket's upgrade, answered by a close).
+struct Origin {
+    port: u16,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Origin {
+    fn start(other: u16) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let lines = log.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let lines = lines.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let Some(first) = head.lines().next().filter(|l| !l.is_empty()) else {
+                        return;
+                    };
+                    lines.lock().unwrap().push(first.to_string());
+                    let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+                    let out = format!("http://127.0.0.1:{other}");
+                    let (status, kind, body) = match path.as_str() {
+                        "/page" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<title>held</title><link rel=stylesheet href=/own.css>\
+                                 <img src='{out}/i.png'><link rel=stylesheet href='{out}/s.css'>\
+                                 <iframe src='{out}/f.html'></iframe>\
+                                 <link rel=preconnect href='{out}/'>\
+                                 <link rel=prefetch href='{out}/pf'>\
+                                 <script>fetch('/own-fetch');fetch('{out}/fetch').catch(()=>0);\
+                                 new WebSocket('ws://127.0.0.1:{port}/own-ws');\
+                                 try{{new WebSocket('ws://127.0.0.1:{other}/ws')}}catch(e){{}}\
+                                 </script>"
+                            ),
+                        ),
+                        "/form" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<form method=post action='{out}/post'><input name=a value=b>\
+                                 </form><script>document.forms[0].submit()</script>"
+                            ),
+                        ),
+                        "/click" => (
+                            "200 OK",
+                            "text/html",
+                            format!("<a id=a href='{out}/clicked'>x</a><script>a.click()</script>"),
+                        ),
+                        "/anchor" => (
+                            "200 OK",
+                            "text/html",
+                            format!("<a id=a href='{out}/anchor'>x</a>"),
+                        ),
+                        "/assign" => (
+                            "200 OK",
+                            "text/html",
+                            format!("<script>location.href='{out}/assigned'</script>"),
+                        ),
+                        "/detached" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<script>let a=document.createElement('a');\
+                                 a.href='{out}/detached';a.click()</script>"
+                            ),
+                        ),
+                        "/image-redirect" => (
+                            "200 OK",
+                            "text/html",
+                            "<img src=/to-outside.png>".to_string(),
+                        ),
+                        "/redirect" | "/to-outside.png" => {
+                            ("302 Found", "text/plain", String::new())
+                        }
+                        _ => ("200 OK", "text/css", String::new()),
+                    };
+                    let location = match status {
+                        "302 Found" => format!("Location: {out}/redirected\r\n"),
+                        _ => String::new(),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{location}\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        Origin { port, log }
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// A held view's rule list (16 §6.1): everything blocked, then the tunnel's origin and its
+/// WebSocket — anchored at the port's `/`, so a longer port or a user part after it is not
+/// let through — `data:` and `blob:`; none for an origin that is not a tunnel's.
+#[test]
+fn a_held_views_rule_list_lets_through_only_its_origin() {
+    let (id, json) = held_rules("http://127.0.0.1:49999").unwrap();
+    assert_eq!(id, "sopen-held-http-49999");
+    let rules: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let rules: Vec<(String, String)> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["trigger"]["url-filter"].as_str().unwrap().to_string(),
+                r["action"]["type"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let rules: Vec<(&str, &str)> = rules
+        .iter()
+        .map(|(f, a)| (f.as_str(), a.as_str()))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            (".*", "block"),
+            ("^http://127\\.0\\.0\\.1:49999/", "ignore-previous-rules"),
+            ("^ws://127\\.0\\.0\\.1:49999/", "ignore-previous-rules"),
+            ("^data:", "ignore-previous-rules"),
+            ("^blob:", "ignore-previous-rules"),
+        ]
+    );
+    let (_, tls) = held_rules("https://127.0.0.1:50000").unwrap();
+    assert!(
+        tls.contains("^https://127\\\\.0") && tls.contains("^wss://"),
+        "{tls}"
+    );
+    for not_a_tunnel in [
+        "http://localhost:49999",
+        "http://127.0.0.2:49999",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1",
+        "ftp://127.0.0.1:49999",
+    ] {
+        assert_eq!(held_rules(not_a_tunnel), None, "{not_a_tunnel}");
+    }
+    // A held view keeps to its origin in every frame; a subframe may show data:, blob:, about:.
+    let held = Scope::Held(origin("http://127.0.0.1:49999/app"));
+    assert!(held.keeps("http://127.0.0.1:49999/x?y", true));
+    assert!(held.keeps("http://127.0.0.1:49999/f", false));
+    for out in [
+        "http://127.0.0.1:4999/",
+        "http://127.0.0.1:499990/",
+        "http://127.0.0.1:49998/",
+        "http://localhost:49999/",
+        "https://127.0.0.1:49999/",
+        "http://127.0.0.1:49999@example.com/",
+    ] {
+        assert!(!held.keeps(out, true), "{out}");
+        assert!(
+            !held.keeps(out, false),
+            "{out}: a subframe goes by the list"
+        );
+    }
+    assert!(!held.keeps("data:text/html,x", true));
+    assert!(held.keeps("data:text/html,x", false));
+    assert!(held.keeps("about:blank", false));
 }
 
 // ---------------------------------------------------------------------------------------------
