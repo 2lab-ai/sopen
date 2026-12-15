@@ -1008,6 +1008,7 @@ mod tests {
         let walk = Walk::local(cache.clone(), Hooks::default());
         let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
         let picture = *drv.pictures().first().expect("the picture");
         let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
         drv.drag(&mut w, PointerButton::Primary, a, b);
@@ -1037,6 +1038,7 @@ mod tests {
         let walk = Walk::local(cache.clone(), Hooks::default());
         let (mut w, settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
         let picture = *drv.pictures().first().expect("the picture");
         let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
         drv.drag(&mut w, PointerButton::Primary, a, b);
@@ -1419,26 +1421,72 @@ mod tests {
     }
 
     /// Passes until `shown` holds of what the last pass painted, or the window has closed — at
-    /// most the hang's ceiling; a caller that waits for something on screen asserts the window
-    /// is still there after it ([`until_said`], [`until_labelled`]). A prompt is painted invisibly in the first pass it is drawn in
-    /// (egui sizes a new area first), and a line comes a pass after what asks for it: never a
-    /// fixed count of passes after a key or a drop.
+    /// most the hang's ceiling, whose panic says what the last pass showed ([`seen`]); a caller
+    /// that waits for something on screen asserts the window is still there after it
+    /// ([`until_said`], [`until_labelled`]). A prompt is painted invisibly in the first pass it
+    /// is drawn in (egui sizes a new area first), and a line comes a pass after what asks for it:
+    /// never a fixed count of passes after a key or a drop.
     fn until_shown(drv: &mut Driver, w: &mut Walking, what: &str, shown: impl Fn(&Driver) -> bool) {
         let began = std::time::Instant::now();
         while !shown(drv) && !drv.window_closed {
             assert!(
                 began.elapsed() < crate::gui::testkit::HANG,
-                "{what} never on screen"
+                "{what} never on screen: {}",
+                seen(drv, w)
             );
             drv.idle(w, 1);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
+    /// What a wait that never ended saw, for its panic — one failure on a runner its own
+    /// diagnosis: the distinct texts the last pass drew, the first 40 (one that runs out of its
+    /// clip, which [`Driver::find_text`] does not count, marked), and the walk's state.
+    fn seen(drv: &Driver, w: &Walking) -> String {
+        const SHOWN: usize = 40;
+        let mut texts: Vec<String> = Vec::new();
+        for (rect, clip, text) in drv.texts() {
+            let cut = match clip.expand(0.5).contains_rect(rect) {
+                true => "",
+                false => " (cut by its clip)",
+            };
+            let text = format!("{text:?}{cut}");
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        let more = texts.len().saturating_sub(SHOWN);
+        texts.truncate(SHOWN);
+        let drew = match (texts.is_empty(), more) {
+            (true, _) => "nothing".to_string(),
+            (false, 0) => texts.join(", "),
+            (false, more) => format!("{} and {more} more", texts.join(", ")),
+        };
+        let after = match &w.after {
+            None => "none".to_string(),
+            Some(After::File(path, dropped)) => format!("the file {path} (dropped: {dropped})"),
+            Some(After::Folder) => "the folder".to_string(),
+        };
+        format!(
+            "the last pass drew {drew}; ready: {}, pending: {}, browser: {}, after: {after}, \
+             window closed: {}",
+            w.ready(),
+            w.pending.is_some(),
+            w.browser.is_some(),
+            drv.window_closed
+        )
+    }
+
     /// [`until_shown`] for the control labelled `label` (a prompt's button).
     fn until_labelled(drv: &mut Driver, w: &mut Walking, label: &str) {
         until_shown(drv, w, label, |drv| drv.find_text(label).is_some());
         assert!(!drv.window_closed, "{label}: the window closed instead");
+    }
+
+    /// [`until_labelled`] for the image window's toolbar row its first pass does not show whole:
+    /// that pass lays its bars out, and the picture's place moves after it — where a drag aims.
+    fn until_laid_out(drv: &mut Driver, w: &mut Walking) {
+        until_labelled(drv, w, "Background");
     }
 
     /// Passes until the window has closed, at most the hang's ceiling.
@@ -1753,6 +1801,7 @@ mod tests {
         let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
         let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
         let picture = *drv.pictures().first().expect("the picture");
         let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
         drv.drag(&mut w, PointerButton::Primary, a, b);
@@ -1800,6 +1849,7 @@ mod tests {
         let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
         let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_labelled(&mut drv, &mut w, "16");
         drv.click_text(&mut w, "16");
         assert!(drv.ctx.text_edit_focused(), "editing the block size");
         esc_stays(&mut drv, &mut w, &asked, "the field");
@@ -2061,6 +2111,7 @@ mod tests {
         let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
         let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_labelled(&mut drv, &mut w, "Background");
         let row = drv.find_text("Background").expect("the label").center().y;
         let swatch = (drv.rects().into_iter())
             .find(|(r, fill, _)| *fill == Color32::WHITE && (r.center().y - row).abs() < 3.0)
@@ -2495,6 +2546,7 @@ mod tests {
             drv.text_starting_with("24×24").is_some()
         });
         drv.until(&mut *w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
         Some(RemoteImage {
             w,
             settles,
@@ -2671,6 +2723,7 @@ mod tests {
         });
         let (mut w, _settles, mut drv) = walking(&dir, "1.png", walk, &cache);
         drv.until(&mut w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
         let picture = *drv.pictures().first().expect("the picture");
         let (a, b) = (picture.left_top() + Vec2::splat(3.0), picture.center());
         drv.drag(&mut w, PointerButton::Primary, a, b);
@@ -2683,6 +2736,7 @@ mod tests {
         go.send(()).unwrap();
         drv.until(&mut w, 20, |w| w.pending.is_none());
         drv.idle(&mut w, 2);
+        until_labelled(&mut drv, &mut w, "Discard");
         drv.click_text(&mut w, "Discard");
         let began = std::time::Instant::now();
         let stepped = |w: &Walking| w.ready() && name(w) != "1.png";

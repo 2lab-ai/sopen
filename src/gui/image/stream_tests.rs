@@ -1054,7 +1054,8 @@ fn a_preview_given_for_a_file_gone_is_let_go_at_the_listing() {
         h.w.browsing().is_some() && h.alive.upgrade().is_none()
     });
     assert!(!h.drv.window_closed);
-    h.pass();
+    // The status row's line is waited for, never a fixed count of passes after the listing.
+    h.until("the status line", |h| h.says("m.img is no longer in"));
     assert!(!h.says("SOPEN_STATE"), "the status names a hook nobody set");
     assert!(
         h.says("m.img is no longer in"),
