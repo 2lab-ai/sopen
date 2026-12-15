@@ -129,6 +129,8 @@ pub(super) enum Glue {
     Stop(RequestId),
     /// A call made on a task: `head`, `data`, `done`, `fail`.
     Call(RequestId, &'static str),
+    /// A held view was sealed (its session ended).
+    Sealed,
 }
 
 /// Where a rule list stands: compiled once per process — the file views' on the first engine, a
@@ -224,14 +226,17 @@ impl WebKit {
         let needs_rules = rules_id.is_some();
         // A held view only on a store without server preconnect, never the plain store
         // ([`held_store`]).
-        let store = match &opening.content {
+        let held = match &opening.content {
             Opened::Held { .. } if !feature_switch() => return Err(NO_FEATURE_SWITCH.to_string()),
             Opened::Held { .. } => {
-                Some(held_store(mtm).ok_or_else(|| NO_PRECONNECT_SWITCH.to_string())?)
+                let store = held_store(mtm).ok_or_else(|| NO_PRECONNECT_SWITCH.to_string())?;
+                // The list a session's end puts on the view: compiled now, ready by then.
+                compile_list(mtm, SEALED_ID, SEALED_RULES);
+                Some((store, held_preferences(mtm)?))
             }
             _ => None,
         };
-        let inner = autoreleasepool(|_| Inner::new(mtm, key, opening, needs_rules, store));
+        let inner = autoreleasepool(|_| Inner::new(mtm, key, opening, needs_rules, held));
         if let Some(list) = rules {
             inner.rules_ready(&list);
         } else if let Some(id) = rules_id {
@@ -466,8 +471,9 @@ const NO_FEATURE_SWITCH: &str =
     "this WebKit has no switch for WebTransport and WebRTC, which reach outside a page from a \
      sopen ssh session";
 
-/// Whether this WebKit turns features off per view: `+[WKPreferences _features]` and
-/// `-[WKPreferences _setEnabled:forFeature:]` answer (private; read defensively).
+/// Whether this WebKit turns features off per view: `+[WKPreferences _features]`,
+/// `-[WKPreferences _setEnabled:forFeature:]` and `-[WKPreferences _isEnabledForFeature:]`
+/// answer (private; read defensively).
 fn feature_switch() -> bool {
     use objc2::runtime::AnyClass;
     let Some(class) = AnyClass::get(c"WKPreferences") else {
@@ -477,26 +483,27 @@ fn feature_switch() -> bool {
     unsafe {
         let listed: bool = msg_send![class, respondsToSelector: sel!(_features)];
         let set: bool = msg_send![class, instancesRespondToSelector: sel!(_setEnabled:forFeature:)];
-        listed && set
+        let read: bool = msg_send![class, instancesRespondToSelector: sel!(_isEnabledForFeature:)];
+        listed && set && read
     }
 }
 
-/// [`HELD_OFF`] turned off in `config`'s preferences, before its view is made; the keys turned
-/// off. Only called where [`feature_switch`] said yes.
-fn features_off(config: &WKWebViewConfiguration) -> Vec<String> {
-    use objc2::runtime::{AnyClass, AnyObject};
-    let Some(class) = AnyClass::get(c"WKPreferences") else {
-        return Vec::new();
-    };
+/// A held view's preferences: a new `WKPreferences` with [`HELD_OFF`] turned off and read back
+/// off — else why not (a listed feature still on refuses the view; one this WebKit does not list
+/// is one it does not have). Only called where [`feature_switch`] said yes.
+fn held_preferences(mtm: MainThreadMarker) -> Result<Retained<AnyObject>, String> {
+    use objc2::runtime::AnyClass;
+    let _ = mtm;
+    let class = AnyClass::get(c"WKPreferences").ok_or(NO_FEATURE_SWITCH)?;
     let mut off = Vec::new();
     // SAFETY: the selectors answer ([`feature_switch`]); `_features` gives an array of
-    // `_WKFeature`, each answering `key` with a string; `preferences` is the configuration's.
-    unsafe {
+    // `_WKFeature`, each answering `key` with a string; the preferences are new, on the main
+    // thread.
+    let prefs = unsafe {
+        let prefs: Option<Retained<AnyObject>> = msg_send![class, new];
+        let prefs = prefs.ok_or(NO_FEATURE_SWITCH)?;
         let features: Option<Retained<AnyObject>> = msg_send![class, _features];
-        let Some(features) = features else {
-            return off;
-        };
-        let prefs: Retained<AnyObject> = msg_send![config, preferences];
+        let features = features.ok_or(NO_FEATURE_SWITCH)?;
         let count: usize = msg_send![&*features, count];
         for i in 0..count {
             let feature: Option<Retained<AnyObject>> = msg_send![&*features, objectAtIndex: i];
@@ -505,14 +512,23 @@ fn features_off(config: &WKWebViewConfiguration) -> Vec<String> {
             let Some(key) = key.map(|k| k.to_string()) else {
                 continue;
             };
-            if HELD_OFF.contains(&key.as_str()) {
-                let () = msg_send![&*prefs, _setEnabled: false, forFeature: &*feature];
-                off.push(key);
+            if !HELD_OFF.contains(&key.as_str()) {
+                continue;
             }
+            let () = msg_send![&*prefs, _setEnabled: false, forFeature: &*feature];
+            let still: bool = msg_send![&*prefs, _isEnabledForFeature: &*feature];
+            if still {
+                return Err(format!(
+                    "this WebKit's {key} stays on, which reaches outside a page from a sopen ssh \
+                     session"
+                ));
+            }
+            off.push(key);
         }
-    }
+        prefs
+    };
     crate::debug!("page view: a held view without {}", off.join(", "));
-    off
+    Ok(prefs)
 }
 
 /// Why a WebKit without [`preconnect_switch`] shows no page from a session (16 §7, fails closed).
@@ -564,6 +580,12 @@ fn held_store(mtm: MainThreadMarker) -> Option<Retained<WKWebsiteDataStore>> {
         msg_send![store, _initWithConfiguration: &*config]
     }
 }
+
+/// The rule list a held view gets at its session's end: everything blocked (16 §6.1).
+const SEALED_RULES: &str = r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#;
+
+/// [`SEALED_RULES`]'s name in the store.
+const SEALED_ID: &str = "sopen-held-sealed";
 
 /// A held view's rule list for the tunnel's `origin` (`http://127.0.0.1:<port>`, or `https`),
 /// and its identifier: everything blocked, then that origin — WebKit writes the port of a
@@ -731,6 +753,8 @@ pub(super) struct Inner {
     pending: RefCell<Option<String>>,
     blocked: Cell<u32>,
     closed: Cell<bool>,
+    /// A held view whose session ended: it loads nothing more ([`Inner::seal`]).
+    sealed: Cell<bool>,
     #[cfg(test)]
     log: RefCell<Vec<Glue>>,
 }
@@ -760,7 +784,7 @@ impl Inner {
         key: u64,
         opening: Opening,
         needs_rules: bool,
-        store: Option<Retained<WKWebsiteDataStore>>,
+        held: Option<(Retained<WKWebsiteDataStore>, Retained<AnyObject>)>,
     ) -> Rc<Inner> {
         let (scope, table) = match opening.content {
             Opened::Page { host, server } => {
@@ -770,7 +794,6 @@ impl Inner {
             Opened::Address { origin: address } => (Scope::Address(origin(&address)), None),
             Opened::Held { origin: address } => (Scope::Held(origin(&address)), None),
         };
-        let held = matches!(scope, Scope::Held(_));
         // SAFETY (this function's WebKit calls): main-thread objects made and configured on it.
         let controller = unsafe { WKUserContentController::new(mtm) };
         Rc::new_cyclic(|me: &Weak<Inner>| {
@@ -781,12 +804,14 @@ impl Inner {
                 handler
             });
             unsafe {
-                let store = store
-                    .clone()
-                    .unwrap_or_else(|| WKWebsiteDataStore::nonPersistentDataStore(mtm));
-                config.setWebsiteDataStore(&store);
-                if held {
-                    features_off(&config);
+                match &held {
+                    Some((store, prefs)) => {
+                        config.setWebsiteDataStore(store);
+                        let () = msg_send![&*config, setPreferences: &**prefs];
+                    }
+                    None => {
+                        config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm))
+                    }
                 }
                 config.setUserContentController(&controller);
                 config
@@ -848,6 +873,7 @@ impl Inner {
                 pending: RefCell::default(),
                 blocked: Cell::new(0),
                 closed: Cell::new(false),
+                sealed: Cell::new(false),
                 #[cfg(test)]
                 log: RefCell::default(),
             };
@@ -876,7 +902,18 @@ impl Inner {
     }
 
     fn rules_ready(&self, list: &WKContentRuleList) {
-        if self.closed.get() || self.ruled.get() {
+        if self.closed.get() {
+            return;
+        }
+        if self.sealed.get() {
+            // The block-everything list, waited for: on the controller beside the others.
+            if let Some(controller) = self.controller.borrow().clone() {
+                // SAFETY: the view's own controller, on the main thread.
+                unsafe { controller.addContentRuleList(list) };
+            }
+            return;
+        }
+        if self.ruled.get() {
             return;
         }
         let Some(controller) = self.controller.borrow().clone() else {
@@ -902,7 +939,44 @@ impl Inner {
     /// A load asked of the view: refused outside its scope before WebKit sees it — WebKit
     /// connects to a loaded address's host before the navigation policy is asked (measured: a
     /// bare TCP connect for a load the policy cancelled).
+    /// The session's end (a held view): nothing loads from now on — every navigation refused by
+    /// the policy, every request by a block-everything list on the controller, what is loading
+    /// stopped, a load or reload asked of the view refused — and the page stays on screen as it
+    /// was.
+    fn seal(&self) {
+        if self.closed.get() || self.sealed.replace(true) {
+            return;
+        }
+        self.pending.borrow_mut().take();
+        if let Some(web) = self.web() {
+            // SAFETY: the view's own load, on the main thread.
+            unsafe { web.stopLoading() };
+        }
+        let ready = RULE_LISTS.with(|r| match r.borrow_mut().get_mut(SEALED_ID) {
+            Some(Rules::Ready(list)) => Some(list.clone()),
+            Some(Rules::Compiling(waiting)) => {
+                if let Some(me) = PAGES.with(|p| p.borrow().get(&self.key).cloned()) {
+                    waiting.push(me);
+                }
+                None
+            }
+            _ => None,
+        });
+        if let Some(list) = ready {
+            self.rules_ready(&list);
+        }
+        #[cfg(test)]
+        self.note(Glue::Sealed);
+    }
+
     fn load(&self, url: &str) {
+        if self.sealed.get() {
+            self.events.send(Event::Refused {
+                target: url.to_string(),
+                clicked: false,
+            });
+            return;
+        }
         if !self.scope.keeps(url, true) {
             self.events.send(Event::Refused {
                 target: url.to_string(),
@@ -1234,7 +1308,7 @@ impl View for Page {
     }
 
     fn reload(&mut self) {
-        if self.0.pending.borrow().is_some() {
+        if self.0.pending.borrow().is_some() || self.0.sealed.get() {
             return;
         }
         if let Some(web) = self.0.web() {
@@ -1243,6 +1317,10 @@ impl View for Page {
                 web.reload();
             });
         }
+    }
+
+    fn seal(&mut self) {
+        self.0.seal();
     }
 
     fn set_scripts(&mut self, on: bool) {
@@ -1640,7 +1718,8 @@ define_class!(
             };
             // No target frame: a new window, which this view never opens.
             let main = frame.as_ref().is_none_or(|f| unsafe { f.isMainFrame() });
-            let kept = inner.scope.keeps(&url, main);
+            // A sealed view (its session ended) keeps nothing: every frame's every navigation.
+            let kept = !inner.sealed.get() && inner.scope.keeps(&url, main);
             // A subframe of a file view goes by its rule list; only a click out is the row's.
             let refused = !kept && (main || clicked);
             if !refused && frame.is_some() {

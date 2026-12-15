@@ -667,8 +667,12 @@ impl AddressWindow {
         out
     }
 
-    /// Loads the address again (nothing on screen yet: nothing to reload), else reloads.
+    /// Loads the address again (nothing on screen yet: nothing to reload), else reloads —
+    /// neither once a held window's session ended.
     fn again(&mut self) {
+        if self.session_over {
+            return;
+        }
         let (committed, path) = (self.committed, self.path.clone());
         if let Some(web) = self.web.as_mut() {
             if committed {
@@ -693,7 +697,11 @@ impl AddressWindow {
                 count(i, Key::Escape, Mods::None),
             )
         });
+        // F2 reloads: nothing once a held window's session ended.
         for _ in 0..f2 {
+            if self.session_over {
+                break;
+            }
             let on = !self.scripts();
             let changed = self
                 .web
@@ -816,6 +824,11 @@ impl Window for AddressWindow {
                 if (from.ended)() {
                     self.session_over = true;
                     self.line = Some(Line::SessionEnded);
+                    // Nothing loads from now on (its port is free: whatever binds it next is
+                    // not B's); the page stays as it was.
+                    if let Some(web) = self.web.as_mut() {
+                        web.seal();
+                    }
                 } else {
                     // The tunnel says the session's end on its own: looked at once a second.
                     ctx.request_repaint_after(Duration::from_secs(1));

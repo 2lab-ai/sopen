@@ -1313,3 +1313,38 @@ fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
         );
     }
 }
+
+/// M40-url round 2: once the tunnel says the session ended, the held window seals its view —
+/// nothing loads in it from then on — and its own reloads (Cmd/Ctrl+R, F2) ask the view for
+/// nothing; the window stays.
+#[test]
+fn m40_url_after_the_sessions_end_the_window_loads_nothing() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended: Arc<AtomicBool> = Arc::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    let events = fake.events(0);
+    events.send(Event::Document("http://127.0.0.1:49999/app?t=x".into()));
+    events.send(Event::Finished);
+    r.idle(1);
+    ended.store(true, Ordering::SeqCst);
+    r.idle(1);
+    assert!(
+        fake.calls(0).contains(&Did::Seal),
+        "the view sealed: {:?}",
+        fake.calls(0)
+    );
+    let before = fake.calls(0).len();
+    r.key(Key::R, Modifiers::COMMAND);
+    r.key(Key::F2, Modifiers::NONE);
+    r.idle(2);
+    let after: Vec<Did> = fake.calls(0)[before..].to_vec();
+    assert!(
+        !after
+            .iter()
+            .any(|d| matches!(d, Did::Load(_) | Did::Reload | Did::Scripts(_))),
+        "nothing asked of the view after the end: {after:?}"
+    );
+    assert!(!fake.calls(0).contains(&Did::Close), "the window stays");
+}

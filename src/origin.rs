@@ -20,13 +20,10 @@ pub mod route;
 pub mod tunnel;
 
 /// The child's flag for an address on B's loopback (16 §6.1, hidden): `--here --from-origin
-/// <B> --address`, the address in [`ADDRESS_ENV`].
+/// <B> --address`. Its input is the session's pipe: the address on its first line — never the
+/// command line, which `ps` shows every user, nor the environment, which every process it starts
+/// inherits — and its end is the session's (`sopen B` holds the only write end).
 pub const ADDRESS_FLAG: &str = "--address";
-
-/// The variable that hands the address child its address (16 §6.1): the environment, which
-/// only this machine's user (and root) can read — never the command line, which `ps` shows
-/// every user (a `?token=`).
-pub const ADDRESS_ENV: &str = "SOPEN_ORIGIN_ADDRESS";
 
 use anyhow::{bail, Result};
 use std::os::fd::AsFd as _;

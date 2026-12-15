@@ -273,6 +273,9 @@ pub trait View {
     fn snapshot(&mut self, done: Box<dyn FnOnce(Option<egui::ColorImage>)>);
     /// Gone: out of its window, released, its processes ended (§2.5).
     fn close(&mut self);
+    /// A page from a session whose session ended (16 §6.1): nothing loads from now on — no
+    /// request, no navigation, no reload — the page staying on screen. Only held views get it.
+    fn seal(&mut self) {}
 }
 
 /// The WebKit versions whose file-view scripts WV-S2 found contained (§3.3, R11): none yet, so
@@ -743,6 +746,11 @@ impl Web {
 
     pub fn reload(&mut self) {
         self.with_view(|view| view.reload());
+    }
+
+    /// A held view's session ended: it loads nothing more ([`View::seal`]).
+    pub fn seal(&mut self) {
+        self.with_view(|view| view.seal());
     }
 
     /// `f` on the engine's view, unless it closed.

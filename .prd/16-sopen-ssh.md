@@ -296,10 +296,13 @@ The rules 11 (retired) set for the child and for the end, as the code keeps them
 
 **An address** (`address`, owner message 40 item 9; `src/origin/tunnel.rs`, `main.rs`
 `from_origin_address`, `gui::web::address::run_held`). One child: `<sopen> --here --from-origin
-<B> --address` (`handler::address_child_args`), the address `<scheme>://<host>:<port><path>` in
-its environment, `SOPEN_ORIGIN_ADDRESS` (`origin::ADDRESS_ENV`) — never its command line, which
-`ps` shows every user of A (a `?token=`); only A's user and root read a process's environment —
-started, logged and waited for as a file's child. `--address` (hidden) needs `--from-origin` and
+<B> --address` (`handler::address_child_args`), started, logged and waited for as a file's
+child. Its input is **the session's pipe**: the handler writes the address
+`<scheme>://<host>:<port><path>` on its first line and keeps the write end, which only `sopen B`
+holds (close-on-exec), until the child ends — never the command line, which `ps` shows every
+user of A (a `?token=`), nor the environment, which every process the child starts (WebKit's)
+would inherit. The pipe's end is the session's to the child: `sopen B` gone, however it went
+(killed included). `--address` (hidden) needs `--from-origin` and
 takes no SOURCE; the file child still refuses an address SOURCE (review round 1's rule), and the
 address child takes only the form the handler writes — read back by `origin_proto::address::parse`
 and checked again (A never trusts B's check), its port written; anything else exit 2.
@@ -332,19 +335,35 @@ and checked again (A never trusts B's check), its port written; anything else ex
   a half-closed connection and writes nothing, the ssh would stay (measured: until that server
   closed): each relay's ssh runs under an `sh` guard (`tunnel::GUARD`, a session of its own) that
   watches a pipe whose write end only the child holds — once the child is gone, killed included,
-  the guard gives the ssh 3 s to end by itself and kills it (measured). A relay that fails to start
-  after its ssh started has the guard's whole group killed and reaped, its threads ended, and is
-  not counted. The listener dies with the child.
-- **The session's end**: once a second the tunnel connects to the session's control socket and
-  closes the connection again (no process started; the master prints nothing for it, measured).
-  No socket there, or a refused connect, is the master gone — `sopen B` ended and its master with
-  it: the listener closes, the relays end with their channels, and the window says `the session
-  to <B> has ended — nothing more loads in this window`, staying open as a file's window does
-  (below). A child started with the master gone opens no tunnel (exit 1, `the session to <B> has
-  ended`). Measured against the private sshd
-  (`m40_url_a_killed_child_leaves_nothing_and_failures_are_said`): the master ended, the tunnel's
-  port refused within seconds while the child ran on, no new connection to sshd. Nothing on A
-  outlives the window or the session: no listener, no ssh, no forward.
+  the guard sleeps 3 s once (time, not loop turns: a reviewer's loop of 30 × 0.1 s took 11.6 s
+  under load) and kills the ssh; a guard whose ssh ended first ends its whole group, the watcher
+  and its `sleep` with it (measured). A relay is listed as its ssh starts, before its threads, so
+  a shutdown meanwhile reaches it; one whose thread does not start has the guard's whole group
+  killed and reaped, its started threads ended, and leaves the list. The listener dies with the
+  child.
+- **The session's end** (`Tunnel::end_session`, round 2): the end of the session's pipe — taken
+  from `sopen B`, never from the shared ssh master: that master is `ControlMaster=auto` with
+  `ControlPersist=60s` and `sopen B`'s end never stops it, and any connection to its control
+  socket restarts its countdown (a reviewer measured a probe keeping it up for good). At that end
+  the whole tunnel closes, as the window's close does: the listener (the accept loop sees the stop
+  within 0.1 s, its wait for a free relay slot included), every relay's connection shut down —
+  which also ends a copy stuck writing to a page that stopped reading — their ssh given the grace,
+  then killed with their guards' groups. The window stays, as a file's window does (below), the
+  page as it was, and says `the session to <B> has ended — nothing more loads in this window`; and
+  nothing loads in it any more: the tunnel's port is free now, and whatever binds it next is not
+  B's — the view is **sealed** (`View::seal`; macOS: a block-everything rule list on its
+  controller, compiled when the view opened, its policy refusing every frame's every navigation,
+  what was loading stopped, a load or a reload asked of it refused; the window's Cmd/Ctrl+R and F2
+  do nothing). Measured: against the private sshd, the master never touched (still up after), with
+  the relay cap full — one held to a server that keeps its half-closed connection and writes
+  nothing, 15 whose local clients stopped reading — and a 17th in the backlog: the port refused
+  within seconds, every relay's ssh and guard group gone, every local client's connection ended,
+  the child (the window) still running, no new connection to sshd
+  (`m40_url_the_sessions_end_closes_the_whole_tunnel`); in WebKit, a sealed page polling its
+  origin and a reload reached nothing at that port, rebound by a listener of the test's
+  (`m40_url_a_sealed_view_loads_nothing`). The master's own end (`-O exit`) without `sopen B`'s
+  is a load that fails: `the session to <B> has ended`. Nothing on A outlives the window or
+  `sopen B`: no listener, no ssh, no forward.
 - **`localhost` and `[::1]` on B**: A's view always loads `127.0.0.1:<A's port>`, whatever word B
   wrote — A's listener answers that address only, and `localhost` on A also resolves to `::1`. So
   the page's origin and Host header are `127.0.0.1:<A's port>` (the decided alternative's cost,
@@ -415,13 +434,18 @@ and checked again (A never trusts B's check), its port written; anything else ex
   made): with them on, WebTransport from the page, a dedicated Worker or a same-origin subframe
   made a TCP connection with a TLS ClientHello and QUIC UDP datagrams to another port of A, past
   the rule list and with no event (measured in the control, an address window: 4 TCP connections,
-  12 datagrams); with them off `typeof WebTransport` and `typeof RTCPeerConnection` are
+  12 datagrams); each is switched off and read back off (`_isEnabledForFeature:`) before the view
+  is made, and a listed feature that stays on refuses the view; with them off `typeof WebTransport` and `typeof RTCPeerConnection` are
   `undefined` there and nothing reaches the port, TCP or UDP (measured). A WebKit without those
   selectors shows no page from a session (exit 1); a feature it does not list is one it does not
   have. Held as well, as guards (each reaching the other server in the control): XHR,
   EventSource, `sendBeacon`, `<a ping>`, a CSP report, `@font-face`, `<object>`, `<embed>`,
-  `<audio>`, a video redirected out, a Worker's `fetch` and `importScripts`, a SharedWorker's
-  `fetch`, a service worker's `fetch`es. Its residual, the limit it is: **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
+  `<audio>`, a video redirected out, HLS (an outside variant playlist, segment and AES key), a
+  Worker's `fetch` and `importScripts`, a SharedWorker's `fetch`, a service worker's `fetch`es —
+  its install, its activation and its fetch handler on the page it controls. A blocked WebSocket
+  is not counted on the bar: WebKit says nothing of it through the delegate that counts the rule
+  list's blocks (a reviewer measured: no event), so the bar's `N outside requests blocked` leaves
+  WebSockets out. Its residual, the limit it is: **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
   every process on A while the window is up, as any `ssh -L`. **Linux**: WebKitGTK shows no page
   from a session (exit 1, `Engine::held`) until its containment is measured as WV-B's was — the
   filter, a dead proxy that lets only the tunnel's port through (GLib's `ignore_hosts` takes a

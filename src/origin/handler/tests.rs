@@ -85,7 +85,7 @@ fn fixture(dest: &str) -> Fixture {
             "#!/bin/sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}/rec/'$$.argv\n\
              printf '%s' \"${CONTROL_ENV}\" > '{d}/rec/'$$.env\n\
-             printf '%s' \"$SOPEN_ORIGIN_ADDRESS\" > '{d}/rec/'$$.addr\n\
+             if [ \"$4\" = --address ]; then read -r addr; printf '%s' \"$addr\" > '{d}/rec/'$$.addr; fi\n\
              printf '%s %s' $$ \"$(ps -o pgid= -p $$ | tr -d ' ')\" > '{d}/rec/'$$.session\n\
              : > '{d}/rec/'$$.done\n\
              echo \"private: {d}/state\"\n\
@@ -392,7 +392,8 @@ fn m40_url_an_address_is_one_child() {
     let records = f.records(1);
     let (argv, env, own) = &records[0];
     assert_eq!(argv, &["--here", "--from-origin", "me@box", "--address"]);
-    // The address in the environment, never in the command line (`ps` shows that to everyone).
+    // The address on the first line of its input, never in its command line (`ps` shows that to
+    // everyone) nor its environment.
     let pid = std::fs::read_dir(f.dir().join("rec"))
         .unwrap()
         .filter_map(|e| Some(e.ok()?.path()))

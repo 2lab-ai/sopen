@@ -7834,6 +7834,14 @@ impl PageOnB {
                         }
                         return;
                     }
+                    if path.starts_with("/big") {
+                        // A body without end, written until the reader stops taking it.
+                        let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n");
+                        let chunk = vec![b'x'; 64 * 1024];
+                        while stream.write_all(&chunk).is_ok() {}
+                        log.lock().unwrap().push(format!("ended {path}"));
+                        return;
+                    }
                     let body = format!("page-from-b {path}");
                     let _ = write!(
                         stream,
@@ -7896,14 +7904,14 @@ impl AddressChild {
         write_stub(
             bin.join("ssh"),
             format!(
-                "#!/bin/sh\necho $$ >> '{}/pids'\nexec '{}/ssh' \"$@\"\n",
+                "#!/bin/sh\necho $$ $(ps -o pgid= -p $$ | tr -d ' ') >> '{}/pids'\n\
+                 exec '{}/ssh' \"$@\"\n",
                 home.display(),
                 sshd.dir.path().display()
             ),
         );
         let mut cmd = sopen_command(home);
         cmd.args(["--here", "--from-origin", "b", "--address"])
-            .env("SOPEN_ORIGIN_ADDRESS", address)
             .env("PATH", format!("{}:{}", bin.display(), sshd.path))
             .env("SOPEN_ORIGIN_CONTROL", sshd.control())
             .env("SOPEN_TEST_TUNNEL_ONLY", "1")
@@ -7911,6 +7919,9 @@ impl AddressChild {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
         let mut child = Reaped(Some(cmd.spawn().unwrap()));
+        // The session's pipe, as `sopen B`'s handler writes it: the address, then held.
+        let stdin = child.0.as_mut().unwrap().stdin.as_mut().unwrap();
+        std::io::Write::write_all(stdin, format!("{address}\n").as_bytes()).unwrap();
         let mut out = std::io::BufReader::new(child.0.as_mut().unwrap().stdout.take().unwrap());
         let mut line = String::new();
         out.read_line(&mut line).unwrap();
@@ -7949,29 +7960,56 @@ impl AddressChild {
         }
     }
 
-    /// Its input ended, as the window's close ends the run: its last line and its exit.
+    /// The window's close (`close` on its input): its last line and its exit.
     fn close(mut self) -> (String, std::process::ExitStatus) {
-        use std::io::Read as _;
-        drop(self.child.0.as_mut().unwrap().stdin.take());
+        use std::io::{Read as _, Write as _};
+        let stdin = self.child.0.as_mut().unwrap().stdin.as_mut().unwrap();
+        stdin.write_all(b"close\n").unwrap();
         let mut rest = String::new();
         let _ = self.out.read_to_string(&mut rest);
         let status = ended(&mut self.child);
         (rest, status)
     }
+
+    /// `sopen B` gone: the session's pipe ends; what the tunnel said then.
+    fn end_session(&mut self) -> String {
+        use std::io::BufRead as _;
+        drop(self.child.0.as_mut().unwrap().stdin.take());
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        line.trim_end()
+            .strip_prefix("sopen-test-tunnel-ended ")
+            .unwrap_or_else(|| panic!("{line}"))
+            .to_string()
+    }
+
+    /// Still running (its window stays after the session's end).
+    fn running(&mut self) -> bool {
+        self.child.0.as_mut().unwrap().try_wait().unwrap().is_none()
+    }
 }
 
-/// The relays' ssh processes the stand-in ssh recorded under `home` (one at least): all ended
-/// (a ceiling only).
+/// The relays' ssh processes the stand-in ssh recorded under `home` (one at least) and their
+/// guards' process groups (the guard, its watcher and its `sleep`): all ended (a ceiling only).
 fn relays_gone(home: &Path) {
     let pids = std::fs::read_to_string(home.join("pids")).unwrap_or_default();
     assert!(pids.lines().count() > 0, "no relay's ssh was recorded");
     let until = std::time::Instant::now() + HANG_GUARD;
-    for pid in pids.lines().filter_map(|p| p.parse::<i32>().ok()) {
-        // SAFETY: kill(2) with signal 0 only asks whether the pid is there.
-        while unsafe { libc::kill(pid, 0) } == 0 {
+    for line in pids.lines() {
+        let mut ids = line
+            .split_whitespace()
+            .filter_map(|p| p.parse::<i32>().ok());
+        let (Some(pid), group) = (ids.next(), ids.next()) else {
+            continue;
+        };
+        // SAFETY: kill(2) with signal 0 only asks whether a process (a group) is there.
+        let there = || unsafe {
+            libc::kill(pid, 0) == 0 || group.is_some_and(|g| g > 1 && libc::kill(-g, 0) == 0)
+        };
+        while there() {
             assert!(
                 std::time::Instant::now() < until,
-                "the relay's ssh {pid} is still there"
+                "the relay's ssh {pid} or its guard's group {group:?} is still there"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -8154,9 +8192,8 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         Err(_) => eprintln!("skipping the refused forwarding: no IPv6 loopback here"),
     }
 
-    // The master ends while a tunnel is up (bar 3: nothing left on A after `sopen B` ends): the
-    // child goes on (its window stays), the tunnel's listener closes within seconds and the
-    // relays' last word is the session's end — no new connection, no login.
+    // The master gone (key authentication still there): a load fails, said as the session's
+    // end, with no new connection; `sopen B`'s end (its pipe) then closes the tunnel.
     let third = tempfile::tempdir().unwrap();
     let mut child = AddressChild::start(
         &sshd,
@@ -8164,7 +8201,6 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         &format!("http://127.0.0.1:{}/", page.port),
     );
     let port = child.port;
-    assert!(through(port, "/").contains("page-from-b /"));
     let exit = sshd
         .ssh()
         .arg("-S")
@@ -8174,6 +8210,16 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         .status()
         .unwrap();
     assert!(exit.success());
+    assert_eq!(through(port, "/"), "", "nothing came back");
+    assert_eq!(child.said_failure(), "the session to b has ended");
+    assert_eq!(child.end_session(), "the session to b has ended");
+    refuses_soon(port);
+    relays_gone(third.path());
+    assert_eq!(sshd.seen(), before, "no connection, no login");
+}
+
+/// Waits until nothing answers on `port` (a ceiling of 10 s).
+fn refuses_soon(port: u16) {
     let ended = std::time::Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
         assert!(
@@ -8182,40 +8228,101 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        child
-            .child
-            .0
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_none(),
-        "the child (its window) goes on"
+}
+
+/// M40-url round 2 (16 §6.1, bar 3): the session's end is `sopen B`'s — its pipe's end — never
+/// the shared master's, which is not touched here (no `-O exit`; still up after). With the relay
+/// cap full — one held to a server that keeps its half-closed connection and writes nothing, 15
+/// whose local clients stopped reading an endless body (each copy stuck writing), and a 17th
+/// connection in the backlog — the end closes the whole tunnel while the child (its window)
+/// runs on: the port refuses within seconds, every relay's ssh and guard group is gone, every
+/// local client's connection ends; no new connection to sshd.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "SOPEN_TEST_TUNNEL_ONLY is read by a debug build only: a release build would open the window"
+)]
+fn m40_url_the_sessions_end_closes_the_whole_tunnel() {
+    use std::io::{Read as _, Write as _};
+    let Some(sshd) = PrivateSshd::start() else {
+        return;
+    };
+    if master(&sshd).is_none() {
+        return;
+    }
+    let before = sshd.seen();
+    let page = PageOnB::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = AddressChild::start(
+        &sshd,
+        tmp.path(),
+        &format!("http://127.0.0.1:{}/", page.port),
     );
-    assert_eq!(child.said(), "the session to b has ended");
-    let (_, status) = child.close();
-    assert!(status.success());
-    relays_gone(third.path());
-    // With the master gone already, no tunnel is opened at all.
-    let fourth = tempfile::tempdir().unwrap();
-    let mut cmd = sopen_command(fourth.path());
-    cmd.args(["--here", "--from-origin", "b", "--address"])
-        .env(
-            "SOPEN_ORIGIN_ADDRESS",
-            format!("http://127.0.0.1:{}/", page.port),
-        )
-        .env("PATH", &sshd.path)
-        .env("SOPEN_ORIGIN_CONTROL", sshd.control())
-        .env("SOPEN_TEST_TUNNEL_ONLY", "1");
-    let out = finished(cmd, "the address child, the master gone");
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stderr).contains("the session to b has ended"),
-        "{}",
-        text(&out.stderr)
-    );
+    let port = child.port;
+    let mut clients = Vec::new();
+    let mut mute = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    mute.write_all(b"GET /hold-mute HTTP/1.0\r\n\r\n").unwrap();
+    page.wait_for("GET /hold-mute HTTP/1.0");
+    clients.push(mute);
+    for i in 0..15 {
+        let mut stalled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stalled, "GET /big-{i} HTTP/1.0\r\n\r\n").unwrap();
+        page.wait_for(&format!("GET /big-{i} HTTP/1.0"));
+        clients.push(stalled);
+    }
+    // The cap is full: a 17th waits in the backlog.
+    let mut waiting = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    waiting.write_all(b"GET /never HTTP/1.0\r\n\r\n").unwrap();
+    clients.push(waiting);
+    // Let the stalled copies fill the buffers and block.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(child.end_session(), "the session to b has ended");
+    refuses_soon(port);
+    relays_gone(tmp.path());
+    assert!(child.running(), "the child (its window) goes on");
+    // Every local client's connection has ended (what was in flight drained first).
+    for mut client in clients {
+        // macOS refuses the option on a socket whose peer has closed (EINVAL): it reads its end
+        // at once then.
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+        let mut sink = vec![0u8; 1 << 20];
+        loop {
+            match client.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    }
+    assert!(!page.log().iter().any(|l| l == "GET /never HTTP/1.0"));
+    // The master was never touched: still up, and no new connection or login.
+    let check = sshd
+        .ssh()
+        .arg("-S")
+        .arg(sshd.control())
+        .args(["-O", "check", "b"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(check.success(), "the master is still up");
     assert_eq!(sshd.seen(), before, "no connection, no login");
+}
+
+/// [`finished`] with `input` on the run's standard input, then its end (none: `/dev/null`).
+fn finished_with_input(mut cmd: Command, input: Option<String>, what: &str) -> Output {
+    let Some(input) = input else {
+        return finished(cmd, what);
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let _ = std::io::Write::write_all(&mut stdin, input.as_bytes());
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = what;
+    out
 }
 
 /// `--address` belongs to `--from-origin`, and its SOURCE is the one form the handler writes —
@@ -8259,11 +8366,7 @@ fn m40_url_the_address_child_takes_only_bs_loopback() {
             .env("PATH", "/nonexistent")
             .env("SOPEN_ORIGIN_CONTROL", "/s/ctl")
             .env("SOPEN_TEST_TUNNEL_ONLY", "1");
-        match address {
-            Some(address) => cmd.env("SOPEN_ORIGIN_ADDRESS", address),
-            None => cmd.env_remove("SOPEN_ORIGIN_ADDRESS"),
-        };
-        let out = finished(cmd, "address child");
+        let out = finished_with_input(cmd, address.map(|a| format!("{a}\n")), "address child");
         assert_eq!(
             out.status.code(),
             Some(code),
@@ -8275,8 +8378,8 @@ fn m40_url_the_address_child_takes_only_bs_loopback() {
             // The whole sentence: no stray run of spaces in it.
             assert_eq!(
                 text(&out.stderr),
-                "sopen: --from-origin b --address opens an address on b's own loopback, given in \
-                 SOPEN_ORIGIN_ADDRESS (http://127.0.0.1:PORT/…)\n"
+                "sopen: --from-origin b --address opens an address on b's own loopback, given on \
+                 the first line of its input (http://127.0.0.1:PORT/…)\n"
             );
         }
     }

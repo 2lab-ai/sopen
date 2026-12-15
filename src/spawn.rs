@@ -59,6 +59,33 @@ pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Ch
     start_with(cmd, streams, own_session, None)
 }
 
+/// A pipe, both ends close-on-exec (`pipe2` on Linux; macOS has none, and its starts hand on
+/// no descriptor but their streams anyway): `(read, write)`.
+pub fn pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2(2) / pipe(2) into a two-element array.
+    #[cfg(target_os = "linux")]
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if made != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the two descriptors just made, owned from here.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&read, &write] {
+        // SAFETY: fcntl(2) on a descriptor owned here.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (read.as_raw_fd(), write.as_raw_fd());
+    Ok((read, write))
+}
+
 /// [`start`], and `hold` (a descriptor of this process, open until the start returns) handed
 /// on as the child's descriptor 3 — a pipe whose end the child watches (the tunnel's relays,
 /// `origin::tunnel`: their guard kills its ssh once this process is gone).

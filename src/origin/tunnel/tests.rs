@@ -79,19 +79,3 @@ fn always_a_random_dynamic_port() {
     assert_ne!(got, taken);
     assert!(got >= 49152 && u64::from(got - 49152) < span, "{got}");
 }
-
-/// The session's master: there while its control socket answers; gone once nothing is at the
-/// path, or nothing listens on the socket there.
-#[test]
-fn the_master_is_there_while_its_socket_answers() {
-    let dir = tempfile::Builder::new()
-        .prefix("tm")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let path = dir.path().join("ctl");
-    assert!(!master_alive(&path), "no socket");
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    assert!(master_alive(&path), "a listening socket");
-    drop(listener);
-    assert!(!master_alive(&path), "a socket nothing listens on");
-}

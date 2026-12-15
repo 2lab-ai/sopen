@@ -32,6 +32,7 @@ pub(crate) enum Did {
     Snapshot,
     TakeKeyboard,
     Close,
+    Seal,
 }
 
 type Done = Box<dyn FnOnce(Option<egui::ColorImage>)>;
@@ -361,6 +362,10 @@ impl View for FakeView {
             Some(picture) => done(Some(picture)),
             None => self.pending.borrow_mut().push(done),
         }
+    }
+
+    fn seal(&mut self) {
+        self.fake.record(self.n, Did::Seal);
     }
 
     fn close(&mut self) {

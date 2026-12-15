@@ -467,16 +467,20 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
     use gui::web::address::{self, FromSession};
     use sopen::origin::tunnel::{Spec, Tunnel};
     let control = std::env::var_os(sopen::origin::handler::CONTROL_ENV).map(PathBuf::from);
-    sopen::origin::begin_from_origin(dest, control.clone())?;
-    // The address comes in the environment, which only this machine's user (and root) can read
-    // — never in the command line, which `ps` shows every user (a `?token=`).
-    let given = std::env::var(sopen::origin::ADDRESS_ENV).unwrap_or_default();
-    let address = match origin_proto::address::parse(&given) {
+    sopen::origin::begin_from_origin(dest, control)?;
+    // The address is the first line of the input, the session's pipe — never the command line,
+    // which `ps` shows every user (a `?token=`), nor the environment, which every process this
+    // run starts would inherit. The pipe's end, later, is the session's (`sopen B` gone).
+    let mut given = String::new();
+    let mut first = std::io::Read::take(std::io::stdin().lock(), 4096);
+    let _ = std::io::BufRead::read_line(&mut first, &mut given);
+    drop(first);
+    let given = given.strip_suffix('\n').unwrap_or_default();
+    let address = match origin_proto::address::parse(given) {
         Some(Ok(address)) if address.url() == given => address,
         _ => bail!(Usage(format!(
-            "--from-origin {dest} --address opens an address on {dest}'s own loopback, given in \
-             {} (http://127.0.0.1:PORT/…)",
-            sopen::origin::ADDRESS_ENV
+            "--from-origin {dest} --address opens an address on {dest}'s own loopback, given on \
+             the first line of its input (http://127.0.0.1:PORT/…)"
         ))),
     };
     let spec = Spec {
@@ -484,8 +488,6 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
         connection: remote::connection_args(dest, &dirs.state)?,
         dest: dest.to_string(),
         target: address.forward_target(),
-        // `begin_from_origin` took it: set and absolute.
-        control: control.unwrap_or_default(),
     };
     if tunnel_only() {
         return tunnel_alone(spec);
@@ -495,6 +497,7 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
         anyhow::anyhow!("{why}: a page from {dest} opens only in sopen's own window")
     })?;
     let tunnel = Tunnel::open(spec).context("the tunnel")?;
+    tunnel.watch_session(std::io::stdin())?;
     let scheme = address.scheme.word();
     let view = format!("{scheme}://127.0.0.1:{}{}", tunnel.port(), address.path);
     let url = match sopen::url::parse(&view) {
@@ -524,25 +527,44 @@ fn tunnel_only() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SOPEN_TEST_TUNNEL_ONLY").is_some_and(|v| v == "1")
 }
 
-/// [`tunnel_only`]'s run: the tunnel opened, `sopen-test-tunnel <port>` on the standard output,
-/// then held until the input ends — each line of it asks what the relays said last, answered
-/// `sopen-test-tunnel-said <line>` (or `none`); the tunnel closed, `sopen-test-tunnel-closed`,
-/// exit 0.
+/// [`tunnel_only`]'s run: the tunnel opened, `sopen-test-tunnel <port>` on the standard output;
+/// then each line of the input (the session's pipe, past the address) is a command: `said` asks
+/// what the relays said last, answered `sopen-test-tunnel-said <line>` (or `none`); `close` is
+/// the window's close — the tunnel closed, `sopen-test-tunnel-closed`, exit 0. The input's end is
+/// the session's: the tunnel ends ([`sopen::origin::tunnel::Tunnel::end_session`]),
+/// `sopen-test-tunnel-ended <what it said>` is printed, and the run stays, as the window would,
+/// until it is killed.
 fn tunnel_alone(spec: sopen::origin::tunnel::Spec) -> Result<u8> {
-    use std::io::BufRead as _;
     let mut tunnel = sopen::origin::tunnel::Tunnel::open(spec).context("the tunnel")?;
     let mut out = std::io::stdout();
     sopen::url::write_cue(&mut out, &format!("sopen-test-tunnel {}", tunnel.port()));
-    for line in std::io::stdin().lock().lines() {
-        if line.is_err() {
-            break;
+    let said = |tunnel: &sopen::origin::tunnel::Tunnel| {
+        tunnel.said().unwrap_or_else(|| "none".to_string())
+    };
+    loop {
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        let said = tunnel.said().unwrap_or_else(|| "none".to_string());
-        sopen::url::write_cue(&mut out, &format!("sopen-test-tunnel-said {said}"));
+        match line.trim_end() {
+            "close" => {
+                tunnel.close();
+                sopen::url::write_cue(&mut out, "sopen-test-tunnel-closed");
+                return Ok(0);
+            }
+            _ => {
+                let line = format!("sopen-test-tunnel-said {}", said(&tunnel));
+                sopen::url::write_cue(&mut out, &line);
+            }
+        }
     }
-    tunnel.close();
-    sopen::url::write_cue(&mut out, "sopen-test-tunnel-closed");
-    Ok(0)
+    tunnel.end_session();
+    let line = format!("sopen-test-tunnel-ended {}", said(&tunnel));
+    sopen::url::write_cue(&mut out, &line);
+    loop {
+        std::thread::park();
+    }
 }
 
 /// The exit code: a forwarded run's own, else 0, or 1 / 3 with the error on one stderr line —

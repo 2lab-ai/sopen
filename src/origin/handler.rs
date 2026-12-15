@@ -17,9 +17,11 @@
 //!
 //! **An address** (`address`, 16 §6, owner message 40 item 9) — B's own loopback, checked again
 //! by `parse_request` — is one child: `<sopen> --here --from-origin <B> --address`
-//! ([`address_child_args`]), the address `<scheme>://<host>:<port><path>` in its environment
-//! (`origin::ADDRESS_ENV`: never in its command line, which `ps` shows every user), started,
-//! logged and waited for as a file's; there is nothing to stat. The child opens the tunnel and the window (`origin::tunnel`).
+//! ([`address_child_args`]), started, logged and waited for as a file's; there is nothing to
+//! stat. Its input is the session's pipe: the address `<scheme>://<host>:<port><path>` on its
+//! first line (never its command line, which `ps` shows every user, nor its environment, which
+//! what it starts inherits), and the write end this process keeps — so the pipe's end, `sopen B`
+//! gone however it went, is the session's end to the child (its tunnel closes then). The child opens the tunnel and the window (`origin::tunnel`).
 //!
 //! **Limits** (16 §7): at most `MAX_CHILDREN` alive and `MAX_OPENS_PER_MINUTE` started in any
 //! minute for this session, a request's paths counted one each and an address as one; B's Ctrl+C
@@ -32,7 +34,7 @@ use origin_proto::{
 };
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -286,7 +288,7 @@ fn run_children(
     let mut here = Vec::new();
     for (i, (args, address)) in children.iter().enumerate() {
         match spawn_child(handler, args, address.as_deref()) {
-            Ok(child) => here.extend(wait_for(handler, child, i, tx.clone())),
+            Ok((child, session)) => here.extend(wait_for(handler, child, session, i, tx.clone())),
             Err(e) => {
                 let what = args.last().map_or("", String::as_str);
                 crate::debug!("cannot start sopen for {}: {e}", crate::url::redacted(what));
@@ -294,8 +296,9 @@ fn run_children(
             }
         }
     }
-    for (i, mut child) in here {
+    for (i, mut child, session) in here {
         let _ = tx.send((i, child.wait().map_or(1, ended_code)));
+        drop(session);
     }
     drop(tx);
     // Each child's end gives its place back, once, whether or not B is still there to hear; an
@@ -321,15 +324,18 @@ fn run_children(
 fn wait_for(
     handler: &Handler,
     child: crate::spawn::Child,
+    session: Option<OwnedFd>,
     i: usize,
     tx: mpsc::Sender<(usize, i64)>,
-) -> Option<(usize, crate::spawn::Child)> {
-    let slot = Arc::new(Mutex::new(Some(child)));
+) -> Option<(usize, crate::spawn::Child, Option<OwnedFd>)> {
+    let slot = Arc::new(Mutex::new(Some((child, session))));
     let theirs = slot.clone();
     let spawned = (handler.spawn_thread)(Box::new(move || {
         let taken = theirs.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(mut child) = taken {
+        if let Some((mut child, session)) = taken {
             let code = child.wait().map_or(1, ended_code);
+            // The session's pipe goes with the child (or with this process, `sopen B`).
+            drop(session);
             let _ = tx.send((i, code));
         }
     }));
@@ -338,7 +344,7 @@ fn wait_for(
         Err(e) => {
             crate::debug!("cannot wait for a child on a thread: {e}");
             let taken = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-            taken.map(|child| (i, child))
+            taken.map(|(child, session)| (i, child, session))
         }
     }
 }
@@ -418,7 +424,7 @@ pub fn child_args(dest: &str, path: &str, flags: Flags) -> Vec<String> {
 }
 
 /// The address child's words after the program (16 §6.1): `--address` holds the run to an
-/// address on B's loopback, which comes in `origin::ADDRESS_ENV` whole, as
+/// address on B's loopback, which comes on the first line of its input whole, as
 /// [`origin_proto::Address::url`] writes it — the child reads it back and checks it again.
 pub fn address_child_args(dest: &str) -> Vec<String> {
     ["--here", "--from-origin", dest, crate::origin::ADDRESS_FLAG]
@@ -426,31 +432,39 @@ pub fn address_child_args(dest: &str) -> Vec<String> {
         .to_vec()
 }
 
-/// Starts a child with `args` (after the program), an address child's `address` in its
-/// environment, and its log.
+/// Starts a child with `args` (after the program) and its log; an address child with the
+/// session's pipe as its input — `address` and a newline written into it first — and the pipe's
+/// write end handed back, to be kept while the child runs: its end is the session's to the child.
 fn spawn_child(
     handler: &Handler,
     args: &[String],
     address: Option<&str>,
-) -> io::Result<crate::spawn::Child> {
+) -> io::Result<(crate::spawn::Child, Option<OwnedFd>)> {
     use crate::spawn::{Stream, Streams};
     let log = new_log(&handler.state_dir)?;
     sweep_logs(&handler.state_dir, KEEP_LOGS);
     let mut cmd = std::process::Command::new(&handler.program);
     cmd.args(args).env(CONTROL_ENV, &handler.control);
-    match address {
-        Some(address) => cmd.env(crate::origin::ADDRESS_ENV, address),
-        None => cmd.env_remove(crate::origin::ADDRESS_ENV),
+    let session = match address {
+        Some(address) => {
+            let (read, write) = crate::spawn::pipe()?;
+            // Far under a pipe's buffer (an address is at most a few KiB): never a wait.
+            std::fs::File::from(write.try_clone()?).write_all(format!("{address}\n").as_bytes())?;
+            Some((read, write))
+        }
+        None => None,
     };
     let fd = log.as_raw_fd();
     let streams = Streams {
-        stdin: Stream::Null,
+        stdin: session
+            .as_ref()
+            .map_or(Stream::Null, |(read, _)| Stream::Fd(read.as_raw_fd())),
         stdout: Stream::Fd(fd),
         stderr: Stream::Fd(fd),
     };
     let child = crate::spawn::start(cmd, streams, true);
     drop(log);
-    child
+    Ok((child?, session.map(|(_, write)| write)))
 }
 
 /// A new log, `origin-<unix ms>-<random>.log` (exclusive create, 0600). The child holds it
