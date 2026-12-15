@@ -370,7 +370,11 @@ and checked again (A never trusts B's check), its port written; anything else ex
   that does not compile refuses the view), its policy refuses its main frame's every navigation
   and any click (a subframe's other navigation is left to the lists, which block it), what was
   loading is stopped, a load or a reload asked of it is refused; the window's Cmd/Ctrl+R and F2 do
-  nothing. Measured:
+  nothing. WebKitGTK (`gtk::seal`) adds the same block-everything filter to the view's content
+  manager (compiled before its first load, as macOS's), sends every connection of its context
+  to the dead proxy — the tunnel's port no longer let through — refuses every navigation, every
+  frame's (its policy does not say which frame, 09 §3.4), stops what was loading and refuses a
+  load or a reload; its close seals it on the GTK thread before the close returns. Measured:
   - against the private sshd, the master never touched (still up after), the relay cap full — one
     held to a server that keeps its half-closed connection and writes nothing, 15 whose local
     clients stopped reading — and a 17th in the backlog: within seconds the port refused (still
@@ -383,7 +387,21 @@ and checked again (A never trusts B's check), its port written; anything else ex
     the session's pipe ends; with no seal yet nothing more reached the page's server and the port
     could not be taken; then the seal, a reload and a load: still nothing; the tunnel dropped, the
     port free (`m40_url_a_sealed_view_loads_nothing`);
-  - the session's end through `watch_session` on a real pipe (`the_sessions_end_keeps_the_port_bound_and_refusing`).
+  - the session's end through `watch_session` on a real pipe (`the_sessions_end_keeps_the_port_bound_and_refusing`);
+  - in WebKitGTK 2.54.3 (Debian trixie under `xvfb-run`; 2.52.6 not run), the same production
+    order, the relays a stand-in ssh of bash's `/dev/tcp`: nothing more reached the page's server
+    after the session's end, the load asked after the seal refused and said, the page as it was,
+    nothing listening on the port once the tunnel went
+    (`gtk::tests::m40_url_a_sealed_view_loads_nothing`; with the seal taken away the load went,
+    RED). The seal alone, with no tunnel: the page's polls, a
+    Worker's, a SharedWorker's, a WebSocket's and its service worker's reached their server 0
+    times in the 3 s after the seal — and 0 with either layer alone, the filter or the proxy —
+    against 71–72 unsealed (`m40_url_a_sealed_view_reaches_its_origin_no_more`). The close: unsealed
+    (a test hook), a closed view's service worker went on reaching its port, 15 connections in
+    3 s; sealed as it closes, 0 (`m40_url_the_windows_close_leaves_the_port_to_nothing`). On
+    Linux the tunnel's own sockets on the port — TIME_WAIT, the listener bound without
+    `SO_REUSEADDR` — kept any program from binding `127.0.0.1:<P>` for about a minute after the
+    window's close (measured 62.9 s).
   The master's own end (`-O exit`) without `sopen B`'s is a load that fails: `the session to <B>
   has ended`. Nothing on A outlives the window, and nothing reaches B after `sopen B`: no relaying
   listener, no ssh, no forward.
@@ -396,7 +414,12 @@ and checked again (A never trusts B's check), its port written; anything else ex
   (block `.*`, then `^<scheme>://127\.0\.0\.1:<port>/`, its WebSocket `ws:`/`wss:` at the same
   host and port, `data:`, `blob:`), compiled per origin; the main frame and every subframe kept to
   that origin (a subframe's `data:`, `blob:`, `about:` too), a subframe out left to the list,
-  counted (`Content::Held`, macOS `Scope::Held`); WebTransport and WebRTC off (§7). B's address is
+  counted (`Content::Held`, macOS `Scope::Held`); on Linux (`gtk::Scope::Held`, WebKitGTK) the
+  same rule list as its content filter, a proxy of its own context that sends every connection
+  to a dead proxy but the tunnel's `127.0.0.1:<port>`, and every frame kept to the origin by its
+  policy — a frame's navigation out refused and said, as a file view's there (09 §3.4), nothing
+  counted on the bar (WebKitGTK says nothing of a block, 09 §3.3); WebTransport and WebRTC off
+  (§7). B's address is
   what it shows — the title `[from <B>] xtools — <address>`, the bar's document, every line, an
   engine's words included — never the tunnel's port (each `127.0.0.1:<A's port>` written as B's
   `<host>:<port>`). Outside requests blocked are counted on the bar (`N outside requests
@@ -404,17 +427,21 @@ and checked again (A never trusts B's check), its port written; anything else ex
   out (or a script's click) is refused and said, `<link>: not opened — the system browser is not
   offered for a page opened from <B>` — never A's browser or any app (`url::open` refuses in a
   `--from-origin` run too); its context menu has neither WebKit's Share nor Search With (measured
-  in an address window's: Share on a link). Scripts as an address window's (on, `scripts ON` in
+  in an address window's: Share on a link; on Linux every view's context menu is refused whole,
+  measured for a right click on a link out). Scripts as an address window's (on, `scripts ON` in
   the warn colour, F2). Its own non-persistent data store (09 §2.5): nothing kept, nothing shared,
-  and no server preconnect (§7, "The click"). Its failure lines name no `--browser`: `cannot load
+  and no server preconnect (§7, "The click"; on Linux its proxy holds that connection). Its
+  failure lines name no `--browser`: `cannot load
   <address>: <why> — Cmd/Ctrl+R tries again`, where `<why>` is the tunnel's when a relay failed —
   `<B> did not forward <host>:<port>: nothing listens there, or its sshd forwards no TCP`
   (measured: a closed port and `AllowTcpForwarding no` give the same words through a mux client,
   `Stdio forwarding request failed: Session open refused by peer`), or `the session to <B> has
   ended`; a certificate `the certificate of <address> is not trusted, and this window takes no
   other`; a login or a client certificate `… asks for a login, which this window does not give`.
-- **No other route**: no display here, or an engine that does not hold such a page (WebKitGTK
-  until it is measured, §7), is exit 1 with its line — never the system browser.
+- **No other route**: no display here, or an engine that does not hold such a page (`Engine::held`:
+  a WebKit without macOS's private switches; a WebKitGTK without its feature switches, whose GLib
+  does not keep only the tunnel's port off the proxy, or on an X11 `DISPLAY` other than a local
+  `:<n>`, §7), is exit 1 with its line — never the system browser.
 - **§6.1 carries over whole**: `--here`, the session of its own and the log; master-only ssh; the
   F-key switch off (`gui::fkeys_for_run` returns for a `--from-origin` run; the address child never
   calls it); no git; no hand-off off sopen; the title; the end — `ended` once the window closes, B
@@ -441,7 +468,8 @@ and checked again (A never trusts B's check), its port written; anything else ex
   URL, `--browser`, `--target`, `--here`, env, cwd or a host.
 - **A page from B** (§6.1 "An address"): it reaches the tunnel's origin and nothing else on A —
   measured on macOS (`m40_url_a_held_page_reaches_nothing_but_its_origin`, a second loopback server
-  here standing for A's own): an image, a stylesheet, an iframe, a `fetch`, a WebSocket,
+  here standing for A's own; Linux, WebKitGTK 2.54.3, is the bullet below): an image, a
+  stylesheet, an iframe, a `fetch`, a WebSocket,
   preconnect and prefetch hints, a form posted out, a redirect of the main frame or of an image, a
   script's `location`, a link on the page, a script's click on a link out — no connection; a
   navigation out refused and said. **The click**: with WebKit's default store a script's click on a
@@ -472,10 +500,58 @@ and checked again (A never trusts B's check), its port written; anything else ex
   every process on A while the window is up, as any `ssh -L`; after the session's end it only
   refuses (§6.1), and it goes with the window. Another program may bind `0.0.0.0:<P>` beside it
   (an exact address and the wildcard coexist), but a connection to `127.0.0.1:<P>` goes to the
-  tunnel's exact-address listener (measured 20 of 20), never to the other program. **Linux**: WebKitGTK shows no page
-  from a session (exit 1, `Engine::held`) until its containment is measured as WV-B's was — the
-  filter, a dead proxy that lets only the tunnel's port through (GLib's `ignore_hosts` takes a
-  `host:port`), and the commit's check are the plan, not measured.
+  tunnel's exact-address listener (measured 20 of 20), never to the other program.
+- **Linux** (WebKitGTK; measured on 2.54.3 — Debian trixie, `xvfb-run`, X11 `:99` — only: the
+  laptop's 2.52.6 was not run, so its behaviour is not claimed; `gtk::tests::m40_url_*`). A held
+  view is held three ways — the filter and the proxy each held the page's outside requests alone
+  (a run with one taken away), the proxy alone a click's bare connection too: the macOS rule
+  list as its content filter; a proxy of its own context — every connection to the dead proxy
+  `http://127.0.0.1:0` but `127.0.0.1:<the tunnel's port>`, GLib's `ignore_hosts` entry with a
+  port matching that port only (measured: the origin, its `fetch` and its WebSocket direct;
+  another port of the same host, `localhost`, `[::1]` and `127.0.0.2` — at the tunnel's port
+  and at another — refused at the proxy); and every frame's navigation kept to the origin by
+  its policy, said when refused, the main frame's held at its main resource and behind it by
+  the commit's check, as an address window's (09 §7). Measured with no connection to a second
+  loopback server here or to its neighbours (`[::1]`, `127.0.0.2` at both ports, `localhost`),
+  each reaching it in the control (an address window): an image, a stylesheet, an iframe, a
+  `fetch`, a WebSocket, a redirect of the main frame and of an image; XHR, EventSource,
+  `sendBeacon`, `<a ping>`, a CSP report, `@font-face`, `<object>`, `<embed>`, a script,
+  `preload` and `modulepreload` hints, a Worker's `fetch` and `importScripts`, a SharedWorker's
+  `fetch`, a service worker's install, activation and fetch handler, a preconnect hint (its bare
+  connection). A form posted out and a script's `location` are refused by the policy, before any
+  request, and said (in the control they reached the other server in some runs, not all: an
+  address window holds its main frame at its main resource, after the request can have gone,
+  09 §7); a link on the page asks nothing. Not exercised (no request in the control either, so
+  they prove nothing): `<audio>`, a video redirected out, HLS, a speculation rules prefetch, a
+  `<link rel=prefetch>` (WebKitGTK's `LinkPrefetch` is off). **The click**:
+  a script's click, a detached link's and a real one on a link out are refused by the policy
+  and said; with the filter alone WebKit opened a bare TCP connection to the link's host first
+  (one, no request — as WV-B's file view), with the proxy none: the proxy holds it, as
+  `allowsServerPreconnect` does on macOS. **WebTransport** is off by default on WebKitGTK
+  (`typeof WebTransport` is `undefined`); forced on in the control it is a function whose
+  session reached nothing, TCP or UDP. A held view turns it off and reads it back off before
+  the view is made (`webkit_settings_set_feature_enabled`, WebKitGTK 2.42); a listed feature
+  that stays on refuses the view with its line, one not listed is one this WebKitGTK does not
+  have. **WebRTC**: `RTCPeerConnection` is absent from this build even with its setting on;
+  every view has the setting off and a held view reads it back off. **The web process's
+  network**: on an X11 display on its local socket (`:99`) the web process runs in a network
+  namespace of its own (its `/proc/<pid>/ns/net` not sopen's, which the network process shares):
+  a socket it opened by itself — a media pipeline's own downloads, say; media asked for nothing
+  here, even in the control — would be on that namespace's own loopback, never this machine's;
+  on one over TCP (`127.0.0.1:5`) it shares sopen's (measured both) — so any `DISPLAY` but
+  `:<n>` refuses a page from a session (no
+  `DISPLAY`, Wayland's, is not measured here: `m40_url_this_webkitgtk_holds_a_page_from_a_session`
+  asserts the web process's own namespace wherever it runs). The context menu is refused whole;
+  the bar says no count of outside requests blocked. **Fails closed** (`Engine::held`, exit 1
+  before the window, on the windows' thread, GLib only — WebKit is never called off the GTK
+  thread): that `DISPLAY`; a WebKitGTK without the feature switches (2.42) or the WebRTC
+  setting's read-back (2.38); or one whose GLib resolver — the one WebKit's network process gives
+  libsoup for a custom proxy — does not answer the tunnel's port direct and another port,
+  `localhost`, `[::1]` and `127.0.0.2` with the dead proxy (asked at run time). A listed feature
+  that stays on, or WebRTC's setting read back on, refuses the view itself with its line,
+  nothing loaded. GLib's host rule matches a name's suffix too — `http://a.127.0.0.1:<the
+  tunnel's port>/` is answered direct (measured, GLib 2.84) — but WebKit's URL parser refuses a
+  name ending in `.127.0.0.1` (`new URL` throws: measured), so a page cannot name one.
 - Addresses: §6's `address` rules — B's loopback words only, port 1–65535, path ≤ 2048 bytes with
   no control, bidi control or format character (Unicode Cf: U+200B, U+FEFF…), space, `\`, `#`
   and not `//` first; A's port a random dynamic one, never B's, never one something listens on,
@@ -555,5 +631,6 @@ All four have shipped; their PRs and receipts are in `origin/loop.done.md`.
   through a per-view proxy is not measured. Taken: a listener on `127.0.0.1` at a random dynamic
   port of A's own (never B's: round 1, a reviewer's measurement) that the view loads,
   so the page's origin and Host header are `127.0.0.1:<A's port>` — a dev server that checks its
-  Host against `localhost` alone refuses it — and a click out's bare connection is held off by a
-  private WebKit switch rather than by the proxy (§7).
+  Host against `localhost` alone refuses it — and a click out's bare connection is held off on
+  macOS by a private WebKit switch, on Linux by a dead proxy of the view's own that lets only
+  the tunnel's port through (§7).

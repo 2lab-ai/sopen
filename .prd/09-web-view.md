@@ -186,7 +186,12 @@ today's egui windows (the same rect, given by egui) when it has not; WV-F binds 
   content filter sees; with the proxy, none. Each layer holds a page's outside requests alone
   (WV-B, an outside `<img>`, stylesheet, frame, preconnect and prefetch: the filter alone 0
   connections, the proxy alone 0, neither 2 — so there is no direct fallback past the proxy). A
-  meta refresh and a form made none either way (the policy's). The address window has no proxy.
+  meta refresh and a form made none either way (the policy's). A plain address window has no
+  proxy; a page from a session's has one of its own that sends every connection to the dead
+  proxy but the tunnel's `127.0.0.1:<port>` (§7 route 4, [16](16-sopen-ssh.md) §7: measured on
+  WebKitGTK 2.54.3). On an X11 display on its local socket (`:99`, 2.54.3) the web process runs
+  in a network namespace of its own and the network process shares sopen's; over TCP
+  (`127.0.0.1:5`) the web process shares sopen's too (16 §7: no page from a session there).
 - The page is egui content: dialogs draw over it, nothing hides, and `SOPEN_SCREENSHOT`'s read-back
   contains it. Teardown: `gtk_widget_destroy` and drain, 0.26–1.11 ms (WV-B); the view's network
   process, web process, `bwrap`s and `xdg-dbus-proxy` gone 24 ms after its close, and after
@@ -721,13 +726,20 @@ within 2 s, else 1 with `… ended while ssh stayed for the browser's connection
    loopback and relays each connection with `ssh -W` through the session's master. The window is
    this one with four changes: its view is **held to the tunnel's origin** in every frame and every
    request (a rule list as a file view's, §3.3, for that origin and its WebSocket; subframes kept
-   to it), outside requests counted on the bar; **a link out is refused**, never the system
-   browser (`… the system browser is not offered for a page opened from <B>`), nor WebKit's Share
-   or Search With; **WebTransport and WebRTC are off** (16 §7, measured); its **failure lines
-   name no `--browser`** (the tunnel's reason for a relay that failed: a forwarding B refused, the
-   session gone); and it shows **B's address**, the title `[from <B>] ` first. Scripts as here: on,
-   F2. No display, or an engine that does not hold such a page (WebKitGTK, not measured yet), is
-   exit 1 — never the system browser. Its residuals are 16 §7's.
+   to it; on Linux also a proxy of the view's own that lets only the tunnel's port through, and
+   every frame's navigation out refused and said, §3.4), outside requests counted on the bar
+   (macOS; WebKitGTK gives no count, §3.3); **a link out is refused**, never the system browser
+   (`… the system browser is not offered for a page opened from <B>`), nor WebKit's Share or
+   Search With (macOS; WebKitGTK's context menu is refused whole); **WebTransport and WebRTC are
+   off** (16 §7, measured — macOS by its private switches, Linux by WebKitGTK's feature switch
+   and setting, each read back); its **failure lines name no `--browser`** (the tunnel's reason
+   for a relay that failed: a forwarding B refused, the session gone); and it shows **B's
+   address**, the title `[from <B>] ` first. Scripts as here: on, F2. Measured on macOS and on
+   WebKitGTK 2.54.3 (16 §7; 2.52.6 not run). No display, or an engine that does not hold such a
+   page (`Engine::held`: a WebKit without macOS's private switches; a WebKitGTK without its
+   feature switches, whose GLib does not keep only the tunnel's port off the proxy, or on an X11
+   `DISPLAY` other than a local `:<n>`), is exit 1 — never the system browser. Its residuals are
+   16 §7's.
 
 **The address window's screen.**
 - Title and top bar: `xtools — <shown>`; the bar adds loading, `scripts ON|off`, and any line below.

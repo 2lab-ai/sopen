@@ -45,7 +45,8 @@
 mod tests;
 
 use super::{
-    route, Engine, Event, Events, Keyboard, Opened, Opening, Parent, Placement, Route, View,
+    held_list, route, Engine, Event, Events, Keyboard, Opened, Opening, Parent, Placement, Route,
+    View, SEALED_ID, SEALED_RULES,
 };
 use crate::scheme::{Call, Host, Mode, RequestId, Table};
 use block2::RcBlock;
@@ -604,41 +605,11 @@ fn held_store(mtm: MainThreadMarker) -> Option<Retained<WKWebsiteDataStore>> {
     }
 }
 
-/// The rule list a held view gets at its session's end: everything blocked (16 §6.1).
-const SEALED_RULES: &str = r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#;
-
-/// [`SEALED_RULES`]'s name in the store.
-const SEALED_ID: &str = "sopen-held-sealed";
-
 /// A held view's rule list for the tunnel's `origin` (`http://127.0.0.1:<port>`, or `https`),
-/// and its identifier: everything blocked, then that origin — WebKit writes the port of a
-/// tunnel's address in every URL (never the scheme's own: the tunnel's port is at least 1024)
-/// and a `/` after it, which the filter takes, so `:<port>0` and `:<port>@other` do not match —
-/// its WebSocket (`ws:` for `http`, `wss:` for `https`, the same host and port: a dev server's
-/// reload), `data:` and `blob:` let through. `None` for any other origin.
+/// and its identifier ([`held_list`], the list both engines use); `None` for any other origin.
 pub(super) fn held_rules(address: &str) -> Option<(String, String)> {
     let own = origin(address)?;
-    let ws = match own.scheme.as_str() {
-        "http" => "ws",
-        "https" => "wss",
-        _ => return None,
-    };
-    let port = own.port.filter(|&p| p >= 1024)?;
-    if own.host != "127.0.0.1" {
-        return None;
-    }
-    let host = own.host.replace('.', "\\\\.");
-    let json = format!(
-        r#"[
-{{"trigger":{{"url-filter":".*"}},"action":{{"type":"block"}}}},
-{{"trigger":{{"url-filter":"^{scheme}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
-{{"trigger":{{"url-filter":"^{ws}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
-{{"trigger":{{"url-filter":"^data:"}},"action":{{"type":"ignore-previous-rules"}}}},
-{{"trigger":{{"url-filter":"^blob:"}},"action":{{"type":"ignore-previous-rules"}}}}
-]"#,
-        scheme = own.scheme
-    );
-    Some((format!("sopen-held-{}-{port}", own.scheme), json))
+    held_list(&own.scheme, &own.host, own.port)
 }
 
 /// What a view keeps to: its scheme host (a file view), its origin (an address window), or the

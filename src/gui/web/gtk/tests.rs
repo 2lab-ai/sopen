@@ -594,6 +594,233 @@ fn a_failed_start_fails_every_later_view_and_a_good_one_runs() {
     );
 }
 
+/// 16 §6.1: a held view's filter is macOS's rule list for the tunnel's origin — everything
+/// blocked, then that origin and its WebSocket, anchored at the port's `/` (a longer port or a
+/// user part after it is not let through), `data:` and `blob:` — none for an origin that is not
+/// a tunnel's. Its scope keeps the origin alone, and the policy keeps
+/// every frame to it: a frame's `data:`, `blob:` and `about:` go unless clicked, anything else
+/// is refused, said, clicked or not; a new window inside the origin opens in the view.
+#[test]
+fn a_held_views_filter_and_scope_let_through_only_its_origin() {
+    let (id, json) = held_rules("http://127.0.0.1:49999").unwrap();
+    assert_eq!(id, "sopen-held-http-49999");
+    let rules: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let rules: Vec<(String, String)> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["trigger"]["url-filter"].as_str().unwrap().to_string(),
+                r["action"]["type"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let rules: Vec<(&str, &str)> = rules
+        .iter()
+        .map(|(f, a)| (f.as_str(), a.as_str()))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            (".*", "block"),
+            ("^http://127\\.0\\.0\\.1:49999/", "ignore-previous-rules"),
+            ("^ws://127\\.0\\.0\\.1:49999/", "ignore-previous-rules"),
+            ("^data:", "ignore-previous-rules"),
+            ("^blob:", "ignore-previous-rules"),
+        ]
+    );
+    let (tls_id, tls) = held_rules("https://127.0.0.1:50000").unwrap();
+    assert_eq!(tls_id, "sopen-held-https-50000");
+    assert!(
+        tls.contains("^https://127\\\\.0") && tls.contains("^wss://"),
+        "{tls}"
+    );
+    for not_a_tunnel in [
+        "http://localhost:49999",
+        "http://127.0.0.2:49999",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1",
+        "ftp://127.0.0.1:49999",
+    ] {
+        assert_eq!(held_rules(not_a_tunnel), None, "{not_a_tunnel}");
+    }
+    // The seal's list: everything blocked.
+    let sealed: serde_json::Value = serde_json::from_str(SEALED_RULES).unwrap();
+    assert_eq!(sealed.as_array().unwrap().len(), 1);
+    assert_eq!(sealed[0]["trigger"]["url-filter"], ".*");
+    assert_eq!(sealed[0]["action"]["type"], "block");
+
+    let held = Scope::Held(origin("http://127.0.0.1:49999/app"));
+    assert!(held.keeps("http://127.0.0.1:49999/x?y"));
+    for out in [
+        "http://127.0.0.1:4999/",
+        "http://127.0.0.1:499990/",
+        "http://127.0.0.1:49998/",
+        "http://localhost:49999/",
+        "http://[::1]:49999/",
+        "http://127.0.0.2:49999/",
+        "https://127.0.0.1:49999/",
+        "http://127.0.0.1:49999@example.com/",
+        "data:text/html,x",
+        "about:blank",
+    ] {
+        assert!(!held.keeps(out), "{out}");
+        assert_eq!(
+            navigation(&held, out, true, false),
+            Nav::Refuse { clicked: true },
+            "{out} clicked"
+        );
+    }
+    for out in [
+        "http://127.0.0.1:49998/",
+        "http://localhost:49999/",
+        "http://127.0.0.2:49999/",
+        "https://127.0.0.1:49999/",
+    ] {
+        assert_eq!(
+            navigation(&held, out, false, false),
+            Nav::Refuse { clicked: false },
+            "{out}: every frame keeps to the origin"
+        );
+        assert!(main_out(&held, out) && commit_out(&held, out), "{out}");
+    }
+    for frame in [
+        "data:text/html,x",
+        "blob:http://127.0.0.1:49999/u",
+        "about:blank",
+    ] {
+        assert_eq!(
+            navigation(&held, frame, false, false),
+            Nav::Allow,
+            "{frame}"
+        );
+        assert!(main_out(&held, frame), "{frame}: never the main frame's");
+    }
+    assert_eq!(
+        navigation(&held, "http://127.0.0.1:49999/b", false, true),
+        Nav::InView
+    );
+    assert_eq!(
+        held.document("http://127.0.0.1:49999/x"),
+        "http://127.0.0.1:49999/x"
+    );
+}
+
+unsafe extern "C" fn no_list() -> P {
+    std::ptr::null_mut()
+}
+unsafe extern "C" fn no_len(_: P) -> usize {
+    0
+}
+unsafe extern "C" fn no_get(_: P, _: usize) -> P {
+    std::ptr::null_mut()
+}
+unsafe extern "C" fn no_unref(_: P) {}
+unsafe extern "C" fn no_id(_: P) -> *const c_char {
+    std::ptr::null()
+}
+unsafe extern "C" fn no_set(_: P, _: P, _: GBoolean) {}
+unsafe extern "C" fn no_read(_: P, _: P) -> GBoolean {
+    0
+}
+unsafe extern "C" fn no_webrtc(_: P) -> GBoolean {
+    0
+}
+
+/// 16 §7, must-fix 2: a WebKitGTK without one of the feature switches or the WebRTC setting's
+/// read-back shows no page from a session ([`NO_FEATURE_SWITCH`]); and GLib's resolver must
+/// send exactly the tunnel's `127.0.0.1:<port>` (and its WebSocket, `https`) direct and the same
+/// host at another port or a default one, `localhost`, `[::1]` and `127.0.0.2` to the dead proxy
+/// — a resolver that ignores the port, ignores nothing or gives no answer is said, naming the
+/// address it got wrong.
+#[test]
+fn a_held_view_needs_every_piece() {
+    let all = api::More {
+        webkit_settings_get_all_features: Some(no_list),
+        webkit_feature_list_get_length: Some(no_len),
+        webkit_feature_list_get: Some(no_get),
+        webkit_feature_list_unref: Some(no_unref),
+        webkit_feature_get_identifier: Some(no_id),
+        webkit_settings_set_feature_enabled: Some(no_set),
+        webkit_settings_get_feature_enabled: Some(no_read),
+        webkit_settings_get_enable_webrtc: Some(no_webrtc),
+        g_simple_proxy_resolver_new: None,
+        g_proxy_resolver_lookup: None,
+        g_strfreev: None,
+    };
+    assert!(switches(&all).is_some());
+    type Take = fn(&mut api::More);
+    let takes: [(&str, Take); 8] = [
+        ("all", |m| m.webkit_settings_get_all_features = None),
+        ("len", |m| m.webkit_feature_list_get_length = None),
+        ("get", |m| m.webkit_feature_list_get = None),
+        ("unref", |m| m.webkit_feature_list_unref = None),
+        ("identifier", |m| m.webkit_feature_get_identifier = None),
+        ("set", |m| m.webkit_settings_set_feature_enabled = None),
+        ("read", |m| m.webkit_settings_get_feature_enabled = None),
+        ("webrtc", |m| m.webkit_settings_get_enable_webrtc = None),
+    ];
+    for (what, take) in takes {
+        let mut more = api::More { ..all };
+        take(&mut more);
+        assert!(switches(&more).is_none(), "without {what}");
+    }
+
+    let port = 49152;
+    let right = |uri: &str| -> Option<String> {
+        let tunnel = [
+            "http://127.0.0.1:49152/",
+            "ws://127.0.0.1:49152/",
+            "https://127.0.0.1:49152/",
+        ];
+        Some(
+            if tunnel.contains(&uri) {
+                "direct://"
+            } else {
+                DEAD_PROXY
+            }
+            .to_string(),
+        )
+    };
+    assert_eq!(resolver_keeps_the_port(port, right), Ok(()));
+    let portless = |uri: &str| -> Option<String> {
+        Some(match origin(uri).is_some_and(|o| o.host == "127.0.0.1") {
+            true => "direct://".to_string(),
+            false => DEAD_PROXY.to_string(),
+        })
+    };
+    let why = resolver_keeps_the_port(port, portless).unwrap_err();
+    assert!(why.starts_with(NO_PORT_PROXY), "{why}");
+    assert!(why.contains("http://127.0.0.1:49153/: direct://"), "{why}");
+    let ignores_nothing = |_: &str| Some(DEAD_PROXY.to_string());
+    let why = resolver_keeps_the_port(port, ignores_nothing).unwrap_err();
+    assert!(
+        why.contains("http://127.0.0.1:49152/: http://127.0.0.1:0"),
+        "{why}"
+    );
+    let silent = |_: &str| None;
+    let why = resolver_keeps_the_port(port, silent).unwrap_err();
+    assert!(why.contains("no answer"), "{why}");
+
+    // The web process's own network: Wayland (no DISPLAY) and a local X11 socket only.
+    for local in [None, Some(""), Some(":0"), Some(":99"), Some(":1.0")] {
+        assert_eq!(own_network(local), Ok(()), "{local:?}");
+    }
+    for shared in [
+        "127.0.0.1:5",
+        "localhost:10.0",
+        "unix:0",
+        "host:0",
+        ":",
+        ":x",
+    ] {
+        let why = own_network(Some(shared)).unwrap_err();
+        assert!(why.starts_with(SHARED_NETWORK), "{shared}: {why}");
+        assert!(why.contains(shared), "{why}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The engine tests (SOPEN_REQUIRE_WEBKIT=1, a private compositor).
 
@@ -653,6 +880,26 @@ impl Shown {
             events,
         };
         let view = engine.open_view(opening, Contain::ALL).expect("a view");
+        Shown {
+            view,
+            host: Host::new(),
+            events: received,
+            seen: vec![],
+        }
+    }
+
+    /// A page from a session's view of `origin` (16 §6.1), scripts on, held as `contain` says.
+    fn held(engine: &WebKitGtk, origin: &str, contain: Contain) -> Shown {
+        let (events, received) = Events::new();
+        let opening = Opening {
+            content: Opened::Held {
+                origin: origin.to_string(),
+            },
+            preview: false,
+            scripts: true,
+            events,
+        };
+        let view = engine.open_view(opening, contain).expect("a held view");
         Shown {
             view,
             host: Host::new(),
@@ -2302,5 +2549,1275 @@ impl Http {
 
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A page from a session (16 §6.1, §7; owner message 40 item 9).
+
+/// The filter alone, the proxy alone: each layer of a held view's containment, measured alone.
+const FILTER_ONLY: Contain = Contain {
+    filter: true,
+    proxy: false,
+};
+const PROXY_ONLY: Contain = Contain {
+    filter: false,
+    proxy: true,
+};
+
+/// 16 §6.1, §7 on Linux (must-fix 1): a page from a session, held to the tunnel's origin
+/// (`Opened::Held`), reaches nothing else of this machine — a second loopback server here, as
+/// A's own would be, and the neighbours a proxy's host rule could let through (`[::1]` and
+/// `127.0.0.2` at the origin's port and at the other, `localhost` at both) see no connection: not
+/// for an image, a stylesheet, an iframe, a `fetch`, a WebSocket, the hints that connect without
+/// a request, a form posted to it, a redirect of the main frame or of an image to it, a script's
+/// `location`, a link on the page, a script's click on a link to it, a real click on one (the
+/// bare connection WebKit makes before its policy refuses) — each navigation refused and said.
+/// The page's own subresource, `fetch` and WebSocket reach the origin; nothing is counted on
+/// the bar (Linux has no count). Each layer alone: the proxy holds the page and the clicks too;
+/// the filter holds the page's requests, but a click's bare connection (no request) is made past
+/// it — the proxy is what holds that, as for a file view (09 §7). The control: the same pages in
+/// an address window (09 §7, no filter, no proxy) reach the second server and the neighbours,
+/// its redirects reach it, and its click's bare connection is made.
+#[test]
+fn m40_url_a_held_page_reaches_nothing_but_its_origin() {
+    let Some((_turn, engine)) = turn("m40_url_a_held_page_reaches_nothing_but_its_origin") else {
+        return;
+    };
+    for contain in [Contain::ALL, PROXY_ONLY, FILTER_ONLY] {
+        let rig = Rig::start();
+        let mut view = Shown::held(&engine, &rig.own, contain);
+        view.place(300.0, 200.0, 1.0);
+        view.view.load(&format!("{}/page", rig.own));
+        view.finished();
+        rig.wait_own(&["GET /own.css ", "GET /own-fetch ", "GET /own-ws "]);
+        std::thread::sleep(Duration::from_millis(1500));
+        rig.reached_nothing(&format!("{contain:?}: the page"));
+        let steps: &[(&str, &str)] = match contain == Contain::ALL {
+            true => &[
+                (
+                    "/hints",
+                    "the hints alone: preconnect, prefetch, dns-prefetch",
+                ),
+                ("/form", "a form posted out"),
+                ("/redirect", "a redirect of the main frame"),
+                ("/image-redirect", "a redirect of an image"),
+                ("/assign", "a script's location out"),
+                ("/anchor", "a link out on the page"),
+            ],
+            false => &[
+                (
+                    "/hints",
+                    "the hints alone: preconnect, prefetch, dns-prefetch",
+                ),
+                ("/form", "a form posted out"),
+            ],
+        };
+        for (path, what) in steps {
+            rig.step(&mut view, path);
+            rig.reached_nothing(&format!("{contain:?}: {what}"));
+        }
+        // Clicks out: a script's, a detached link's, a real one — refused by the policy, and
+        // the bare connection WebKit makes first refused at the proxy.
+        let mut clicks = vec![("/click", "a script's click on a link out")];
+        if contain == Contain::ALL {
+            clicks.push(("/detached", "a detached link's click"));
+        }
+        for (path, what) in clicks {
+            rig.step(&mut view, path);
+            rig.clicked(contain, what);
+        }
+        rig.step(&mut view, "/link");
+        view.click(50.0, 20.0);
+        let clicked = Event::Refused {
+            target: format!("{}/real-click", rig.out),
+            clicked: true,
+        };
+        view.until("the real click refused", 10.0, |e| e.contains(&clicked));
+        std::thread::sleep(Duration::from_millis(1000));
+        rig.clicked(contain, "a real click on a link out");
+        view.drain();
+        let refused: Vec<&Event> = view
+            .seen
+            .iter()
+            .filter(|e| matches!(e, Event::Refused { .. }))
+            .collect();
+        println!(
+            "held {contain:?}: the origin's log {:?}; refused {refused:?}; the other server {} \
+             connections {:?}",
+            rig.site.log(),
+            rig.outside.accepted(),
+            rig.outside.log()
+        );
+        let mut said = vec![("post", false), ("clicked", true), ("real-click", true)];
+        if contain == Contain::ALL {
+            said.extend([
+                ("f.html", false),
+                ("redirected", false),
+                ("assigned", false),
+                ("detached", true),
+            ]);
+        }
+        for (target, clicked) in said {
+            let target = format!("{}/{target}", rig.out);
+            assert!(
+                view.seen.contains(&Event::Refused {
+                    target: target.clone(),
+                    clicked
+                }),
+                "{contain:?}: {target} refused and said: {:?}",
+                view.seen
+            );
+        }
+        assert!(
+            !view.seen.iter().any(|e| matches!(e, Event::Blocked(_))),
+            "no count is said on Linux"
+        );
+        view.view.close();
+    }
+
+    // The control: an address window on the same pages reaches the other server and the
+    // neighbours (every vector live), and its click makes the bare connection.
+    let rig = Rig::start();
+    let mut control = Shown::address(&engine, &rig.own);
+    control.place(300.0, 200.0, 1.0);
+    control.view.load(&format!("{}/page", rig.own));
+    control.finished();
+    let live = [
+        "GET /i.png ",
+        "GET /s.css ",
+        "GET /f.html ",
+        "GET /fetch ",
+        "GET /ws ",
+    ];
+    let ok = spin(10.0, || {
+        let log = rig.outside.log();
+        live.iter()
+            .all(|want| log.iter().any(|l| l.starts_with(want)))
+    });
+    assert!(
+        ok,
+        "the control's requests reach the second server: {:?}",
+        rig.outside.log()
+    );
+    let around = spin(10.0, || rig.around.iter().all(|(_, n)| n.accepted() > 0));
+    let lh = rig.site.log().iter().any(|l| l.starts_with("GET /n-lh-p "))
+        || rig
+            .around
+            .iter()
+            .any(|(_, n)| n.log().iter().any(|l| l.contains("/n-lh-")));
+    println!(
+        "held: the control's other server {:?}; neighbours {:?}; localhost reached: {lh}",
+        rig.outside.log(),
+        rig.around
+            .iter()
+            .map(|(at, n)| (at.clone(), n.accepted(), n.log()))
+            .collect::<Vec<_>>()
+    );
+    assert!(around, "the control reaches every neighbour");
+    assert!(lh, "the control reaches localhost");
+    let before = rig.outside.accepted();
+    rig.step(&mut control, "/link");
+    control.click(50.0, 20.0);
+    let bare = spin(5.0, || rig.outside.accepted() > before);
+    println!(
+        "held: the control's click: {} bare connections",
+        rig.outside.accepted() - before
+    );
+    assert!(bare, "the control's click makes its bare connection");
+    // The navigations out, in the control: the redirects reach the other server (measured); a
+    // form's and a script's `location` reached it in some runs, not all — an address window
+    // holds its main frame at its main resource, after the request can have gone (09 §7) — so
+    // they are printed, and the held view's refusal, said, is their evidence there.
+    for (path, reaches) in [
+        ("/redirect", true),
+        ("/image-redirect", true),
+        ("/form", false),
+        ("/assign", false),
+    ] {
+        let before = rig.outside.log().len();
+        rig.step(&mut control, path);
+        if reaches {
+            let got = spin(5.0, || rig.outside.log().len() > before);
+            assert!(got, "the control's {path} reaches the other server");
+        }
+        println!(
+            "held: the control's {path}: {:?}",
+            &rig.outside.log()[before..]
+        );
+    }
+    // The hints alone, on a page of their own, last — the preconnect's connection is kept for
+    // later requests to that host, a click's bare connection among them: its bare connection
+    // (the prefetch is off in this WebKitGTK, `LinkPrefetch`: no request).
+    let (before, asked) = (rig.outside.accepted(), rig.outside.log().len());
+    rig.step(&mut control, "/hints");
+    let hinted = spin(5.0, || rig.outside.accepted() > before);
+    println!(
+        "held: the control's hints: {} connections, asked {:?}",
+        rig.outside.accepted() - before,
+        &rig.outside.log()[asked..]
+    );
+    assert!(hinted, "the control's preconnect connects");
+    control.view.close();
+}
+
+/// 16 §7 on Linux: WebTransport and WebRTC are absent from a page from a session — `typeof
+/// WebTransport` and `typeof RTCPeerConnection` are `undefined` in the page, a same-origin frame
+/// and a Worker, and nothing reaches the other port, TCP or UDP — its settings read back
+/// WebTransport off (or not listed) and WebRTC off. The control: an address window with
+/// WebTransport forced on has it where it is listed (`function`: the switch is WebKit's real
+/// one; what its session reaches is printed), and one with WebRTC's setting on prints whether
+/// this build has `RTCPeerConnection` at all (2.54.3's has none).
+#[test]
+fn m40_url_a_held_page_has_no_webtransport_or_webrtc() {
+    let Some((_turn, engine)) = turn("m40_url_a_held_page_has_no_webtransport_or_webrtc") else {
+        return;
+    };
+    let rig = Rig::start();
+    let udp = Udp::bind(rig.o);
+    let mut view = Shown::held(&engine, &rig.own, Contain::ALL);
+    view.place(300.0, 200.0, 1.0);
+    let read = view.view.probe(|api, web| unsafe {
+        let settings = (api.webkit_web_view_get_settings)(web);
+        (
+            feature(api, settings, "WebTransport", None),
+            (api.more.webkit_settings_get_enable_webrtc.unwrap())(settings),
+        )
+    });
+    println!(
+        "held: the view's WebTransport {:?} (None: not listed), WebRTC {}",
+        read.0, read.1
+    );
+    assert!(
+        read.0 != Some(true) && read.1 == 0,
+        "WebTransport and WebRTC read back off: {read:?}"
+    );
+    view.view.load(&format!("{}/wt", rig.own));
+    view.finished();
+    let reports = |site: &Site2| -> Vec<String> {
+        site.log()
+            .into_iter()
+            .filter(|l| l.starts_with("GET /typeof-"))
+            .collect()
+    };
+    let three = spin(15.0, || reports(&rig.site).len() >= 3);
+    assert!(
+        three,
+        "the page's, the frame's and the Worker's typeof: {:?}",
+        rig.site.log()
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    for report in reports(&rig.site) {
+        assert!(
+            report.contains("wt=undefined") && report.contains("pc=undefined"),
+            "{report}"
+        );
+    }
+    rig.reached_nothing("WebTransport and WebRTC");
+    assert_eq!(udp.count(), 0, "WebTransport's QUIC datagrams");
+    view.view.close();
+
+    // The controls.
+    for (webtransport, webrtc) in [(true, false), (false, true)] {
+        let rig = Rig::start();
+        let udp = Udp::bind(rig.o);
+        let mut control = Shown::address(&engine, &rig.own);
+        control.place(300.0, 200.0, 1.0);
+        let on = control.view.probe(move |api, web| unsafe {
+            let settings = (api.webkit_web_view_get_settings)(web);
+            if webrtc {
+                (api.webkit_settings_set_enable_webrtc)(settings, 1);
+            }
+            feature(api, settings, "WebTransport", webtransport.then_some(true))
+        });
+        control.view.load(&format!("{}/wt", rig.own));
+        control.finished();
+        let three = spin(15.0, || reports(&rig.site).len() >= 3);
+        assert!(three, "the control's typeof: {:?}", rig.site.log());
+        std::thread::sleep(Duration::from_millis(2000));
+        let got = reports(&rig.site);
+        println!(
+            "held: control WebTransport {on:?} WebRTC {webrtc}: {got:?}; {} TCP connections {:?}, \
+             {} UDP datagrams to the other server",
+            rig.outside.accepted(),
+            rig.outside.log(),
+            udp.count()
+        );
+        // Where this WebKitGTK lists the feature (2.54.3 does), the switch is its real one.
+        if webtransport && on == Some(true) {
+            assert!(
+                got.iter().all(|r| r.contains("wt=function")),
+                "WebTransport is there with the switch on: {got:?}"
+            );
+        }
+        // Whether a build has WebRTC at all is the distribution's (2.54.3's here has none):
+        // printed, never asserted; the held view's own `pc=undefined` is.
+        control.view.close();
+    }
+}
+
+/// [`m40_url_a_held_page_reaches_nothing_but_its_origin`]'s probed vectors: XHR,
+/// EventSource, `sendBeacon`, `<a ping>`, a CSP report, `@font-face`, `<object>`, `<embed>`,
+/// `<audio>`, a video redirected out, HLS (an outside variant playlist, segment and AES key), a
+/// script and `preload`/`modulepreload` hints out, a speculation rules prefetch, a Worker's
+/// `fetch` and `importScripts`, a SharedWorker's `fetch` and a service worker's `fetch`es — none
+/// reaches the other server or a neighbour, TCP or UDP. The control (an address window) names
+/// each vector that reached the other server there; one that reached nothing there is not
+/// exercised here.
+#[test]
+fn m40_url_a_held_pages_probed_vectors_reach_nothing() {
+    let Some((_turn, engine)) = turn("m40_url_a_held_pages_probed_vectors_reach_nothing") else {
+        return;
+    };
+    let rig = Rig::start();
+    let udp = Udp::bind(rig.o);
+    let mut view = Shown::held(&engine, &rig.own, Contain::ALL);
+    view.place(300.0, 200.0, 1.0);
+    rig.step(&mut view, "/vectors");
+    // The workers and the service worker are up: their requests out were made.
+    rig.wait_own(&["GET /v-worker.js ", "GET /v-shared.js ", "GET /sw.js "]);
+    std::thread::sleep(Duration::from_millis(4000));
+    println!(
+        "held: the origin's log for the vectors {:?}",
+        rig.site.log()
+    );
+    rig.reached_nothing("the vectors");
+    assert_eq!(udp.count(), 0);
+    view.view.close();
+
+    let rig = Rig::start();
+    let mut control = Shown::address(&engine, &rig.own);
+    control.place(300.0, 200.0, 1.0);
+    rig.step(&mut control, "/vectors");
+    std::thread::sleep(Duration::from_millis(5000));
+    let log = rig.outside.log();
+    let reached: Vec<&str> = VECTORS
+        .iter()
+        .copied()
+        .filter(|path| log.iter().any(|l| l.contains(&format!(" /{path}"))))
+        .collect();
+    let not: Vec<&str> = VECTORS
+        .iter()
+        .copied()
+        .filter(|path| !reached.contains(path))
+        .collect();
+    println!(
+        "held: the control's vectors: {} connections; reached {reached:?}; not exercised \
+         (reached nothing in the control) {not:?}; its log {log:?}",
+        rig.outside.accepted()
+    );
+    for live in VECTORS_LIVE {
+        assert!(
+            reached.contains(&live),
+            "{live} reaches the control's other server"
+        );
+    }
+    control.view.close();
+}
+
+/// [`m40_url_a_held_page_reaches_nothing_but_its_origin`]'s context menu: on Linux every view's
+/// is refused whole (nothing of GTK's own is shown, so nothing hands a link off) — a right click
+/// on a link out in a held view is refused, follows nothing and reaches nothing; the control's
+/// right click (an address window) shows the signal is WebKit's, refused the same.
+#[test]
+fn m40_url_a_held_pages_menu_hands_nothing_off() {
+    let Some((_turn, engine)) = turn("m40_url_a_held_pages_menu_hands_nothing_off") else {
+        return;
+    };
+    for held in [true, false] {
+        let rig = Rig::start();
+        let mut view = match held {
+            true => Shown::held(&engine, &rig.own, Contain::ALL),
+            false => Shown::address(&engine, &rig.own),
+        };
+        view.place(300.0, 200.0, 1.0);
+        rig.step(&mut view, "/link");
+        let before = MENUS_REFUSED.load(Ordering::SeqCst);
+        let at = egui::pos2(50.0, 20.0);
+        view.view.input(&egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            view.view.input(&egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let refused = spin(5.0, || MENUS_REFUSED.load(Ordering::SeqCst) > before);
+        std::thread::sleep(Duration::from_millis(1000));
+        view.drain();
+        println!(
+            "held {held}: menus refused {}; said {:?}; other server {}",
+            MENUS_REFUSED.load(Ordering::SeqCst) - before,
+            view.seen,
+            rig.outside.accepted()
+        );
+        assert!(refused, "held {held}: the right click's menu is refused");
+        assert!(
+            !view.seen.iter().any(|e| matches!(e, Event::Refused { .. })),
+            "held {held}: nothing followed: {:?}",
+            view.seen
+        );
+        if held {
+            rig.reached_nothing("a right click on a link out");
+        }
+        view.view.close();
+    }
+}
+
+/// 16 §6.1 (must-fix 3): a held view's seal holds every way its page has of reaching its own
+/// origin — its polls, a Worker's, a SharedWorker's, a WebSocket's, a service worker's — from
+/// the seal on, the page staying; each layer of the seal alone — its block-everything filter,
+/// its context sent to the dead proxy — holds it too. Without a seal (the control) the pollers
+/// go on.
+#[test]
+fn m40_url_a_sealed_view_reaches_its_origin_no_more() {
+    let Some((_turn, engine)) = turn("m40_url_a_sealed_view_reaches_its_origin_no_more") else {
+        return;
+    };
+    for (contain, sealing) in [
+        (Contain::ALL, true),
+        (FILTER_ONLY, true),
+        (PROXY_ONLY, true),
+        (Contain::ALL, false),
+    ] {
+        let origin = SwOrigin::start();
+        let own = format!("http://127.0.0.1:{}", origin.port);
+        let mut view = Shown::held(&engine, &own, contain);
+        view.place(300.0, 200.0, 1.0);
+        view.view.load(&format!("{own}/page"));
+        view.finished();
+        origin.wait_pollers();
+        let title = view.view.title();
+        if sealing {
+            view.view.seal();
+        }
+        // What was on its way when the seal went.
+        std::thread::sleep(Duration::from_millis(1000));
+        let before = origin.accepted();
+        std::thread::sleep(Duration::from_millis(3000));
+        let after = origin.accepted() - before;
+        println!(
+            "seal {contain:?} {sealing}: {after} connections in 3 s after it; the origin's log {:?}",
+            origin.log().iter().rev().take(8).collect::<Vec<_>>()
+        );
+        if sealing {
+            assert_eq!(
+                after, 0,
+                "{contain:?}: nothing reaches the origin after the seal"
+            );
+            assert_eq!(view.view.title(), title, "the page stays as it was");
+        } else {
+            assert!(after > 0, "the control's pollers go on");
+        }
+        view.view.close();
+    }
+}
+
+/// 16 §6.1, M40-url round 3, in production order (must-fix 3): a held page behind a real tunnel
+/// (its relays a stand-in ssh — bash's `/dev/tcp` — to the page's server) polls: itself, a
+/// Worker, a SharedWorker, a WebSocket, its service worker. The session's pipe ends: the tunnel
+/// ends its relays and keeps its port bound, refusing; with no seal yet nothing more reaches the
+/// page's server, and no listener of the test's can take the port. Then the seal (the window's
+/// `logic`), a reload and a load: the load refused and said, still nothing. The window's close
+/// (the tunnel dropped) frees the port. The page stays.
+#[test]
+fn m40_url_a_sealed_view_loads_nothing() {
+    let Some((_turn, engine)) = turn("m40_url_a_sealed_view_loads_nothing") else {
+        return;
+    };
+    let origin = SwOrigin::start();
+    let (stub, tunnel) = relayed(origin.port);
+    let port = tunnel.port();
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = woken.clone();
+    tunnel.on_end(move || flag.store(true, Ordering::SeqCst));
+    let (read, write) = crate::spawn::pipe().unwrap();
+    tunnel.watch_session(std::fs::File::from(read)).unwrap();
+    let own = format!("http://127.0.0.1:{port}");
+    let mut view = Shown::held(&engine, &own, Contain::ALL);
+    view.place(300.0, 200.0, 1.0);
+    view.view.load(&format!("{own}/page"));
+    view.finished();
+    origin.wait_pollers();
+    let title = view.view.title();
+    let seals = SEALS.load(Ordering::SeqCst);
+    // The session ends: `sopen B`'s pipe.
+    drop(write);
+    assert!(spin(30.0, || tunnel.ended()), "the session's end");
+    assert!(woken.load(Ordering::SeqCst), "the window was woken");
+    assert!(
+        spin(30.0, || tunnel.relays().is_empty()),
+        "the relays ended"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let before = origin.accepted();
+    // No seal yet (a hidden window): the pollers go on, the port refuses.
+    std::thread::sleep(Duration::from_millis(3000));
+    let unsealed = origin.accepted() - before;
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the port stays the tunnel's"
+    );
+    // The seal (the window's logic), then a reload and a load asked of the view.
+    view.view.seal();
+    view.view.reload();
+    view.view.load(&format!("{own}/page"));
+    std::thread::sleep(Duration::from_millis(2000));
+    view.drain();
+    println!(
+        "sealed: after the session's end, {unsealed} connections reached the page's server \
+         before the seal, {} in all; its log {:?}",
+        origin.accepted() - before,
+        origin.log().iter().rev().take(8).collect::<Vec<_>>()
+    );
+    assert_eq!(origin.accepted(), before, "relayed after the end");
+    assert!(
+        view.seen.contains(&Event::Refused {
+            target: format!("{own}/page"),
+            clicked: false
+        }),
+        "the load asked after the seal is refused and said: {:?}",
+        view.seen
+    );
+    assert_eq!(
+        SEALS.load(Ordering::SeqCst),
+        seals + 1,
+        "the view was sealed"
+    );
+    assert_eq!(view.view.title(), title, "the page stays as it was");
+    view.view.close();
+    // The window's close: the tunnel goes, nothing listens on the port.
+    drop(tunnel);
+    drop(stub);
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens once the window closed"
+    );
+}
+
+/// 16 §6.1, M40-url round 4 (must-fix 3): the window's close leaves no moment where the closed
+/// page reaches the port — the view sealed as it closes (the GTK thread has sealed it before
+/// the close returns), then the tunnel refusing while its relays end, the listener last. With
+/// the page's server itself kept listening, so the moment right after the close is seen:
+/// nothing reaches it for 3 s; the control — the same close with its seal taken away — still
+/// reaches it (measured: its service worker's polls go on). In production order behind a real
+/// tunnel: sealed as it closed; then the port either stays unbindable (Linux: the tunnel's own
+/// sockets on it in TIME_WAIT, bound without `SO_REUSEADDR`, hold it for about a minute —
+/// printed) or a listener of the test's that takes it sees nothing for 3 s.
+#[test]
+fn m40_url_the_windows_close_leaves_the_port_to_nothing() {
+    let Some((_turn, engine)) = turn("m40_url_the_windows_close_leaves_the_port_to_nothing") else {
+        return;
+    };
+    // The moment right after the close, the page's server kept listening: sealed, and the
+    // control.
+    for sealed in [true, false] {
+        let origin = SwOrigin::start();
+        let own = format!("http://127.0.0.1:{}", origin.port);
+        let mut view = Shown::held(&engine, &own, Contain::ALL);
+        view.place(300.0, 200.0, 1.0);
+        view.view.load(&format!("{own}/page"));
+        view.finished();
+        origin.wait_pollers();
+        CLOSE_UNSEALED.store(!sealed, Ordering::SeqCst);
+        let before = origin.accepted();
+        view.view.close();
+        CLOSE_UNSEALED.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(3000));
+        let after = origin.accepted() - before;
+        println!(
+            "closing: sealed {sealed}: {after} connections in 3 s after the close; {:?}",
+            origin.log().iter().rev().take(6).collect::<Vec<_>>()
+        );
+        match sealed {
+            true => assert_eq!(after, 0, "the closed page reaches its port no more"),
+            // Measured on 2.54.3: its service worker polls on past the view's close.
+            false => assert!(
+                after > 0,
+                "the control's closed page still reaches its port"
+            ),
+        }
+    }
+
+    // In production order, behind a real tunnel.
+    let origin = SwOrigin::start();
+    let (stub, tunnel) = relayed(origin.port);
+    let port = tunnel.port();
+    let own = format!("http://127.0.0.1:{port}");
+    let mut view = Shown::held(&engine, &own, Contain::ALL);
+    view.place(300.0, 200.0, 1.0);
+    view.view.load(&format!("{own}/page"));
+    view.finished();
+    origin.wait_pollers();
+    let seals = SEALS.load(Ordering::SeqCst);
+    // The window's close: the view, then the tunnel.
+    view.view.close();
+    assert_eq!(
+        SEALS.load(Ordering::SeqCst),
+        seals + 1,
+        "sealed as it closed, before the close returned"
+    );
+    drop(tunnel);
+    drop(stub);
+    let held = sockets_on(port);
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            let rebound = Site2::listening(listener, |_, _| Answer::page(""));
+            std::thread::sleep(Duration::from_millis(3000));
+            println!(
+                "closing: rebound at once; {} connections {:?}",
+                rebound.accepted(),
+                rebound.log()
+            );
+            assert_eq!(rebound.accepted(), 0, "{:?}", rebound.log());
+        }
+        Err(e) => println!(
+            "closing: the port cannot be rebound after the close ({e}); its sockets {held:?}"
+        ),
+    }
+}
+
+/// 16 §7 (must-fix 2): this WebKitGTK has every piece a page from a session needs — its feature
+/// switches, GLib's resolver keeping only the tunnel's port off the dead proxy, a display on
+/// which the web process gets a network of its own — asked on the test's thread as the address
+/// child asks it before its window (GLib only: WebKit is never called off the GTK thread, and a
+/// held view opens and loads after it); the web process then has a network namespace of its
+/// own. GLib answers a name ending in `.127.0.0.1` direct, and WebKit's URL parser refuses
+/// such a name (both printed: 16 §7).
+#[test]
+fn m40_url_this_webkitgtk_holds_a_page_from_a_session() {
+    let Some((_turn, engine)) = turn("m40_url_this_webkitgtk_holds_a_page_from_a_session") else {
+        return;
+    };
+    assert_eq!(engine.held(), None, "every piece is here");
+    let more = &engine.api.more;
+    let suffix = unsafe {
+        let new = more.g_simple_proxy_resolver_new.unwrap();
+        let lookup = more.g_proxy_resolver_lookup.unwrap();
+        let proxy = c_string(DEAD_PROXY);
+        let ignored = c_string("127.0.0.1:49152");
+        let hosts = [ignored.as_ptr(), std::ptr::null()];
+        let resolver = new(proxy.as_ptr(), hosts.as_ptr());
+        let uri = c_string("http://a.127.0.0.1:49152/");
+        let mut error: *mut GError = std::ptr::null_mut();
+        let proxies = lookup(resolver, uri.as_ptr(), std::ptr::null_mut(), &mut error);
+        let first = text(*proxies);
+        (more.g_strfreev.unwrap())(proxies);
+        (engine.api.g_object_unref)(resolver);
+        first
+    };
+    println!(
+        "held: WebKitGTK {}: every piece of a held view; GLib's answer for \
+         http://a.127.0.0.1:49152/ with 127.0.0.1:49152 ignored: {suffix}",
+        engine.version()
+    );
+    let site = Site2::at("127.0.0.1:0", |path, _| match path {
+        // Whether WebKit's URL parser takes a name ending in `.127.0.0.1` at all.
+        "/" => Answer::page(
+            "<title>url</title><script>\
+             let r;try{new URL('http://a.127.0.0.1:49152/');r='parsed'}catch(e){r='throws'}\
+             fetch('/url-'+r)</script>",
+        ),
+        _ => Answer::page(""),
+    });
+    let own = format!("http://127.0.0.1:{}", site.port);
+    let mut view = Shown::held(&engine, &own, Contain::ALL);
+    view.place(200.0, 120.0, 1.0);
+    view.view.load(&format!("{own}/"));
+    view.finished();
+    assert!(
+        view.seen.contains(&Event::Document(format!("{own}/"))),
+        "{:?}",
+        view.seen
+    );
+    let parsed = spin(10.0, || {
+        site.log().iter().any(|l| l.starts_with("GET /url-"))
+    });
+    assert!(parsed, "the page says: {:?}", site.log());
+    // Where the web process's requests can go: its network namespace, the test's (the network
+    // process's) or one of its own.
+    let mine = std::fs::read_link("/proc/self/ns/net").ok();
+    let spaces: Vec<String> = descendants()
+        .into_iter()
+        .filter(|d| d.1.starts_with("WebKitWebProces"))
+        .map(|(pid, _, _)| {
+            let ns = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+            format!("{pid}: own namespace {}", ns.is_some() && ns != mine)
+        })
+        .collect();
+    println!(
+        "held: WebKit on `new URL('http://a.127.0.0.1:49152/')`: {:?}; DISPLAY {:?}; web \
+         processes {spaces:?}",
+        site.log().iter().find(|l| l.starts_with("GET /url-")),
+        std::env::var("DISPLAY").ok()
+    );
+    assert!(
+        !spaces.is_empty() && spaces.iter().all(|s| s.ends_with("true")),
+        "the web process has a network of its own here: {spaces:?}"
+    );
+    view.view.close();
+}
+
+/// The vectors [`vectors`] asks the other server for, by path.
+const VECTORS: [&str; 24] = [
+    "xhr",
+    "es",
+    "beacon",
+    "ping",
+    "csp-report",
+    "font.woff",
+    "csp-img.png",
+    "object",
+    "embed",
+    "audio.mp3",
+    "redirected",
+    "variant.m3u8",
+    "segment.ts",
+    "key",
+    "script.js",
+    "preload.js",
+    "modulepreload.js",
+    "spec-prefetch",
+    "imported.js",
+    "worker-fetch",
+    "shared-fetch",
+    "sw-install",
+    "sw-activate",
+    "sw-fetch",
+];
+
+/// The vectors measured live in the control on WebKitGTK 2.54.3 (each reached the other server
+/// from an address window), the guards that must stay so. Not among them, measured: the
+/// `csp-img.png` the CSP blocks (it makes the report), the media ones (`<audio>`, the video
+/// redirected out, HLS's playlist, segment and key: no request in the control) and the
+/// speculation rules prefetch — not exercised here.
+const VECTORS_LIVE: [&str; 17] = [
+    "xhr",
+    "es",
+    "beacon",
+    "ping",
+    "csp-report",
+    "font.woff",
+    "object",
+    "embed",
+    "script.js",
+    "preload.js",
+    "modulepreload.js",
+    "imported.js",
+    "worker-fetch",
+    "shared-fetch",
+    "sw-install",
+    "sw-activate",
+    "sw-fetch",
+];
+
+/// A held page's rig: the origin's server at `127.0.0.1:<p>`, the other server at
+/// `127.0.0.1:<o>`, and their neighbours — `[::1]` and `127.0.0.2` at both ports — each counting
+/// the connections it accepts.
+struct Rig {
+    site: Site2,
+    own: String,
+    outside: Site2,
+    o: u16,
+    out: String,
+    around: Vec<(String, Site2)>,
+}
+
+impl Rig {
+    fn start() -> Rig {
+        let outside = Site2::at("127.0.0.1:0", |_, _| Answer::page("<title>outside</title>"));
+        let o = outside.port;
+        let site = Site2::at("127.0.0.1:0", move |path, p| held_page(path, p, o));
+        let p = site.port;
+        let around = [
+            format!("[::1]:{p}"),
+            format!("127.0.0.2:{p}"),
+            format!("[::1]:{o}"),
+            format!("127.0.0.2:{o}"),
+        ]
+        .into_iter()
+        .map(|at| {
+            let server = Site2::at(&at, |_, _| Answer::page("<title>a neighbour</title>"));
+            (at, server)
+        })
+        .collect();
+        Rig {
+            own: format!("http://127.0.0.1:{p}"),
+            out: format!("http://127.0.0.1:{o}"),
+            site,
+            outside,
+            o,
+            around,
+        }
+    }
+
+    /// Until the origin was asked for each of `wants` (request lines' starts).
+    fn wait_own(&self, wants: &[&str]) {
+        let ok = spin(15.0, || {
+            let log = self.site.log();
+            wants
+                .iter()
+                .all(|want| log.iter().any(|l| l.starts_with(want)))
+        });
+        assert!(
+            ok,
+            "the origin is asked for {wants:?}: {:?}",
+            self.site.log()
+        );
+    }
+
+    /// The view loads `path` of the origin, which is asked for it; a moment for what it does.
+    fn step(&self, view: &mut Shown, path: &str) {
+        view.view.load(&format!("{}{path}", self.own));
+        self.wait_own(&[&format!("GET {path} ")]);
+        std::thread::sleep(Duration::from_millis(1500));
+        view.drain();
+    }
+
+    /// After a click out: nothing reached with the proxy; with the filter alone, the bare
+    /// connection WebKit makes before its policy refuses the click — no request — and nothing
+    /// else.
+    fn clicked(&self, contain: Contain, what: &str) {
+        if contain.proxy {
+            self.reached_nothing(&format!("{contain:?}: {what}"));
+            return;
+        }
+        let bare = spin(5.0, || self.outside.accepted() > 0);
+        assert!(
+            bare,
+            "{contain:?}: {what}: the filter alone lets its bare connection by"
+        );
+        assert!(
+            self.outside.log().is_empty(),
+            "{contain:?}: {what}: never a request: {:?}",
+            self.outside.log()
+        );
+        for (at, server) in &self.around {
+            assert_eq!(server.accepted(), 0, "{what}: {at} {:?}", server.log());
+        }
+    }
+
+    /// No connection to the other server or a neighbour, and the origin never asked for a
+    /// neighbour's address (`localhost` at its own port is the origin under another name).
+    fn reached_nothing(&self, what: &str) {
+        assert_eq!(
+            self.outside.accepted(),
+            0,
+            "{what}: the other server {:?}",
+            self.outside.log()
+        );
+        for (at, server) in &self.around {
+            assert_eq!(server.accepted(), 0, "{what}: {at} {:?}", server.log());
+        }
+        assert!(
+            !self.site.log().iter().any(|l| l.contains(" /n-")),
+            "{what}: the origin under another name {:?}",
+            self.site.log()
+        );
+    }
+}
+
+/// What [`Rig`]'s origin answers `path` with, at its port `p`, the other server at `o`: pages
+/// that ask the other server and the neighbours for everything a page can.
+fn held_page(path: &str, p: u16, o: u16) -> Answer {
+    let out = format!("http://127.0.0.1:{o}");
+    let html = |body: String| Answer::page(&body);
+    match path {
+        "/page" => html(format!(
+            "<title>held</title><link rel=stylesheet href=/own.css>\
+             <img src='{out}/i.png'><link rel=stylesheet href='{out}/s.css'>\
+             <iframe src='{out}/f.html'></iframe>\
+             <link rel=preconnect href='{out}/'><link rel=prefetch href='{out}/pf'>\
+             <img src='http://localhost:{p}/n-lh-p'><img src='http://[::1]:{p}/n-v6-p'>\
+             <img src='http://127.0.0.2:{p}/n-two-p'><img src='http://localhost:{o}/n-lh-o'>\
+             <img src='http://[::1]:{o}/n-v6-o'><img src='http://127.0.0.2:{o}/n-two-o'>\
+             <script>fetch('/own-fetch');fetch('{out}/fetch').catch(()=>0);\
+             new WebSocket('ws://127.0.0.1:{p}/own-ws');\
+             try{{new WebSocket('ws://127.0.0.1:{o}/ws')}}catch(e){{}}\
+             try{{new WebSocket('ws://localhost:{p}/n-ws-lh')}}catch(e){{}}\
+             for(let u of ['http://localhost:{p}/n-f-lh','http://[::1]:{p}/n-f-v6',\
+             'http://127.0.0.2:{p}/n-f-two'])fetch(u,{{mode:'no-cors'}}).catch(()=>0);\
+             </script>"
+        )),
+        "/form" => html(format!(
+            "<form method=post action='{out}/post'><input name=a value=b></form>\
+             <script>document.forms[0].submit()</script>"
+        )),
+        "/click" => html(format!(
+            "<a id=a href='{out}/clicked'>x</a><script>a.click()</script>"
+        )),
+        "/anchor" => html(format!("<a id=a href='{out}/anchor'>x</a>")),
+        "/hints" => html(format!(
+            "<title>hints</title><link rel=preconnect href='{out}/'>\
+             <link rel=prefetch href='{out}/hint-prefetch'><link rel=dns-prefetch href='{out}/'>"
+        )),
+        "/link" => html(format!(
+            "<style>body{{margin:0}}a{{display:block;height:60px;background:#00f}}</style>\
+             <a href='{out}/real-click'>out</a>"
+        )),
+        "/assign" => html(format!("<script>location.href='{out}/assigned'</script>")),
+        "/detached" => html(format!(
+            "<script>let a=document.createElement('a');a.href='{out}/detached';a.click()\
+             </script>"
+        )),
+        "/image-redirect" => html("<img src=/to-outside.png>".to_string()),
+        "/redirect" | "/to-outside.png" | "/to-outside.mp4" => Answer {
+            status: "302 Found",
+            kind: "text/plain",
+            headers: format!("Location: {out}/redirected\r\n"),
+            body: String::new(),
+        },
+        "/wt" => html(format!(
+            "<title>wt</title><iframe src=/wt-frame.html></iframe>\
+             <script>{}new Worker('/wt-worker.js')</script>",
+            wt_script("page", o)
+        )),
+        "/wt-frame.html" => html(format!("<script>{}</script>", wt_script("frame", o))),
+        "/wt-worker.js" => Answer::script(&wt_script("worker", o)),
+        "/vectors" => Answer {
+            headers: format!(
+                "Content-Security-Policy: img-src 'self'; report-uri {out}/csp-report\r\n"
+            ),
+            ..Answer::page(&vectors(o))
+        },
+        "/v-worker.js" => Answer::script(&format!(
+            "try{{importScripts('{out}/imported.js')}}catch(e){{}}\
+             fetch('{out}/worker-fetch').catch(()=>0);"
+        )),
+        "/v-shared.js" => Answer::script(&format!("fetch('{out}/shared-fetch').catch(()=>0);")),
+        "/sw.js" => Answer::script(&format!(
+            "self.addEventListener('install',e=>{{\
+             fetch('{out}/sw-install').catch(()=>0);self.skipWaiting()}});\
+             self.addEventListener('activate',e=>{{\
+             fetch('{out}/sw-activate').catch(()=>0);e.waitUntil(self.clients.claim())}});\
+             self.addEventListener('fetch',e=>{{e.waitUntil(fetch('{out}/sw-fetch')\
+             .catch(()=>0))}});"
+        )),
+        "/hls.m3u8" => Answer {
+            kind: "application/vnd.apple.mpegurl",
+            ..Answer::page(&format!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\n{out}/variant.m3u8\n"
+            ))
+        },
+        "/media.m3u8" => Answer {
+            kind: "application/vnd.apple.mpegurl",
+            ..Answer::page(&format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n\
+                 #EXT-X-KEY:METHOD=AES-128,URI=\"{out}/key\"\n\
+                 #EXTINF:10,\n{out}/segment.ts\n#EXT-X-ENDLIST\n"
+            ))
+        },
+        _ => Answer {
+            kind: "text/css",
+            ..Answer::page("")
+        },
+    }
+}
+
+/// A script that reports `typeof WebTransport` and `typeof RTCPeerConnection` to the origin
+/// (`/typeof-<from>?wt=…&pc=…`) and opens a WebTransport session to the other port.
+fn wt_script(from: &str, other: u16) -> String {
+    format!(
+        "fetch('/typeof-{from}?wt='+typeof WebTransport+'&pc='+\
+         (typeof RTCPeerConnection));\
+         try{{new WebTransport('https://127.0.0.1:{other}/wt-{from}')}}catch(e){{}}"
+    )
+}
+
+/// The page of the probed vectors, each at the other port ([`VECTORS`]).
+fn vectors(other: u16) -> String {
+    let out = format!("http://127.0.0.1:{other}");
+    format!(
+        "<title>vectors</title>\
+         <style>@font-face{{font-family:f;src:url({out}/font.woff)}}body{{font-family:f}}</style>\
+         <img src='{out}/csp-img.png'>\
+         <object data='{out}/object'></object><embed src='{out}/embed'>\
+         <audio src='{out}/audio.mp3' autoplay></audio>\
+         <video src=/to-outside.mp4 autoplay muted></video>\
+         <video src=/hls.m3u8 autoplay muted></video><video src=/media.m3u8 autoplay muted></video>\
+         <link rel=preload as=script href='{out}/preload.js'>\
+         <link rel=modulepreload href='{out}/modulepreload.js'>\
+         <script type=speculationrules>{{\"prefetch\":[{{\"source\":\"list\",\
+         \"urls\":[\"{out}/spec-prefetch\"]}}]}}</script>\
+         <a id=ping href=/self ping='{out}/ping'>p</a>\
+         <script>\
+         let x=new XMLHttpRequest();x.open('GET','{out}/xhr');x.send();\
+         try{{new EventSource('{out}/es')}}catch(e){{}}\
+         try{{navigator.sendBeacon('{out}/beacon','x')}}catch(e){{}}\
+         new Worker('/v-worker.js');\
+         try{{new SharedWorker('/v-shared.js')}}catch(e){{}}\
+         try{{navigator.serviceWorker.register('/sw.js');\
+         navigator.serviceWorker.ready.then(()=>setTimeout(()=>fetch('/controlled')\
+         .catch(()=>0),500))}}catch(e){{}}\
+         let s=document.createElement('script');s.src='{out}/script.js';document.body.append(s);\
+         setTimeout(()=>document.getElementById('ping').click(),1500);\
+         </script>"
+    )
+}
+
+/// Feature `id` of `settings` — set to `to` first when given — read back; `None` where this
+/// WebKit does not list it.
+///
+/// SAFETY: on the GTK thread; `settings` is a `WebKitSettings`; the library has the switches.
+unsafe fn feature(api: &Api, settings: P, id: &str, to: Option<bool>) -> Option<bool> {
+    let s = switches(&api.more).expect("the feature switches");
+    // SAFETY: as the caller says.
+    unsafe {
+        let list = (s.all)();
+        let mut got = None;
+        for i in 0..(s.len)(list) {
+            let f = (s.get)(list, i);
+            if text((s.identifier)(f)) == id {
+                if let Some(on) = to {
+                    (s.set)(settings, f, GBoolean::from(on));
+                }
+                got = Some((s.read)(settings, f) != 0);
+            }
+        }
+        (s.unref)(list);
+        got
+    }
+}
+
+/// A tunnel to `127.0.0.1:<target>` as the address child opens it, its relays a stand-in ssh:
+/// bash's `/dev/tcp` to the target `-W` names, as B's sshd would connect (no `nc` needed). The
+/// stub's folder goes with the first.
+fn relayed(target: u16) -> (tempfile::TempDir, crate::origin::tunnel::Tunnel) {
+    use crate::origin::tunnel::{Spec, Tunnel};
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("bash-ssh");
+    crate::testutil::write_stub(
+        &stub,
+        "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -W ] && t=$2; shift; done\n\
+         exec 3<>\"/dev/tcp/${t%:*}/${t##*:}\" || exit 1\nexec 4<&0\ncat <&4 >&3 &\n\
+         exec cat <&3\n",
+    );
+    let tunnel = Tunnel::open(Spec {
+        ssh: stub.into_os_string(),
+        connection: vec![],
+        dest: "b".into(),
+        target: format!("127.0.0.1:{target}"),
+    })
+    .unwrap();
+    (dir, tunnel)
+}
+
+/// The TCP sockets on 127.0.0.1:`port` (`/proc/net/tcp`) by state: `0A` listening, `01`
+/// established, `04`/`05` FIN_WAIT1/2, `06` TIME_WAIT, `08` CLOSE_WAIT.
+fn sockets_on(port: u16) -> Vec<String> {
+    let local = format!("0100007F:{port:04X}");
+    std::fs::read_to_string("/proc/net/tcp")
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let mut cols = row.split_whitespace();
+            let at = cols.nth(1)?;
+            let state = cols.nth(1)?;
+            (at == local).then(|| state.to_string())
+        })
+        .collect()
+}
+
+/// What a test server answers.
+struct Answer {
+    status: &'static str,
+    kind: &'static str,
+    headers: String,
+    body: String,
+}
+
+impl Answer {
+    fn page(body: &str) -> Answer {
+        Answer {
+            status: "200 OK",
+            kind: "text/html",
+            headers: String::new(),
+            body: body.to_string(),
+        }
+    }
+
+    fn script(body: &str) -> Answer {
+        Answer {
+            kind: "application/javascript",
+            ..Answer::page(body)
+        }
+    }
+}
+
+/// An HTTP server at `addr` (port 0: any) that counts every connection it accepts (a request or
+/// not) and logs each request's first line, answering by `answer(path, its port)`.
+struct Site2 {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Site2 {
+    fn at(addr: &str, answer: impl Fn(&str, u16) -> Answer + Send + Sync + 'static) -> Site2 {
+        let listener = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("a test server at {addr}: {e}"));
+        Site2::listening(listener, answer)
+    }
+
+    /// [`Site2::at`] on a listener of the test's.
+    fn listening(
+        listener: std::net::TcpListener,
+        answer: impl Fn(&str, u16) -> Answer + Send + Sync + 'static,
+    ) -> Site2 {
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (count, lines) = (accepted.clone(), log.clone());
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let (lines, answer) = (lines.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let Some(first) = head.lines().next().filter(|l| !l.is_empty()) else {
+                        return;
+                    };
+                    lines.lock().unwrap().push(first.to_string());
+                    let path = first.split(' ').nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("/");
+                    let a = answer(path, port);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{}",
+                        a.status,
+                        a.kind,
+                        a.headers,
+                        a.body.len(),
+                        a.body
+                    );
+                });
+            }
+        });
+        Site2 {
+            port,
+            accepted,
+            log,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// The page's server of the seal's tests, on 127.0.0.1: `/page` polls `/poll` and opens a
+/// WebSocket (`/ws`, answered and closed), a Worker polling `/w-poll`, a SharedWorker polling
+/// `/s-poll` and a service worker (`/sw.js`: it polls `/sw-poll`, passes the page's fetches on,
+/// and the page asks it to update every 500 ms).
+struct SwOrigin {
+    port: u16,
+    server: Site2,
+}
+
+impl SwOrigin {
+    fn start() -> SwOrigin {
+        let server = Site2::at("127.0.0.1:0", |path, _| match path {
+            "/page" => Answer::page(
+                "<title>sw page</title><script>\
+                 setInterval(()=>fetch('/poll?'+Date.now()).catch(()=>0),200);\
+                 setInterval(()=>{try{new WebSocket('ws://'+location.host+'/ws')}\
+                 catch(e){}},500);\
+                 new Worker('/worker.js');\
+                 try{new SharedWorker('/shared.js')}catch(e){}\
+                 navigator.serviceWorker.register('/sw.js').then(r=>\
+                 setInterval(()=>r.update().catch(()=>0),500)).catch(()=>0);\
+                 </script>",
+            ),
+            "/worker.js" => {
+                Answer::script("setInterval(()=>fetch('/w-poll?'+Date.now()).catch(()=>0),200);")
+            }
+            "/shared.js" => {
+                Answer::script("setInterval(()=>fetch('/s-poll?'+Date.now()).catch(()=>0),200);")
+            }
+            "/sw.js" => Answer::script(
+                "self.addEventListener('install',e=>self.skipWaiting());\
+                 self.addEventListener('activate',e=>e.waitUntil(clients.claim()));\
+                 self.addEventListener('fetch',e=>e.respondWith(fetch(e.request)));\
+                 setInterval(()=>fetch('/sw-poll?'+Date.now()).catch(()=>0),200);",
+            ),
+            _ => Answer {
+                kind: "text/plain",
+                ..Answer::page("")
+            },
+        });
+        SwOrigin {
+            port: server.port,
+            server,
+        }
+    }
+
+    /// Until the page, its Worker, its SharedWorker and its WebSocket have reached the server;
+    /// the service worker's, as they come, printed.
+    fn wait_pollers(&self) {
+        let wants = ["GET /poll", "GET /w-poll", "GET /s-poll", "GET /ws"];
+        let ok = spin(20.0, || {
+            let log = self.log();
+            wants
+                .iter()
+                .all(|want| log.iter().any(|l| l.starts_with(want)))
+        });
+        assert!(
+            ok,
+            "every poller reaches the page's server: {:?}",
+            self.log()
+        );
+        spin(5.0, || {
+            self.log().iter().any(|l| l.starts_with("GET /sw-poll"))
+        });
+        let sw = self
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("GET /sw"))
+            .count();
+        println!("pollers: the service worker's requests so far: {sw}");
+    }
+
+    fn accepted(&self) -> usize {
+        self.server.accepted()
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.server.log()
+    }
+}
+
+/// A UDP socket on 127.0.0.1 at `port`, counting the datagrams it gets.
+struct Udp {
+    count: Arc<AtomicUsize>,
+}
+
+impl Udp {
+    fn bind(port: u16) -> Self {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while socket.recv(&mut buf).is_ok() {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Udp { count }
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
     }
 }
