@@ -304,6 +304,8 @@ impl WebKitGtk {
         let scope = match &opening.content {
             Opened::Page { host, .. } => Scope::Page(host.clone()),
             Opened::Address { origin: address } => Scope::Address(origin(address)),
+            // Never held here ([`Engine::held`]): refused before anything starts.
+            Opened::Held { .. } => return Err(HELD_UNMEASURED.to_string()),
         };
         let open = Open {
             key,
@@ -354,9 +356,21 @@ impl Engine for WebKitGtk {
             .map(|view| Box::new(view) as Box<dyn View>)
     }
 
+    /// A page from a session is not held here: whether the filter, a dead proxy that lets only
+    /// the tunnel's port through, and the commit's check contain an address window — a bare
+    /// connection to another loopback port included — is not measured (WV-B's way), so this
+    /// backend refuses one, failing closed (16 §6.1, §7).
+    fn held(&self) -> Option<String> {
+        Some(HELD_UNMEASURED.to_string())
+    }
+
     /// Linux has no key monitor: sopen never gives the keyboard away (§2.4).
     fn monitor(&self, _on: bool) {}
 }
+
+/// Why WebKitGTK shows no page from a session ([`Engine::held`]).
+const HELD_UNMEASURED: &str =
+    "a page from a sopen ssh session is not held to its tunnel by WebKitGTK yet (not measured)";
 
 // ---------------------------------------------------------------------------------------------
 // The GTK thread.
@@ -842,6 +856,13 @@ unsafe fn open(api: &'static Api, open: Open) {
                 (Scope::Page(host), Some(table))
             }
             Opened::Address { origin: address } => (Scope::Address(origin(&address)), None),
+            // `open_view` refuses one before it is posted ([`Engine::held`]).
+            Opened::Held { .. } => {
+                (api.g_object_unref)(context);
+                let why = HELD_UNMEASURED.to_string();
+                events.send(Event::Failed(super::Unavailable::NotContained(why).line()));
+                return;
+            }
         };
         if table.is_some() && contain.proxy {
             dead_proxy(api, context);

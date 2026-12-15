@@ -1,6 +1,7 @@
 //! The messages (16 §6): B's [`Request`], A's [`Answer`], the [`Refusal`]s A answers with — fixed
 //! sentences that never name A's paths or environment — and the line framing both sides read with.
 
+use crate::address::{check_address_path, Address, AddressProblem, Scheme};
 use crate::json::{self, Value};
 use crate::path::{check_path, PathProblem};
 use crate::{MAX_PATHS, MAX_REQUEST};
@@ -54,6 +55,9 @@ pub enum Request {
         paths: Vec<String>,
         flags: Flags,
     },
+    /// An address on B's own loopback (16 §6, owner message 40 item 9): A shows it in sopen's
+    /// address window, through a tunnel over the session.
+    Address(Address),
 }
 
 impl Request {
@@ -80,6 +84,16 @@ impl Request {
                     json::write_str(&mut line, word);
                 }
                 line.push_str("]}");
+            }
+            Request::Address(address) => {
+                address.check().map_err(Refusal::Address)?;
+                line.push_str("\"address\",\"scheme\":");
+                json::write_str(&mut line, address.scheme.word());
+                line.push_str(",\"host\":");
+                json::write_str(&mut line, &address.host);
+                line.push_str(&format!(",\"port\":{},\"path\":", address.port));
+                json::write_str(&mut line, &address.path);
+                line.push('}');
             }
         }
         if line.len() > MAX_REQUEST {
@@ -168,6 +182,8 @@ pub enum Refusal {
     Rate,
     /// The file is not on B (A's stat over SFTP); `on` is B as A names it.
     NoSuchFile { on: String },
+    /// An `address` that does not go through the session (16 §6, §7).
+    Address(AddressProblem),
 }
 
 impl fmt::Display for Refusal {
@@ -196,13 +212,15 @@ impl fmt::Display for Refusal {
                 crate::MAX_OPENS_PER_MINUTE
             ),
             Refusal::NoSuchFile { on } => write!(f, "no such file on {on}"),
+            Refusal::Address(problem) => write!(f, "the address {problem}"),
         }
     }
 }
 
 /// B's request as A reads it: one line, its `\n` taken off. Strict — a field the op does not
 /// take, a duplicate key, a mistyped value or a flag off the whitelist is refused, never passed
-/// over.
+/// over. A key no op takes is refused before the op is read, as every A before the `address` op
+/// did (16 §6: B tells an older A by that).
 pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
     if line.len() > MAX_REQUEST {
         return Err(Refusal::TooLong);
@@ -212,12 +230,17 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
         return Err(Refusal::Unreadable);
     };
     let (mut version, mut op, mut paths, mut flags, mut unknown) = (None, None, None, None, false);
+    let mut address = AddressFields::default();
     for (key, value) in fields {
         match key.as_str() {
             "v" => version = Some(value),
             "op" => op = Some(value),
             "paths" => paths = Some(value),
             "flags" => flags = Some(value),
+            "scheme" => address.scheme = Some(value),
+            "host" => address.host = Some(value),
+            "port" => address.port = Some(value),
+            "path" => address.path = Some(value),
             _ => unknown = true,
         }
     }
@@ -233,8 +256,9 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
         return Err(Refusal::Unreadable);
     };
     match op.as_str() {
-        "hello" if paths.is_some() || flags.is_some() => Err(Refusal::Field),
+        "hello" if paths.is_some() || flags.is_some() || address.any() => Err(Refusal::Field),
         "hello" => Ok(Request::Hello),
+        "open" if address.any() => Err(Refusal::Field),
         "open" => {
             let Some(Value::Array(items)) = paths else {
                 return Err(Refusal::Unreadable);
@@ -258,7 +282,52 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
             };
             Ok(Request::Open { paths, flags })
         }
+        "address" if paths.is_some() || flags.is_some() => Err(Refusal::Field),
+        "address" => address.read().map(Request::Address),
         _ => Err(Refusal::Op),
+    }
+}
+
+/// An `address` request's fields as read, before they are checked.
+#[derive(Default)]
+struct AddressFields {
+    scheme: Option<Value>,
+    host: Option<Value>,
+    port: Option<Value>,
+    path: Option<Value>,
+}
+
+impl AddressFields {
+    fn any(&self) -> bool {
+        self.scheme.is_some() || self.host.is_some() || self.port.is_some() || self.path.is_some()
+    }
+
+    /// The address, every field there and of its type, then checked as B's builder checks it
+    /// ([`Address::check`]).
+    fn read(self) -> Result<Address, Refusal> {
+        let (
+            Some(Value::Str(scheme)),
+            Some(Value::Str(host)),
+            Some(Value::Int(port)),
+            Some(Value::Str(path)),
+        ) = (self.scheme, self.host, self.port, self.path)
+        else {
+            return Err(Refusal::Unreadable);
+        };
+        let scheme = Scheme::of_word(&scheme).ok_or(Refusal::Address(AddressProblem::Scheme))?;
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or(Refusal::Address(AddressProblem::Port))?;
+        check_address_path(&path).map_err(Refusal::Address)?;
+        let address = Address {
+            scheme,
+            host,
+            port,
+            path,
+        };
+        address.check().map_err(Refusal::Address)?;
+        Ok(address)
     }
 }
 

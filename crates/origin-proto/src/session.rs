@@ -133,9 +133,49 @@ pub fn install_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-/// `this sopen opens only this machine's files (on <label>)` (16 §4), exit 2.
+/// `this sopen opens only this machine's files and addresses on its own loopback (on <label>)`
+/// (16 §4): `host:path`, or an address on another host, exit 2.
 pub fn only_this_machine(label: &str) -> String {
-    format!("this sopen opens only this machine's files (on {label})")
+    format!(
+        "this sopen opens only this machine's files and addresses on its own loopback (on {label})"
+    )
+}
+
+/// An address with a user or password (16 §4): the request has no field for it, and nothing of
+/// it is sent. Exit 2.
+pub fn address_with_user(label: &str) -> String {
+    format!("an address with a user or password does not go through the session to {label}")
+}
+
+/// An address on this machine's loopback that the request still cannot carry (16 §6: a path
+/// the session's rules refuse), `problem` ending `the address …`. Exit 2.
+pub fn address_refused(problem: crate::AddressProblem) -> String {
+    format!("the address {problem}, which the session does not carry")
+}
+
+/// The client asked to open an address beside anything else, or with `--hex` (16 §4): an
+/// address opens alone, in sopen's address window. Exit 2.
+pub const ADDRESS_ALONE: &str =
+    "an address opens alone, in sopen's address window: sopen [--gui] http://127.0.0.1:PORT/…";
+
+/// What A's sopen answered an address with when it is older than the `address` op (16 §6):
+/// every A before it read the op's keys as fields it does not take, and refuses a request with
+/// one so, before reading its op — [`OLDER_FIELD`]; an A that read the keys but not the op
+/// would say [`OLDER_OP`]. Pinned here as those A's said them: they are never changed.
+pub const OLDER_FIELD: &str = "the request has a field this sopen does not take";
+
+/// See [`OLDER_FIELD`].
+pub const OLDER_OP: &str = "only hello and open are asked of this sopen";
+
+/// B's line when A's sopen is older than the `address` op ([`OLDER_FIELD`], [`OLDER_OP`]).
+/// Exit 1.
+pub fn older_origin(label: &str) -> String {
+    format!("{label}'s sopen is older than this one: update it there to open an address from here")
+}
+
+/// B's line once A's address window has closed with 0 (16 §4).
+pub fn opened_address(shown: &str, label: &str) -> String {
+    format!("opened {shown} on {label}")
 }
 
 /// The target that means the session (16 §4: `--target origin`, `SOPEN_TARGET=origin`, the
@@ -145,9 +185,18 @@ pub const ORIGIN: &str = "origin";
 /// A real sopen's refusal of an address or `host:path` the session cannot carry (16 §4): the
 /// client's sentence, and `--here` as the way to do it on B. Exit 2.
 pub fn only_this_machine_here(label: &str) -> String {
+    format!("{} — {HERE}", only_this_machine(label))
+}
+
+/// What a real sopen's refusals add (16 §4): the way to do it on B.
+pub const HERE: &str = "sopen --here opens it on this machine";
+
+/// A real sopen's refusal of `--browser` with an address through the session (16 §4, §7: A
+/// shows B's address in sopen's own window, never A's browser). Exit 2.
+pub fn no_browser_through(label: &str) -> String {
     format!(
-        "{} — sopen --here opens it on this machine",
-        only_this_machine(label)
+        "--browser does not go through the session to {label}, which shows an address only in \
+         sopen's own window — sopen --here --browser opens it on this machine"
     )
 }
 

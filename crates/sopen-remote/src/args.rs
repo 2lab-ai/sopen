@@ -6,7 +6,8 @@ use origin_proto::Flags;
 use std::ffi::OsString;
 
 /// Said, exit 2, when the client is asked what it does not do and B has no real sopen.
-pub const ONLY_OPENS: &str = "this sopen only opens files: sopen [--hex|--gui] PATH…";
+pub const ONLY_OPENS: &str = "this sopen only opens files and addresses on this machine's \
+     loopback: sopen [--hex|--gui] PATH…, sopen http://127.0.0.1:PORT/…";
 
 /// The real sopen's subcommands (`main.rs`'s `Cmd`, clap's `help`, and 16 §2's `ssh`): a first
 /// positional that is one of them is not a file.

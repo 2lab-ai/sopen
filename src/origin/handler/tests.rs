@@ -85,6 +85,7 @@ fn fixture(dest: &str) -> Fixture {
             "#!/bin/sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}/rec/'$$.argv\n\
              printf '%s' \"${CONTROL_ENV}\" > '{d}/rec/'$$.env\n\
+             if [ \"$4\" = --address ]; then read -r addr; printf '%s' \"$addr\" > '{d}/rec/'$$.addr; fi\n\
              printf '%s %s' $$ \"$(ps -o pgid= -p $$ | tr -d ' ')\" > '{d}/rec/'$$.session\n\
              : > '{d}/rec/'$$.done\n\
              echo \"private: {d}/state\"\n\
@@ -355,6 +356,91 @@ fn ss4_at_most_four_children_alive() {
     assert_eq!(fourth.answer(), Some(Answer::Started));
     held.push(fourth);
     let mut fifth = ask(&f.handler, open_line(&[&file], &[]).as_bytes());
+    assert_eq!(
+        fifth.answer(),
+        Some(Answer::Refused(Refusal::Busy.to_string()))
+    );
+    fifth.end();
+    f.release();
+    for mut asked in held {
+        assert_eq!(asked.answer(), Some(Answer::Ended(0)));
+        asked.end();
+    }
+    assert_eq!(f.handler.alive(), 0);
+}
+
+fn address_line(port: u16, path: &str) -> String {
+    format!(
+        "{{\"v\":1,\"op\":\"address\",\"scheme\":\"http\",\"host\":\"127.0.0.1\",\"port\":{port},\
+         \"path\":\"{path}\"}}\n"
+    )
+}
+
+/// 16 §6.1 (owner message 40 item 9): an `address` is one child — `--here --from-origin <B>
+/// --address -- <scheme>://<host>:<port><path>`, the session's control path, a session of its
+/// own and its log — nothing stat'ed, its code relayed in `ended`, nothing else; an address A's
+/// reader refuses starts nothing.
+#[test]
+fn m40_url_an_address_is_one_child() {
+    let f = fixture("me@box");
+    std::fs::write(f.dir().join("code"), b"1").unwrap();
+    let mut asked = ask(&f.handler, address_line(18437, "/a?b").as_bytes());
+    assert_eq!(asked.answer(), Some(Answer::Started));
+    assert_eq!(asked.answer(), Some(Answer::Ended(1)));
+    assert_eq!(asked.line(), None, "only the code reaches B");
+    asked.end();
+    let records = f.records(1);
+    let (argv, env, own) = &records[0];
+    assert_eq!(argv, &["--here", "--from-origin", "me@box", "--address"]);
+    // The address on the first line of its input, never in its command line (`ps` shows that to
+    // everyone) nor its environment.
+    let pid = std::fs::read_dir(f.dir().join("rec"))
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "addr"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(pid).unwrap(),
+        "http://127.0.0.1:18437/a?b"
+    );
+    assert_eq!(env, "/s/cm-ctl");
+    assert!(own, "the child runs in a session of its own");
+    assert_eq!(f.handler.alive(), 0);
+    for request in [
+        "{\"v\":1,\"op\":\"address\",\"scheme\":\"http\",\"host\":\"example.com\",\
+         \"port\":80,\"path\":\"/\"}\n"
+            .to_string(),
+        address_line(0, "/"),
+        address_line(8, "//evil.example/x"),
+    ] {
+        let mut asked = ask(&f.handler, request.as_bytes());
+        assert!(
+            matches!(asked.answer(), Some(Answer::Refused(_))),
+            "{request}"
+        );
+        asked.end();
+    }
+    assert_eq!(f.records(1).len(), 1, "nothing more started");
+}
+
+/// 16 §7: an address counts as one open against the limits, as one file does.
+#[test]
+fn m40_url_an_address_counts_as_one_open() {
+    let f = fixture("box");
+    f.hold();
+    let file = f.file("a");
+    let mut held: Vec<Asked> = (0..3)
+        .map(|_| {
+            let mut asked = ask(&f.handler, open_line(&[&file], &[]).as_bytes());
+            assert_eq!(asked.answer(), Some(Answer::Started));
+            asked
+        })
+        .collect();
+    let mut fourth = ask(&f.handler, address_line(3000, "/").as_bytes());
+    assert_eq!(fourth.answer(), Some(Answer::Started));
+    held.push(fourth);
+    assert_eq!(f.handler.alive(), 4);
+    let mut fifth = ask(&f.handler, address_line(3000, "/").as_bytes());
     assert_eq!(
         fifth.answer(),
         Some(Answer::Refused(Refusal::Busy.to_string()))

@@ -52,3 +52,13 @@ The tunnel needs only what `ssh -R` needs: `<host>`'s sshd allowing TCP forwardi
 `LocalForward` or `RemoteForward` your `~/.ssh/config` sets for `<host>` is requested by this
 connection too and, if it fails, ends it. So far the tunnel is tested against a stand-in `ssh`, not
 yet a real one.
+
+Inside a `sopen <B>` session (`sopen ssh B`), `sopen http://127.0.0.1:<port>/` on B — `localhost`, any
+`127.x.y.z` or `[::1]`, written plainly — opens on the machine you came from: the page as B reaches it,
+through a tunnel over the session's own ssh connection, in sopen's address window there, titled
+`[from B] …`, and B's `sopen` waits until that window is closed. That window keeps to the page's own
+address: whatever else the page asks for is blocked (counted on its bar), a link out is not opened
+anywhere, and the tunnel closes with the window. Any other address, one with a user or password, and
+`--browser` are refused inside the session; `sopen --here` opens them on B (`.prd/16-sopen-ssh.md`
+§6.1, §7). The machine you came from needs a sopen with this feature (else B's says it is older), and
+on Linux it does not show such a page yet.

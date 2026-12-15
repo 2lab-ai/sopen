@@ -56,6 +56,50 @@ pub const STOP_SIGNALS: [libc::c_int; 4] =
 /// of this process but its three streams. `cmd` is used up: a start is never repeated on it. Like
 /// std's, the child is never waited for or killed when it is dropped.
 pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    start_with(cmd, streams, own_session, None)
+}
+
+/// A pipe, both ends close-on-exec: `(read, write)`. Linux makes it so at once (`pipe2`). macOS
+/// has no `pipe2`: `pipe` then `fcntl`, and a child that another thread starts in between with
+/// std's `Command` (a fork: macOS's std hands such a child every descriptor not close-on-exec)
+/// would inherit both ends. Acceptable: these pipes are made by the address child and the
+/// tunnel alone, where no std `Command` start runs meanwhile — their children start through
+/// [`start`], `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, which hands on no descriptor but
+/// the three streams and the hold.
+pub fn pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2(2) / pipe(2) into a two-element array.
+    #[cfg(target_os = "linux")]
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if made != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the two descriptors just made, owned from here.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&read, &write] {
+        // SAFETY: fcntl(2) on a descriptor owned here.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (read.as_raw_fd(), write.as_raw_fd());
+    Ok((read, write))
+}
+
+/// [`start`], and `hold` (a descriptor of this process, open until the start returns) handed
+/// on as the child's descriptor 3 — a pipe whose end the child watches (the tunnel's relays,
+/// `origin::tunnel`: their guard kills its ssh once this process is gone).
+pub fn start_with(
+    cmd: Command,
+    streams: Streams,
+    own_session: bool,
+    hold: Option<std::os::fd::RawFd>,
+) -> io::Result<Child> {
     if let Some(dir) = cmd.get_current_dir() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -75,7 +119,20 @@ pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Ch
             ),
         ));
     }
-    imp::start(cmd, streams, own_session)
+    // A copy above the three streams and 3 itself, so the move to 3 never meets its own number
+    // (a `dup2` onto itself would keep close-on-exec set).
+    let hold = match hold {
+        // SAFETY: fcntl(2) on a descriptor the caller keeps open; the copy is owned here.
+        Some(fd) => match unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) } {
+            -1 => return Err(io::Error::last_os_error()),
+            // SAFETY: a descriptor fcntl just made.
+            copy => {
+                Some(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(copy) })
+            }
+        },
+        None => None,
+    };
+    imp::start(cmd, streams, own_session, hold)
 }
 
 #[cfg(target_os = "macos")]
@@ -170,7 +227,12 @@ mod imp {
         }
     }
 
-    pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    pub fn start(
+        cmd: Command,
+        streams: Streams,
+        own_session: bool,
+        hold: Option<OwnedFd>,
+    ) -> io::Result<Child> {
         let env = environment(&cmd);
         let program = c_string(cmd.get_program())?;
         let args: Vec<CString> = cmd.get_args().map(c_string).collect::<io::Result<_>>()?;
@@ -213,6 +275,12 @@ mod imp {
                     actions.keep(child);
                 }
             }
+        }
+        // The hold last: a stream given as descriptor 3 is read by its own action before this one
+        // puts the hold there.
+        if let Some(hold) = hold {
+            actions.dup2(hold.as_raw_fd(), 3)?;
+            actions.keep(hold);
         }
         // SIGPIPE at its default, as std's spawn sets it, and a stop's signals too in a session of
         // its own; nothing blocked, whatever the starting thread blocks (a blocked SIGTERM would
@@ -503,8 +571,15 @@ mod imp {
     /// std's, as before this module: the fork handler that traps is macOS's.
     pub type Child = std::process::Child;
 
-    pub fn start(mut cmd: Command, streams: Streams, own_session: bool) -> io::Result<Child> {
+    pub fn start(
+        mut cmd: Command,
+        streams: Streams,
+        own_session: bool,
+        hold: Option<std::os::fd::OwnedFd>,
+    ) -> io::Result<Child> {
+        use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
+        let held = hold.as_ref().map(|fd| fd.as_raw_fd());
         let stdio = |s: Stream| -> io::Result<Stdio> {
             Ok(match s {
                 Stream::Null => Stdio::null(),
@@ -524,6 +599,12 @@ mod imp {
         // `pre_exec` requires.
         unsafe {
             cmd.pre_exec(move || {
+                // The hold as descriptor 3 (a number above 3, so `dup2` clears close-on-exec).
+                if let Some(fd) = held {
+                    if libc::dup2(fd, 3) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 // Nothing blocked, whatever the starting thread blocks.
                 let mut none = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
                 libc::sigemptyset(none.as_mut_ptr());
@@ -539,7 +620,9 @@ mod imp {
                 Ok(())
             });
         }
-        cmd.spawn()
+        let child = cmd.spawn();
+        drop(hold);
+        child
     }
 }
 

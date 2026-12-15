@@ -715,6 +715,19 @@ within 2 s, else 1 with `… ended while ssh stayed for the browser's connection
      of HOST's sopen keeps today's rule above.
 3. **Forwarded as written** (not loopback; main.rs:590): HOST's sopen opens the window as in 1; the
    remote's run lasts until it closes, as any window opened with `--target`.
+4. **From a `sopen B` session** (owner message 40 item 9, M40-url; [16](16-sopen-ssh.md) §4, §6
+   `address`, §6.1 "An address"): inside the session `sopen <address on B's loopback>` opens on A,
+   the machine the session came from, the page as B reaches it — A's child listens on A's
+   loopback and relays each connection with `ssh -W` through the session's master. The window is
+   this one with four changes: its view is **held to the tunnel's origin** in every frame and every
+   request (a rule list as a file view's, §3.3, for that origin and its WebSocket; subframes kept
+   to it), outside requests counted on the bar; **a link out is refused**, never the system
+   browser (`… the system browser is not offered for a page opened from <B>`), nor WebKit's Share
+   or Search With; **WebTransport and WebRTC are off** (16 §7, measured); its **failure lines
+   name no `--browser`** (the tunnel's reason for a relay that failed: a forwarding B refused, the
+   session gone); and it shows **B's address**, the title `[from <B>] ` first. Scripts as here: on,
+   F2. No display, or an engine that does not hold such a page (WebKitGTK, not measured yet), is
+   exit 1 — never the system browser. Its residuals are 16 §7's.
 
 **The address window's screen.**
 - Title and top bar: `xtools — <shown>`; the bar adds loading, `scripts ON|off`, and any line below.

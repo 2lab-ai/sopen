@@ -3,8 +3,10 @@
 //!
 //! - `sopen [--hex|--gui] PATH…` ([`args`]): each path resolved on B (`realpath`), one `open`
 //!   to A through the session's socket ([`discover`], [`open`]), connected until A's `ended`;
-//!   `opened on <label>` or the fixed sentence, A's code as the exit code. `host:path` or an
-//!   address: refused, exit 2.
+//!   `opened on <label>` or the fixed sentence, A's code as the exit code. An `http(s)://`
+//!   address on B's own loopback, alone: one `address` to A, which shows it in sopen's address
+//!   window through a tunnel over the session (`opened <address> on <label>`). `host:path` or
+//!   another address: refused, exit 2.
 //! - `--target origin` is answered here, in a session or not; never handed on.
 //! - Anything else — `--here`, another `--target`, a subcommand — is handed to B's real sopen
 //!   ([`real`], 16 §3.2's rule), else refused: this sopen only opens.

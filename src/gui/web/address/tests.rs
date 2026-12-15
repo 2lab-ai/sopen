@@ -1088,3 +1088,283 @@ fn x6_tp4_the_address_windows_page_is_placed_at_its_regions_cells() {
         "placed at the region: {placed:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// A page from a `sopen B` session (16 §6.1, owner message 40 item 9).
+
+/// A held window on the tunnel's address `http://127.0.0.1:49999/app?t=x`, B's own
+/// `http://127.0.0.1:18437/app?t=x` shown; its clicked links go to a recording opener (which it
+/// must never call); `said` is what the tunnel says of its last relay.
+fn held_rig(said: Arc<Mutex<Option<String>>>) -> Rig {
+    held_rig_ending(said, SessionEnd::default())
+}
+
+/// [`held_rig`] whose tunnel says the session ended through `ended`.
+fn held_rig_ending(said: Arc<Mutex<Option<String>>>, ended: SessionEnd) -> Rig {
+    let mut r = rig("http://127.0.0.1:49999/app?t=x");
+    let win = std::mem::replace(
+        &mut r.win,
+        AddressWindow::new(
+            parsed("http://127.0.0.1:1/"),
+            Box::new(|_| {}),
+            Arc::new(|_: &Url| Ok(())),
+            None,
+            false,
+            Rc::default(),
+        ),
+    );
+    r.win = win.held(FromSession {
+        dest: "box".into(),
+        shown: "http://127.0.0.1:18437/app?…".into(),
+        theirs: "127.0.0.1:18437".into(),
+        said: Box::new(move || said.lock().unwrap().clone()),
+        ended,
+    });
+    r
+}
+
+/// The view is opened held to the tunnel's origin, scripts on; a clicked link out is said and
+/// opened nowhere — not the system browser, not any app; what B's page shows is B's address
+/// (the document, a navigation away), its outside requests counted on the bar; the failure
+/// lines name no `--browser`, and a failed relay's reason is the tunnel's.
+#[test]
+fn m40_url_a_page_from_a_session_is_held_and_hands_nothing_off() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let said: Arc<Mutex<Option<String>>> = Arc::default();
+    let mut r = held_rig(said.clone());
+    r.idle(1);
+    assert_eq!(
+        fake.held_views(),
+        [(0, "http://127.0.0.1:49999".to_string())]
+    );
+    assert_eq!(
+        fake.calls(0)[..2],
+        [
+            Did::Open {
+                page: false,
+                preview: false,
+                scripts: true
+            },
+            Did::Load("http://127.0.0.1:49999/app?t=x".into())
+        ]
+    );
+    assert!(r.shows("http://127.0.0.1:18437/app?…"), "{:?}", r.texts());
+    let events = fake.events(0);
+    for link in [
+        "https://example.com/p?token=abc",
+        "http://127.0.0.1:5173/",
+        "file:///etc/passwd",
+    ] {
+        events.send(Event::Refused {
+            target: link.into(),
+            clicked: true,
+        });
+        r.idle(1);
+        let line = format!(
+            "{}: not opened — the system browser is not offered for a page opened from box",
+            crate::url::redacted(link)
+        );
+        assert!(r.shows(&line), "{link}: {:?}", r.texts());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    r.idle(1);
+    assert!(r.opened.lock().unwrap().is_empty(), "nothing opened");
+    events.send(Event::Document("http://127.0.0.1:49999/next?q=1".into()));
+    events.send(Event::Blocked(3));
+    r.idle(1);
+    assert!(r.shows("http://127.0.0.1:18437/next?…"), "{:?}", r.texts());
+    assert!(
+        r.shows("scripts ON · 3 outside requests blocked"),
+        "{:?}",
+        r.texts()
+    );
+    events.send(Event::Refused {
+        target: "http://127.0.0.1:49999/x".into(),
+        clicked: false,
+    });
+    r.idle(1);
+    assert!(
+        r.shows("http://127.0.0.1:18437/x: a navigation away from http://127.0.0.1:18437, refused"),
+        "{:?}",
+        r.texts()
+    );
+    *said.lock().unwrap() = Some(
+        "box did not forward 127.0.0.1:18437: nothing listens there, or its sshd forwards no TCP"
+            .into(),
+    );
+    for (why, line) in [
+        (
+            "The network connection was lost. (NSURLErrorDomain -1005)",
+            "cannot load http://127.0.0.1:18437/app?…: box did not forward 127.0.0.1:18437: \
+             nothing listens there, or its sshd forwards no TCP — Cmd/Ctrl+R tries again",
+        ),
+        (
+            "x (NSURLErrorDomain -1202)",
+            "the certificate of http://127.0.0.1:18437/app?… is not trusted, and this window \
+             takes no other",
+        ),
+        (
+            "x (NSURLErrorDomain -1012)",
+            "http://127.0.0.1:18437/app?… asks for a login, which this window does not give",
+        ),
+        (
+            "x (NSURLErrorDomain -1206)",
+            "http://127.0.0.1:18437/app?… asks for a client certificate, which this window does \
+             not give",
+        ),
+    ] {
+        events.send(Event::Failed(why.into()));
+        r.idle(1);
+        assert!(r.shows(line), "{why}: {:?}", r.texts());
+    }
+    *said.lock().unwrap() = None;
+    events.send(Event::Failed(
+        "Could not connect to the server. (NSURLErrorDomain -1004)".into(),
+    ));
+    r.idle(1);
+    assert!(
+        r.shows(
+            "cannot load http://127.0.0.1:18437/app?…: Could not connect to the server. \
+             (NSURLErrorDomain -1004) — Cmd/Ctrl+R tries again"
+        ),
+        "{:?}",
+        r.texts()
+    );
+    for text in r.texts() {
+        assert!(!text.contains("--browser"), "{text}");
+        assert!(
+            !text.contains("49999"),
+            "the tunnel's port is never shown: {text}"
+        );
+    }
+}
+
+/// An engine that does not hold a page from a session to its tunnel (WebKitGTK until measured)
+/// shows none: `held_here` says why, and a window asked for one makes no view — its run fails,
+/// never the system browser.
+#[test]
+fn m40_url_an_engine_that_does_not_hold_one_shows_none() {
+    let fake = FakeEngine::native();
+    fake.install();
+    fake.set_unheld(Some("not measured here"));
+    assert_eq!(
+        held_here(),
+        Err(Unavailable::NotContained("not measured here".into()))
+    );
+    let mut r = held_rig(Arc::default());
+    r.idle(1);
+    assert_eq!(fake.views(), 0, "no view");
+    assert!(r.win.report.borrow().failed.is_some());
+    assert!(r.opened.lock().unwrap().is_empty());
+    fake.set_unheld(None);
+    assert_eq!(held_here(), Ok(()));
+}
+
+/// A held window never shows A's tunnel port (`127.0.0.1:49999` here), wherever an address
+/// comes from — an engine's failure naming the address, a link clicked to it, a navigation — and
+/// leaves a longer port that only starts with it as it is; once the tunnel says the session
+/// ended, its line says so, the window open.
+#[test]
+fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended = SessionEnd::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    let events = fake.events(0);
+    for (event, line) in [
+        (
+            Event::Failed("not an address: http://127.0.0.1:49999/%zz".into()),
+            "cannot load http://127.0.0.1:18437/app?…: not an address: http://127.0.0.1:18437/%zz \
+             — Cmd/Ctrl+R tries again",
+        ),
+        (
+            Event::Refused {
+                target: "https://127.0.0.1:49999/x".into(),
+                clicked: true,
+            },
+            "https://127.0.0.1:18437/x: not opened — the system browser is not offered for a page \
+             opened from box",
+        ),
+        (
+            Event::Refused {
+                target: "http://127.0.0.1:499990/y".into(),
+                clicked: false,
+            },
+            "http://127.0.0.1:499990/y: a navigation away from http://127.0.0.1:18437, refused",
+        ),
+    ] {
+        events.send(event);
+        r.idle(1);
+        assert!(r.shows(line), "{line}: {:?}", r.texts());
+    }
+    ended.end();
+    r.idle(1);
+    assert!(
+        r.shows("the session to box has ended — nothing more loads in this window"),
+        "{:?}",
+        r.texts()
+    );
+    for text in r.texts() {
+        assert!(
+            !text.contains("49999") || text.contains("499990"),
+            "the tunnel's port shown: {text}"
+        );
+    }
+}
+
+/// M40-url round 2: once the tunnel says the session ended, the held window seals its view —
+/// nothing loads in it from then on — and its own reloads (Cmd/Ctrl+R, F2) ask the view for
+/// nothing; the window stays.
+#[test]
+fn m40_url_after_the_sessions_end_the_window_loads_nothing() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended = SessionEnd::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    let events = fake.events(0);
+    events.send(Event::Document("http://127.0.0.1:49999/app?t=x".into()));
+    events.send(Event::Finished);
+    r.idle(1);
+    ended.end();
+    r.idle(1);
+    assert!(
+        fake.calls(0).contains(&Did::Seal),
+        "the view sealed: {:?}",
+        fake.calls(0)
+    );
+    let before = fake.calls(0).len();
+    r.key(Key::R, Modifiers::COMMAND);
+    r.key(Key::F2, Modifiers::NONE);
+    r.idle(2);
+    let after: Vec<Did> = fake.calls(0)[before..].to_vec();
+    assert!(
+        !after
+            .iter()
+            .any(|d| matches!(d, Did::Load(_) | Did::Reload | Did::Scripts(_))),
+        "nothing asked of the view after the end: {after:?}"
+    );
+    assert!(!fake.calls(0).contains(&Did::Close), "the window stays");
+}
+
+/// M40-url round 3: the session's end seals the view from `logic` alone — the pass a hidden
+/// window gets instead of `ui` — the tunnel's end waking it; no frame is drawn for it.
+#[test]
+fn m40_url_the_sessions_end_seals_without_a_frame() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended = SessionEnd::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    assert!(!fake.calls(0).contains(&Did::Seal));
+    ended.end();
+    let ctx = egui::Context::default();
+    r.win.logic(&ctx);
+    assert!(
+        fake.calls(0).contains(&Did::Seal),
+        "sealed by logic alone: {:?}",
+        fake.calls(0)
+    );
+}

@@ -97,6 +97,10 @@ pub enum Content {
     Page { server: Box<dyn scheme::Server> },
     /// An address window's page (§7): `origin` is `scheme://host[:port]`; no `sopen-page` scheme.
     Address { origin: String },
+    /// A page from a `sopen B` session (16 §6.1): an address window held to `origin`, the
+    /// tunnel's — every frame and every request, by a rule list as a file view's — where the
+    /// engine holds one ([`Engine::held`]); scripts as an address window's.
+    Held { origin: String },
 }
 
 /// How a view starts.
@@ -115,6 +119,8 @@ pub enum Opened {
     },
     /// An address window's page.
     Address { origin: String },
+    /// A page from a session, held to the tunnel's `origin` ([`Content::Held`]).
+    Held { origin: String },
 }
 
 /// [`Engine::open`]'s arguments.
@@ -220,6 +226,9 @@ pub trait Engine {
     /// (`false`; R10: file views show the source) or on (`true`; R1: F2 is off); `None` when
     /// every channel is contained.
     fn uncontained(&self, scripts: bool) -> Option<String>;
+    /// Why this backend does not hold a page from a session to the tunnel's origin
+    /// ([`Content::Held`], 16 §6.1); `None` when it does.
+    fn held(&self) -> Option<String>;
     /// A new view, not in a window yet and hidden.
     fn open(&self, opening: Opening) -> Result<Box<dyn View>, String>;
     /// The macOS key monitor on (with the first view in a window) or off (with the last).
@@ -264,6 +273,9 @@ pub trait View {
     fn snapshot(&mut self, done: Box<dyn FnOnce(Option<egui::ColorImage>)>);
     /// Gone: out of its window, released, its processes ended (§2.5).
     fn close(&mut self);
+    /// A page from a session whose session ended (16 §6.1): nothing loads from now on — no
+    /// request, no navigation, no reload — the page staying on screen. Only held views get it.
+    fn seal(&mut self) {}
 }
 
 /// The WebKit versions whose file-view scripts WV-S2 found contained (§3.3, R11): none yet, so
@@ -535,6 +547,15 @@ impl Web {
                 };
                 (opened, None, Some(origin), !settings.preview)
             }
+            Content::Held { origin } => {
+                if let Some(why) = engine.held() {
+                    return Err(Unavailable::NotContained(why));
+                }
+                let opened = Opened::Held {
+                    origin: origin.clone(),
+                };
+                (opened, None, Some(origin), !settings.preview)
+            }
         };
         let view = engine
             .open(Opening {
@@ -725,6 +746,11 @@ impl Web {
 
     pub fn reload(&mut self) {
         self.with_view(|view| view.reload());
+    }
+
+    /// A held view's session ended: it loads nothing more ([`View::seal`]).
+    pub fn seal(&mut self) {
+        self.with_view(|view| view.seal());
     }
 
     /// `f` on the engine's view, unless it closed.

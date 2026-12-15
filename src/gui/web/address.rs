@@ -31,6 +31,12 @@
 //!   address again: there is nothing to reload.
 //! - **The input** ([`Input`], HOST's half of a tunnel): read to its end on a thread of its own;
 //!   its end — the other side's sopen gone — closes the window. A scripted run ends by its hook.
+//! - **A page from a session** ([`FromSession`], [`run_held`]; 16 §6.1, owner message 40 item 9):
+//!   the same window on the tunnel's address, its view held to the tunnel's origin in every frame
+//!   and request (`Content::Held`, where the engine holds one: [`held_here`]); B's address shown
+//!   (title, bar, lines), the title `[from <B>] ` first; a link out refused and said — never the
+//!   system browser or any app; requests outside it blocked, counted on the bar; failure lines
+//!   that name no `--browser`, a failed relay's reason the tunnel's.
 
 #[cfg(test)]
 mod tests;
@@ -179,6 +185,59 @@ pub(crate) fn failure(why: &str) -> Failure {
     }
 }
 
+/// A page from a `sopen B` session (16 §6.1): what the window shows instead of the tunnel's own
+/// address, and what it asks the tunnel.
+pub struct FromSession {
+    /// B, as the session names it.
+    pub dest: String,
+    /// The address as B asked for it, shown (`origin_proto::Address::shown`).
+    pub shown: String,
+    /// B's `<host>:<port>`, shown wherever the tunnel's `127.0.0.1:<port>` would be: A's
+    /// port is never shown.
+    pub theirs: String,
+    /// The tunnel's last failed relay, as the end of a `cannot load …:` line.
+    pub said: Box<dyn Fn() -> Option<String>>,
+    /// The session's end, which the tunnel says (the window stays, as a file's).
+    pub ended: SessionEnd,
+}
+
+/// A held window's session end: set by the tunnel (`Tunnel::on_end`), which wakes the window,
+/// so its `logic` — run while the window is hidden too, where no `ui` pass is — seals its view
+/// at once.
+#[derive(Clone, Default)]
+pub struct SessionEnd {
+    ended: Arc<AtomicBool>,
+    wake: Arc<OnceLock<egui::Context>>,
+}
+
+impl SessionEnd {
+    /// The session ended: the window's next `logic`, asked for now, seals its view.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        if let Some(ctx) = self.wake.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn bind(&self, ctx: &egui::Context) {
+        let _ = self.wake.set(ctx.clone());
+    }
+}
+
+/// Whether this process shows a page from a session (16 §6.1): its engine, picked now if it was
+/// not yet, and that engine holding one to the tunnel's origin (`Engine::held`).
+pub fn held_here() -> Result<(), Unavailable> {
+    let engine = super::engine()?;
+    match engine.held() {
+        None => Ok(()),
+        Some(why) => Err(Unavailable::NotContained(why)),
+    }
+}
+
 /// Opens a link the owner clicked out of the origin: the system browser ([`url::open`]); why
 /// not, as one line. Called on a thread of its own.
 pub type Opener = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
@@ -280,6 +339,8 @@ enum Line {
     Opened(String),
     /// Not opened: the whole line.
     NotOpened(String),
+    /// A page from a session: the session has ended, and the tunnel with it.
+    SessionEnded,
 }
 
 /// The address window (see the module's header).
@@ -314,6 +375,12 @@ pub struct AddressWindow {
     document: Option<String>,
     line: Option<Line>,
     painted: bool,
+    /// A page from a session ([`AddressWindow::held`]).
+    held: Option<FromSession>,
+    /// Requests outside the page's origin blocked so far (a held view's; the engine's count).
+    blocked: u32,
+    /// A held window has said its session ended.
+    session_over: bool,
 }
 
 impl AddressWindow {
@@ -351,7 +418,18 @@ impl AddressWindow {
             document: None,
             line: None,
             painted: false,
+            held: None,
+            blocked: 0,
+            session_over: false,
         }
+    }
+
+    /// The window shows a page from a session (16 §6.1): its view held to the tunnel's origin,
+    /// `from`'s address shown, nothing handed off.
+    pub(crate) fn held(mut self, from: FromSession) -> Self {
+        self.shown = from.shown.clone();
+        self.held = Some(from);
+        self
     }
 
     /// The view, at the first pass (the windows' thread's): the window cue, its load, the open
@@ -362,13 +440,19 @@ impl AddressWindow {
         if self.ending || std::mem::replace(&mut self.asked, true) {
             return;
         }
-        let content = Content::Address {
-            origin: self.origin.clone(),
+        let origin = self.origin.clone();
+        let content = match self.held {
+            Some(_) => Content::Held { origin },
+            None => Content::Address { origin },
         };
         match Web::new(content, Settings::default()) {
             Ok(mut web) => {
                 self.report.borrow_mut().made = true;
                 (self.say)(Cue::Window);
+                // A session that ended before the view was made: it loads nothing.
+                if self.session_over {
+                    web.seal();
+                }
                 web.load(&self.path);
                 self.loaded = false;
                 (self.say)(Cue::Open);
@@ -378,6 +462,24 @@ impl AddressWindow {
                 self.report.borrow_mut().failed = Some(why);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    /// A held window's session end (16 §6.1): its view sealed — nothing loads from now on; the
+    /// page stays as it was — and the line said. From `logic` too, which runs while the window is
+    /// hidden: the tunnel's end wakes it ([`SessionEnd::end`]).
+    fn heed_the_session(&mut self, ctx: &egui::Context) {
+        let Some(from) = &self.held else {
+            return;
+        };
+        from.ended.bind(ctx);
+        if self.session_over || !from.ended.ended() {
+            return;
+        }
+        self.session_over = true;
+        self.line = Some(Line::SessionEnded);
+        if let Some(web) = self.web.as_mut() {
+            web.seal();
         }
     }
 
@@ -433,8 +535,8 @@ impl AddressWindow {
                     target,
                     clicked: false,
                 } => self.line = Some(Line::Refused(target)),
-                // An address view has no rule list: nothing of it is counted.
-                Event::Blocked(_) => {}
+                // An address view has no rule list; a held view's count is the bar's.
+                Event::Blocked(n) => self.blocked = n,
                 Event::ProcessEnded => {
                     (self.loading, self.loaded) = (false, true);
                     self.line = Some(Line::Ended);
@@ -448,6 +550,14 @@ impl AddressWindow {
     /// `a.click()` may count as a click) is said and not opened; anything else said, not opened.
     fn outside(&mut self, ctx: &egui::Context, target: &str) {
         let shown = url::redacted(target);
+        // A page from a session hands nothing off sopen (16 §6.1).
+        if let Some(from) = &self.held {
+            self.line = Some(Line::NotOpened(format!(
+                "{shown}: not opened — the system browser is not offered for a page opened from {}",
+                crate::origin::printable(&from.dest)
+            )));
+            return;
+        }
         if self.opening > 0 {
             self.line = Some(Line::NotOpened(format!(
                 "{shown}: not opened — a link is still opening in the system browser"
@@ -500,8 +610,19 @@ impl AddressWindow {
         }
     }
 
-    /// The line's words.
+    /// The line's words — a held window's with the tunnel's port never in them ([`Self::theirs`]).
     fn line_text(&self, line: &Line) -> String {
+        if let Some(from) = &self.held {
+            let words = self
+                .held_line(from, line)
+                .unwrap_or_else(|| self.plain_line(line));
+            return self.theirs(&words);
+        }
+        self.plain_line(line)
+    }
+
+    /// An address window's line ([`Self::line_text`]).
+    fn plain_line(&self, line: &Line) -> String {
         let shown = &self.shown;
         let browser = "--browser opens it in the system browser";
         match line {
@@ -532,11 +653,75 @@ impl AddressWindow {
             Line::Opening(to) => format!("{to}: opening in the system browser…"),
             Line::Opened(to) => format!("{to}: opened in the system browser"),
             Line::NotOpened(words) => words.clone(),
+            Line::SessionEnded => "the session has ended".to_string(),
         }
     }
 
-    /// Loads the address again (nothing on screen yet: nothing to reload), else reloads.
+    /// A held window's failure lines (16 §6.1): no `--browser` and no system browser named; a
+    /// failed load's reason the tunnel's when a relay failed (the forwarding refused, the session
+    /// gone); an address the engine names, B's. `None`: the line every address window says.
+    fn held_line(&self, from: &FromSession, line: &Line) -> Option<String> {
+        let shown = &self.shown;
+        Some(match line {
+            Line::Failed(Failure::Load, why) => {
+                let why = (from.said)().unwrap_or_else(|| url::redacted(&self.theirs(why)));
+                format!("cannot load {shown}: {why} — Cmd/Ctrl+R tries again")
+            }
+            Line::Failed(Failure::Untrusted, _) => {
+                format!("the certificate of {shown} is not trusted, and this window takes no other")
+            }
+            Line::Failed(Failure::Login, _) => {
+                format!("{shown} asks for a login, which this window does not give")
+            }
+            Line::Failed(Failure::ClientCertificate, _) => {
+                format!("{shown} asks for a client certificate, which this window does not give")
+            }
+            Line::Refused(to) => format!(
+                "{}: a navigation away from {}, refused",
+                url::redacted(to),
+                url::redacted(&self.origin)
+            ),
+            Line::SessionEnded => format!(
+                "the session to {} has ended — nothing more loads in this window",
+                crate::origin::printable(&from.dest)
+            ),
+            _ => return None,
+        })
+    }
+
+    /// `text` with every `127.0.0.1:<the tunnel's port>` in it — a port number of its own, not
+    /// one that goes on in digits — written as B's `<host>:<port>`: a held window shows what B
+    /// asked for, and never A's port. Any other window's text as it is.
+    fn theirs(&self, text: &str) -> String {
+        let Some(from) = &self.held else {
+            return text.to_string();
+        };
+        let ours = self
+            .origin
+            .split_once("://")
+            .map_or(self.origin.as_str(), |(_, authority)| authority);
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(ours) {
+            let after = &rest[at + ours.len()..];
+            out.push_str(&rest[..at]);
+            if after.starts_with(|c: char| c.is_ascii_digit()) {
+                out.push_str(ours);
+            } else {
+                out.push_str(&from.theirs);
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Loads the address again (nothing on screen yet: nothing to reload), else reloads —
+    /// neither once a held window's session ended.
     fn again(&mut self) {
+        if self.session_over {
+            return;
+        }
         let (committed, path) = (self.committed, self.path.clone());
         if let Some(web) = self.web.as_mut() {
             if committed {
@@ -561,7 +746,11 @@ impl AddressWindow {
                 count(i, Key::Escape, Mods::None),
             )
         });
+        // F2 reloads: nothing once a held window's session ended.
         for _ in 0..f2 {
+            if self.session_over {
+                break;
+            }
             let on = !self.scripts();
             let changed = self
                 .web
@@ -599,13 +788,18 @@ impl AddressWindow {
         let shown = self
             .document
             .as_deref()
-            .map_or_else(|| self.shown.clone(), url::redacted);
+            .map_or_else(|| self.shown.clone(), |at| url::redacted(&self.theirs(at)));
         let mut right = vec![match self.scripts() {
-            true => "scripts ON",
-            false => "scripts off",
+            true => "scripts ON".to_string(),
+            false => "scripts off".to_string(),
         }];
+        // A held view's outside requests are blocked: said, so a page that needs another port
+        // of B's does not just look broken (16 §6.1).
+        if self.held.is_some() && self.blocked > 0 {
+            right.push(format!("{} outside requests blocked", self.blocked));
+        }
         if self.loading {
-            right.push("loading…");
+            right.push("loading…".to_string());
         }
         (shown, right.join(" · "))
     }
@@ -663,6 +857,7 @@ impl AddressWindow {
 impl Window for AddressWindow {
     fn logic(&mut self, ctx: &egui::Context) {
         self.heed_the_input(ctx);
+        self.heed_the_session(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
@@ -674,6 +869,7 @@ impl Window for AddressWindow {
         // for a link that has opened already.
         self.take_answers();
         self.events(&ctx);
+        self.heed_the_session(&ctx);
         chrome::title_panel(ui, "sopen-address-title", &self.shown);
         crate::gui::own_keys(ui, self.fkeys());
         egui::CentralPanel::default()
@@ -702,6 +898,34 @@ impl Window for AddressWindow {
     fn keys(&self) -> &'static [chrome::FKey] {
         self.fkeys()
     }
+}
+
+/// Shows a page from a `sopen B` session (16 §6.1): `url` is the tunnel's address on this
+/// machine's loopback, shown as `from` says, in the address window until it is closed — held to
+/// that origin, nothing handed off. The engine refusing the view after all is an error (exit 1):
+/// never the system browser.
+pub fn run_held(url: &Url, from: FromSession, hooks: &Hooks) -> anyhow::Result<()> {
+    let shown = from.shown.clone();
+    let said = shown.clone();
+    let say = Box::new(move |cue| speak(&mut std::io::stdout(), false, &said, cue));
+    let report: Rc<RefCell<Report>> = Rc::default();
+    let refuse: Opener = Arc::new(|_: &Url| {
+        Err("the system browser is not offered for a page from a session".to_string())
+    });
+    let window = AddressWindow::new(
+        url.clone(),
+        say,
+        refuse,
+        None,
+        hooks.scripted(),
+        report.clone(),
+    )
+    .held(from);
+    let ran = crate::gui::run_window(&title(&shown), crate::gui::browser::WINDOW, window, hooks);
+    if let Some(why) = &report.borrow().failed {
+        anyhow::bail!("{why}: a page from a sopen ssh session opens only in sopen's own window");
+    }
+    ran
 }
 
 /// Shows `url` in the address window until it is closed (09 §7): with `hold`, HOST's half of a

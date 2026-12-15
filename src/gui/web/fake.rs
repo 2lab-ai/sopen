@@ -32,6 +32,7 @@ pub(crate) enum Did {
     Snapshot,
     TakeKeyboard,
     Close,
+    Seal,
 }
 
 type Done = Box<dyn FnOnce(Option<egui::ColorImage>)>;
@@ -58,6 +59,10 @@ struct Shared {
     uncontained: RefCell<[Option<String>; 2]>,
     /// [`Engine::open`] fails with this.
     refuse: RefCell<Option<String>>,
+    /// [`Engine::held`].
+    unheld: RefCell<Option<String>>,
+    /// The views opened held ([`Opened::Held`]): their number and origin.
+    held_views: RefCell<Vec<(usize, String)>>,
     log: RefCell<Vec<(usize, Did)>>,
     monitor: RefCell<Vec<bool>>,
     views: RefCell<Vec<Opened1>>,
@@ -113,6 +118,16 @@ impl FakeEngine {
     }
 
     /// Snapshots answer with `picture` at once, or (`None`) wait for [`FakeEngine::answer`].
+    /// [`Engine::held`]'s answer: why a page from a session is not held (`None`: it is).
+    pub(crate) fn set_unheld(&self, why: Option<&str>) {
+        *self.0.unheld.borrow_mut() = why.map(str::to_string);
+    }
+
+    /// The views opened held ([`Opened::Held`]): their number and origin, in order.
+    pub(crate) fn held_views(&self) -> Vec<(usize, String)> {
+        self.0.held_views.borrow().clone()
+    }
+
     pub(crate) fn set_picture(&self, picture: Option<egui::ColorImage>) {
         *self.0.picture.borrow_mut() = picture;
     }
@@ -226,12 +241,19 @@ impl Engine for FakeEngine {
         self.0.uncontained.borrow()[usize::from(scripts)].clone()
     }
 
+    fn held(&self) -> Option<String> {
+        self.0.unheld.borrow().clone()
+    }
+
     fn open(&self, opening: Opening) -> Result<Box<dyn View>, String> {
         if let Some(why) = self.0.refuse.borrow().clone() {
             return Err(why);
         }
         let n = self.views();
         let woke = Arc::new(AtomicUsize::new(0));
+        if let Opened::Held { origin } = &opening.content {
+            self.0.held_views.borrow_mut().push((n, origin.clone()));
+        }
         let (page, table, host) = match opening.content {
             Opened::Page { host, server } => {
                 let count = woke.clone();
@@ -240,7 +262,7 @@ impl Engine for FakeEngine {
                 });
                 (true, Some(table), Some(host))
             }
-            Opened::Address { .. } => (false, None, None),
+            Opened::Address { .. } | Opened::Held { .. } => (false, None, None),
         };
         self.record(
             n,
@@ -340,6 +362,10 @@ impl View for FakeView {
             Some(picture) => done(Some(picture)),
             None => self.pending.borrow_mut().push(done),
         }
+    }
+
+    fn seal(&mut self) {
+        self.fake.record(self.n, Did::Seal);
     }
 
     fn close(&mut self) {

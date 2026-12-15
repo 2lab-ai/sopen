@@ -609,13 +609,22 @@ fn install_candidates_are_the_ones_target_looks_in() {
 fn what_b_says() {
     assert_eq!(
         session::only_this_machine("studio"),
-        "this sopen opens only this machine's files (on studio)"
+        "this sopen opens only this machine's files and addresses on its own loopback (on studio)"
     );
     // B's real sopen (SS-real): the client's sentence and `--here` as the way to do it on B.
     assert_eq!(
         session::only_this_machine_here("studio"),
-        "this sopen opens only this machine's files (on studio) — sopen --here opens it on this \
-         machine"
+        "this sopen opens only this machine's files and addresses on its own loopback (on studio) \
+         — sopen --here opens it on this machine"
+    );
+    assert_eq!(
+        session::no_browser_through("studio"),
+        "--browser does not go through the session to studio, which shows an address only in \
+         sopen's own window — sopen --here --browser opens it on this machine"
+    );
+    assert_eq!(
+        session::opened_address("http://127.0.0.1:8/", "studio"),
+        "opened http://127.0.0.1:8/ on studio"
     );
     assert!(session::no_app_through("studio").contains("sopen --here --app"));
     assert!(session::ORIGIN_NOT_A_SOURCE.starts_with("origin:path is not a source"));
