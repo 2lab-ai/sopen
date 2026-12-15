@@ -1205,6 +1205,12 @@ impl Inner {
     /// before the view is freed: its rule list stays on its controller and its delegate on the
     /// view (refusing every navigation from now on), whoever still holds the view.
     fn close(&self) {
+        // A held view is sealed before it goes: its web process, its workers and its service
+        // worker may outlive the view a little, and the tunnel's port is free soon after the
+        // window's close (measured: a closed page reached a rebound port 45 times in 2.6 s).
+        if matches!(self.scope, Scope::Held(_)) {
+            self.seal();
+        }
         if self.closed.replace(true) {
             return;
         }

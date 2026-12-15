@@ -60,11 +60,12 @@ pub fn start(cmd: Command, streams: Streams, own_session: bool) -> io::Result<Ch
 }
 
 /// A pipe, both ends close-on-exec: `(read, write)`. Linux makes it so at once (`pipe2`). macOS
-/// has no `pipe2`: `pipe` then `fcntl`, and between the two a child forked by another thread
-/// would inherit both ends — which is acceptable there, because nothing of sopen's forks on
-/// macOS: its children start through [`start`], `posix_spawn` with
-/// `POSIX_SPAWN_CLOEXEC_DEFAULT`, which hands on no descriptor but the three streams (and the
-/// hold), close-on-exec or not.
+/// has no `pipe2`: `pipe` then `fcntl`, and a child that another thread starts in between with
+/// std's `Command` (a fork: macOS's std hands such a child every descriptor not close-on-exec)
+/// would inherit both ends. Acceptable: these pipes are made by the address child and the
+/// tunnel alone, where no std `Command` start runs meanwhile — their children start through
+/// [`start`], `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, which hands on no descriptor but
+/// the three streams and the hold.
 pub fn pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     let mut fds = [0 as libc::c_int; 2];

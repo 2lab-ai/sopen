@@ -349,8 +349,14 @@ and checked again (A never trusts B's check), its port written; anything else ex
   shut down — which also ends a copy stuck writing to a page that stopped reading — and their ssh
   given the grace, then killed with their guards' groups, however many relays are open (the accept
   loop's wait for a free relay slot sees the end too); no relay starts after it. **The port stays
-  bound until the window closes, refusing**: each connection accepted and closed at once, nothing
-  read, nothing relayed, no ssh started (round 3). So `127.0.0.1:<P>` is never free while the page
+  bound until the window closes, refusing**: each connection accepted and reset at once
+  (`SO_LINGER` 0: a plain close leaves a TIME_WAIT that on Linux keeps the port unbindable for
+  about a minute after the listener has gone), nothing read, nothing relayed, no ssh started
+  (round 3). **The window's close** goes in the same order, so no moment leaves the port free to
+  a page still running: the view is sealed as it closes (its web process, its workers and its
+  service worker may outlive it a little — a reviewer measured a closed, unsealed page reaching a
+  rebound port 45 times in 2.6 s), then the listener refuses while the relays end, and goes last
+  (round 4). So `127.0.0.1:<P>` is never free while the page
   is up — a program of A's that bound it later would be reached same-origin by the page (a
   reviewer measured 33–37 connections of every kind in 1 s at a rebound port before a seal). The
   ruling (dispatcher, round 3): bar 3's "nothing left on A after `sopen B` ends" is the path to B —
@@ -464,7 +470,9 @@ and checked again (A never trusts B's check), its port written; anything else ex
   list's blocks (a reviewer measured: no event), so the bar's `N outside requests blocked` leaves
   WebSockets out. Its residual, the limit it is: **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
   every process on A while the window is up, as any `ssh -L`; after the session's end it only
-  refuses (§6.1), and it goes with the window. **Linux**: WebKitGTK shows no page
+  refuses (§6.1), and it goes with the window. Another program may bind `0.0.0.0:<P>` beside it
+  (an exact address and the wildcard coexist), but a connection to `127.0.0.1:<P>` goes to the
+  tunnel's exact-address listener (measured 20 of 20), never to the other program. **Linux**: WebKitGTK shows no page
   from a session (exit 1, `Engine::held`) until its containment is measured as WV-B's was — the
   filter, a dead proxy that lets only the tunnel's port through (GLib's `ignore_hosts` takes a
   `host:port`), and the commit's check are the plan, not measured.

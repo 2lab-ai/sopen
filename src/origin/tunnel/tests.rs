@@ -85,8 +85,8 @@ fn always_a_random_dynamic_port() {
 
 /// The session's end through [`Tunnel::watch_session`] — a real pipe's end, as `sopen B`'s going
 /// gives it: the window's wake is called, the tunnel says it ended, and its port stays bound
-/// (nobody else can take it) and refuses — a connection accepted and closed at once, nothing
-/// sent back — until the tunnel goes (the window's close), when the port is free.
+/// (nobody else can take it) and refuses — a connection accepted and reset at once, nothing
+/// sent back — until the tunnel goes (the window's close), when a connect is refused.
 #[test]
 fn the_sessions_end_keeps_the_port_bound_and_refusing() {
     use std::io::Read as _;
@@ -134,8 +134,10 @@ fn the_sessions_end_keeps_the_port_bound_and_refusing() {
         "the port stays the tunnel's"
     );
     drop(tunnel);
-    assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
-        "free once the window closed"
-    );
+    // Gone with the window: a connect is refused (a bind is no proof on Linux, where a closed
+    // connection's TIME_WAIT can keep the port unbindable a while with no listener on it).
+    match TcpStream::connect(("127.0.0.1", port)) {
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused, "{e:?}"),
+        Ok(_) => panic!("the port still answers once the window closed"),
+    }
 }

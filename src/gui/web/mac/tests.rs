@@ -323,6 +323,14 @@ fn m40_url_a_sealed_view_loads_nothing() {
     webkit("sealed");
 }
 
+/// 16 §6.1, M40-url round 4: the window's close leaves no moment where the closed page reaches
+/// the freed port: the view sealed as it closes, the tunnel refusing while its relays end, the
+/// listener last — a listener of the test's that takes the port right after sees nothing.
+#[test]
+fn m40_url_the_windows_close_leaves_the_port_to_nothing() {
+    webkit("closing-held");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The scenarios (the child, on its main thread).
 
@@ -357,6 +365,7 @@ fn scenario(name: &str) {
         "held-vectors" => held(mtm, HeldPart::Vectors),
         "held-menu" => held(mtm, HeldPart::Menu),
         "sealed" => sealed(mtm),
+        "closing-held" => closing_held(mtm),
         other => panic!("no scenario {other}"),
     });
 }
@@ -1678,12 +1687,74 @@ fn sealed(mtm: MainThreadMarker) {
         view.seen
     );
     view.page.close();
-    // The window's close: the tunnel goes, the port is free.
+    // The window's close: the tunnel goes, nothing listens on the port.
     drop(tunnel);
     assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
-        "free once the window closed"
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens once the window closed"
     );
+}
+
+/// The window's close, in its order (round 4): a held page behind a real tunnel polling every
+/// way it can; the view closes (sealed as it goes), then the tunnel (refusing while its relays
+/// end, the listener last); a listener of the test's takes the port at once and, for 3 s,
+/// nothing reaches it.
+fn closing_held(mtm: MainThreadMarker) {
+    use crate::origin::tunnel::{Spec, Tunnel};
+    // As in [`sealed`]: a write to a closed connection is an error, not this process's end.
+    // SAFETY: signal(2) with a constant disposition.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let rig = Rig::new(mtm);
+    let engine = WebKit::start(mtm);
+    let origin = SwOrigin::start();
+    let stub = std::env::temp_dir().join("nc-ssh");
+    crate::testutil::write_stub(
+        &stub,
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -W ] && t=$2; shift; done\n\
+         exec nc \"${t%:*}\" \"${t##*:}\"\n",
+    );
+    let tunnel = Tunnel::open(Spec {
+        ssh: stub.into_os_string(),
+        connection: vec![],
+        dest: "b".into(),
+        target: format!("127.0.0.1:{}", origin.port),
+    })
+    .unwrap();
+    let port = tunnel.port();
+    let own = format!("http://127.0.0.1:{port}");
+    let (events, rx) = Events::new();
+    let page = engine
+        .open_page(Opening {
+            content: Opened::Held {
+                origin: own.clone(),
+            },
+            preview: false,
+            scripts: true,
+            events,
+        })
+        .unwrap();
+    let mut view = Shown::new(page, Host::new(), rx);
+    view.show(&rig, rig.full());
+    view.page.load(&format!("{own}/page"));
+    view.until("the page finished", |e| e.contains(&Event::Finished));
+    wait("every poller reaches the page's server", PATIENCE, || {
+        let log = origin.log();
+        ["GET /poll", "GET /w-poll", "GET /s-poll", "GET /sw-poll"]
+            .iter()
+            .all(|want| log.iter().any(|l| l.starts_with(want)))
+    });
+    // The window's close: the view, then the tunnel.
+    view.page.close();
+    assert!(view.log().contains(&Glue::Sealed), "sealed as it closed");
+    drop(tunnel);
+    let rebound = Http::bind(port);
+    spin(3.0, || false);
+    println!(
+        "closing: after the window's close, at the rebound port: {} connections {:?}",
+        rebound.accepted(),
+        rebound.log()
+    );
+    assert_eq!(rebound.accepted(), 0, "{:?}", rebound.log());
 }
 
 // ---------------------------------------------------------------------------------------------

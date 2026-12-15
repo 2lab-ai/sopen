@@ -126,6 +126,8 @@ struct Shared {
     next: AtomicU64,
     /// The session ended ([`Tunnel::end_session`]): the relays end, the listener refuses.
     ended: AtomicBool,
+    /// The listener refuses (the session's end, the window's close): no relay starts.
+    refuse: AtomicBool,
     /// The relays' end ran (once).
     shut: Mutex<bool>,
     /// The window's wake at the session's end ([`Tunnel::on_end`]).
@@ -174,6 +176,7 @@ impl Tunnel {
             said: Mutex::new(None),
             next: AtomicU64::new(0),
             ended: AtomicBool::new(false),
+            refuse: AtomicBool::new(false),
             shut: Mutex::new(false),
             wake: Mutex::new(None),
         });
@@ -248,13 +251,16 @@ impl Tunnel {
             .collect()
     }
 
-    /// Closes the tunnel (the window's close): the listener closed — the accept loop sees the
-    /// stop within [`TICK`], from its capacity wait too — and the relays ended
-    /// ([`Shared::end_relays`]) if the session's end has not ended them already.
+    /// Closes the tunnel (the window's close; its view sealed first): the listener refuses at
+    /// once, the relays end ([`Shared::end_relays`], if the session's end has not ended them
+    /// already) — the port still the tunnel's while they do — and the listener goes last: the
+    /// accept loop sees the stop within [`TICK`], from its capacity wait too.
     pub fn close(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.refuse.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
         self.shared.end_relays();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -266,6 +272,7 @@ impl Shared {
     fn end_session(&self) {
         *lock(&self.said) = Some(crate::remote::session_ended(&self.spec.dest).to_string());
         // From here the accept loop refuses: no relay starts.
+        self.refuse.store(true, Ordering::SeqCst);
         self.ended.store(true, Ordering::SeqCst);
         self.changed.notify_all();
         crate::debug!("tunnel: the session ended: relays end, the listener refuses");
@@ -338,7 +345,7 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             let mut relays = lock(&shared.relays);
             while relays.len() >= MAX_RELAYS
                 && !shared.stop.load(Ordering::SeqCst)
-                && !shared.ended.load(Ordering::SeqCst)
+                && !shared.refuse.load(Ordering::SeqCst)
             {
                 relays = shared
                     .changed
@@ -361,8 +368,9 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             continue;
         }
         match listener.accept() {
-            // The session ended: refused — closed at once, nothing read or relayed.
-            Ok((connection, _)) if shared.ended.load(Ordering::SeqCst) => drop(connection),
+            // The session ended, or the window is closing: refused — reset at once, nothing
+            // read or relayed.
+            Ok((connection, _)) if shared.refuse.load(Ordering::SeqCst) => refused(connection),
             Ok((connection, _)) => {
                 // macOS hands the listener's O_NONBLOCK to the connection: the copies block.
                 let started = connection
@@ -376,6 +384,27 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             Err(e) => crate::debug!("tunnel: accept: {e}"),
         }
     }
+}
+
+/// A connection refused: reset at once (`SO_LINGER` 0), nothing read — never a close that leaves
+/// a TIME_WAIT, which on Linux keeps any bind of the port refused for about a minute after the
+/// listener has gone (measured on the laptop; macOS binds either way).
+fn refused(connection: TcpStream) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: setsockopt(2) on the connection's own descriptor, with a `linger` of its size.
+    unsafe {
+        libc::setsockopt(
+            connection.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&linger as *const libc::linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    drop(connection);
 }
 
 /// `from` copied to `to` until its end or an error, by plain reads and writes; the bytes copied.
@@ -405,7 +434,8 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> u64 {
 /// guard's whole group and reaps it, and nothing is counted ([`unstarted`]).
 fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
     let spec = &shared.spec;
-    if shared.ended.load(Ordering::SeqCst) {
+    if shared.refuse.load(Ordering::SeqCst) {
+        refused(connection);
         return Ok(());
     }
     let (mut from, mut to) = (connection.try_clone()?, connection.try_clone()?);
@@ -422,12 +452,17 @@ fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
         stdout: Stream::Piped,
         stderr: Stream::Piped,
     };
+    // A copy of the hold's read end, made under its lock: the relays' end may let the hold go
+    // meanwhile, and its descriptor number could then be another's by the spawn.
     let hold = lock(&shared.hold)
         .as_ref()
-        .map(|hold| hold.read.as_raw_fd())
+        .map(|hold| hold.read.try_clone())
+        .transpose()?
         .ok_or_else(|| io::Error::other("the tunnel is closed"))?;
     // A session of its own: a close kills the guard's whole group.
-    let mut ssh = spawn::start_with(cmd, streams, true, Some(hold))?;
+    let started = spawn::start_with(cmd, streams, true, Some(hold.as_raw_fd()));
+    drop(hold);
+    let mut ssh = started?;
     let (Some(mut input), Some(mut output), Some(errors)) =
         (ssh.stdin.take(), ssh.stdout.take(), ssh.stderr.take())
     else {
@@ -442,7 +477,7 @@ fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
         let mut relays = lock(&shared.relays);
         // An end of the relays that has gone over the list already does not see this one: shut
         // it here.
-        if shared.stop.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst) {
+        if shared.stop.load(Ordering::SeqCst) || shared.refuse.load(Ordering::SeqCst) {
             let _ = connection.shutdown(Shutdown::Both);
         }
         relays.push(Live {
@@ -558,7 +593,7 @@ fn ended(
 ) {
     let line = failure(&shared.spec, back, words, status);
     // After the session's end that is what stays said; a relay it ended says nothing over it.
-    if (line.is_some() || back > 0) && !shared.ended.load(Ordering::SeqCst) {
+    if (line.is_some() || back > 0) && !shared.refuse.load(Ordering::SeqCst) {
         *lock(&shared.said) = line;
     }
     lock(&shared.relays).retain(|live| live.id != id);

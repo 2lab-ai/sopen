@@ -8269,15 +8269,23 @@ fn refusing(port: u16) {
     );
 }
 
-/// The port free once the child (its window) is gone, killed here (a ceiling of 10 s).
+/// Nothing listens on the port once the child (its window) is gone, killed here: a connect is
+/// refused (a ceiling of 10 s). Not a bind: on Linux a connection the tunnel closed can leave a
+/// TIME_WAIT that keeps the port unbindable a while, with no listener on it.
 fn freed_with_the_child(child: &mut AddressChild, port: u16) {
     let pid = child.child.0.as_ref().unwrap().id();
     // SAFETY: a plain kill(2) on the child this test started.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     let _ = ended(&mut child.child);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-        assert!(std::time::Instant::now() < until, "the port not freed");
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            other => assert!(
+                std::time::Instant::now() < until,
+                "the port still answers: {other:?}"
+            ),
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
