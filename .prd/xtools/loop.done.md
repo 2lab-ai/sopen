@@ -996,3 +996,54 @@ Message 40 item 5, shipped as #248 (merge `4aed357`) and, after two of its tests
 | ID | Status | What | Who |
 |---|---|---|---|
 | M40-esc | ✅ done 2026-12-15 | Message 40 item 5: Esc in a viewer opened on one file (`sopen <file>`, local or remote), after what Esc already does there, opens the browser on its folder with the bar on it; 08 and 04 rows | coder |
+
+## R1 (part 26) — a page on B's loopback opens on A from inside a session (M40-url), 2026-12-15 to 12-16
+
+Message 40 item 9, shipped as #251 (merge `97a44fb`).
+
+- **Built**: inside a `sopen <B>` session, `sopen http://127.0.0.1:<port>/` (and `localhost`, 127/8, `[::1]`; no
+  user or password) opens on A's screen in sopen's address window instead of being refused. One copy of the scope
+  rule in origin-proto, used by B's client, B's real sopen and A's handler, which checks again. A new structured
+  `address` op; an older A answers with its Field sentence and B says `<label>'s sopen is older than this one:
+  update it there to open an address from here`, exit 1. A's child gets the address on a pipe whose write end only
+  `sopen B` holds; its tunnel listens on A's `127.0.0.1` at a random dynamic port, bound without `SO_REUSEADDR`,
+  and relays each connection by `ssh -S <ctl> <master-only options> -W host:port B` (at most 16, each under a guard
+  that ends its ssh 3 s after the child). The pipe's end is the session's end: every relay, guard and socket goes,
+  the view is sealed (a block-everything list, navigations refused, reload a no-op) and says so, and the port stays
+  bound as a refusing listener (connections reset) until the window closes; at the close the view is sealed first
+  and the listener goes last. The window (macOS) is held to the tunnel's origin by a rule list of its own, links out
+  refused, its own store with WebKit's server preconnect off, WebTransport and WebRTC switched off and read back;
+  title `[from <B>] `, B's address shown, never A's port. WebKitGTK refuses such a page (row M40-url-gtk). 16 §4,
+  §6, §6.1, §7 and Tensions, 09 §7, 01 §4a, README, `docs/urls.md`, `--help`, AGENTS.md.
+- **Review**: three slices (the protocol; A's side; the window), gpt6-reviewer and opus `code-reviewer` on each,
+  rounds 0–4. Round 0: the Linux gate found the relay delivered nothing (std `io::copy`'s splice path; a plain
+  read/write loop, measured on the laptop); the window's opus reviewer measured WebTransport leaving a held view (a
+  TLS ClientHello and QUIC datagrams to another port of A); a failed relay start could leak processes; B chose A's
+  listen port; the query was in the child's argv. Round 1: the session's end was read from the shared master, whose
+  `ControlPersist` the 1 s probe kept alive (measured); backpressure could stall the teardown. Round 2: the view
+  could load the freed port after the end. Round 3: the seal waited for a drawn frame (a hidden window), and one
+  `/sw.js` reached a rebound port after the seal (measured); the dispatcher's ruling: the port stays bound as a
+  refusing listener until the window closes (bar 3 is the path to B). The Linux port test spun forever (`bind(0)`
+  never gave a port ≥ 49152 there). Round 4: on Linux a refused connection's TIME_WAIT kept the closed port
+  unbindable for about 60 s (refused connections now reset); the hold descriptor copied under its lock; the
+  window's close order. Every reviewer APPROVES the final rounds; the protocol reviewer fuzzed the scope rule
+  (400k inputs, no escape), the tunnel's ran connect storms (4,000 connects, nothing kept).
+- **Gates** (round 4, `1d90ccc`): macOS lib 4708 passed / 0 failed, cli 133, origin-proto 24, sopen-remote 10 + 31,
+  WebKit 94, private-sshd 19; Linux on the merged tree lib 4711 / 0, cli 139 / 0, `origin::` 0/3 failed more;
+  CI 7/7 (try 3). Deploy: the merge's Preview run got no runner once (rerun); preview
+  `preview-2026-12-15-1812-97a44fb3d987`, `sopen 0.1.0 (preview 97a44fb3d987)` on the Mac and the laptop.
+- **Receipt** (the installed build; from the Mac `sopen ssh <laptop> sopen http://127.0.0.1:18437/`, an empty
+  config, a throwaway page server on the laptop's loopback): before, `this sopen opens only this machine's files
+  (on <A>)`, exit 2; after, `opened http://127.0.0.1:18437/ on <A>`, exit 0; the child's shot titled `[from
+  <laptop>] xtools — http://127.0.0.1:18437/`, the laptop's page rendered on the Mac with its script run, the bar
+  `scripts ON · 1 outside requests blocked` (an image on another port); the page server saw one GET from sopen;
+  afterwards no `-W` ssh, no child and no listener left on the Mac.
+- **Seen on the way:** s8's es3 and git's stop-lane test again (F-timing); `https` through the tunnel not run
+  (F-url-https); the plain address window's likely preconnect (F-addr-preconnect); the bar's plural for one
+  (F-blocked-plural).
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-url | ✅ done 2026-12-16 | Message 40 item 9: inside a `sopen <B>` session, `sopen <address>` opens on A's screen the address as B reaches it, through a tunnel over the session; 16 §4 and §7 rewritten (B can make A show an address B reaches, in sopen's address window only) | coder |
