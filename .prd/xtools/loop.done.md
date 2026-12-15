@@ -937,3 +937,62 @@ Message 40 item 2 (message 17 again), part 1 of 3, shipped as #247 (merge `d1697
 | ID | Status | What | Who |
 |---|---|---|---|
 | M40-route | ✅ done 2026-12-15 | Message 40 item 2 (message 17 again), part 1 of 3: a remote image previews through the streamed window (its thumbnail and partial pictures as it arrives), up to 512 MiB, then the header line; Enter takes that window over live, nothing read twice; 02 §4.2's image row rewritten; 06 lists every route that still reads a whole file before its first screen, with its reason. Tests count the bytes fetched before the first picture (the old ones counted only `read_to`) | coder |
+
+## R1 (part 25) — Esc in a window of its own opens its folder (M40-esc), 2026-12-15
+
+Message 40 item 5, shipped as #248 (merge `4aed357`) and, after two of its tests held the preview up, #249
+(merge `dd1a32d`).
+
+- **Built**: in a window of its own (an image, a video, a sound, a still-loading image, `--hex`), Esc's last
+  meaning, after everything Esc already did there (a dialog or prompt, the key help, a text field, full
+  screen and the span, a running or queued Save, an export, the rectangle, the selection), turns the window
+  into the file browser on the folder of the file on screen (after `<` / `>`, an arrow step or a dropped
+  file, that file's folder and host), the bar on that file; the title follows, the size stays. An edited
+  file asks its close prompt first; Cancel stays. An image window becomes the browser's preview of its file
+  with its stream (`Window::become_preview`): nothing read twice, a still-loading one reads on from where it
+  stopped, a Save that landed hands over the saved picture, Discard undoes back to the file's picture. A
+  remote browser connects on a worker (`<host:/folder>: connecting…`). Videos and sounds are let go and
+  previewed afresh. The editor (`sopen <text file>`) still ends on Esc; the binary dialog and the address
+  window keep theirs. Help rows, 08 §4a, 06 §8, 04 §2, 01 "Leaving a viewer", AGENTS.md and the user docs
+  say it.
+- **Review**: gpt6-reviewer and opus `code-reviewer`, three rounds (0–2). Round 0: both REJECT — the close
+  prompt's way to the folder skipped the hand-over (a Discarded image read again, measured); a loading
+  window handed over kept the run's hooks (a failing `SOPEN_STATE` closed the browser, a state was replayed
+  into it, measured); four smaller defects (a resize before the header, a late listing replacing the
+  folder, a given window held while the bar never lands, a misleading status); Linux clippy (stable)
+  flagged a test's boolean. Round 1: all fixed, each with a test that failed on round 0; both APPROVE; one
+  new nit, a listing error left the bar's target for the next folder. Round 2: the target is cleared when
+  its folder cannot be listed (a test that failed on round 1); both APPROVE, no must-fix.
+- **Gates**: macOS lib 4690 passed, cli 128, 0 failed (round 2); Linux on the merged tree lib 4700 passed,
+  0 failed, the walk tests 0/3 failed more; CI 7/7.
+- **Deploy**: the merge's Preview run failed twice. Attempt 1: `walk::esc_closing_a_popup_is_the_popups`
+  ("the label") on Ubuntu and macOS; attempt 2, the failed jobs rerun:
+  `walk::esc_leaving_a_text_field_is_the_fields` (`nothing labelled "16" on screen`) on Ubuntu. Neither
+  failed locally (40/40 alone; the image tests six times; the walk module 24 times in 6 processes at once).
+  Read: both tests acted on the toolbar right after `ImageWindow::ready()`, which a runner can report on the
+  window's first pass, where the toolbar is still being sized (its first row cut by its clip, its second row
+  not drawn) — [추정] the image-recover worker's answer read in the same pass (`list_journals`,
+  `poll_recovery`, `image.rs:4451-4452`). #249, test-only, as a ship-blocker: the two tests and four more
+  that acted on the toolbar after `ready()` alone wait for the control they act on (`until_labelled`, a new
+  `until_laid_out`); a stream test's one fixed pass waits for its status line; `until_shown`'s hang names
+  what the last pass drew. The opus reviewer forced the first-pass state: both CI panics reproduced without
+  the waits, all six tests passed with them. Review round 0, gpt6-reviewer and opus, both APPROVE; gates
+  macOS lib 4690 / cli 128, Linux merged tree lib 4700, `gui::image` 0/3 failed more; CI 7/7. Preview
+  `preview-2026-12-15-0207-dd1a32d93c2a`, `sopen 0.1.0 (preview dd1a32d93c2a)` on the Mac and the laptop.
+- **Receipt** (the installed build, a window on the Mac, the laptop's `big.jpg` 6000×4000 over SFTP,
+  `SOPEN_KEYS=Esc`, a fresh cache per run): before (`d1697f7`) the image window stayed ("6000×4000 JPEG ·
+  38% contain"); after, the browser on the laptop's folder, the bar on `big.jpg`, the picture in the
+  preview, and the image window's own size kept (2800×1834 px, as without Esc). One run of 48 (24 with
+  Esc, 24 without) stayed at the loading size, 960×700 pt, one with Esc: that window had never been sized
+  to its picture, which is decided before any key plays (row F-stream-size). The red `git panel: not a repository …` status line shows on a plain browser of that
+  folder too (03 §2.3).
+- **Seen on the way:** s7's el2 (its 5th sighting, the first Linux run on the merged tree `cd302e0`) and
+  `remote::sftp::treefs::tests::orphaned_handles_renew_the_connection` (its 1st, round 2's Mac run, alone
+  5/5), both in F-timing; `ready()` before the toolbar is laid out, and `open_first` (`SOPEN_STATE open=`)
+  surviving a listing error as the bar's target did (round 2's coder) — row F-hooks.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-esc | ✅ done 2026-12-15 | Message 40 item 5: Esc in a viewer opened on one file (`sopen <file>`, local or remote), after what Esc already does there, opens the browser on its folder with the bar on it; 08 and 04 rows | coder |
