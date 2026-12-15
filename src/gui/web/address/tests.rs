@@ -1096,11 +1096,11 @@ fn x6_tp4_the_address_windows_page_is_placed_at_its_regions_cells() {
 /// `http://127.0.0.1:18437/app?t=x` shown; its clicked links go to a recording opener (which it
 /// must never call); `said` is what the tunnel says of its last relay.
 fn held_rig(said: Arc<Mutex<Option<String>>>) -> Rig {
-    held_rig_ending(said, Arc::default())
+    held_rig_ending(said, SessionEnd::default())
 }
 
-/// [`held_rig`] whose tunnel says the session ended once `ended` is set.
-fn held_rig_ending(said: Arc<Mutex<Option<String>>>, ended: Arc<AtomicBool>) -> Rig {
+/// [`held_rig`] whose tunnel says the session ended through `ended`.
+fn held_rig_ending(said: Arc<Mutex<Option<String>>>, ended: SessionEnd) -> Rig {
     let mut r = rig("http://127.0.0.1:49999/app?t=x");
     let win = std::mem::replace(
         &mut r.win,
@@ -1118,7 +1118,7 @@ fn held_rig_ending(said: Arc<Mutex<Option<String>>>, ended: Arc<AtomicBool>) -> 
         shown: "http://127.0.0.1:18437/app?…".into(),
         theirs: "127.0.0.1:18437".into(),
         said: Box::new(move || said.lock().unwrap().clone()),
-        ended: Box::new(move || ended.load(Ordering::SeqCst)),
+        ended,
     });
     r
 }
@@ -1269,7 +1269,7 @@ fn m40_url_an_engine_that_does_not_hold_one_shows_none() {
 fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
     let fake = FakeEngine::native();
     fake.install();
-    let ended: Arc<AtomicBool> = Arc::default();
+    let ended = SessionEnd::default();
     let mut r = held_rig_ending(Arc::default(), ended.clone());
     r.idle(1);
     let events = fake.events(0);
@@ -1299,7 +1299,7 @@ fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
         r.idle(1);
         assert!(r.shows(line), "{line}: {:?}", r.texts());
     }
-    ended.store(true, Ordering::SeqCst);
+    ended.end();
     r.idle(1);
     assert!(
         r.shows("the session to box has ended — nothing more loads in this window"),
@@ -1321,14 +1321,14 @@ fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
 fn m40_url_after_the_sessions_end_the_window_loads_nothing() {
     let fake = FakeEngine::native();
     fake.install();
-    let ended: Arc<AtomicBool> = Arc::default();
+    let ended = SessionEnd::default();
     let mut r = held_rig_ending(Arc::default(), ended.clone());
     r.idle(1);
     let events = fake.events(0);
     events.send(Event::Document("http://127.0.0.1:49999/app?t=x".into()));
     events.send(Event::Finished);
     r.idle(1);
-    ended.store(true, Ordering::SeqCst);
+    ended.end();
     r.idle(1);
     assert!(
         fake.calls(0).contains(&Did::Seal),
@@ -1347,4 +1347,24 @@ fn m40_url_after_the_sessions_end_the_window_loads_nothing() {
         "nothing asked of the view after the end: {after:?}"
     );
     assert!(!fake.calls(0).contains(&Did::Close), "the window stays");
+}
+
+/// M40-url round 3: the session's end seals the view from `logic` alone — the pass a hidden
+/// window gets instead of `ui` — the tunnel's end waking it; no frame is drawn for it.
+#[test]
+fn m40_url_the_sessions_end_seals_without_a_frame() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended = SessionEnd::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    assert!(!fake.calls(0).contains(&Did::Seal));
+    ended.end();
+    let ctx = egui::Context::default();
+    r.win.logic(&ctx);
+    assert!(
+        fake.calls(0).contains(&Did::Seal),
+        "sealed by logic alone: {:?}",
+        fake.calls(0)
+    );
 }

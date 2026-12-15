@@ -197,8 +197,35 @@ pub struct FromSession {
     pub theirs: String,
     /// The tunnel's last failed relay, as the end of a `cannot load …:` line.
     pub said: Box<dyn Fn() -> Option<String>>,
-    /// The session's master is gone and the tunnel with it (the window stays, as a file's).
-    pub ended: Box<dyn Fn() -> bool>,
+    /// The session's end, which the tunnel says (the window stays, as a file's).
+    pub ended: SessionEnd,
+}
+
+/// A held window's session end: set by the tunnel (`Tunnel::on_end`), which wakes the window,
+/// so its `logic` — run while the window is hidden too, where no `ui` pass is — seals its view
+/// at once.
+#[derive(Clone, Default)]
+pub struct SessionEnd {
+    ended: Arc<AtomicBool>,
+    wake: Arc<OnceLock<egui::Context>>,
+}
+
+impl SessionEnd {
+    /// The session ended: the window's next `logic`, asked for now, seals its view.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        if let Some(ctx) = self.wake.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn bind(&self, ctx: &egui::Context) {
+        let _ = self.wake.set(ctx.clone());
+    }
 }
 
 /// Whether this process shows a page from a session (16 §6.1): its engine, picked now if it was
@@ -422,6 +449,10 @@ impl AddressWindow {
             Ok(mut web) => {
                 self.report.borrow_mut().made = true;
                 (self.say)(Cue::Window);
+                // A session that ended before the view was made: it loads nothing.
+                if self.session_over {
+                    web.seal();
+                }
                 web.load(&self.path);
                 self.loaded = false;
                 (self.say)(Cue::Open);
@@ -431,6 +462,24 @@ impl AddressWindow {
                 self.report.borrow_mut().failed = Some(why);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    /// A held window's session end (16 §6.1): its view sealed — nothing loads from now on; the
+    /// page stays as it was — and the line said. From `logic` too, which runs while the window is
+    /// hidden: the tunnel's end wakes it ([`SessionEnd::end`]).
+    fn heed_the_session(&mut self, ctx: &egui::Context) {
+        let Some(from) = &self.held else {
+            return;
+        };
+        from.ended.bind(ctx);
+        if self.session_over || !from.ended.ended() {
+            return;
+        }
+        self.session_over = true;
+        self.line = Some(Line::SessionEnded);
+        if let Some(web) = self.web.as_mut() {
+            web.seal();
         }
     }
 
@@ -808,6 +857,7 @@ impl AddressWindow {
 impl Window for AddressWindow {
     fn logic(&mut self, ctx: &egui::Context) {
         self.heed_the_input(ctx);
+        self.heed_the_session(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
@@ -819,22 +869,7 @@ impl Window for AddressWindow {
         // for a link that has opened already.
         self.take_answers();
         self.events(&ctx);
-        if let Some(from) = &self.held {
-            if !self.session_over {
-                if (from.ended)() {
-                    self.session_over = true;
-                    self.line = Some(Line::SessionEnded);
-                    // Nothing loads from now on (its port is free: whatever binds it next is
-                    // not B's); the page stays as it was.
-                    if let Some(web) = self.web.as_mut() {
-                        web.seal();
-                    }
-                } else {
-                    // The tunnel says the session's end on its own: looked at once a second.
-                    ctx.request_repaint_after(Duration::from_secs(1));
-                }
-            }
-        }
+        self.heed_the_session(&ctx);
         chrome::title_panel(ui, "sopen-address-title", &self.shown);
         crate::gui::own_keys(ui, self.fkeys());
         egui::CentralPanel::default()

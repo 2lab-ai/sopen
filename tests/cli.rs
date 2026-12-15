@@ -7527,64 +7527,80 @@ impl PrivateSshd {
             dir.path().join("authorized_keys"),
         )
         .unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        std::fs::write(
-            dir.path().join("sshd_config"),
-            format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hostkey\n\
-                 AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\nStrictModes no\n\
-                 UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-                 PubkeyAuthentication yes\nSubsystem sftp {server}\nLogLevel VERBOSE\n"
-            ),
-        )
-        .unwrap();
-        let user = text(&Command::new("id").arg("-un").output().unwrap().stdout)
-            .trim()
-            .to_string();
-        let host = |name: &str, extra: &str| {
-            format!(
-                "Host {name}\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n{extra}\
-                 IdentityFile {d}/userkey\n  IdentitiesOnly yes\n  UserKnownHostsFile {d}/known\n\
-                 StrictHostKeyChecking no\n  BatchMode yes\n"
+        let mut attempts = 0;
+        let mut child = 'attempt: loop {
+            attempts += 1;
+            let attempt = attempts;
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            std::fs::write(
+                dir.path().join("sshd_config"),
+                format!(
+                    "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hostkey\n\
+                     AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\nStrictModes no\n\
+                     UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+                     PubkeyAuthentication yes\nSubsystem sftp {server}\nLogLevel VERBOSE\n"
+                ),
             )
-        };
-        std::fs::write(
-            dir.path().join("ssh_config"),
-            format!(
-                "{}{}",
-                host("jump", "  "),
-                // A `RemoteCommand` as the owner's tmux attach is: ssh refuses it beside a
-                // subsystem or a command, so every master-only ssh must say `none`.
-                host(
-                    "b",
-                    "  ProxyJump jump\n  RemoteCommand echo remote-command-ran\n  "
-                )
-            ),
-        )
-        .unwrap();
-        let log = std::fs::File::create(dir.path().join("sshd.log")).unwrap();
-        let mut child = Command::new(sshd)
-            .args(["-D", "-e", "-f"])
-            .arg(dir.path().join("sshd_config"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(log)
-            .spawn()
             .unwrap();
-        let pid = child.id();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if child.try_wait().unwrap().is_some() || std::time::Instant::now() > until {
-                let _ = child.kill();
-                let said = std::fs::read_to_string(dir.path().join("sshd.log")).unwrap();
-                return skip(&format!("sshd did not start as this user: {said}"));
+            let user = text(&Command::new("id").arg("-un").output().unwrap().stdout)
+                .trim()
+                .to_string();
+            let host = |name: &str, extra: &str| {
+                format!(
+                    "Host {name}\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n{extra}\
+                     IdentityFile {d}/userkey\n  IdentitiesOnly yes\n  UserKnownHostsFile {d}/known\n\
+                     StrictHostKeyChecking no\n  BatchMode yes\n"
+                )
+            };
+            std::fs::write(
+                dir.path().join("ssh_config"),
+                format!(
+                    "{}{}",
+                    host("jump", "  "),
+                    // A `RemoteCommand` as the owner's tmux attach is: ssh refuses it beside a
+                    // subsystem or a command, so every master-only ssh must say `none`.
+                    host(
+                        "b",
+                        "  ProxyJump jump\n  RemoteCommand echo remote-command-ran\n  "
+                    )
+                ),
+            )
+            .unwrap();
+            let log = std::fs::File::create(dir.path().join("sshd.log")).unwrap();
+            let mut child = Command::new(sshd)
+                .args(["-D", "-e", "-f"])
+                .arg(dir.path().join("sshd_config"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(log)
+                .spawn()
+                .unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // Its own listener, said in its log: a port another program took meanwhile (the bind
+            // above lets it go before sshd binds it) answers the connect while sshd has failed —
+            // then another port.
+            let listening = format!("Server listening on 127.0.0.1 port {port}.");
+            let said = || std::fs::read_to_string(dir.path().join("sshd.log")).unwrap_or_default();
+            while !said().contains(&listening)
+                || std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+            {
+                if child.try_wait().unwrap().is_some() || std::time::Instant::now() > until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if attempt < 5 && said().contains("Address already in use") {
+                        continue 'attempt;
+                    }
+                    return skip(&format!("sshd did not start as this user: {}", said()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+            break child;
+        };
+        let pid = child.id();
         // That probe connection is in the log too: what counts is what comes after it.
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -8213,19 +8229,55 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
     assert_eq!(through(port, "/"), "", "nothing came back");
     assert_eq!(child.said_failure(), "the session to b has ended");
     assert_eq!(child.end_session(), "the session to b has ended");
-    refuses_soon(port);
+    refusing(port);
     relays_gone(third.path());
+    freed_with_the_child(&mut child, port);
     assert_eq!(sshd.seen(), before, "no connection, no login");
 }
 
-/// Waits until nothing answers on `port` (a ceiling of 10 s).
-fn refuses_soon(port: u16) {
+/// The tunnel's port after the session's end: still bound — nobody else can take it — and
+/// refusing: a connection accepted and closed at once, nothing sent back (a ceiling of 10 s for
+/// the refusal to start).
+fn refusing(port: u16) {
+    use std::io::Read as _;
     let ended = std::time::Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+    loop {
+        let mut refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = std::io::Write::write_all(&mut refused, b"GET / HTTP/1.0\r\n\r\n");
+        let _ = refused.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let mut got = Vec::new();
+        let closed = match refused.read_to_end(&mut got) {
+            Ok(_) => got.is_empty(),
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+        };
+        if closed {
+            break;
+        }
         assert!(
             ended.elapsed() < std::time::Duration::from_secs(10),
-            "the tunnel's port still answers"
+            "the tunnel's port still relays: {}",
+            text(&got)
         );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the port stays the tunnel's while its window is up"
+    );
+}
+
+/// The port free once the child (its window) is gone, killed here (a ceiling of 10 s).
+fn freed_with_the_child(child: &mut AddressChild, port: u16) {
+    let pid = child.child.0.as_ref().unwrap().id();
+    // SAFETY: a plain kill(2) on the child this test started.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let _ = ended(&mut child.child);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < until, "the port not freed");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -8234,9 +8286,10 @@ fn refuses_soon(port: u16) {
 /// the shared master's, which is not touched here (no `-O exit`; still up after). With the relay
 /// cap full — one held to a server that keeps its half-closed connection and writes nothing, 15
 /// whose local clients stopped reading an endless body (each copy stuck writing), and a 17th
-/// connection in the backlog — the end closes the whole tunnel while the child (its window)
-/// runs on: the port refuses within seconds, every relay's ssh and guard group is gone, every
-/// local client's connection ends; no new connection to sshd.
+/// connection in the backlog — the end closes the path to B while the child (its window) runs
+/// on: within seconds the port refuses (still bound, accepting and closing, nothing relayed),
+/// every relay's ssh and guard group is gone, every local client's connection ends; no new
+/// connection to sshd; the port is free once the child goes.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -8277,10 +8330,11 @@ fn m40_url_the_sessions_end_closes_the_whole_tunnel() {
     // Let the stalled copies fill the buffers and block.
     std::thread::sleep(std::time::Duration::from_secs(1));
     assert_eq!(child.end_session(), "the session to b has ended");
-    refuses_soon(port);
+    refusing(port);
     relays_gone(tmp.path());
     assert!(child.running(), "the child (its window) goes on");
-    // Every local client's connection has ended (what was in flight drained first).
+    // Every local client's connection has ended (what was in flight drained first): its end or
+    // a reset, never a read that times out.
     for mut client in clients {
         // macOS refuses the option on a socket whose peer has closed (EINVAL): it reads its end
         // at once then.
@@ -8288,8 +8342,20 @@ fn m40_url_the_sessions_end_closes_the_whole_tunnel() {
         let mut sink = vec![0u8; 1 << 20];
         loop {
             match client.read(&mut sink) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(_) => continue,
+                Err(e) => {
+                    assert!(
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        ),
+                        "the client's connection did not end: {e:?}"
+                    );
+                    break;
+                }
             }
         }
     }
@@ -8305,6 +8371,8 @@ fn m40_url_the_sessions_end_closes_the_whole_tunnel() {
         .unwrap();
     assert!(check.success(), "the master is still up");
     assert_eq!(sshd.seen(), before, "no connection, no login");
+    // The window closes (the child goes): the port is free.
+    freed_with_the_child(&mut child, port);
 }
 
 /// [`finished`] with `input` on the run's standard input, then its end (none: `/dev/null`).

@@ -341,29 +341,46 @@ and checked again (A never trusts B's check), its port written; anything else ex
   a shutdown meanwhile reaches it; one whose thread does not start has the guard's whole group
   killed and reaped, its started threads ended, and leaves the list. The listener dies with the
   child.
-- **The session's end** (`Tunnel::end_session`, round 2): the end of the session's pipe — taken
-  from `sopen B`, never from the shared ssh master: that master is `ControlMaster=auto` with
-  `ControlPersist=60s` and `sopen B`'s end never stops it, and any connection to its control
-  socket restarts its countdown (a reviewer measured a probe keeping it up for good). At that end
-  the whole tunnel closes, as the window's close does: the listener (the accept loop sees the stop
-  within 0.1 s, its wait for a free relay slot included), every relay's connection shut down —
-  which also ends a copy stuck writing to a page that stopped reading — their ssh given the grace,
-  then killed with their guards' groups. The window stays, as a file's window does (below), the
+- **The session's end** (`Tunnel::end_session`): the end of the session's pipe — taken from
+  `sopen B`, never from the shared ssh master: that master is `ControlMaster=auto` with
+  `ControlPersist=60s` and `sopen B`'s end never stops it, and any connection to its control socket
+  restarts its countdown (a reviewer measured a probe keeping it up for good). At that end the
+  path to B ends: the window is woken first (`Tunnel::on_end`), then every relay's connection is
+  shut down — which also ends a copy stuck writing to a page that stopped reading — and their ssh
+  given the grace, then killed with their guards' groups, however many relays are open (the accept
+  loop's wait for a free relay slot sees the end too); no relay starts after it. **The port stays
+  bound until the window closes, refusing**: each connection accepted and closed at once, nothing
+  read, nothing relayed, no ssh started (round 3). So `127.0.0.1:<P>` is never free while the page
+  is up — a program of A's that bound it later would be reached same-origin by the page (a
+  reviewer measured 33–37 connections of every kind in 1 s at a rebound port before a seal). The
+  ruling (dispatcher, round 3): bar 3's "nothing left on A after `sopen B` ends" is the path to B —
+  a listener relaying, an ssh, a forward; a port held only to refuse, which dies with the window,
+  reaches nothing, and keeps bar 1 whole. The window stays, as a file's window does (below), the
   page as it was, and says `the session to <B> has ended — nothing more loads in this window`; and
-  nothing loads in it any more: the tunnel's port is free now, and whatever binds it next is not
-  B's — the view is **sealed** (`View::seal`; macOS: a block-everything rule list on its
-  controller, compiled when the view opened, its policy refusing every frame's every navigation,
-  what was loading stopped, a load or a reload asked of it refused; the window's Cmd/Ctrl+R and F2
-  do nothing). Measured: against the private sshd, the master never touched (still up after), with
-  the relay cap full — one held to a server that keeps its half-closed connection and writes
-  nothing, 15 whose local clients stopped reading — and a 17th in the backlog: the port refused
-  within seconds, every relay's ssh and guard group gone, every local client's connection ended,
-  the child (the window) still running, no new connection to sshd
-  (`m40_url_the_sessions_end_closes_the_whole_tunnel`); in WebKit, a sealed page polling its
-  origin and a reload reached nothing at that port, rebound by a listener of the test's
-  (`m40_url_a_sealed_view_loads_nothing`). The master's own end (`-O exit`) without `sopen B`'s
-  is a load that fails: `the session to <B> has ended`. Nothing on A outlives the window or
-  `sopen B`: no listener, no ssh, no forward.
+  nothing loads in it any more — the view is **sealed** (`View::seal`), from the window's `logic`,
+  which the tunnel's end wakes and which runs while the window is hidden too (no `ui` pass is run
+  for a minimised or covered window): macOS puts a block-everything rule list on its controller
+  (compiled when the view opened; a held view loads nothing before that list is ready, and one
+  that does not compile refuses the view), its policy refuses its main frame's every navigation
+  and any click (a subframe's other navigation is left to the lists, which block it), what was
+  loading is stopped, a load or a reload asked of it is refused; the window's Cmd/Ctrl+R and F2 do
+  nothing. Measured:
+  - against the private sshd, the master never touched (still up after), the relay cap full — one
+    held to a server that keeps its half-closed connection and writes nothing, 15 whose local
+    clients stopped reading — and a 17th in the backlog: within seconds the port refused (still
+    bound: no listener of the test's could take it; a connection got its end, nothing back), every
+    relay's ssh and guard group gone, every local client's connection ended, the child (the
+    window) running on, no new connection to sshd; the port free once the child went
+    (`m40_url_the_sessions_end_closes_the_whole_tunnel`);
+  - in WebKit, in production order, a held page behind a real tunnel (its relays a stand-in `nc`):
+    its polls, a Worker's, a SharedWorker's, WebSockets, its service worker's fetches and updates;
+    the session's pipe ends; with no seal yet nothing more reached the page's server and the port
+    could not be taken; then the seal, a reload and a load: still nothing; the tunnel dropped, the
+    port free (`m40_url_a_sealed_view_loads_nothing`);
+  - the session's end through `watch_session` on a real pipe (`the_sessions_end_keeps_the_port_bound_and_refusing`).
+  The master's own end (`-O exit`) without `sopen B`'s is a load that fails: `the session to <B>
+  has ended`. Nothing on A outlives the window, and nothing reaches B after `sopen B`: no relaying
+  listener, no ssh, no forward.
 - **`localhost` and `[::1]` on B**: A's view always loads `127.0.0.1:<A's port>`, whatever word B
   wrote — A's listener answers that address only, and `localhost` on A also resolves to `::1`. So
   the page's origin and Host header are `127.0.0.1:<A's port>` (the decided alternative's cost,
@@ -446,7 +463,8 @@ and checked again (A never trusts B's check), its port written; anything else ex
   is not counted on the bar: WebKit says nothing of it through the delegate that counts the rule
   list's blocks (a reviewer measured: no event), so the bar's `N outside requests blocked` leaves
   WebSockets out. Its residual, the limit it is: **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
-  every process on A while the window is up, as any `ssh -L`. **Linux**: WebKitGTK shows no page
+  every process on A while the window is up, as any `ssh -L`; after the session's end it only
+  refuses (§6.1), and it goes with the window. **Linux**: WebKitGTK shows no page
   from a session (exit 1, `Engine::held`) until its containment is measured as WV-B's was — the
   filter, a dead proxy that lets only the tunnel's port through (GLib's `ignore_hosts` takes a
   `host:port`), and the commit's check are the plan, not measured.

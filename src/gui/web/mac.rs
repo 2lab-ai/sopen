@@ -230,13 +230,35 @@ impl WebKit {
             Opened::Held { .. } if !feature_switch() => return Err(NO_FEATURE_SWITCH.to_string()),
             Opened::Held { .. } => {
                 let store = held_store(mtm).ok_or_else(|| NO_PRECONNECT_SWITCH.to_string())?;
-                // The list a session's end puts on the view: compiled now, ready by then.
+                // The list a session's end puts on the view: the view loads nothing before it
+                // is ready (below), and one that does not compile refuses the view.
                 compile_list(mtm, SEALED_ID, SEALED_RULES);
+                let failed = RULE_LISTS.with(|r| match r.borrow().get(SEALED_ID) {
+                    Some(Rules::Failed(why)) => Some(why.clone()),
+                    _ => None,
+                });
+                if let Some(why) = failed {
+                    return Err(format!("the content rule list did not compile: {why}"));
+                }
                 Some((store, held_preferences(mtm)?))
             }
             _ => None,
         };
+        let is_held = held.is_some();
         let inner = autoreleasepool(|_| Inner::new(mtm, key, opening, needs_rules, held));
+        if is_held {
+            let ready = RULE_LISTS.with(|r| match r.borrow_mut().get_mut(SEALED_ID) {
+                Some(Rules::Ready(list)) => Some(list.clone()),
+                Some(Rules::Compiling(waiting)) => {
+                    waiting.push(Rc::downgrade(&inner));
+                    None
+                }
+                _ => None,
+            });
+            if let Some(list) = ready {
+                inner.seal_list_ready(&list);
+            }
+        }
         if let Some(list) = rules {
             inner.rules_ready(&list);
         } else if let Some(id) = rules_id {
@@ -453,6 +475,7 @@ fn finish_compile(id: &str, outcome: Result<Retained<WKContentRuleList>, String>
     });
     for inner in waiting.iter().filter_map(Weak::upgrade) {
         match &outcome {
+            Ok(list) if id == SEALED_ID => inner.seal_list_ready(list),
             Ok(list) => inner.rules_ready(list),
             Err(why) => inner.rules_failed(why),
         }
@@ -755,6 +778,10 @@ pub(super) struct Inner {
     closed: Cell<bool>,
     /// A held view whose session ended: it loads nothing more ([`Inner::seal`]).
     sealed: Cell<bool>,
+    /// A held view: it loads nothing before its seal's list is ready ([`SEALED_RULES`]).
+    needs_seal_list: bool,
+    /// That list, once compiled: on the controller at the seal.
+    seal_list: RefCell<Option<Retained<WKContentRuleList>>>,
     #[cfg(test)]
     log: RefCell<Vec<Glue>>,
 }
@@ -874,6 +901,8 @@ impl Inner {
                 blocked: Cell::new(0),
                 closed: Cell::new(false),
                 sealed: Cell::new(false),
+                needs_seal_list: held.is_some(),
+                seal_list: RefCell::default(),
                 #[cfg(test)]
                 log: RefCell::default(),
             };
@@ -902,18 +931,7 @@ impl Inner {
     }
 
     fn rules_ready(&self, list: &WKContentRuleList) {
-        if self.closed.get() {
-            return;
-        }
-        if self.sealed.get() {
-            // The block-everything list, waited for: on the controller beside the others.
-            if let Some(controller) = self.controller.borrow().clone() {
-                // SAFETY: the view's own controller, on the main thread.
-                unsafe { controller.addContentRuleList(list) };
-            }
-            return;
-        }
-        if self.ruled.get() {
+        if self.closed.get() || self.ruled.get() {
             return;
         }
         let Some(controller) = self.controller.borrow().clone() else {
@@ -924,6 +942,38 @@ impl Inner {
         self.ruled.set(true);
         #[cfg(test)]
         self.note(Glue::Ruled);
+        self.load_pending();
+    }
+
+    /// The seal's list is ready (a held view): kept for the seal — put on the controller now if
+    /// the view is sealed already — and the waiting load goes if the view's own list is on.
+    fn seal_list_ready(&self, list: &WKContentRuleList) {
+        if self.closed.get() {
+            return;
+        }
+        *self.seal_list.borrow_mut() = Some(list.retain());
+        if self.sealed.get() {
+            if let Some(controller) = self.controller.borrow().clone() {
+                // SAFETY: the view's own controller, on the main thread.
+                unsafe { controller.addContentRuleList(list) };
+            }
+            return;
+        }
+        self.load_pending();
+    }
+
+    /// Whether a load may go: a file view's or a held view's own list on the controller, and a
+    /// held view's seal list ready.
+    fn ready_to_load(&self) -> bool {
+        !self.needs_rules
+            || (self.ruled.get() && (!self.needs_seal_list || self.seal_list.borrow().is_some()))
+    }
+
+    /// The load that waited, once [`Inner::ready_to_load`].
+    fn load_pending(&self) {
+        if !self.ready_to_load() || self.sealed.get() {
+            return;
+        }
         let pending = self.pending.borrow_mut().take();
         if let Some(url) = pending {
             self.load_now(&url);
@@ -952,18 +1002,12 @@ impl Inner {
             // SAFETY: the view's own load, on the main thread.
             unsafe { web.stopLoading() };
         }
-        let ready = RULE_LISTS.with(|r| match r.borrow_mut().get_mut(SEALED_ID) {
-            Some(Rules::Ready(list)) => Some(list.clone()),
-            Some(Rules::Compiling(waiting)) => {
-                if let Some(me) = PAGES.with(|p| p.borrow().get(&self.key).cloned()) {
-                    waiting.push(me);
-                }
-                None
-            }
-            _ => None,
-        });
-        if let Some(list) = ready {
-            self.rules_ready(&list);
+        // Ready: no load went before it was ([`Inner::ready_to_load`]); one still compiling goes
+        // on when it is ([`Inner::seal_list_ready`]).
+        let list = self.seal_list.borrow().clone();
+        if let (Some(list), Some(controller)) = (list, self.controller.borrow().clone()) {
+            // SAFETY: the view's own controller, on the main thread.
+            unsafe { controller.addContentRuleList(&list) };
         }
         #[cfg(test)]
         self.note(Glue::Sealed);
@@ -984,7 +1028,7 @@ impl Inner {
             });
             return;
         }
-        if self.needs_rules && !self.ruled.get() {
+        if !self.ready_to_load() {
             *self.pending.borrow_mut() = Some(url.to_string());
         } else {
             self.load_now(url);
@@ -1718,7 +1762,9 @@ define_class!(
             };
             // No target frame: a new window, which this view never opens.
             let main = frame.as_ref().is_none_or(|f| unsafe { f.isMainFrame() });
-            // A sealed view (its session ended) keeps nothing: every frame's every navigation.
+            // A sealed view (its session ended) keeps nothing: its main frame's navigations and
+            // any click are refused here; a subframe's other navigation is left, as a file
+            // view's, to the rule lists — the seal's blocks everything (measured: none reached).
             let kept = !inner.sealed.get() && inner.scope.keeps(&url, main);
             // A subframe of a file view goes by its rule list; only a click out is the row's.
             let refused = !kept && (main || clicked);

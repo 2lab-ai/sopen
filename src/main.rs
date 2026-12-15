@@ -497,6 +497,10 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
         anyhow::anyhow!("{why}: a page from {dest} opens only in sopen's own window")
     })?;
     let tunnel = Tunnel::open(spec).context("the tunnel")?;
+    // The window hears the session's end before the relays end, and seals its view then.
+    let session = address::SessionEnd::default();
+    let woken = session.clone();
+    tunnel.on_end(move || woken.end());
     tunnel.watch_session(std::io::stdin())?;
     let scheme = address.scheme.word();
     let view = format!("{scheme}://127.0.0.1:{}{}", tunnel.port(), address.path);
@@ -509,7 +513,7 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
         shown: address.shown(),
         theirs: format!("{}:{}", address.host, address.port),
         said: Box::new(tunnel.teller()),
-        ended: Box::new(tunnel.ender()),
+        ended: session.clone(),
     };
     sopen::debug!(
         "{} through the tunnel on port {}",

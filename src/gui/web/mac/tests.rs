@@ -311,10 +311,13 @@ fn m40_url_a_held_pages_menu_hands_nothing_off() {
     webkit("held-menu");
 }
 
-/// 16 §6.1, M40-url round 2: a held view sealed at its session's end loads nothing more — the
-/// page's poll of its origin, a reload (Cmd/Ctrl+R) and a load asked of the view — so whatever
-/// binds the freed port next is never reached: the origin's server stops, a listener of the
-/// test's takes its port, and it sees no connection. The page stays (its document unchanged).
+/// 16 §6.1, M40-url round 3, in production order: a held page behind a real tunnel (its relays a
+/// stand-in ssh, `nc`, to the page's server) polls — itself, a Worker, a SharedWorker, a
+/// WebSocket, its service worker's fetches and updates. The session's pipe ends: the tunnel ends
+/// its relays and keeps its port bound, refusing; with no frame drawn and no seal yet, nothing
+/// more reaches the page's server, and no listener of the test's can take the port. Then the
+/// seal (the window's `logic`), a reload and a load: still nothing. The window's close (the
+/// tunnel dropped) frees the port. The page stays (its document unchanged).
 #[test]
 fn m40_url_a_sealed_view_loads_nothing() {
     webkit("sealed");
@@ -1578,10 +1581,35 @@ fn held(mtm: MainThreadMarker, part: HeldPart) {
 }
 
 fn sealed(mtm: MainThreadMarker) {
+    use crate::origin::tunnel::{Spec, Tunnel};
+    // As sopen's own `main` has it (std's start sets it; this child runs before that start, from
+    // its initializer): a write to a connection or pipe the other end closed is an error, never
+    // the process's end — the tunnel's copies write to both.
+    // SAFETY: signal(2) with a constant disposition.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let rig = Rig::new(mtm);
     let engine = WebKit::start(mtm);
-    let origin = Poller::start();
-    let port = origin.port;
+    let origin = SwOrigin::start();
+    // The relays' ssh: `nc` to the target `-W` names, as B's sshd would connect.
+    let stub = std::env::temp_dir().join("nc-ssh");
+    crate::testutil::write_stub(
+        &stub,
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -W ] && t=$2; shift; done\n\
+         exec nc \"${t%:*}\" \"${t##*:}\"\n",
+    );
+    let tunnel = Tunnel::open(Spec {
+        ssh: stub.into_os_string(),
+        connection: vec![],
+        dest: "b".into(),
+        target: format!("127.0.0.1:{}", origin.port),
+    })
+    .unwrap();
+    let port = tunnel.port();
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = woken.clone();
+    tunnel.on_end(move || flag.store(true, Ordering::SeqCst));
+    let (read, write) = crate::spawn::pipe().unwrap();
+    tunnel.watch_session(std::fs::File::from(read)).unwrap();
     let own = format!("http://127.0.0.1:{port}");
     let (events, rx) = Events::new();
     let page = engine
@@ -1598,26 +1626,48 @@ fn sealed(mtm: MainThreadMarker) {
     view.show(&rig, rig.full());
     view.page.load(&format!("{own}/page"));
     view.until("the page finished", |e| e.contains(&Event::Finished));
-    wait("the page polls its origin", PATIENCE, || {
-        origin.polls() >= 3
+    wait("every poller reaches the page's server", PATIENCE, || {
+        let log = origin.log();
+        [
+            "GET /poll",
+            "GET /w-poll",
+            "GET /s-poll",
+            "GET /ws",
+            "GET /sw.js",
+            "GET /sw-poll",
+        ]
+        .iter()
+        .all(|want| log.iter().any(|l| l.starts_with(want)))
     });
-    // The session ends: the view is sealed, then the origin's server goes and the port is free.
+    let title = view.title();
+    // The session ends: `sopen B`'s pipe.
+    drop(write);
+    wait("the session's end", PATIENCE, || tunnel.ended());
+    assert!(woken.load(Ordering::SeqCst), "the window was woken");
+    wait("the relays ended", PATIENCE, || tunnel.relays().is_empty());
+    spin(0.5, || false);
+    let before = origin.accepted();
+    // No frame, no seal yet (a hidden window): the pollers go on, the port refuses.
+    spin(3.0, || false);
+    let unsealed = origin.accepted() - before;
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the port stays the tunnel's"
+    );
+    // The seal (the window's logic), then a reload and a load asked of the view.
     view.page.seal();
     assert!(view.log().contains(&Glue::Sealed), "{:?}", view.log());
-    let polled = origin.stop();
-    let rebound = Http::bind(port);
-    spin(2.0, || false);
-    let title = view.title();
     view.page.reload();
     view.page.load(&format!("{own}/page"));
     spin(2.0, || false);
     view.drain_events();
     println!(
-        "sealed: {polled} polls before the seal; after it, at the rebound port: {} connections {:?}",
-        rebound.accepted(),
-        rebound.log()
+        "sealed: after the session's end, {unsealed} connections reached the page's server \
+         before the seal, {} in all; its log {:?}",
+        origin.accepted() - before,
+        origin.log()
     );
-    assert_eq!(rebound.accepted(), 0, "{:?}", rebound.log());
+    assert_eq!(origin.accepted(), before, "relayed after the end");
     assert_eq!(view.title(), title, "the page stays as it was");
     assert!(
         view.seen.contains(&Event::Refused {
@@ -1628,6 +1678,12 @@ fn sealed(mtm: MainThreadMarker) {
         view.seen
     );
     view.page.close();
+    // The window's close: the tunnel goes, the port is free.
+    drop(tunnel);
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "free once the window closed"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2405,68 +2461,92 @@ impl Origin {
     }
 }
 
-/// The origin of [`sealed`]: an HTTP server on 127.0.0.1 whose `/page` polls `/poll` every
-/// 200 ms; it stops on [`Poller::stop`], its listener closed, its port free again.
-struct Poller {
+/// The page's server of [`sealed`], behind the tunnel: an HTTP server on 127.0.0.1 counting every
+/// connection it accepts and logging each request's first line. `/page` polls `/poll` and opens a
+/// WebSocket (`/ws`, answered and closed), a Worker polling `/w-poll`, a SharedWorker polling
+/// `/s-poll` and a service worker (`/sw.js`: it polls `/sw-poll`, passes the page's fetches on,
+/// and the page asks it to update every 500 ms).
+struct SwOrigin {
     port: u16,
-    polls: Arc<AtomicUsize>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    accepted: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<String>>>,
 }
 
-impl Poller {
+impl SwOrigin {
     fn start() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let polls = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (counted, stopped) = (polls.clone(), stop.clone());
-        let thread = std::thread::spawn(move || {
-            while !stopped.load(Ordering::SeqCst) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let body = if head.starts_with("GET /page ") {
-                    "<title>polling</title><script>setInterval(()=>fetch('/poll?'+Date.now())\
-                     .catch(()=>0),200)</script>"
-                } else {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    ""
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{body}",
-                    body.len()
-                );
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (count, lines) = (accepted.clone(), log.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let lines = lines.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let Some(first) = head.lines().next().filter(|l| !l.is_empty()) else {
+                        return;
+                    };
+                    lines.lock().unwrap().push(first.to_string());
+                    let path = first.split(' ').nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("/");
+                    let (kind, body) = match path {
+                        "/page" => (
+                            "text/html",
+                            "<title>sw page</title><script>\
+                             setInterval(()=>fetch('/poll?'+Date.now()).catch(()=>0),200);\
+                             setInterval(()=>{try{new WebSocket('ws://'+location.host+'/ws')}\
+                             catch(e){}},500);\
+                             new Worker('/worker.js');\
+                             try{new SharedWorker('/shared.js')}catch(e){}\
+                             navigator.serviceWorker.register('/sw.js').then(r=>\
+                             setInterval(()=>r.update().catch(()=>0),500)).catch(()=>0);\
+                             </script>",
+                        ),
+                        "/worker.js" => (
+                            "application/javascript",
+                            "setInterval(()=>fetch('/w-poll?'+Date.now()).catch(()=>0),200);",
+                        ),
+                        "/shared.js" => (
+                            "application/javascript",
+                            "setInterval(()=>fetch('/s-poll?'+Date.now()).catch(()=>0),200);",
+                        ),
+                        "/sw.js" => (
+                            "application/javascript",
+                            "self.addEventListener('install',e=>self.skipWaiting());\
+                             self.addEventListener('activate',e=>e.waitUntil(clients.claim()));\
+                             self.addEventListener('fetch',e=>e.respondWith(fetch(e.request)));\
+                             setInterval(()=>fetch('/sw-poll?'+Date.now()).catch(()=>0),200);",
+                        ),
+                        _ => ("text/plain", ""),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
             }
         });
-        Poller {
+        SwOrigin {
             port,
-            polls,
-            stop,
-            thread: Some(thread),
+            accepted,
+            log,
         }
     }
 
-    fn polls(&self) -> usize {
-        self.polls.load(Ordering::SeqCst)
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 
-    /// Stops it, its listener closed: the polls it saw.
-    fn stop(mut self) -> usize {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        self.polls()
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
     }
 }
 

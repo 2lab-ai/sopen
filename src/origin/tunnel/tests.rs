@@ -66,16 +66,76 @@ fn always_a_random_dynamic_port() {
         let (_l, got) = bind_free(|i| seed.wrapping_add(i as u64)).unwrap();
         assert!(got >= 49152, "{got}");
     }
-    // The first random pick taken here: the next one.
+    // A dynamic port taken here — by explicit candidates, never a wait on the system's own pick
+    // (on a Linux host every bind(0) of the test process gave a port below 49152, measured) —
+    // and the first random pick: the next one.
     let span = 65535 - 49152 + 1;
-    let (_theirs, taken) = loop {
-        let (l, port) = other("127.0.0.1:0").unwrap();
-        if port >= 49152 {
-            break (l, port);
-        }
-    };
+    let (_theirs, taken) = (49152u16..=49152 + 512)
+        .find_map(|port| {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .ok()
+                .map(|l| (l, port))
+        })
+        .expect("a free dynamic port among 513");
     let first = u64::from(taken - 49152);
     let (_l, got) = bind_free(|i| if i == 0 { first } else { first + 1 + i as u64 }).unwrap();
     assert_ne!(got, taken);
     assert!(got >= 49152 && u64::from(got - 49152) < span, "{got}");
+}
+
+/// The session's end through [`Tunnel::watch_session`] — a real pipe's end, as `sopen B`'s going
+/// gives it: the window's wake is called, the tunnel says it ended, and its port stays bound
+/// (nobody else can take it) and refuses — a connection accepted and closed at once, nothing
+/// sent back — until the tunnel goes (the window's close), when the port is free.
+#[test]
+fn the_sessions_end_keeps_the_port_bound_and_refusing() {
+    use std::io::Read as _;
+    let spec = Spec {
+        ssh: "/nonexistent/ssh".into(),
+        connection: vec![],
+        dest: "b".into(),
+        target: "127.0.0.1:9".into(),
+    };
+    let tunnel = Tunnel::open(spec).unwrap();
+    let port = tunnel.port();
+    let woken = Arc::new(AtomicBool::new(false));
+    let flag = woken.clone();
+    tunnel.on_end(move || flag.store(true, Ordering::SeqCst));
+    let (read, write) = spawn::pipe().unwrap();
+    tunnel.watch_session(std::fs::File::from(read)).unwrap();
+    assert!(!tunnel.ended());
+    drop(write);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !tunnel.ended() {
+        assert!(Instant::now() < until, "the session's end not heard");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(woken.load(Ordering::SeqCst), "the window was woken");
+    assert_eq!(tunnel.said().as_deref(), Some("the session to b has ended"));
+    for _ in 0..3 {
+        let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        refused
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut got = Vec::new();
+        match refused.read_to_end(&mut got) {
+            Ok(_) => assert!(got.is_empty(), "nothing sent back: {got:?}"),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "{e:?}"
+            ),
+        }
+    }
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the port stays the tunnel's"
+    );
+    drop(tunnel);
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "free once the window closed"
+    );
 }

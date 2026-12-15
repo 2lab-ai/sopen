@@ -32,10 +32,13 @@
 //!   that server closed).
 //! - **The session's end** ([`Tunnel::end_session`]): the `sopen B` process's, never the shared
 //!   master's — the address child is handed a pipe whose write end only `sopen B` holds, and its
-//!   end, however `sopen B` ended, ends the tunnel whole, as [`Tunnel::close`] does: the listener,
-//!   every relay's connection shut down (a copy stuck writing to a page that stopped reading ends
-//!   too), their ssh given the grace and then killed — however many relays are open: the accept
-//!   loop's capacity wait looks at the stop too. [`Tunnel::ended`] says it (the window's line).
+//!   end, however `sopen B` ended, ends the path to B: the window woken first ([`Tunnel::on_end`],
+//!   it seals its view), every relay's connection shut down (a copy stuck writing to a page that
+//!   stopped reading ends too), their ssh given the grace and then killed — however many relays
+//!   are open: the accept loop's capacity wait looks at the end too. The listener stays until the
+//!   window closes, refusing: each connection accepted and closed at once, nothing relayed,
+//!   nothing started — the port is never free while the page is up, so nothing that binds it
+//!   later is reached. [`Tunnel::ended`] says it (the window's line).
 //!   The master is never asked anything for it: a connection to its control socket would restart
 //!   its `ControlPersist` countdown and keep it up (a reviewer measured that).
 //! - **What a relay's ssh said** ([`Tunnel::said`]): its last failure, for the window's line — a
@@ -121,10 +124,12 @@ struct Shared {
     changed: Condvar,
     said: Mutex<Option<String>>,
     next: AtomicU64,
-    /// The session ended ([`Tunnel::end_session`]): the tunnel is closed.
+    /// The session ended ([`Tunnel::end_session`]): the relays end, the listener refuses.
     ended: AtomicBool,
-    /// The shutdown ran (once).
+    /// The relays' end ran (once).
     shut: Mutex<bool>,
+    /// The window's wake at the session's end ([`Tunnel::on_end`]).
+    wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// The pipe a relay's guard watches ([`GUARD`]): both ends close-on-exec, the write end never
@@ -170,6 +175,7 @@ impl Tunnel {
             next: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             shut: Mutex::new(false),
+            wake: Mutex::new(None),
         });
         let theirs = shared.clone();
         let accept = std::thread::Builder::new()
@@ -204,11 +210,20 @@ impl Tunnel {
         self.shared.ended.load(Ordering::SeqCst)
     }
 
-    /// The session ended (`sopen B` is gone): the tunnel closes whole, from any thread — the
-    /// listener (the accept loop sees the stop within [`TICK`], from its capacity wait too),
-    /// every relay as [`Tunnel::close`] ends them — and says it. Once; the window stays.
+    /// The session ended (`sopen B` is gone), from any thread: the window is told first
+    /// ([`Tunnel::on_end`]), then every relay ends as [`Tunnel::close`] ends them, the hold goes —
+    /// and the listener stays, refusing: it accepts each connection and closes it at once,
+    /// relaying nothing and starting nothing, until the window closes. So the port is never free
+    /// while the window is up (whatever bound it next would be reached by the page, not B's).
+    /// Once.
     pub fn end_session(&self) {
         self.shared.end_session();
+    }
+
+    /// `wake` is called at the session's end, before the relays end — the window's wake, so it
+    /// seals its view without waiting for a frame (a hidden window draws none).
+    pub fn on_end(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.shared.wake) = Some(Box::new(wake));
     }
 
     /// A thread that reads `from` — the session's pipe, its first line already read — to its end,
@@ -225,12 +240,6 @@ impl Tunnel {
             .map(drop)
     }
 
-    /// A reader of [`Tunnel::ended`] for the window.
-    pub fn ender(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let shared = self.shared.clone();
-        move || shared.ended.load(Ordering::SeqCst)
-    }
-
     /// The relays' ssh processes alive now (the tests').
     pub fn relays(&self) -> Vec<u32> {
         lock(&self.shared.relays)
@@ -239,11 +248,13 @@ impl Tunnel {
             .collect()
     }
 
-    /// Closes the tunnel: no new connection (the listener closed), every relay's connection shut
-    /// down — its ssh's input ends, and the channel's with it — then up to [`STOP_WAIT`] for the
-    /// ssh processes to end by themselves; what is left is killed and reaped ([`Shared::shutdown`]).
+    /// Closes the tunnel (the window's close): the listener closed — the accept loop sees the
+    /// stop within [`TICK`], from its capacity wait too — and the relays ended
+    /// ([`Shared::end_relays`]) if the session's end has not ended them already.
     pub fn close(&mut self) {
-        self.shared.shutdown();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+        self.shared.end_relays();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -254,23 +265,25 @@ impl Shared {
     /// [`Tunnel::end_session`].
     fn end_session(&self) {
         *lock(&self.said) = Some(crate::remote::session_ended(&self.spec.dest).to_string());
+        // From here the accept loop refuses: no relay starts.
         self.ended.store(true, Ordering::SeqCst);
-        crate::debug!("tunnel: the session ended: the tunnel closes");
-        self.shutdown();
+        self.changed.notify_all();
+        crate::debug!("tunnel: the session ended: relays end, the listener refuses");
+        if let Some(wake) = lock(&self.wake).as_ref() {
+            wake();
+        }
+        self.end_relays();
     }
 
-    /// The tunnel's end, once whoever asks (the window's close, the session's end): the stop —
-    /// the accept loop returns within [`TICK`] and its listener goes with it — every relay's
-    /// connection shut down (a copy blocked writing to a page that stopped reading fails then),
-    /// [`STOP_WAIT`] for their ssh to end by themselves, the rest killed with their guards'
-    /// groups, and the hold let go last.
-    fn shutdown(&self) {
+    /// The relays' end, once whoever asks (the window's close, the session's end): every
+    /// relay's connection shut down (a copy blocked writing to a page that stopped reading fails
+    /// then), [`STOP_WAIT`] for their ssh to end by themselves, the rest killed with their
+    /// guards' groups, and the hold let go last — no relay starts after it.
+    fn end_relays(&self) {
         let mut shut = lock(&self.shut);
         if std::mem::replace(&mut *shut, true) {
             return;
         }
-        self.stop.store(true, Ordering::SeqCst);
-        self.changed.notify_all();
         for live in lock(&self.relays).iter() {
             let _ = live.connection.shutdown(Shutdown::Both);
         }
@@ -314,14 +327,19 @@ fn kill_group(guard: &mut spawn::Child) {
     let _ = guard.wait();
 }
 
-/// Accepts until the stop (the window's close, the session's end), a relay each connection, at
-/// most [`MAX_RELAYS`] at once — the capacity wait looks at the stop too. The listener is nonblocking: a connection reset between the poll and
-/// the accept (Linux drops it from the queue) is `WouldBlock`, never a wait.
+/// Accepts until the stop (the window's close), a relay each connection, at most [`MAX_RELAYS`]
+/// at once — the capacity wait looks at the stop and the session's end too; after the session's
+/// end each connection is accepted and closed at once, nothing relayed. The listener is
+/// nonblocking: a connection reset between the poll and the accept (Linux drops it from the
+/// queue) is `WouldBlock`, never a wait.
 fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
     loop {
         {
             let mut relays = lock(&shared.relays);
-            while relays.len() >= MAX_RELAYS && !shared.stop.load(Ordering::SeqCst) {
+            while relays.len() >= MAX_RELAYS
+                && !shared.stop.load(Ordering::SeqCst)
+                && !shared.ended.load(Ordering::SeqCst)
+            {
                 relays = shared
                     .changed
                     .wait_timeout(relays, TICK)
@@ -343,6 +361,8 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
             continue;
         }
         match listener.accept() {
+            // The session ended: refused — closed at once, nothing read or relayed.
+            Ok((connection, _)) if shared.ended.load(Ordering::SeqCst) => drop(connection),
             Ok((connection, _)) => {
                 // macOS hands the listener's O_NONBLOCK to the connection: the copies block.
                 let started = connection
@@ -385,6 +405,9 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> u64 {
 /// guard's whole group and reaps it, and nothing is counted ([`unstarted`]).
 fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
     let spec = &shared.spec;
+    if shared.ended.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let (mut from, mut to) = (connection.try_clone()?, connection.try_clone()?);
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.args(["-c", GUARD, "sh"])
@@ -417,8 +440,9 @@ fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
     // its guard; a thread that does not start takes it off again ([`unstarted`]).
     {
         let mut relays = lock(&shared.relays);
-        // A shutdown that has gone over the list already does not see this one: shut it here.
-        if shared.stop.load(Ordering::SeqCst) {
+        // An end of the relays that has gone over the list already does not see this one: shut
+        // it here.
+        if shared.stop.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst) {
             let _ = connection.shutdown(Shutdown::Both);
         }
         relays.push(Live {
