@@ -192,10 +192,13 @@ pub struct FromSession {
     pub dest: String,
     /// The address as B asked for it, shown (`origin_proto::Address::shown`).
     pub shown: String,
-    /// B's origin (`<scheme>://<host>:<port>`), shown on the bar in place of the tunnel's.
+    /// B's `<host>:<port>`, shown wherever the tunnel's `127.0.0.1:<port>` would be: A's
+    /// port is never shown.
     pub theirs: String,
     /// The tunnel's last failed relay, as the end of a `cannot load …:` line.
     pub said: Box<dyn Fn() -> Option<String>>,
+    /// The session's master is gone and the tunnel with it (the window stays, as a file's).
+    pub ended: Box<dyn Fn() -> bool>,
 }
 
 /// Whether this process shows a page from a session (16 §6.1): its engine, picked now if it was
@@ -309,6 +312,8 @@ enum Line {
     Opened(String),
     /// Not opened: the whole line.
     NotOpened(String),
+    /// A page from a session: the session has ended, and the tunnel with it.
+    SessionEnded,
 }
 
 /// The address window (see the module's header).
@@ -347,6 +352,8 @@ pub struct AddressWindow {
     held: Option<FromSession>,
     /// Requests outside the page's origin blocked so far (a held view's; the engine's count).
     blocked: u32,
+    /// A held window has said its session ended.
+    session_over: bool,
 }
 
 impl AddressWindow {
@@ -386,6 +393,7 @@ impl AddressWindow {
             painted: false,
             held: None,
             blocked: 0,
+            session_over: false,
         }
     }
 
@@ -553,13 +561,19 @@ impl AddressWindow {
         }
     }
 
-    /// The line's words.
+    /// The line's words — a held window's with the tunnel's port never in them ([`Self::theirs`]).
     fn line_text(&self, line: &Line) -> String {
         if let Some(from) = &self.held {
-            if let Some(words) = self.held_line(from, line) {
-                return words;
-            }
+            let words = self
+                .held_line(from, line)
+                .unwrap_or_else(|| self.plain_line(line));
+            return self.theirs(&words);
         }
+        self.plain_line(line)
+    }
+
+    /// An address window's line ([`Self::line_text`]).
+    fn plain_line(&self, line: &Line) -> String {
         let shown = &self.shown;
         let browser = "--browser opens it in the system browser";
         match line {
@@ -590,6 +604,7 @@ impl AddressWindow {
             Line::Opening(to) => format!("{to}: opening in the system browser…"),
             Line::Opened(to) => format!("{to}: opened in the system browser"),
             Line::NotOpened(words) => words.clone(),
+            Line::SessionEnded => "the session has ended".to_string(),
         }
     }
 
@@ -614,25 +629,42 @@ impl AddressWindow {
             }
             Line::Refused(to) => format!(
                 "{}: a navigation away from {}, refused",
-                url::redacted(&self.theirs(to)),
-                url::redacted(&from.theirs)
+                url::redacted(to),
+                url::redacted(&self.origin)
+            ),
+            Line::SessionEnded => format!(
+                "the session to {} has ended — nothing more loads in this window",
+                crate::origin::printable(&from.dest)
             ),
             _ => return None,
         })
     }
 
-    /// `text` with the tunnel's origin written as B's (a held window shows what B asked for);
-    /// any other window's, as it is.
+    /// `text` with every `127.0.0.1:<the tunnel's port>` in it — a port number of its own, not
+    /// one that goes on in digits — written as B's `<host>:<port>`: a held window shows what B
+    /// asked for, and never A's port. Any other window's text as it is.
     fn theirs(&self, text: &str) -> String {
-        match &self.held {
-            Some(from) => match text.strip_prefix(self.origin.as_str()) {
-                Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => {
-                    format!("{}{rest}", from.theirs)
-                }
-                _ => text.to_string(),
-            },
-            None => text.to_string(),
+        let Some(from) = &self.held else {
+            return text.to_string();
+        };
+        let ours = self
+            .origin
+            .split_once("://")
+            .map_or(self.origin.as_str(), |(_, authority)| authority);
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(ours) {
+            let after = &rest[at + ours.len()..];
+            out.push_str(&rest[..at]);
+            if after.starts_with(|c: char| c.is_ascii_digit()) {
+                out.push_str(ours);
+            } else {
+                out.push_str(&from.theirs);
+            }
+            rest = after;
         }
+        out.push_str(rest);
+        out
     }
 
     /// Loads the address again (nothing on screen yet: nothing to reload), else reloads.
@@ -779,6 +811,17 @@ impl Window for AddressWindow {
         // for a link that has opened already.
         self.take_answers();
         self.events(&ctx);
+        if let Some(from) = &self.held {
+            if !self.session_over {
+                if (from.ended)() {
+                    self.session_over = true;
+                    self.line = Some(Line::SessionEnded);
+                } else {
+                    // The tunnel says the session's end on its own: looked at once a second.
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+            }
+        }
         chrome::title_panel(ui, "sopen-address-title", &self.shown);
         crate::gui::own_keys(ui, self.fkeys());
         egui::CentralPanel::default()

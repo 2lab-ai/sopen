@@ -195,7 +195,8 @@ pub const HERE: &str = "sopen --here opens it on this machine";
 /// shows B's address in sopen's own window, never A's browser). Exit 2.
 pub fn no_browser_through(label: &str) -> String {
     format!(
-        "--browser does not go through the session to {label}, which shows an address only in          sopen's own window — sopen --here --browser opens it on this machine"
+        "--browser does not go through the session to {label}, which shows an address only in \
+         sopen's own window — sopen --here --browser opens it on this machine"
     )
 }
 

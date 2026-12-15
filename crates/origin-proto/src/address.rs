@@ -10,8 +10,8 @@
 //! that is B's own loopback written plainly — `localhost` (any case on B), a dotted quad in
 //! `127.0.0.0/8` of plain decimal octets, or `[::1]` (any spelling of `::1` on B) — a port
 //! 1–65535 (the scheme's when none is written), and a path: from its first `/` (one is put
-//! before a bare query), query kept, fragment dropped on B; no control or bidi control, no
-//! space, no `\`, not `//` first, at most [`MAX_ADDRESS_PATH`] bytes. Nothing else: another host
+//! before a bare query), query kept, fragment dropped on B; no control, bidi control or format
+//! character (Unicode Cf: U+200B, U+FEFF…), no space, no `\`, not `//` first, at most [`MAX_ADDRESS_PATH`] bytes. Nothing else: another host
 //! would make A resolve B's names (a proxy), which this is not. An address with a user or
 //! password is refused on B ([`AddressProblem::UserInfo`]): the request has no field for it,
 //! and nothing of it is sent.
@@ -82,7 +82,7 @@ pub enum AddressProblem {
     PathStart,
     /// A path that starts with `//`.
     DoubleSlash,
-    /// A control (C0, DEL, C1) or bidi control character.
+    /// A control (C0, DEL, C1), bidi control or format character (Unicode's Cf: U+200B, U+FEFF…).
     Control,
     /// A space or other white space (`%20` is one, written so).
     Space,
@@ -108,7 +108,7 @@ impl fmt::Display for AddressProblem {
             AddressProblem::UserInfo => "carries a user or password",
             AddressProblem::PathStart => "has a path that does not start with /",
             AddressProblem::DoubleSlash => "has a path that starts with //",
-            AddressProblem::Control => "holds a control or bidi control character",
+            AddressProblem::Control => "holds a control, bidi control or format character",
             AddressProblem::Space => "holds a space (write it as %20)",
             AddressProblem::Backslash => "holds a \\",
             AddressProblem::Fragment => "holds a # (a fragment stays where it was typed)",
@@ -196,7 +196,7 @@ pub fn check_address_path(path: &str) -> Result<(), AddressProblem> {
         return Err(AddressProblem::TooLong);
     }
     for c in path.chars() {
-        if c.is_control() || crate::is_bidi_control(c) {
+        if c.is_control() || crate::is_bidi_control(c) || crate::path::is_format_char(c) {
             return Err(AddressProblem::Control);
         }
         if c.is_whitespace() {
@@ -229,7 +229,7 @@ fn parse_after(arg: &str, scheme: Scheme) -> Result<Address, AddressProblem> {
     // As the app's `url::parse` refuses them, anywhere in the address.
     if arg
         .chars()
-        .any(|c| c.is_control() || crate::is_bidi_control(c))
+        .any(|c| c.is_control() || crate::is_bidi_control(c) || crate::path::is_format_char(c))
     {
         return Err(AddressProblem::Control);
     }

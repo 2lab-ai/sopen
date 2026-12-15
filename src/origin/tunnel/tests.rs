@@ -58,17 +58,40 @@ fn a_free_port_is_bound_on_loopback_only_and_closed_on_exec() {
     assert!(std::net::TcpStream::connect(("::1", port)).is_err());
 }
 
-/// B's port when it is free and at least 1024; taken, the next of `forward::tunnel_ports`'
-/// random ones; below 1024, never that one.
+/// Always a random dynamic port (49152–65535), never B's (a B choosing A's port could take one
+/// an A service starts on later); one that is taken, the next random one.
 #[test]
-fn bs_port_first_else_the_next() {
-    let port = free();
-    let (_l, got) = bind_free(port, |_| 7).unwrap();
-    assert_eq!(got, port);
-    let (_theirs, taken) = other("127.0.0.1:0").unwrap();
-    let (_l, got) = bind_free(taken, |i| 1000 + i as u64).unwrap();
+fn always_a_random_dynamic_port() {
+    for seed in [0u64, 7, 1000, u64::MAX] {
+        let (_l, got) = bind_free(|i| seed.wrapping_add(i as u64)).unwrap();
+        assert!(got >= 49152, "{got}");
+    }
+    // The first random pick taken here: the next one.
+    let span = 65535 - 49152 + 1;
+    let (_theirs, taken) = loop {
+        let (l, port) = other("127.0.0.1:0").unwrap();
+        if port >= 49152 {
+            break (l, port);
+        }
+    };
+    let first = u64::from(taken - 49152);
+    let (_l, got) = bind_free(|i| if i == 0 { first } else { first + 1 + i as u64 }).unwrap();
     assert_ne!(got, taken);
-    assert!(got >= 49152, "{got}");
-    let (_l, got) = bind_free(80, |i| 2000 + i as u64).unwrap();
-    assert!(got >= 49152, "never a port below 1024: {got}");
+    assert!(got >= 49152 && u64::from(got - 49152) < span, "{got}");
+}
+
+/// The session's master: there while its control socket answers; gone once nothing is at the
+/// path, or nothing listens on the socket there.
+#[test]
+fn the_master_is_there_while_its_socket_answers() {
+    let dir = tempfile::Builder::new()
+        .prefix("tm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = dir.path().join("ctl");
+    assert!(!master_alive(&path), "no socket");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert!(master_alive(&path), "a listening socket");
+    drop(listener);
+    assert!(!master_alive(&path), "a socket nothing listens on");
 }

@@ -225,6 +225,7 @@ impl WebKit {
         // A held view only on a store without server preconnect, never the plain store
         // ([`held_store`]).
         let store = match &opening.content {
+            Opened::Held { .. } if !feature_switch() => return Err(NO_FEATURE_SWITCH.to_string()),
             Opened::Held { .. } => {
                 Some(held_store(mtm).ok_or_else(|| NO_PRECONNECT_SWITCH.to_string())?)
             }
@@ -258,10 +259,14 @@ impl Engine for WebKit {
         scripts.then(|| SCRIPTS_UNCONTAINED.to_string())
     }
 
-    /// Held by its rule list, its scope and a store without server preconnect (measured:
-    /// `m40_url_a_held_page_reaches_nothing_but_its_origin`) — where this WebKit has that switch.
+    /// Held by its rule list, its scope, a store without server preconnect and WebTransport
+    /// and WebRTC off (measured: `m40_url_a_held_page_reaches_nothing_but_its_origin`) — where
+    /// this WebKit has those switches.
     fn held(&self) -> Option<String> {
-        (!preconnect_switch()).then(|| NO_PRECONNECT_SWITCH.to_string())
+        if !preconnect_switch() {
+            return Some(NO_PRECONNECT_SWITCH.to_string());
+        }
+        (!feature_switch()).then(|| NO_FEATURE_SWITCH.to_string())
     }
 
     fn open(&self, opening: Opening) -> Result<Box<dyn View>, String> {
@@ -447,6 +452,67 @@ fn finish_compile(id: &str, outcome: Result<Retained<WKContentRuleList>, String>
             Err(why) => inner.rules_failed(why),
         }
     }
+}
+
+/// The WebKit features a page from a session runs without (16 §7): WebTransport — measured: a
+/// held view's page, Worker or subframe opened a TCP connection and sent QUIC datagrams to
+/// another port of this machine past its rule list — and WebRTC (`PeerConnectionEnabled`), whose
+/// channels no rule list sees either. Keys of `+[WKPreferences _features]`; one this WebKit does
+/// not list is a feature it does not have.
+const HELD_OFF: [&str; 2] = ["WebTransportEnabled", "PeerConnectionEnabled"];
+
+/// Why a WebKit without [`feature_switch`] shows no page from a session (fails closed).
+const NO_FEATURE_SWITCH: &str =
+    "this WebKit has no switch for WebTransport and WebRTC, which reach outside a page from a \
+     sopen ssh session";
+
+/// Whether this WebKit turns features off per view: `+[WKPreferences _features]` and
+/// `-[WKPreferences _setEnabled:forFeature:]` answer (private; read defensively).
+fn feature_switch() -> bool {
+    use objc2::runtime::AnyClass;
+    let Some(class) = AnyClass::get(c"WKPreferences") else {
+        return false;
+    };
+    // SAFETY: NSObject's `respondsToSelector:` and `instancesRespondToSelector:`, of a class.
+    unsafe {
+        let listed: bool = msg_send![class, respondsToSelector: sel!(_features)];
+        let set: bool = msg_send![class, instancesRespondToSelector: sel!(_setEnabled:forFeature:)];
+        listed && set
+    }
+}
+
+/// [`HELD_OFF`] turned off in `config`'s preferences, before its view is made; the keys turned
+/// off. Only called where [`feature_switch`] said yes.
+fn features_off(config: &WKWebViewConfiguration) -> Vec<String> {
+    use objc2::runtime::{AnyClass, AnyObject};
+    let Some(class) = AnyClass::get(c"WKPreferences") else {
+        return Vec::new();
+    };
+    let mut off = Vec::new();
+    // SAFETY: the selectors answer ([`feature_switch`]); `_features` gives an array of
+    // `_WKFeature`, each answering `key` with a string; `preferences` is the configuration's.
+    unsafe {
+        let features: Option<Retained<AnyObject>> = msg_send![class, _features];
+        let Some(features) = features else {
+            return off;
+        };
+        let prefs: Retained<AnyObject> = msg_send![config, preferences];
+        let count: usize = msg_send![&*features, count];
+        for i in 0..count {
+            let feature: Option<Retained<AnyObject>> = msg_send![&*features, objectAtIndex: i];
+            let Some(feature) = feature else { continue };
+            let key: Option<Retained<NSString>> = msg_send![&*feature, key];
+            let Some(key) = key.map(|k| k.to_string()) else {
+                continue;
+            };
+            if HELD_OFF.contains(&key.as_str()) {
+                let () = msg_send![&*prefs, _setEnabled: false, forFeature: &*feature];
+                off.push(key);
+            }
+        }
+    }
+    crate::debug!("page view: a held view without {}", off.join(", "));
+    off
 }
 
 /// Why a WebKit without [`preconnect_switch`] shows no page from a session (16 §7, fails closed).
@@ -704,6 +770,7 @@ impl Inner {
             Opened::Address { origin: address } => (Scope::Address(origin(&address)), None),
             Opened::Held { origin: address } => (Scope::Held(origin(&address)), None),
         };
+        let held = matches!(scope, Scope::Held(_));
         // SAFETY (this function's WebKit calls): main-thread objects made and configured on it.
         let controller = unsafe { WKUserContentController::new(mtm) };
         Rc::new_cyclic(|me: &Weak<Inner>| {
@@ -718,6 +785,9 @@ impl Inner {
                     .clone()
                     .unwrap_or_else(|| WKWebsiteDataStore::nonPersistentDataStore(mtm));
                 config.setWebsiteDataStore(&store);
+                if held {
+                    features_off(&config);
+                }
                 config.setUserContentController(&controller);
                 config
                     .defaultWebpagePreferences()
@@ -1731,18 +1801,45 @@ const DROPPED_MENU_ITEMS: [&str; 7] = [
     "WKMenuItemIdentifierOpenFrameInNewWindow",
 ];
 
+/// What a page from a session's context menu loses besides [`DROPPED_MENU_ITEMS`] (16 §6.1:
+/// nothing handed off sopen): Share (measured on links and images: it hands the link to another
+/// app) and Search With (the system's search, a browser).
+const DROPPED_HELD_ITEMS: [&str; 2] = [
+    "WKMenuItemIdentifierShareMenu",
+    "WKMenuItemIdentifierSearchWeb",
+];
+
 /// `menu` without [`DROPPED_MENU_ITEMS`] (measured: WebKit's Download Linked File fetches the
-/// link through the network, past the view's rule list and navigation policy).
-fn strip_menu(menu: &NSMenu) {
+/// link through the network, past the view's rule list and navigation policy), and in a held
+/// view (`held`) without [`DROPPED_HELD_ITEMS`] either.
+fn strip_menu(menu: &NSMenu, held: bool) {
     use objc2_app_kit::NSUserInterfaceItemIdentification;
     for item in menu.itemArray().iter() {
-        let dropped = item
-            .identifier()
-            .is_some_and(|id| DROPPED_MENU_ITEMS.contains(&id.to_string().as_str()));
+        let dropped = item.identifier().is_some_and(|id| {
+            let id = id.to_string();
+            DROPPED_MENU_ITEMS.contains(&id.as_str())
+                || (held && DROPPED_HELD_ITEMS.contains(&id.as_str()))
+        });
         if dropped {
             menu.removeItem(&item);
         }
     }
+}
+
+/// Whether `web` is a held view's (a page from a session).
+fn is_held(web: &WKWebView) -> bool {
+    PAGES.with(|pages| {
+        pages
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|inner| {
+                matches!(inner.scope, Scope::Held(_))
+                    && inner
+                        .web()
+                        .is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w), web))
+            })
+    })
 }
 
 /// A look at a context menu as it opens (the tests').
@@ -1768,7 +1865,8 @@ define_class!(
         fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
             // SAFETY: WebKit's own handling first, on the main thread.
             let () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
-            strip_menu(menu);
+            let web: &WKWebView = objc2::ClassType::as_super(self);
+            strip_menu(menu, is_held(web));
             #[cfg(test)]
             MENU_HOOK.with(|hook| {
                 if let Some(hook) = &*hook.borrow() {

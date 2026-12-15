@@ -6,8 +6,10 @@
 //! master gone, no fresh connection). Never `-O forward -L`: a forward belongs to the master and
 //! would outlive the window (as `forward.rs` says of `-R`).
 //!
-//! - **The port** ([`bind_free`]): B's own when it is free here and at least 1024, else
-//!   `forward::tunnel_ports`' random dynamic ports — never one below 1024. Free means nothing
+//! - **The port** ([`bind_free`]): a random dynamic one (`forward::tunnel_ports`' 49152–65535),
+//!   never B's — a B that chose A's port could take a free one an A service starts on later
+//!   (measured on macOS: such a service binds `0.0.0.0:P` fine, and its `127.0.0.1:P` clients reach
+//!   the tunnel). Free means nothing
 //!   listens on it on `127.0.0.1`, `0.0.0.0`, `::1` or `::`: the listener is bound without
 //!   `SO_REUSEADDR` (measured on macOS: with it — std's `TcpListener::bind` sets it — a bind of
 //!   `127.0.0.1:P` succeeds over another process's `0.0.0.0:P` or `[::]:P` listener and takes its
@@ -27,6 +29,11 @@
 //!   process is gone — killed included — and the ssh has not ended by itself within
 //!   [`GRACE_TENTHS`] tenths of a second, it is killed. A page's server that keeps a half-closed
 //!   connection and writes nothing would otherwise keep it (measured: until that server closed).
+//! - **The session's end** ([`Spec::control`]): every [`PROBE_EVERY`] the accept loop connects to
+//!   the session's control socket (nothing is said on it, and the master prints nothing: measured)
+//!   — no socket, or a refused connect, is the master gone: the listener closes, the relays end
+//!   with their channels, and [`Tunnel::ended`] says so (the window's line). No process is started
+//!   for it.
 //! - **What a relay's ssh said** ([`Tunnel::said`]): its last failure, for the window's line — a
 //!   refused forwarding (nothing listens on B's port, or B's sshd forwards no TCP: measured, the
 //!   same words either way through a mux client), or the session gone.
@@ -45,7 +52,7 @@ use std::time::{Duration, Instant};
 /// twelve `-W` through one master measured fine, 2 MB each).
 pub const MAX_RELAYS: usize = 16;
 
-/// Ports tried after B's own (`forward::tunnel_ports`' random dynamic ones).
+/// Random dynamic ports tried (`forward::tunnel_ports`').
 const TRIES: usize = 8;
 
 /// How long a closing tunnel waits for its relays' ssh to end once their input has ended,
@@ -65,6 +72,9 @@ const GRACE_TENTHS: u32 = 30;
 /// returns only at its end, the tunnel gone — then gives the ssh `GRACE` tenths of a second and
 /// kills it. The guard exits with the ssh's status, the watcher reaped.
 const GUARD: &str = r#"exec 4<&0; "$@" <&4 4<&- 3<&- & ssh=$!; exec 4<&-; (read -r _ <&3; n=0; while [ "$n" -lt "$GRACE" ] && kill -0 "$ssh" 2>/dev/null; do sleep 0.1; n=$((n+1)); done; kill "$ssh" 2>/dev/null) 2>/dev/null & watch=$!; exec 3<&-; wait "$ssh"; code=$?; kill "$watch" 2>/dev/null; wait "$watch" 2>/dev/null; exit "$code""#;
+
+/// How often the tunnel asks whether the session's master is still there.
+const PROBE_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the accept loop looks at its stop.
 const TICK: Duration = Duration::from_millis(100);
@@ -90,6 +100,8 @@ pub struct Spec {
     pub dest: String,
     /// `<host>:<port>` as B's sshd is asked for it (`Address::forward_target`).
     pub target: String,
+    /// The session's control socket: the tunnel ends with the master behind it.
+    pub control: std::path::PathBuf,
 }
 
 /// The tunnel: its listener and its relays. Closed when dropped ([`Tunnel::close`]).
@@ -108,6 +120,8 @@ struct Shared {
     changed: Condvar,
     said: Mutex<Option<String>>,
     next: AtomicU64,
+    /// The session's master is gone: the listener closed.
+    ended: AtomicBool,
 }
 
 /// The pipe a relay's guard watches ([`GUARD`]): both ends close-on-exec, the write end never
@@ -120,12 +134,19 @@ struct Hold {
 impl Hold {
     fn new() -> io::Result<Hold> {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: pipe(2) into a two-element array.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        // SAFETY: pipe2(2) / pipe(2) into a two-element array.
+        #[cfg(target_os = "linux")]
+        let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(not(target_os = "linux"))]
+        let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if made != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the two descriptors pipe(2) just made, owned from here.
+        // SAFETY: the two descriptors just made, owned from here.
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        // macOS has no pipe2: close-on-exec right after (the window is this thread's: the
+        // relays are spawned by posix_spawn with close-on-exec by default there).
+        #[cfg(not(target_os = "linux"))]
         for fd in [&read, &write] {
             // SAFETY: fcntl(2) on a descriptor owned here.
             if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
@@ -151,10 +172,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Tunnel {
-    /// A tunnel to `spec`'s target on the first free port of [`bind_free`]'s, starting at `first`
-    /// (B's port).
-    pub fn open(spec: Spec, first: u16) -> io::Result<Tunnel> {
-        let (listener, port) = bind_free(first, |_| super::random_u64())?;
+    /// A tunnel to `spec`'s target on a free random dynamic port ([`bind_free`]) — none when the
+    /// session's master is gone already (`the session to <B> has ended`).
+    pub fn open(spec: Spec) -> io::Result<Tunnel> {
+        if !master_alive(&spec.control) {
+            return Err(io::Error::other(
+                crate::remote::session_ended(&spec.dest).to_string(),
+            ));
+        }
+        let (listener, port) = bind_free(|_| super::random_u64())?;
+        listener.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             spec,
             hold: Mutex::new(Some(Hold::new()?)),
@@ -163,6 +190,7 @@ impl Tunnel {
             changed: Condvar::new(),
             said: Mutex::new(None),
             next: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
         });
         let theirs = shared.clone();
         let accept = std::thread::Builder::new()
@@ -190,6 +218,17 @@ impl Tunnel {
     pub fn teller(&self) -> impl Fn() -> Option<String> + Send + Sync + 'static {
         let shared = self.shared.clone();
         move || lock(&shared.said).clone()
+    }
+
+    /// Whether the session's master has gone, and the listener with it.
+    pub fn ended(&self) -> bool {
+        self.shared.ended.load(Ordering::SeqCst)
+    }
+
+    /// A reader of [`Tunnel::ended`] for the window.
+    pub fn ender(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move || shared.ended.load(Ordering::SeqCst)
     }
 
     /// The relays' ssh processes alive now (the tests').
@@ -229,13 +268,7 @@ impl Tunnel {
         for ssh in left {
             let mut ssh = lock(&ssh);
             crate::debug!("tunnel: the relay's ssh {} did not end: killed", ssh.id());
-            // The guard leads a process group of its own: it, its ssh and its watcher.
-            if let Ok(group) = libc::pid_t::try_from(ssh.id()) {
-                // SAFETY: kill(2) of the group of a child of this process, not reaped yet.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-            }
-            let _ = ssh.kill();
-            let _ = ssh.wait();
+            kill_group(&mut ssh);
         }
         // Last: the guards still waiting see the tunnel gone.
         drop(lock(&self.shared.hold).take());
@@ -248,8 +281,35 @@ impl Drop for Tunnel {
     }
 }
 
-/// Accepts until the stop, a relay each connection, at most [`MAX_RELAYS`] at once.
+/// The guard's whole process group killed — it leads one of its own: it, its ssh and its
+/// watcher — and the guard reaped.
+fn kill_group(guard: &mut spawn::Child) {
+    if let Ok(group) = libc::pid_t::try_from(guard.id()) {
+        // SAFETY: kill(2) of the group of a child of this process, not reaped yet.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let _ = guard.kill();
+    let _ = guard.wait();
+}
+
+/// Whether the session's master answers at `control`: a connect to its socket, closed at once
+/// (the master reads an end before any request and prints nothing: measured). No socket there,
+/// or a refused connect, is the master gone; anything else is taken as there.
+pub fn master_alive(control: &std::path::Path) -> bool {
+    match std::os::unix::net::UnixStream::connect(control) {
+        Ok(_) => true,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+    }
+}
+
+/// Accepts until the stop or the session's end, a relay each connection, at most
+/// [`MAX_RELAYS`] at once. The listener is nonblocking: a connection reset between the poll and
+/// the accept (Linux drops it from the queue) is `WouldBlock`, never a wait.
 fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
+    let mut probed = Instant::now();
     loop {
         {
             let mut relays = lock(&shared.relays);
@@ -264,6 +324,16 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
+        if probed.elapsed() >= PROBE_EVERY {
+            probed = Instant::now();
+            if !master_alive(&shared.spec.control) {
+                *lock(&shared.said) =
+                    Some(crate::remote::session_ended(&shared.spec.dest).to_string());
+                shared.ended.store(true, Ordering::SeqCst);
+                crate::debug!("tunnel: the session's master is gone: the listener closes");
+                return;
+            }
+        }
         let mut poll = libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
@@ -276,18 +346,48 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
         }
         match listener.accept() {
             Ok((connection, _)) => {
-                if let Err(e) = relay(shared, connection) {
+                // macOS hands the listener's O_NONBLOCK to the connection: the copies block.
+                let started = connection
+                    .set_nonblocking(false)
+                    .and_then(|()| relay(shared, connection));
+                if let Err(e) = started {
                     crate::debug!("tunnel: a relay did not start: {e}");
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => crate::debug!("tunnel: accept: {e}"),
         }
     }
 }
 
-/// One connection relayed through the master: its ssh, the two copies, its end.
+/// `from` copied to `to` until its end or an error, by plain reads and writes; the bytes copied.
+/// Not `io::copy`: on Linux std copies a `TcpStream` to or from a pipe with splice(2), and through
+/// the relay's pipes — which the ssh mux client hands to the master — that delivered nothing
+/// (measured on OpenSSH 10.5p1: the request went into the pipe, nothing came back; plain reads
+/// and writes deliver; why splice does not is not known).
+fn pump(from: &mut impl Read, to: &mut impl Write) -> u64 {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return total,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return total,
+        };
+        if to.write_all(&buf[..n]).is_err() {
+            return total;
+        }
+        total += n as u64;
+    }
+}
+
+/// One connection relayed through the master: its ssh, the two copies, its end. Everything
+/// that can fail without a process is done before the spawn; after it, a failure kills the
+/// guard's whole group and reaps it, and nothing is counted ([`unstarted`]).
 fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
     let spec = &shared.spec;
+    let (mut from, mut to) = (connection.try_clone()?, connection.try_clone()?);
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.args(["-c", GUARD, "sh"])
         .arg(&spec.ssh)
@@ -295,7 +395,8 @@ fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
         .arg("-W")
         .arg(&spec.target)
         .arg(&spec.dest)
-        .env("GRACE", GRACE_TENTHS.to_string());
+        .env("GRACE", GRACE_TENTHS.to_string())
+        .env_remove(super::ADDRESS_ENV);
     let streams = Streams {
         stdin: Stream::Piped,
         stdout: Stream::Piped,
@@ -310,63 +411,97 @@ fn relay(shared: &Arc<Shared>, connection: TcpStream) -> io::Result<()> {
     let (Some(mut input), Some(mut output), Some(errors)) =
         (ssh.stdin.take(), ssh.stdout.take(), ssh.stderr.take())
     else {
-        let _ = ssh.kill();
-        let _ = ssh.wait();
+        kill_group(&mut ssh);
         return Err(io::Error::other("the relay's ssh has no pipes"));
     };
     let id = shared.next.fetch_add(1, Ordering::SeqCst);
     let ssh = Arc::new(Mutex::new(ssh));
-    let (mut from, mut to) = (connection.try_clone()?, connection.try_clone()?);
     lock(&shared.relays).push(Live {
         id,
         connection,
         ssh: ssh.clone(),
     });
+    // What the ssh says, read to its end on a thread of its own.
+    let said = std::thread::Builder::new()
+        .name("sopen-tunnel-said".into())
+        .spawn(move || {
+            let mut text = Vec::new();
+            let _ = errors.take(8192).read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+    let said = match said {
+        Ok(said) => said,
+        Err(e) => return Err(unstarted(shared, id, &ssh, e, None)),
+    };
     // The page's bytes to B; their end ends the ssh's input, and the channel's.
     let up = std::thread::Builder::new()
         .name("sopen-tunnel-up".into())
         .spawn(move || {
-            let _ = io::copy(&mut from, &mut input);
+            pump(&mut from, &mut input);
             drop(input);
         });
-    if let Err(e) = up {
-        return Err(unstarted(shared, id, &ssh, e));
-    }
+    let up = match up {
+        Ok(up) => up,
+        Err(e) => return Err(unstarted(shared, id, &ssh, e, Some(said))),
+    };
     let theirs = shared.clone();
     let mine = ssh.clone();
+    // The started threads go to the down thread, which joins them; a down thread that cannot
+    // start hands them back to be ended here.
+    let started = Arc::new(Mutex::new(Some((said, up))));
+    let handed = started.clone();
     let down = std::thread::Builder::new()
         .name("sopen-tunnel-down".into())
         .spawn(move || {
-            let said = std::thread::spawn(move || {
-                let mut text = Vec::new();
-                let _ = errors.take(8192).read_to_end(&mut text);
-                String::from_utf8_lossy(&text).into_owned()
-            });
-            let back = io::copy(&mut output, &mut to).unwrap_or(0);
+            let back = pump(&mut output, &mut to);
             let _ = to.flush();
             let _ = to.shutdown(Shutdown::Both);
-            let words = said.join().unwrap_or_default();
+            let threads = lock(&handed).take();
+            let words = match threads {
+                Some((said, up)) => {
+                    let _ = up.join();
+                    said.join().unwrap_or_default()
+                }
+                None => String::new(),
+            };
             let status = reap(&mine);
             ended(&theirs, id, back, &words, status);
         });
     match down {
         Ok(_) => Ok(()),
-        Err(e) => Err(unstarted(shared, id, &ssh, e)),
+        Err(e) => {
+            let threads = lock(&started).take();
+            let (said, up) = threads.map_or((None, None), |(s, u)| (Some(s), Some(u)));
+            let e = unstarted(shared, id, &ssh, e, said);
+            if let Some(up) = up {
+                // The connection is shut down and the ssh gone: its copy ends.
+                let _ = up.join();
+            }
+            Err(e)
+        }
     }
 }
 
-/// A relay whose thread did not start: its connection shut down (the other thread ends), its
-/// ssh killed and reaped, out of the list; `e` handed back.
-fn unstarted(shared: &Shared, id: u64, ssh: &Mutex<spawn::Child>, e: io::Error) -> io::Error {
+/// A relay whose thread did not start: its connection shut down (a started copy ends), its
+/// guard's whole group killed and reaped (the ssh and the watcher with it), the `said` thread
+/// joined, out of the list; `e` handed back.
+fn unstarted(
+    shared: &Shared,
+    id: u64,
+    ssh: &Mutex<spawn::Child>,
+    e: io::Error,
+    said: Option<JoinHandle<String>>,
+) -> io::Error {
     let mut relays = lock(&shared.relays);
     for live in relays.iter().filter(|live| live.id == id) {
         let _ = live.connection.shutdown(Shutdown::Both);
     }
     relays.retain(|live| live.id != id);
     drop(relays);
-    let mut ssh = lock(ssh);
-    let _ = ssh.kill();
-    let _ = ssh.wait();
+    kill_group(&mut lock(ssh));
+    if let Some(said) = said {
+        let _ = said.join();
+    }
     shared.changed.notify_all();
     e
 }
@@ -429,13 +564,14 @@ fn failure(
     })
 }
 
-/// The first port of `forward::tunnel_ports(first, …)` at or above 1024 that is free here
-/// ([`bind_private`]), with its listener.
-pub fn bind_free(first: u16, random: impl FnMut(usize) -> u64) -> io::Result<(TcpListener, u16)> {
+/// The first of `forward::tunnel_ports`' random dynamic ports (49152–65535) that is free here
+/// ([`bind_private`]), with its listener — never B's port (16 §6.1).
+pub fn bind_free(random: impl FnMut(usize) -> u64) -> io::Result<(TcpListener, u16)> {
     let mut last = None;
-    for port in crate::forward::tunnel_ports(first, TRIES, random)
+    // `tunnel_ports` puts its first argument first: 0 stands for none and is passed over.
+    for port in crate::forward::tunnel_ports(0, TRIES, random)
         .into_iter()
-        .filter(|&p| p >= 1024)
+        .skip(1)
     {
         match bind_private(port) {
             Ok(listener) => return Ok((listener, port)),

@@ -617,7 +617,11 @@ fn what_b_says() {
         "this sopen opens only this machine's files and addresses on its own loopback (on studio) \
          — sopen --here opens it on this machine"
     );
-    assert!(session::no_browser_through("studio").contains("sopen --here --browser"));
+    assert_eq!(
+        session::no_browser_through("studio"),
+        "--browser does not go through the session to studio, which shows an address only in \
+         sopen's own window — sopen --here --browser opens it on this machine"
+    );
     assert_eq!(
         session::opened_address("http://127.0.0.1:8/", "studio"),
         "opened http://127.0.0.1:8/ on studio"

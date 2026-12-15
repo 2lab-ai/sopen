@@ -20,8 +20,13 @@ pub mod route;
 pub mod tunnel;
 
 /// The child's flag for an address on B's loopback (16 §6.1, hidden): `--here --from-origin
-/// <B> --address -- <scheme>://<host>:<port><path>`.
+/// <B> --address`, the address in [`ADDRESS_ENV`].
 pub const ADDRESS_FLAG: &str = "--address";
+
+/// The variable that hands the address child its address (16 §6.1): the environment, which
+/// only this machine's user (and root) can read — never the command line, which `ps` shows
+/// every user (a `?token=`).
+pub const ADDRESS_ENV: &str = "SOPEN_ORIGIN_ADDRESS";
 
 use anyhow::{bail, Result};
 use std::os::fd::AsFd as _;

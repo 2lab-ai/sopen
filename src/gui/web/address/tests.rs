@@ -1096,6 +1096,11 @@ fn x6_tp4_the_address_windows_page_is_placed_at_its_regions_cells() {
 /// `http://127.0.0.1:18437/app?t=x` shown; its clicked links go to a recording opener (which it
 /// must never call); `said` is what the tunnel says of its last relay.
 fn held_rig(said: Arc<Mutex<Option<String>>>) -> Rig {
+    held_rig_ending(said, Arc::default())
+}
+
+/// [`held_rig`] whose tunnel says the session ended once `ended` is set.
+fn held_rig_ending(said: Arc<Mutex<Option<String>>>, ended: Arc<AtomicBool>) -> Rig {
     let mut r = rig("http://127.0.0.1:49999/app?t=x");
     let win = std::mem::replace(
         &mut r.win,
@@ -1111,8 +1116,9 @@ fn held_rig(said: Arc<Mutex<Option<String>>>) -> Rig {
     r.win = win.held(FromSession {
         dest: "box".into(),
         shown: "http://127.0.0.1:18437/app?…".into(),
-        theirs: "http://127.0.0.1:18437".into(),
+        theirs: "127.0.0.1:18437".into(),
         said: Box::new(move || said.lock().unwrap().clone()),
+        ended: Box::new(move || ended.load(Ordering::SeqCst)),
     });
     r
 }
@@ -1253,4 +1259,57 @@ fn m40_url_an_engine_that_does_not_hold_one_shows_none() {
     assert!(r.opened.lock().unwrap().is_empty());
     fake.set_unheld(None);
     assert_eq!(held_here(), Ok(()));
+}
+
+/// A held window never shows A's tunnel port (`127.0.0.1:49999` here), wherever an address
+/// comes from — an engine's failure naming the address, a link clicked to it, a navigation — and
+/// leaves a longer port that only starts with it as it is; once the tunnel says the session
+/// ended, its line says so, the window open.
+#[test]
+fn m40_url_the_tunnel_port_is_never_shown_and_the_sessions_end_is_said() {
+    let fake = FakeEngine::native();
+    fake.install();
+    let ended: Arc<AtomicBool> = Arc::default();
+    let mut r = held_rig_ending(Arc::default(), ended.clone());
+    r.idle(1);
+    let events = fake.events(0);
+    for (event, line) in [
+        (
+            Event::Failed("not an address: http://127.0.0.1:49999/%zz".into()),
+            "cannot load http://127.0.0.1:18437/app?…: not an address: http://127.0.0.1:18437/%zz \
+             — Cmd/Ctrl+R tries again",
+        ),
+        (
+            Event::Refused {
+                target: "https://127.0.0.1:49999/x".into(),
+                clicked: true,
+            },
+            "https://127.0.0.1:18437/x: not opened — the system browser is not offered for a page \
+             opened from box",
+        ),
+        (
+            Event::Refused {
+                target: "http://127.0.0.1:499990/y".into(),
+                clicked: false,
+            },
+            "http://127.0.0.1:499990/y: a navigation away from http://127.0.0.1:18437, refused",
+        ),
+    ] {
+        events.send(event);
+        r.idle(1);
+        assert!(r.shows(line), "{line}: {:?}", r.texts());
+    }
+    ended.store(true, Ordering::SeqCst);
+    r.idle(1);
+    assert!(
+        r.shows("the session to box has ended — nothing more loads in this window"),
+        "{:?}",
+        r.texts()
+    );
+    for text in r.texts() {
+        assert!(
+            !text.contains("49999") || text.contains("499990"),
+            "the tunnel's port shown: {text}"
+        );
+    }
 }

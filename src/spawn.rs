@@ -215,10 +215,6 @@ mod imp {
             .collect::<io::Result<_>>()?;
 
         let mut actions = Actions::new()?;
-        if let Some(hold) = hold {
-            actions.dup2(hold.as_raw_fd(), 3)?;
-            actions.keep(hold);
-        }
         let mut kept: [Option<OwnedFd>; 3] = [None, None, None];
         let wanted = [streams.stdin, streams.stdout, streams.stderr];
         for (fd, stream) in wanted.into_iter().enumerate() {
@@ -247,6 +243,12 @@ mod imp {
                     actions.keep(child);
                 }
             }
+        }
+        // The hold last: a stream given as descriptor 3 is read by its own action before this one
+        // puts the hold there.
+        if let Some(hold) = hold {
+            actions.dup2(hold.as_raw_fd(), 3)?;
+            actions.keep(hold);
         }
         // SIGPIPE at its default, as std's spawn sets it, and a stop's signals too in a session of
         // its own; nothing blocked, whatever the starting thread blocks (a blocked SIGTERM would

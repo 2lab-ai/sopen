@@ -120,6 +120,8 @@ fn b_reads_an_address_as_the_request_carries_it() {
         ("http://127.0.0.1:8/a\u{3000}b", AddressProblem::Space),
         ("http://127.0.0.1:8/a\u{1b}b", AddressProblem::Control),
         ("http://127.0.0.1:8/a\u{202e}b", AddressProblem::Control),
+        ("http://127.0.0.1:8/a\u{200b}b", AddressProblem::Control),
+        ("http://127.0.0.1:8/\u{feff}", AddressProblem::Control),
         ("http://127.0.0.1:8/a\\b", AddressProblem::Backslash),
         (
             "http://127.0.0.1:8//evil.example/",
@@ -207,7 +209,23 @@ fn every_address_rule_is_refused_by_the_builder_and_the_reader() {
         ),
     ];
     for c in [
-        '\0', '\u{1}', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}', '\u{200e}',
+        '\0',
+        '\u{1}',
+        '\t',
+        '\n',
+        '\r',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{9f}',
+        '\u{200e}',
+        // Format characters (Cf): invisible on a terminal.
+        '\u{ad}',
+        '\u{200b}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{feff}',
+        '\u{e0041}',
     ] {
         cases.push((
             address(Scheme::Http, "127.0.0.1", 8, &format!("/a{c}b")),
@@ -421,4 +439,73 @@ fn an_older_a_answers_the_op_and_b_says_it_is_older() {
     );
     // A file's refusal is A's own sentence, whatever it is.
     assert_eq!(refused_line("studio", &msg, None), msg);
+}
+
+/// The reverse skew (16 §6): every line an older B writes reads on this A as on the older one —
+/// its `hello` and `open` (the older builder's own lines), and a table of lines with an older B's
+/// keys, well-formed or not — the same request, or the same refusal's sentence.
+#[test]
+fn an_older_bs_lines_read_as_they_did() {
+    let olds = [
+        older::Request::Hello,
+        older::Request::Open {
+            paths: vec!["/home/u/a b.txt".into(), "/srv/x".into()],
+            flags: older::Flags {
+                hex: true,
+                gui: true,
+            },
+        },
+        older::Request::Open {
+            paths: vec!["/x".into()],
+            flags: older::Flags::default(),
+        },
+    ];
+    for old in olds {
+        let line = old.to_line().unwrap();
+        let line = line.trim_end_matches('\n').as_bytes();
+        let new = parse_request(line).unwrap();
+        let same = match (&old, &new) {
+            (older::Request::Hello, Request::Hello) => true,
+            (older::Request::Open { paths: a, flags: f }, Request::Open { paths: b, flags: g }) => {
+                a == b && (f.hex, f.gui) == (g.hex, g.gui)
+            }
+            _ => false,
+        };
+        assert!(same, "{old:?} read as {new:?}");
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for op in ["\"hello\"", "\"open\"", "\"exec\"", "1", "null"] {
+        for paths in [
+            "",
+            ",\"paths\":[\"/x\"]",
+            ",\"paths\":[]",
+            ",\"paths\":\"/x\"",
+            ",\"paths\":[\"x\"]",
+        ] {
+            for flags in [
+                "",
+                ",\"flags\":[\"hex\"]",
+                ",\"flags\":[\"app\"]",
+                ",\"flags\":{}",
+            ] {
+                for v in ["\"v\":1,", "\"v\":2,", ""] {
+                    lines.push(format!("{{{v}\"op\":{op}{paths}{flags}}}"));
+                }
+            }
+        }
+    }
+    lines.push("not json".into());
+    lines.push("{\"v\":1,\"op\":\"open\",\"paths\":[\"/a\"],\"env\":{}}".into());
+    for line in &lines {
+        let (old, new) = (
+            older::parse_request(line.as_bytes()),
+            parse_request(line.as_bytes()),
+        );
+        let same = match (&old, &new) {
+            (Ok(a), Ok(b)) => format!("{a:?}") == format!("{b:?}"),
+            (Err(a), Err(b)) => a.to_string() == b.to_string(),
+            _ => false,
+        };
+        assert!(same, "{line}: older {old:?}, this {new:?}");
+    }
 }

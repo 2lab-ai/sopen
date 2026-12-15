@@ -276,13 +276,17 @@ fn wv_a_ats_and_plain_http() {
 
 /// 16 §6.1, owner message 40 item 9 (must-fix 1): a page from a session, held to the tunnel's
 /// origin (`Opened::Held`), reaches nothing else — a second loopback server here, as A's own
-/// would be, sees no connection: not for an image, a stylesheet, an iframe, a `fetch`, a
-/// WebSocket, the hints that connect without a request, a form posted to it, a redirect of the
-/// main frame or of an image to it, a script's `location`, a link on the page. A click on a link
-/// to it is refused and said, and no request reaches it — but WebKit connects first (16 §7's
-/// measured residual: a bare connection). The page's own subresource, `fetch` and WebSocket
-/// reach the origin (the list lets it through). The control: the same page in an address window
-/// (09 §7, no list) gets requests to its second server.
+/// would be, sees no TCP connection and no UDP datagram: not for an image, a stylesheet, an
+/// iframe, a `fetch`, a WebSocket, the hints that connect without a request, a form posted to it,
+/// a redirect of the main frame or of an image to it, a script's `location`, a link on the page,
+/// a script's click on a link to it (refused and said; no preconnect: `held_store`), WebTransport
+/// from the page, a Worker or a subframe (off: `typeof WebTransport` and `typeof
+/// RTCPeerConnection` are `undefined`), XHR, EventSource, `sendBeacon`, `<a ping>`, a CSP
+/// report, `@font-face`, `<object>`, `<embed>`, `<audio>`, a video redirected out, a Worker's
+/// `fetch` and `importScripts`, a SharedWorker's and a service worker's `fetch`; its context
+/// menu has no Share and no Search With. The page's own subresource, `fetch` and WebSocket reach
+/// the origin. The control: the same pages in an address window (09 §7, no list, no switches)
+/// get through to its second server, WebTransport there, Share in its menu.
 #[test]
 fn m40_url_a_held_page_reaches_nothing_but_its_origin() {
     webkit("held");
@@ -1359,6 +1363,64 @@ fn held(mtm: MainThreadMarker) {
         step(&mut view, path, what);
         assert_eq!(outside.accepted(), 0, "{what}: {:?}", outside.log());
     }
+    // WebTransport and WebRTC are off: in the page, a Worker and a subframe; nothing of theirs
+    // reaches the other port, TCP or UDP (QUIC's datagrams counted there).
+    let udp = Udp::bind(o);
+    step(
+        &mut view,
+        "/wt",
+        "WebTransport from the page, a Worker and a subframe",
+    );
+    let reports = |site: &Origin| -> Vec<String> {
+        site.log()
+            .into_iter()
+            .filter(|l| l.starts_with("GET /typeof-"))
+            .collect()
+    };
+    wait(
+        "the page's, the frame's and the Worker's typeof",
+        PATIENCE,
+        || reports(&site).len() >= 3,
+    );
+    spin(2.0, || false);
+    for report in reports(&site) {
+        assert!(
+            report.contains("wt=undefined") && report.contains("pc=undefined"),
+            "{report}"
+        );
+    }
+    assert_eq!(outside.accepted(), 0, "WebTransport: {:?}", outside.log());
+    assert_eq!(udp.count(), 0, "WebTransport's QUIC datagrams");
+    // The vectors a reviewer probed, kept as guards.
+    step(
+        &mut view,
+        "/vectors",
+        "XHR, EventSource, beacons, workers and media",
+    );
+    wait("the workers' scripts", PATIENCE, || {
+        let log = site.log();
+        ["GET /v-worker.js ", "GET /v-shared.js ", "GET /sw.js "]
+            .iter()
+            .all(|want| log.iter().any(|l| l.starts_with(want)))
+    });
+    spin(3.0, || false);
+    assert_eq!(outside.accepted(), 0, "the vectors: {:?}", outside.log());
+    assert_eq!(udp.count(), 0);
+    // No Share and no Search With in its context menu (a link's and an image's).
+    step(&mut view, "/menu", "the menu page");
+    let web = view.web();
+    let held_menus = [
+        context_menu(&rig, &web, 70.0, ""),
+        context_menu(&rig, &web, 210.0, ""),
+    ];
+    for ids in &held_menus {
+        for gone in [
+            "WKMenuItemIdentifierShareMenu",
+            "WKMenuItemIdentifierSearchWeb",
+        ] {
+            assert!(!ids.iter().any(|id| id == gone), "{gone} in {ids:?}");
+        }
+    }
     let bare = outside.accepted();
     let refused: Vec<&Event> = view
         .seen
@@ -1406,12 +1468,46 @@ fn held(mtm: MainThreadMarker) {
         PATIENCE,
         || fresh.log().len() >= 2,
     );
+    let fresh_udp = Udp::bind(fresh.port);
+    let before = fresh.accepted();
+    control.page.load(&format!("{theirs}/wt"));
+    wait("the control's typeof", PATIENCE, || {
+        reports(&control_site).len() >= 3
+    });
+    spin(2.0, || false);
+    let control_reports = reports(&control_site);
+    assert!(
+        control_reports.iter().any(|r| !r.contains("wt=undefined")),
+        "WebTransport is there without the switch: {control_reports:?}"
+    );
     println!(
-        "held: the control (an address window, no list) made {} connections to the second \
-         server: {:?}",
-        fresh.accepted(),
+        "held: the control's WebTransport: {:?}; {} TCP connections, {} UDP datagrams to the \
+         second server",
+        control_reports,
+        fresh.accepted() - before,
+        fresh_udp.count()
+    );
+    let before = fresh.accepted();
+    control.page.load(&format!("{theirs}/vectors"));
+    spin(4.0, || false);
+    println!(
+        "held: the control's vectors: {} connections: {:?}",
+        fresh.accepted() - before,
         fresh.log()
     );
+    control.page.load(&format!("{theirs}/menu"));
+    control.until("the control's menu page", |e| {
+        e.iter().filter(|e| **e == Event::Finished).count() >= 4
+    });
+    spin(0.3, || false);
+    let control_menu = context_menu(&rig, &control.web(), 70.0, "");
+    assert!(
+        control_menu
+            .iter()
+            .any(|id| id == "WKMenuItemIdentifierShareMenu"),
+        "the control's menu has Share: {control_menu:?}"
+    );
+    println!("held: menus held {held_menus:?}; control {control_menu:?}");
     control.page.close();
 }
 
@@ -2090,18 +2186,68 @@ impl Origin {
                             "text/html",
                             "<img src=/to-outside.png>".to_string(),
                         ),
-                        "/redirect" | "/to-outside.png" => {
+                        "/redirect" | "/to-outside.png" | "/to-outside.mp4" => {
                             ("302 Found", "text/plain", String::new())
                         }
+                        "/wt" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<title>wt</title><iframe src=/wt-frame.html></iframe>\
+                                 <script>{}new Worker('/wt-worker.js')</script>",
+                                wt_script("page", other)
+                            ),
+                        ),
+                        "/wt-frame.html" => (
+                            "200 OK",
+                            "text/html",
+                            format!("<script>{}</script>", wt_script("frame", other)),
+                        ),
+                        "/wt-worker.js" => (
+                            "200 OK",
+                            "application/javascript",
+                            wt_script("worker", other),
+                        ),
+                        "/vectors" => ("200 OK", "text/html", vectors(other)),
+                        "/v-worker.js" => (
+                            "200 OK",
+                            "application/javascript",
+                            format!(
+                                "try{{importScripts('{out}/imported.js')}}catch(e){{}}\
+                                 fetch('{out}/worker-fetch').catch(()=>0);"
+                            ),
+                        ),
+                        "/v-shared.js" => (
+                            "200 OK",
+                            "application/javascript",
+                            format!("fetch('{out}/shared-fetch').catch(()=>0);"),
+                        ),
+                        "/sw.js" => (
+                            "200 OK",
+                            "application/javascript",
+                            format!(
+                                "self.addEventListener('install',e=>{{\
+                                 fetch('{out}/sw-install').catch(()=>0);self.skipWaiting()}});\
+                                 self.addEventListener('activate',e=>{{\
+                                 fetch('{out}/sw-activate').catch(()=>0)}});"
+                            ),
+                        ),
+                        "/menu" => ("200 OK", "text/html", MENU_PAGE.to_string()),
                         _ => ("200 OK", "text/css", String::new()),
                     };
                     let location = match status {
                         "302 Found" => format!("Location: {out}/redirected\r\n"),
                         _ => String::new(),
                     };
+                    let policy = match path.as_str() {
+                        "/vectors" => format!(
+                            "Content-Security-Policy: img-src 'self'; report-uri {out}/csp-report\r\n"
+                        ),
+                        _ => String::new(),
+                    };
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{location}\
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{location}{policy}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -2113,6 +2259,64 @@ impl Origin {
 
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+}
+
+/// A script that reports `typeof WebTransport` and `typeof RTCPeerConnection` to the origin
+/// (`/typeof-<from>?wt=…&pc=…`) and opens a WebTransport session to the other port.
+fn wt_script(from: &str, other: u16) -> String {
+    format!(
+        "fetch('/typeof-{from}?wt='+typeof WebTransport+'&pc='+\
+         (typeof RTCPeerConnection));\
+         try{{new WebTransport('https://127.0.0.1:{other}/wt-{from}')}}catch(e){{}}"
+    )
+}
+
+/// The page of the vectors a reviewer probed, each at the other port.
+fn vectors(other: u16) -> String {
+    let out = format!("http://127.0.0.1:{other}");
+    format!(
+        "<title>vectors</title>\
+         <style>@font-face{{font-family:f;src:url({out}/font.woff)}}body{{font-family:f}}</style>\
+         <img src='{out}/csp-img.png'>\
+         <object data='{out}/object'></object><embed src='{out}/embed'>\
+         <audio src='{out}/audio.mp3' autoplay></audio>\
+         <video src=/to-outside.mp4 autoplay muted></video>\
+         <a id=ping href=/self ping='{out}/ping'>p</a>\
+         <script>\
+         let x=new XMLHttpRequest();x.open('GET','{out}/xhr');x.send();\
+         try{{new EventSource('{out}/es')}}catch(e){{}}\
+         try{{navigator.sendBeacon('{out}/beacon','x')}}catch(e){{}}\
+         new Worker('/v-worker.js');\
+         try{{new SharedWorker('/v-shared.js')}}catch(e){{}}\
+         try{{navigator.serviceWorker.register('/sw.js')}}catch(e){{}}\
+         let s=document.createElement('script');s.src='{out}/script.js';document.body.append(s);\
+         setTimeout(()=>document.getElementById('ping').click(),1500);\
+         </script>"
+    )
+}
+
+/// A UDP socket on 127.0.0.1 at `port`, counting the datagrams it gets.
+struct Udp {
+    count: Arc<AtomicUsize>,
+}
+
+impl Udp {
+    fn bind(port: u16) -> Self {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while socket.recv(&mut buf).is_ok() {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Udp { count }
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
     }
 }
 

@@ -76,7 +76,7 @@ struct Cli {
     /// [user@]host:path, a local path, or an http(s):// address
     #[arg(
         value_name = "SOURCE",
-        required_unless_present_any = ["selftest_audio", "raise_window", "fkeys_watchdog"]
+        required_unless_present_any = ["selftest_audio", "raise_window", "fkeys_watchdog", "address"]
     )]
     source: Option<String>,
     /// Open on HOST's screen instead of this machine's (sopen runs on HOST, over ssh); origin:
@@ -175,9 +175,14 @@ struct Cli {
     )]
     from_origin: Option<String>,
     /// Internal (`sopen B`'s child for an address on B's loopback, `.prd/16-sopen-ssh.md`
-    /// §6.1): with --from-origin, SOURCE is that address, shown in sopen's address window through
-    /// a tunnel over the session's master, held to the tunnel.
-    #[arg(long, hide = true, requires = "from_origin", conflicts_with_all = ["hex", "gui"])]
+    /// §6.1): with --from-origin and no SOURCE, the address in SOPEN_ORIGIN_ADDRESS is shown in
+    /// sopen's address window through a tunnel over the session's master, held to the tunnel.
+    #[arg(
+        long,
+        hide = true,
+        requires = "from_origin",
+        conflicts_with_all = ["source", "hex", "gui"]
+    )]
     address: bool,
     /// Internal: the holder's state folder (with --fkeys-watchdog).
     #[arg(
@@ -367,7 +372,7 @@ fn main() -> ExitCode {
             if let Some(dest) = &cli.from_origin {
                 let source = cli.source.as_deref().unwrap_or_default();
                 if cli.address {
-                    return from_origin_address(dest, source, dirs);
+                    return from_origin_address(dest, dirs);
                 }
                 from_origin(dest, source)?;
             }
@@ -458,15 +463,20 @@ fn from_origin(dest: &str, source: &str) -> Result<()> {
 /// the session's master ([`sopen::origin::tunnel`]), and the address window on it, held to the
 /// tunnel's origin; the window closed, the tunnel closes, exit 0. No display, or an engine that
 /// does not hold such a page: exit 1, never another route (not the system browser).
-fn from_origin_address(dest: &str, source: &str, dirs: &Dirs) -> Result<u8> {
+fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
     use gui::web::address::{self, FromSession};
     use sopen::origin::tunnel::{Spec, Tunnel};
     let control = std::env::var_os(sopen::origin::handler::CONTROL_ENV).map(PathBuf::from);
-    sopen::origin::begin_from_origin(dest, control)?;
-    let address = match origin_proto::address::parse(source) {
-        Some(Ok(address)) if address.url() == source => address,
+    sopen::origin::begin_from_origin(dest, control.clone())?;
+    // The address comes in the environment, which only this machine's user (and root) can read
+    // — never in the command line, which `ps` shows every user (a `?token=`).
+    let given = std::env::var(sopen::origin::ADDRESS_ENV).unwrap_or_default();
+    let address = match origin_proto::address::parse(&given) {
+        Some(Ok(address)) if address.url() == given => address,
         _ => bail!(Usage(format!(
-            "--from-origin {dest} --address opens an address on {dest}'s own loopback              (http://127.0.0.1:PORT/…)"
+            "--from-origin {dest} --address opens an address on {dest}'s own loopback, given in \
+             {} (http://127.0.0.1:PORT/…)",
+            sopen::origin::ADDRESS_ENV
         ))),
     };
     let spec = Spec {
@@ -474,15 +484,17 @@ fn from_origin_address(dest: &str, source: &str, dirs: &Dirs) -> Result<u8> {
         connection: remote::connection_args(dest, &dirs.state)?,
         dest: dest.to_string(),
         target: address.forward_target(),
+        // `begin_from_origin` took it: set and absolute.
+        control: control.unwrap_or_default(),
     };
     if tunnel_only() {
-        return tunnel_alone(spec, address.port);
+        return tunnel_alone(spec);
     }
     window_here(gui::display_available())?;
     address::held_here().map_err(|why| {
         anyhow::anyhow!("{why}: a page from {dest} opens only in sopen's own window")
     })?;
-    let tunnel = Tunnel::open(spec, address.port).context("the tunnel")?;
+    let tunnel = Tunnel::open(spec).context("the tunnel")?;
     let scheme = address.scheme.word();
     let view = format!("{scheme}://127.0.0.1:{}{}", tunnel.port(), address.path);
     let url = match sopen::url::parse(&view) {
@@ -492,8 +504,9 @@ fn from_origin_address(dest: &str, source: &str, dirs: &Dirs) -> Result<u8> {
     let from = FromSession {
         dest: dest.to_string(),
         shown: address.shown(),
-        theirs: format!("{scheme}://{}:{}", address.host, address.port),
+        theirs: format!("{}:{}", address.host, address.port),
         said: Box::new(tunnel.teller()),
+        ended: Box::new(tunnel.ender()),
     };
     sopen::debug!(
         "{} through the tunnel on port {}",
@@ -515,9 +528,9 @@ fn tunnel_only() -> bool {
 /// then held until the input ends — each line of it asks what the relays said last, answered
 /// `sopen-test-tunnel-said <line>` (or `none`); the tunnel closed, `sopen-test-tunnel-closed`,
 /// exit 0.
-fn tunnel_alone(spec: sopen::origin::tunnel::Spec, first: u16) -> Result<u8> {
+fn tunnel_alone(spec: sopen::origin::tunnel::Spec) -> Result<u8> {
     use std::io::BufRead as _;
-    let mut tunnel = sopen::origin::tunnel::Tunnel::open(spec, first).context("the tunnel")?;
+    let mut tunnel = sopen::origin::tunnel::Tunnel::open(spec).context("the tunnel")?;
     let mut out = std::io::stdout();
     sopen::url::write_cue(&mut out, &format!("sopen-test-tunnel {}", tunnel.port()));
     for line in std::io::stdin().lock().lines() {

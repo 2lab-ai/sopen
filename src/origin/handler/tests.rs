@@ -85,6 +85,7 @@ fn fixture(dest: &str) -> Fixture {
             "#!/bin/sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}/rec/'$$.argv\n\
              printf '%s' \"${CONTROL_ENV}\" > '{d}/rec/'$$.env\n\
+             printf '%s' \"$SOPEN_ORIGIN_ADDRESS\" > '{d}/rec/'$$.addr\n\
              printf '%s %s' $$ \"$(ps -o pgid= -p $$ | tr -d ' ')\" > '{d}/rec/'$$.session\n\
              : > '{d}/rec/'$$.done\n\
              echo \"private: {d}/state\"\n\
@@ -390,16 +391,16 @@ fn m40_url_an_address_is_one_child() {
     asked.end();
     let records = f.records(1);
     let (argv, env, own) = &records[0];
+    assert_eq!(argv, &["--here", "--from-origin", "me@box", "--address"]);
+    // The address in the environment, never in the command line (`ps` shows that to everyone).
+    let pid = std::fs::read_dir(f.dir().join("rec"))
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "addr"))
+        .unwrap();
     assert_eq!(
-        argv,
-        &[
-            "--here",
-            "--from-origin",
-            "me@box",
-            "--address",
-            "--",
-            "http://127.0.0.1:18437/a?b"
-        ]
+        std::fs::read_to_string(pid).unwrap(),
+        "http://127.0.0.1:18437/a?b"
     );
     assert_eq!(env, "/s/cm-ctl");
     assert!(own, "the child runs in a session of its own");

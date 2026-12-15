@@ -7902,7 +7902,8 @@ impl AddressChild {
             ),
         );
         let mut cmd = sopen_command(home);
-        cmd.args(["--here", "--from-origin", "b", "--address", "--", address])
+        cmd.args(["--here", "--from-origin", "b", "--address"])
+            .env("SOPEN_ORIGIN_ADDRESS", address)
             .env("PATH", format!("{}:{}", bin.display(), sshd.path))
             .env("SOPEN_ORIGIN_CONTROL", sshd.control())
             .env("SOPEN_TEST_TUNNEL_ONLY", "1")
@@ -8033,7 +8034,7 @@ fn m40_url_the_tunnel_relays_through_the_master_and_dies_with_the_window() {
         tmp.path(),
         &format!("http://127.0.0.1:{}/app?x=1", page.port),
     );
-    // B's port is taken here (its own server listens on it): the next, a dynamic one.
+    // Never B's port: a random dynamic one.
     assert_ne!(child.port, page.port);
     assert!(child.port >= 49152, "{}", child.port);
     let back = through(child.port, "/app?x=1");
@@ -8153,7 +8154,17 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         Err(_) => eprintln!("skipping the refused forwarding: no IPv6 loopback here"),
     }
 
-    // The master gone (key authentication still there): the next load fails, no new connection.
+    // The master ends while a tunnel is up (bar 3: nothing left on A after `sopen B` ends): the
+    // child goes on (its window stays), the tunnel's listener closes within seconds and the
+    // relays' last word is the session's end — no new connection, no login.
+    let third = tempfile::tempdir().unwrap();
+    let mut child = AddressChild::start(
+        &sshd,
+        third.path(),
+        &format!("http://127.0.0.1:{}/", page.port),
+    );
+    let port = child.port;
+    assert!(through(port, "/").contains("page-from-b /"));
     let exit = sshd
         .ssh()
         .arg("-S")
@@ -8163,17 +8174,47 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
         .status()
         .unwrap();
     assert!(exit.success());
-    let third = tempfile::tempdir().unwrap();
-    let mut child = AddressChild::start(
-        &sshd,
-        third.path(),
-        &format!("http://127.0.0.1:{}/", page.port),
+    let ended = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(
+            ended.elapsed() < std::time::Duration::from_secs(10),
+            "the tunnel's port still answers"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        child
+            .child
+            .0
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none(),
+        "the child (its window) goes on"
     );
-    assert_eq!(through(child.port, "/"), "", "nothing came back");
-    assert_eq!(child.said_failure(), "the session to b has ended");
+    assert_eq!(child.said(), "the session to b has ended");
     let (_, status) = child.close();
     assert!(status.success());
     relays_gone(third.path());
+    // With the master gone already, no tunnel is opened at all.
+    let fourth = tempfile::tempdir().unwrap();
+    let mut cmd = sopen_command(fourth.path());
+    cmd.args(["--here", "--from-origin", "b", "--address"])
+        .env(
+            "SOPEN_ORIGIN_ADDRESS",
+            format!("http://127.0.0.1:{}/", page.port),
+        )
+        .env("PATH", &sshd.path)
+        .env("SOPEN_ORIGIN_CONTROL", sshd.control())
+        .env("SOPEN_TEST_TUNNEL_ONLY", "1");
+    let out = finished(cmd, "the address child, the master gone");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("the session to b has ended"),
+        "{}",
+        text(&out.stderr)
+    );
     assert_eq!(sshd.seen(), before, "no connection, no login");
 }
 
@@ -8187,60 +8228,29 @@ fn m40_url_a_killed_child_leaves_nothing_and_failures_are_said() {
 )]
 fn m40_url_the_address_child_takes_only_bs_loopback() {
     let tmp = tempfile::tempdir().unwrap();
-    for (args, code) in [
-        (vec!["--here", "--address", "--", "http://127.0.0.1:8/"], 2),
+    let child = ["--here", "--from-origin", "b", "--address"];
+    for (args, address, code) in [
+        (vec!["--here", "--address"], Some("http://127.0.0.1:8/"), 2),
+        (child.to_vec(), Some("http://example.com:80/"), 2),
+        (child.to_vec(), Some("http://127.0.0.1/"), 2),
+        (child.to_vec(), Some("http://u@127.0.0.1:8/"), 2),
+        (child.to_vec(), Some("b:/x"), 2),
+        (child.to_vec(), None, 2),
+        // Never in the command line (`ps` shows it to every user): SOURCE beside it is refused.
         (
-            vec![
-                "--here",
-                "--from-origin",
-                "b",
-                "--address",
-                "--",
-                "http://example.com:80/",
-            ],
+            [&child[..], &["--", "http://127.0.0.1:8/"]].concat(),
+            Some("http://127.0.0.1:8/"),
             2,
         ),
         (
-            vec![
-                "--here",
-                "--from-origin",
-                "b",
-                "--address",
-                "--",
-                "http://127.0.0.1/",
-            ],
-            2,
-        ),
-        (
-            vec![
-                "--here",
-                "--from-origin",
-                "b",
-                "--address",
-                "--",
-                "http://u@127.0.0.1:8/",
-            ],
-            2,
-        ),
-        (
-            vec!["--here", "--from-origin", "b", "--address", "--", "b:/x"],
-            2,
-        ),
-        (
-            vec![
-                "--here",
-                "--from-origin",
-                "b",
-                "--address",
-                "--hex",
-                "--",
-                "http://127.0.0.1:8/",
-            ],
+            [&child[..], &["--hex"]].concat(),
+            Some("http://127.0.0.1:8/"),
             2,
         ),
         // The file child still takes no address (review round 1's rule).
         (
             vec!["--here", "--from-origin", "b", "--", "http://127.0.0.1:8/"],
+            None,
             2,
         ),
     ] {
@@ -8249,14 +8259,26 @@ fn m40_url_the_address_child_takes_only_bs_loopback() {
             .env("PATH", "/nonexistent")
             .env("SOPEN_ORIGIN_CONTROL", "/s/ctl")
             .env("SOPEN_TEST_TUNNEL_ONLY", "1");
+        match address {
+            Some(address) => cmd.env("SOPEN_ORIGIN_ADDRESS", address),
+            None => cmd.env_remove("SOPEN_ORIGIN_ADDRESS"),
+        };
         let out = finished(cmd, "address child");
         assert_eq!(
             out.status.code(),
             Some(code),
-            "{args:?}: {}",
+            "{args:?} {address:?}: {}",
             text(&out.stderr)
         );
         assert_eq!(text(&out.stdout), "", "{args:?}: no tunnel");
+        if args == child && address.is_none() {
+            // The whole sentence: no stray run of spaces in it.
+            assert_eq!(
+                text(&out.stderr),
+                "sopen: --from-origin b --address opens an address on b's own loopback, given in \
+                 SOPEN_ORIGIN_ADDRESS (http://127.0.0.1:PORT/…)\n"
+            );
+        }
     }
 }
 
