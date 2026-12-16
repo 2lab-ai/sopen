@@ -3050,16 +3050,25 @@ fn m40_url_a_held_pages_probed_vectors_reach_nothing() {
     let mut view = Shown::held(&engine, &rig.own, Contain::ALL);
     view.place(300.0, 200.0, 1.0);
     rig.step(&mut view, "/vectors");
-    // The workers and the service worker are up, the service worker controls the page (its
-    // fetch handler ran for `/controlled`) and the ping's link was followed (`/self`): their
-    // requests out were made.
+    // The workers and the service worker are up, the service worker controls the page — the
+    // page asks `/controlled` only once `navigator.serviceWorker.controller` is set, saying so,
+    // and the service worker's fetch handler answers it by asking `/by-sw` (which nothing else
+    // asks) — and the ping's link was followed (`/self`): their requests out were made.
     rig.wait_own(&[
         "GET /v-worker.js ",
         "GET /v-shared.js ",
         "GET /sw.js ",
-        "GET /controlled ",
+        "GET /by-sw?controller=yes ",
         "GET /self ",
     ]);
+    assert!(
+        !rig.site
+            .log()
+            .iter()
+            .any(|l| l.starts_with("GET /controlled")),
+        "the page's /controlled went through its service worker: {:?}",
+        rig.site.log()
+    );
     std::thread::sleep(Duration::from_millis(4000));
     println!(
         "held: the origin's log for the vectors {:?}",
@@ -3367,8 +3376,9 @@ fn m40_url_the_windows_close_leaves_the_port_to_nothing() {
 /// 16 §6.1 (must-fix 3, round 1): the window's close waits for the GTK thread's word that the
 /// view is sealed however long the thread is busy — never giving up after a while and going on
 /// unsealed, which would let the tunnel's listener go while the page still reaches its port.
-/// The GTK thread stalled 3.5 s (a stand-in for any stall), the close returns only after it,
-/// the view sealed; the page's server, kept listening, sees nothing from then on. (With round
+/// The GTK thread stalled 3.5 s (a stand-in for any stall; the close asked once the stall has
+/// begun), the close returns only after the stall is over, the view sealed; the page's server,
+/// kept listening, sees nothing from then on. (With round
 /// 0's 2 s limit the close returned after 2 s unsealed, and the page reached its port in the
 /// next second and a half.)
 #[test]
@@ -3384,40 +3394,51 @@ fn m40_url_a_close_waits_for_a_stalled_gtk_thread() {
     view.finished();
     origin.wait_pollers();
     let seals = SEALS.load(Ordering::SeqCst);
-    let stall = Duration::from_millis(3500);
+    // The stall says when it has begun and marks its end, so the test asks about order, not
+    // time: a descheduled test thread fails no correct build.
+    let (begun, begins) = mpsc::channel();
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let end = ended.clone();
     assert!(post(
         view.view.api,
         &view.view.tx,
         Cmd::Probe(
             view.view.key,
-            Box::new(move |_, _| std::thread::sleep(stall))
+            Box::new(move |_, _| {
+                let _ = begun.send(());
+                std::thread::sleep(Duration::from_millis(3500));
+                end.store(true, Ordering::SeqCst);
+            })
         ),
     ));
-    std::thread::sleep(Duration::from_millis(100));
+    begins
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the GTK thread's stall begins");
     let at = Instant::now();
     view.view.close();
     let took = at.elapsed();
-    let sealed = SEALS.load(Ordering::SeqCst) - seals;
+    let (stall_over, sealed) = (
+        ended.load(Ordering::SeqCst),
+        SEALS.load(Ordering::SeqCst) - seals,
+    );
     let before = origin.accepted();
     std::thread::sleep(Duration::from_millis(3000));
     let after = origin.accepted() - before;
     println!(
-        "close with a stalled GTK thread: returned after {took:?}, sealed {sealed}; {after} \
-         connections to the page's port in the 3 s after it"
+        "close with a stalled GTK thread: returned after {took:?}, the stall over {stall_over}, \
+         sealed {sealed}; {after} connections to the page's port in the 3 s after it"
     );
     assert_eq!(after, 0, "the closed page reaches its port no more");
+    assert!(stall_over, "the close returned only after the stall");
     assert_eq!(sealed, 1, "sealed when the close returned");
-    assert!(
-        took >= stall - Duration::from_millis(200),
-        "the close waited for the stall: {took:?}"
-    );
 }
 
 /// 16 §6.1 (must-fix 3): a sealed page that tries to load by itself loads nothing — its script's
-/// `location`, `location.reload()` and a click on a link of its own origin are refused by the
-/// policy (said), and a load and a reload that reach the GTK thread directly, past the view's
-/// own refusal, do nothing: its server is asked nothing more. The control, unsealed, follows
-/// its script's `location`.
+/// `location.reload()` (a navigation to its own address), its `location` and a click on a link
+/// of its own origin are each refused by the policy and said, and a load and a reload that reach
+/// the GTK thread directly, past the view's own refusal, do nothing: its server is asked nothing
+/// more. The control, unsealed, follows its script's reload (the page asked again) and
+/// `location`.
 #[test]
 fn m40_url_a_sealed_page_navigates_nowhere() {
     let Some((_turn, engine)) = turn("m40_url_a_sealed_page_navigates_nowhere") else {
@@ -3425,12 +3446,14 @@ fn m40_url_a_sealed_page_navigates_nowhere() {
     };
     for sealing in [true, false] {
         let site = Site2::at("127.0.0.1:0", |path, _| match path {
+            // Its script reloads it once, then goes to `/nav-next`, then clicks `/nav-click`.
             "/nav" => Answer::page(
                 "<title>nav</title><script>\
-                 setTimeout(()=>{location.href='/nav-next'},3000);\
-                 setTimeout(()=>location.reload(),3300);\
+                 if(!sessionStorage.getItem('r')){sessionStorage.setItem('r','1');\
+                 setTimeout(()=>location.reload(),3000)}\
+                 setTimeout(()=>{location.href='/nav-next'},3600);\
                  setTimeout(()=>{let a=document.createElement('a');a.href='/nav-click';\
-                 a.click()},3600)</script>",
+                 a.click()},4200)</script>",
             ),
             _ => Answer::page("<title>next</title>"),
         });
@@ -3440,11 +3463,17 @@ fn m40_url_a_sealed_page_navigates_nowhere() {
         view.view.load(&format!("{own}/nav"));
         view.finished();
         if !sealing {
-            let went = spin(10.0, || {
-                site.log().iter().any(|l| l.starts_with("GET /nav-next "))
+            let went = spin(15.0, || {
+                let log = site.log();
+                log.iter().filter(|l| l.starts_with("GET /nav ")).count() >= 2
+                    && log.iter().any(|l| l.starts_with("GET /nav-next "))
             });
             println!("navigates: the control's log {:?}", site.log());
-            assert!(went, "the control follows its script's location");
+            assert!(
+                went,
+                "the control follows its script's reload and location: {:?}",
+                site.log()
+            );
             view.view.close();
             continue;
         }
@@ -3457,7 +3486,7 @@ fn m40_url_a_sealed_page_navigates_nowhere() {
         let (api, tx, key) = (view.view.api, view.view.tx.clone(), view.view.key);
         assert!(post(api, &tx, Cmd::Load(key, format!("{own}/nav-load"))));
         assert!(post(api, &tx, Cmd::Reload(key)));
-        std::thread::sleep(Duration::from_millis(5000));
+        std::thread::sleep(Duration::from_millis(6000));
         view.drain();
         println!(
             "navigates: sealed, the server's log {:?}; said {:?}",
@@ -3470,7 +3499,8 @@ fn m40_url_a_sealed_page_navigates_nowhere() {
             "nothing more asked: {:?}",
             site.log()
         );
-        for target in ["/nav-next", "/nav-click"] {
+        // The script's reload is a navigation to the page's own address, refused and said.
+        for target in ["/nav", "/nav-next", "/nav-click"] {
             let target = format!("{own}{target}");
             assert!(
                 view.seen
@@ -3883,7 +3913,8 @@ fn held_page(path: &str, p: u16, o: u16) -> Answer {
              self.addEventListener('activate',e=>{{\
              fetch('{out}/sw-activate').catch(()=>0);e.waitUntil(self.clients.claim())}});\
              self.addEventListener('fetch',e=>{{e.waitUntil(fetch('{out}/sw-fetch')\
-             .catch(()=>0))}});"
+             .catch(()=>0));let u=new URL(e.request.url);\
+             if(u.pathname=='/controlled')e.respondWith(fetch('/by-sw'+u.search))}});"
         )),
         "/hls.m3u8" => Answer {
             kind: "application/vnd.apple.mpegurl",
@@ -3939,8 +3970,9 @@ fn vectors(other: u16) -> String {
          new Worker('/v-worker.js');\
          try{{new SharedWorker('/v-shared.js')}}catch(e){{}}\
          try{{navigator.serviceWorker.register('/sw.js');\
-         navigator.serviceWorker.ready.then(()=>setTimeout(()=>fetch('/controlled')\
-         .catch(()=>0),500))}}catch(e){{}}\
+         navigator.serviceWorker.ready.then(()=>{{let go=()=>navigator.serviceWorker.controller?\
+         fetch('/controlled?controller=yes').catch(()=>0):setTimeout(go,100);go()}})}}\
+         catch(e){{}}\
          let s=document.createElement('script');s.src='{out}/script.js';document.body.append(s);\
          setTimeout(()=>document.getElementById('ping').click(),1500);\
          </script>"
@@ -4127,8 +4159,9 @@ impl Site2 {
 
 /// The page's server of the seal's tests, on 127.0.0.1: `/page` polls `/poll` and opens a
 /// WebSocket (`/ws`, answered and closed), a Worker polling `/w-poll`, a SharedWorker polling
-/// `/s-poll` and a service worker (`/sw.js`: it polls `/sw-poll`, passes the page's fetches on,
-/// and the page asks it to update every 500 ms).
+/// `/s-poll` and a service worker (`/sw.js`: it polls `/sw-poll` — the poll the tests wait for
+/// — and the page asks it to update every 500 ms; its fetch handler, passing on the fetches of a
+/// page it controls, is not asserted to run here).
 struct SwOrigin {
     port: u16,
     server: Site2,

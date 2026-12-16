@@ -405,14 +405,16 @@ and checked again (A never trusts B's check), its port written; anything else ex
     connections in the 3 s that began 1 s after the seal, with both layers and with either
     alone, the filter or the proxy; unsealed, the pollers went on (asserted more than 0; 70–72
     in our runs; `m40_url_a_sealed_view_reaches_its_origin_no_more`, RED without the seal). A
-    sealed page's own `location`, `location.reload()` and click on a link of its origin, and a
-    load and a reload sent straight to the GTK thread, asked its server nothing
-    (`m40_url_a_sealed_page_navigates_nowhere`; unsealed, its `location` was followed). The
+    sealed page's own `location.reload()`, `location` and click on a link of its origin, each
+    refused and said, and a load and a reload sent straight to the GTK thread, asked its server
+    nothing (`m40_url_a_sealed_page_navigates_nowhere`; unsealed, its reload and `location` were
+    followed). The
     close: sealed as it closes, the page's server — kept listening — saw 0 connections in the
     3 s after the close; with the close's seal taken away (a test hook), the closed view's
     service worker went on reaching it (asserted more than 0; 15 in our runs;
     `m40_url_the_windows_close_leaves_the_port_to_nothing`, RED without the seal); with the GTK
-    thread stalled 3.5 s the close returned only after the stall, sealed, and nothing reached
+    thread stalled 3.5 s, the close asked once the stall had begun returned only after the stall
+    was over, sealed, and nothing reached
     the port after it (`m40_url_a_close_waits_for_a_stalled_gtk_thread`; with round 0's 2 s
     limit the close returned at 2 s unsealed and the page reached its port, RED). On Linux the
     tunnel's own sockets on the port — TIME_WAIT, the listener bound without `SO_REUSEADDR` —
@@ -538,7 +540,8 @@ and checked again (A never trusts B's check), its port written; anything else ex
   `location`; XHR, EventSource, `sendBeacon`, `<a ping>`, a CSP report, `@font-face`,
   `<object>`, `<embed>`, a script, `preload` and `modulepreload` hints, a Worker's `fetch` and
   `importScripts`, a SharedWorker's `fetch`, a service worker's install, activation and fetch
-  handler (with the service worker controlling the page, asserted), a preconnect hint (its bare
+  handler (the page controlled by it — the page reports `navigator.serviceWorker.controller` set —
+  and its handler answering the page's request itself, both asserted), a preconnect hint (its bare
   connection). A form posted out and a script's `location` in the main frame are refused by the
   policy before any request and said; in the control they reached the other server in some runs,
   not all (an address window holds its main frame at its main resource, after the request can
