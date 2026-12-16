@@ -1240,9 +1240,9 @@ fn m40_url_a_page_from_a_session_is_held_and_hands_nothing_off() {
     }
 }
 
-/// An engine that does not hold a page from a session to its tunnel (WebKitGTK until measured)
-/// shows none: `held_here` says why, and a window asked for one makes no view — its run fails,
-/// never the system browser.
+/// An engine that does not hold a page from a session to its tunnel (one lacking a piece of its
+/// containment) shows none: `held_here` says why, and a window asked for one makes no view — its
+/// run fails, never the system browser.
 #[test]
 fn m40_url_an_engine_that_does_not_hold_one_shows_none() {
     let fake = FakeEngine::native();

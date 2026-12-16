@@ -282,6 +282,47 @@ pub trait View {
 /// F2 is off in file views on every engine.
 pub const PASSED: &[&str] = &[];
 
+/// The rule list a held view gets at its session's end, on both engines: everything blocked
+/// (16 §6.1).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SEALED_RULES: &str = r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#;
+
+/// [`SEALED_RULES`]'s name in the store.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SEALED_ID: &str = "sopen-held-sealed";
+
+/// A held view's rule list for the tunnel's origin — its `scheme`, `host` and `port` as an
+/// engine read them from the address (`http://127.0.0.1:<port>`, or `https`) — and its
+/// identifier, the same WebKit content-blocker JSON on both engines: everything blocked, then
+/// that origin — WebKit writes the port of a tunnel's address in every URL (never the scheme's
+/// own: the tunnel's port is at least 1024) and a `/` after it, which the filter takes, so
+/// `:<port>0` and `:<port>@other` do not match — its WebSocket (`ws:` for `http`, `wss:` for
+/// `https`, the same host and port: a dev server's reload), `data:` and `blob:` let through.
+/// `None` for any other origin.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn held_list(scheme: &str, host: &str, port: Option<u16>) -> Option<(String, String)> {
+    let ws = match scheme {
+        "http" => "ws",
+        "https" => "wss",
+        _ => return None,
+    };
+    let port = port.filter(|&p| p >= 1024)?;
+    if host != "127.0.0.1" {
+        return None;
+    }
+    let host = host.replace('.', "\\\\.");
+    let json = format!(
+        r#"[
+{{"trigger":{{"url-filter":".*"}},"action":{{"type":"block"}}}},
+{{"trigger":{{"url-filter":"^{scheme}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^{ws}://{host}:{port}/"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^data:"}},"action":{{"type":"ignore-previous-rules"}}}},
+{{"trigger":{{"url-filter":"^blob:"}},"action":{{"type":"ignore-previous-rules"}}}}
+]"#
+    );
+    Some((format!("sopen-held-{scheme}-{port}"), json))
+}
+
 /// Whether F2 may turn a file view's scripts on with `engine` (§3.3): `Err` with the line it
 /// says when not.
 pub fn scripts_available(engine: &dyn Engine) -> Result<(), String> {
