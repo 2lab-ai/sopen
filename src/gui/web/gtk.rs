@@ -73,19 +73,20 @@
 //!   is refused before WebKit sees it. A response the engine cannot show is refused, never
 //!   downloaded, and a download that starts anyway is cancelled.
 //! - **A page from a session** (16 §6.1, §7; [`Scope::Held`]): an address window's view on the
-//!   tunnel's origin, held to it three ways (measured, WebKitGTK 2.54.3): its own filter
-//!   ([`held_rules`], every URL blocked but the origin, its WebSocket, `data:` and `blob:`) and
-//!   its own proxy ([`held_proxy`]: every connection to [`DEAD_PROXY`] but the tunnel's
-//!   `127.0.0.1:<port>`) — each alone holds the page's outside requests, and the proxy alone the
-//!   bare connection of a click out too — and every frame's navigation kept to the origin by the
-//!   policy, the main frame's held as for an address window, the commit's check behind it. WebTransport and the
-//!   WebRTC setting are off and read back off before the view is made ([`held_settings`]); this
-//!   WebKitGTK's feature switches, GLib's resolver keeping only the tunnel's port off the dead
-//!   proxy and a display on which the web process gets a network of its own are checked first
-//!   ([`held_pieces`]), else no page from a session is shown. At the
-//!   session's end, and as it closes, the view is sealed ([`seal`]): every navigation refused, a
-//!   load or reload refused, what is loading stopped, a block-everything filter added and every
-//!   connection of its context sent to the dead proxy.
+//!   tunnel's origin, held to it three ways (asserted, WebKitGTK 2.54.3 and 2.52.6): its own
+//!   filter ([`held_rules`], every URL blocked but the origin, its WebSocket, `data:` and
+//!   `blob:`) and its own proxy ([`held_proxy`]: every connection to [`DEAD_PROXY`] but the
+//!   tunnel's `127.0.0.1:<port>`) — each alone holds the page's outside requests, and the proxy
+//!   alone the bare connection of a click out too — and every frame's navigation kept to the
+//!   origin by the policy, the main frame's held as for an address window, the commit's check
+//!   behind it. WebTransport and the WebRTC setting are off and read back off before the view is
+//!   made ([`held_settings`]); this WebKitGTK's feature switches, GLib's resolver keeping only
+//!   the tunnel's port off the dead proxy and a display on which the web process gets a network
+//!   of its own are checked first ([`held_pieces`]), else no page from a session is shown. At
+//!   the session's end, and as it closes, the view is sealed ([`seal`]): every navigation
+//!   refused, a load or reload refused, what is loading stopped, a block-everything filter added
+//!   and every connection of its context sent to the dead proxy; the close goes on only once the
+//!   GTK thread has sealed it ([`GtkView::seal_and_wait`]).
 
 mod api;
 #[cfg(test)]
@@ -379,7 +380,8 @@ impl Engine for WebKitGtk {
     }
 
     /// Held by its filter, its proxy that lets only the tunnel's port through, its policy and
-    /// the commit's check, with WebTransport and WebRTC off (measured on WebKitGTK 2.54.3:
+    /// the commit's check, with WebTransport and WebRTC off (asserted on WebKitGTK 2.54.3 and
+    /// 2.52.6:
     /// `m40_url_a_held_page_reaches_nothing_but_its_origin`) — where this WebKitGTK has the
     /// feature switches, GLib's resolver keeps only that port off the proxy and the web process
     /// gets a network of its own ([`held_pieces`]).
@@ -404,12 +406,12 @@ const NO_PORT_PROXY: &str =
      holds a page from a sopen ssh session to it";
 
 /// The WebKit features a page from a session runs without (16 §7), as WebKitGTK names them:
-/// WebTransport — off by default and absent then (measured on 2.54.3: `typeof WebTransport` is
-/// `undefined`; forced on it is a function whose session reached nothing, TCP or UDP) — and
-/// WebRTC's `PeerConnection`, where a build lists it (2.54.3 does not, and `RTCPeerConnection`
-/// is absent even with WebRTC's setting on). A feature this WebKit does not list is one it does
-/// not have. WebRTC's setting is off in every view ([`settings_for`]) and read back off in a
-/// held one ([`held_settings`]).
+/// WebTransport — off in a new view where it is listed, and `typeof WebTransport` `undefined`
+/// then (asserted; forced on, a page, its frame and its Worker have it, and its session reached
+/// nothing in our runs on 2.54.3) — and WebRTC's `PeerConnection`, where a build lists it
+/// (2.54.3's does not, nor has `RTCPeerConnection` with WebRTC's setting on: printed). A feature
+/// this WebKit does not list is one it does not have. WebRTC's setting is off in every view
+/// ([`settings_for`]) and read back off in a held one ([`held_settings`]).
 const HELD_OFF: [&str; 2] = ["WebTransport", "PeerConnection"];
 
 /// Why WebKitGTK shows no page from a session where its web process would share this machine's
@@ -419,21 +421,31 @@ const SHARED_NETWORK: &str =
      local socket, past the proxy that holds a page from a sopen ssh session";
 
 /// Whether WebKit's sandbox gives the web process a network of its own with `display`
-/// (`DISPLAY`): none set (Wayland), or an X11 display on this machine's local socket, `:<n>` —
-/// measured on 2.54.3: with `:99` the web process's `/proc/<pid>/ns/net` is not sopen's; with
-/// `127.0.0.1:5` (X11 over TCP) it is sopen's own. There a socket the web process opened by
-/// itself (a media pipeline's own downloads, say) would reach this machine's loopback without the
-/// network process's proxy: refused, any other form of `DISPLAY` with it.
-pub(super) fn own_network(display: Option<&str>) -> Result<(), String> {
-    match display.filter(|d| !d.is_empty()) {
-        None => Ok(()),
-        Some(d)
-            if d.strip_prefix(':')
-                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) =>
-        {
-            Ok(())
-        }
-        Some(d) => Err(format!("{SHARED_NETWORK} (DISPLAY={d})")),
+/// (`DISPLAY`): none set, or an X11 display on this machine's local socket, `:<n>` or
+/// `:<n>.<screen>`. Asserted where the engine tests run (the web process's
+/// `/proc/<pid>/ns/net` not sopen's): WebKitGTK 2.52.6 under Wayland, 2.54.3 under X11 `:99`.
+/// Observed once by hand on 2.54.3, not a test: with `127.0.0.1:5` (X11 over TCP) the web process
+/// shares sopen's network, where a socket it opened by itself (a media pipeline's own downloads,
+/// say) would reach this machine's loopback past the network process's proxy. So every other
+/// form of `DISPLAY` is refused, one not UTF-8 too.
+pub(super) fn own_network(display: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let Some(display) = display.filter(|d| !d.is_empty()) else {
+        return Ok(());
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let local = display
+        .to_str()
+        .and_then(|d| d.strip_prefix(':'))
+        .is_some_and(|n| match n.split_once('.') {
+            Some((number, screen)) => digits(number) && digits(screen),
+            None => digits(n),
+        });
+    match local {
+        true => Ok(()),
+        false => Err(format!(
+            "{SHARED_NETWORK} (DISPLAY={})",
+            display.to_string_lossy()
+        )),
     }
 }
 
@@ -452,12 +464,43 @@ fn held_pieces(api: &Api) -> Result<(), String> {
     static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
     CHECKED
         .get_or_init(|| {
-            own_network(std::env::var("DISPLAY").ok().as_deref())?;
-            switches(&api.more).ok_or_else(|| NO_FEATURE_SWITCH.to_string())?;
-            // SAFETY: GLib's resolver, made, asked and let go here.
-            unsafe { glib_resolver(api) }
+            let display = std::env::var_os("DISPLAY");
+            // SAFETY: GLib's resolver, made, asked and let go there.
+            pieces(display.as_deref(), &api.more, |r| unsafe {
+                glib_resolver(api, r)
+            })
         })
         .clone()
+}
+
+/// [`held_pieces`]'s order, each piece's absence its reason: the display ([`own_network`]), the
+/// feature switches ([`switches`]), GLib's resolver ([`resolver`]), then `ask` of it.
+fn pieces(
+    display: Option<&std::ffi::OsStr>,
+    more: &api::More,
+    ask: impl FnOnce(&Resolver) -> Result<(), String>,
+) -> Result<(), String> {
+    own_network(display)?;
+    switches(more).ok_or_else(|| NO_FEATURE_SWITCH.to_string())?;
+    ask(&resolver(more)?)
+}
+
+/// GLib's resolver's entry points, where this library has them all.
+struct Resolver {
+    new: unsafe extern "C" fn(*const c_char, *const *const c_char) -> P,
+    lookup: unsafe extern "C" fn(P, *const c_char, P, *mut *mut GError) -> *mut *mut c_char,
+    free: unsafe extern "C" fn(*mut *mut c_char),
+}
+
+fn resolver(more: &api::More) -> Result<Resolver, String> {
+    match (
+        more.g_simple_proxy_resolver_new,
+        more.g_proxy_resolver_lookup,
+        more.g_strfreev,
+    ) {
+        (Some(new), Some(lookup), Some(free)) => Ok(Resolver { new, lookup, free }),
+        _ => Err(format!("{NO_PORT_PROXY} (no GSimpleProxyResolver)")),
+    }
 }
 
 /// The feature switches and the WebRTC setting's read-back, where this library has them all.
@@ -490,15 +533,8 @@ fn switches(more: &api::More) -> Option<Switches> {
 /// [`resolver_keeps_the_port`] asks.
 ///
 /// SAFETY: the library's GLib entry points, any thread.
-unsafe fn glib_resolver(api: &Api) -> Result<(), String> {
-    let more = &api.more;
-    let (Some(new), Some(lookup), Some(free)) = (
-        more.g_simple_proxy_resolver_new,
-        more.g_proxy_resolver_lookup,
-        more.g_strfreev,
-    ) else {
-        return Err(format!("{NO_PORT_PROXY} (no GSimpleProxyResolver)"));
-    };
+unsafe fn glib_resolver(api: &Api, r: &Resolver) -> Result<(), String> {
+    let (new, lookup, free) = (r.new, r.lookup, r.free);
     let proxy = c_string(DEAD_PROXY);
     let ignored = c_string(&format!("127.0.0.1:{PROBE_PORT}"));
     let hosts = [ignored.as_ptr(), std::ptr::null()];
@@ -568,11 +604,19 @@ pub(super) fn resolver_keeps_the_port(
 
 /// A held view's `settings` (16 §7): WebRTC's setting read back off, and every [`HELD_OFF`]
 /// feature this WebKit lists turned off and read back off; their names, or why not (a switch
-/// missing, a feature that stays on) — then no view.
+/// missing, a feature that stays on, no feature list) — then no view.
 ///
 /// SAFETY: on the GTK thread; `settings` is a `WebKitSettings`.
 unsafe fn held_settings(api: &Api, settings: P) -> Result<Vec<String>, String> {
     let s = switches(&api.more).ok_or_else(|| NO_FEATURE_SWITCH.to_string())?;
+    // SAFETY: as the caller says.
+    unsafe { held_off(&s, settings) }
+}
+
+/// [`held_settings`] with `s`, this library's switches.
+///
+/// SAFETY: `s`'s entry points take `settings` (a `WebKitSettings` for WebKit's own).
+unsafe fn held_off(s: &Switches, settings: P) -> Result<Vec<String>, String> {
     // SAFETY: the settings sopen made; the feature list is WebKit's, each feature borrowed from
     // it, the list let go once.
     unsafe {
@@ -669,6 +713,12 @@ pub(super) static SEALS: AtomicU64 = AtomicU64::new(0);
 /// The context menus refused, all views (the tests').
 #[cfg(test)]
 pub(super) static MENUS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The tests' hook: a held view whose tunnel's port is this one gets a filter that does not
+/// compile.
+#[cfg(test)]
+pub(super) static BAD_LIST_PORT: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(0);
 
 /// The tests' hook: a held view's close does not seal it first (the control of what the seal
 /// does at the close).
@@ -799,12 +849,15 @@ fn fail(life: &Mutex<Life>, why: &str) {
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
 
-/// `cmd` to the GTK thread, which wakes for it.
-fn post(api: &Api, tx: &mpsc::Sender<Cmd>, cmd: Cmd) {
-    if tx.send(cmd).is_ok() {
+/// `cmd` to the GTK thread, which wakes for it; `false` when its thread is gone (the command
+/// dropped).
+fn post(api: &Api, tx: &mpsc::Sender<Cmd>, cmd: Cmd) -> bool {
+    let sent = tx.send(cmd).is_ok();
+    if sent {
         // SAFETY: documented as callable from any thread; NULL is the default context.
         unsafe { (api.g_main_context_wakeup)(std::ptr::null_mut()) };
     }
+    sent
 }
 
 /// The GTK thread's state.
@@ -840,6 +893,8 @@ struct Gview {
     ruled: bool,
     /// A page from a session's state.
     held: Option<Held>,
+    /// A filter it waits for did not compile (said once: [`rules_failed`]).
+    filter_failed: bool,
     /// The view's own page: the last load asked of it, loaded back by the commit's check.
     home: Option<String>,
     /// Where that load stands, for the commit's check ([`Home`]).
@@ -1151,7 +1206,9 @@ unsafe fn open(api: &'static Api, open: Open) {
         connect(api, context, c"download-started", on_download as P, key);
         let (scope, table, held) = match content {
             Opened::Page { host, server } => {
-                let wake = move || post(api, &tx, Cmd::Drain(key));
+                let wake = move || {
+                    post(api, &tx, Cmd::Drain(key));
+                };
                 let table = Table::new(host.clone(), server, Mode::Pull, wake);
                 (Scope::Page(host), Some(table), None)
             }
@@ -1260,6 +1317,7 @@ unsafe fn open(api: &'static Api, open: Open) {
             rules,
             ruled: false,
             held,
+            filter_failed: false,
             home: None,
             homing: Home::default(),
             outside: false,
@@ -1592,7 +1650,8 @@ unsafe fn compile(api: &Api) {
 
 /// Filter `id`'s state for a view that needs it: ready or failed, or — compiling, its view told
 /// later ([`compiled`]) — `None`; one not asked for yet starts compiling `json` (a held view's
-/// lists; the file views' compiles from the GTK thread's start).
+/// lists; the file views' compiles from the GTK thread's start), its outcome — even one known at
+/// once, a folder never made — told the view by [`compiled`] alone, so said once.
 ///
 /// SAFETY: on the GTK thread.
 unsafe fn wanted(api: &Api, id: &str, json: &str) -> Option<Result<usize, String>> {
@@ -1603,6 +1662,7 @@ unsafe fn wanted(api: &Api, id: &str, json: &str) -> Option<Result<usize, String
             // SAFETY: on the GTK thread.
             _ => unsafe { compile_list(api, id, json) },
         }
+        return None;
     }
     match filter(id) {
         Some(Filter::Ready(f)) => Some(Ok(f)),
@@ -1626,6 +1686,13 @@ unsafe fn compile_list(api: &Api, id: &str, json: &str) {
     if filter(id).is_some() {
         return;
     }
+    #[cfg(test)]
+    let bad = BAD_LIST_PORT.load(Ordering::SeqCst);
+    #[cfg(test)]
+    let json = match bad != 0 && id.ends_with(&format!("-{bad}")) {
+        true => "not a rule list",
+        false => json,
+    };
     set_filter(id, Filter::Compiling);
     use std::os::unix::ffi::OsStrExt;
     let path = match RULES_DIR
@@ -1792,9 +1859,14 @@ unsafe fn load_pending(api: &Api, key: u64) {
     }
 }
 
+/// A filter view `key` waits for did not compile: nothing loads in it, said once (a held view
+/// waits for two).
 fn rules_failed(key: u64, why: &str) {
     with_view(key, |v| {
         v.pending = None;
+        if std::mem::replace(&mut v.filter_failed, true) {
+            return;
+        }
         let line = format!("the content filter did not compile: {why}");
         v.events.send(Event::Failed(line));
     });
@@ -1824,10 +1896,10 @@ unsafe fn dead_proxy(api: &Api, context: P) {
 
 /// A page from a session's proxy (16 §7): every connection of its context goes to
 /// [`DEAD_PROXY`] but the tunnel's own `127.0.0.1:<port>` — an entry of GLib's `ignore_hosts`
-/// with a port matches that host at that port only (measured on WebKitGTK 2.54.3: the origin,
-/// its `fetch` and its WebSocket direct; another port of the same host, `localhost`, `[::1]`
-/// and `127.0.0.2`, at the tunnel's port and another, refused at the proxy, and a click out's
-/// bare connection with them; [`held_pieces`] asks GLib the same at run time). A view's
+/// with a port matches that host at that port only (asserted on WebKitGTK 2.54.3 and 2.52.6: the
+/// origin, its `fetch` and its WebSocket direct; another port of the same host, `localhost`,
+/// `[::1]` and `127.0.0.2`, at the tunnel's port and another, refused at the proxy, and a click
+/// out's bare connection with them; [`held_pieces`] asks GLib the same at run time). A view's
 /// `[::1]` and `127.0.0.2` are never the tunnel, which listens on `127.0.0.1` alone.
 ///
 /// SAFETY: on the GTK thread; `context` is a new context of sopen's.
@@ -1849,7 +1921,8 @@ unsafe fn held_proxy(api: &Api, context: P, port: u16) {
     }
 }
 
-/// The longest a held view's close waits for the GTK thread to have sealed it ([`seal`]).
+/// How often a held view's close, waiting for the GTK thread to have sealed it ([`seal`]), says
+/// it still waits.
 const SEAL_WAIT: Duration = Duration::from_secs(2);
 
 /// View `key`, a page from a session, sealed (16 §6.1) — at its session's end, and as it
@@ -3817,32 +3890,56 @@ pub(super) struct GtkView {
 
 impl GtkView {
     fn send(&mut self, cmd: Cmd) {
-        if self.closed {
-            return;
-        }
-        // A start that failed is final: nothing more is queued for a thread that serves nothing.
-        if matches!(
-            *LIFE.lock().unwrap_or_else(PoisonError::into_inner),
-            Life::Failed(_)
-        ) {
-            self.closed = true;
+        if self.closed || self.unserved() {
             return;
         }
         post(self.api, &self.tx, cmd);
     }
 
-    /// Sealed ([`seal`]) once the GTK thread says so, or [`SEAL_WAIT`] passed; at once when
-    /// nothing serves the view any more.
+    /// A start that failed is final: nothing more is queued for a thread that serves nothing, and
+    /// no view of the process was ever made in WebKit.
+    fn unserved(&mut self) -> bool {
+        let failed = matches!(
+            *LIFE.lock().unwrap_or_else(PoisonError::into_inner),
+            Life::Failed(_)
+        );
+        self.closed |= failed;
+        failed
+    }
+
+    /// Sealed ([`seal`]) once the GTK thread says so — however long that takes, each
+    /// [`SEAL_WAIT`] of the wait logged — so the window's close, and after it the tunnel's
+    /// listener (16 §6.1), never goes on while the view may still reach the tunnel's port. The
+    /// GTK thread never waits on the windows' thread, so the wait ends once it has run what was
+    /// posted before (`m40_url_a_close_waits_for_a_stalled_gtk_thread`). A view of a
+    /// start that failed was never made: nothing to seal. A GTK thread gone without sealing it —
+    /// its loop does not unwind, so never yet — leaves the view's processes in a state nothing
+    /// can tell: the close waits for good, the tunnel kept, until the process is ended.
     fn seal_and_wait(&mut self) {
         self.sealed = true;
+        if self.closed || self.unserved() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
-        // Not posted (closed, or a start that failed): the sender is dropped with the command.
-        self.send(Cmd::Seal(self.key, Some(tx)));
-        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(SEAL_WAIT) {
-            crate::debug!(
-                "page view: view {} not said sealed within {SEAL_WAIT:?}",
-                self.key
-            );
+        let mut posted = post(self.api, &self.tx, Cmd::Seal(self.key, Some(tx)));
+        let at = Instant::now();
+        while posted {
+            match rx.recv_timeout(SEAL_WAIT) {
+                Ok(()) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => crate::debug!(
+                    "page view: view {}'s close still waits for its seal ({:.1} s)",
+                    self.key,
+                    at.elapsed().as_secs_f64()
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => posted = false,
+            }
+        }
+        crate::debug!(
+            "page view: the GTK thread is gone, view {} not sealed: its close waits for good",
+            self.key
+        );
+        loop {
+            std::thread::park();
         }
     }
 }
@@ -4031,9 +4128,9 @@ impl View for GtkView {
     fn close(&mut self) {
         if !self.closed {
             // A page from a session is sealed before it goes, and the GTK thread has sealed it
-            // before this returns (as macOS's close, 16 §6.1): its web process, its workers and
-            // its service worker may outlive the view a little, and the tunnel's port is let go
-            // after the window's close.
+            // before this returns, however long it takes (as macOS's close, 16 §6.1): its web
+            // process, its workers and its service worker may outlive the view a little, and the
+            // tunnel's port is let go after the window's close.
             #[cfg(test)]
             let unsealed = CLOSE_UNSEALED.load(Ordering::SeqCst);
             #[cfg(not(test))]

@@ -189,9 +189,10 @@ today's egui windows (the same rect, given by egui) when it has not; WV-F binds 
   meta refresh and a form made none either way (the policy's). A plain address window has no
   proxy; a page from a session's has one of its own that sends every connection to the dead
   proxy but the tunnel's `127.0.0.1:<port>` (§7 route 4, [16](16-sopen-ssh.md) §7: measured on
-  WebKitGTK 2.54.3). On an X11 display on its local socket (`:99`, 2.54.3) the web process runs
-  in a network namespace of its own and the network process shares sopen's; over TCP
-  (`127.0.0.1:5`) the web process shares sopen's too (16 §7: no page from a session there).
+  WebKitGTK 2.54.3 under X11 and 2.52.6 under Wayland). On X11's local socket (`:99`, 2.54.3)
+  and under Wayland (2.52.6) the web process runs in a network namespace of its own and the
+  network process shares sopen's (asserted); over TCP (`127.0.0.1:5`) the web process shared
+  sopen's too — observed once by hand on 2.54.3 (16 §7: no page from a session there).
 - The page is egui content: dialogs draw over it, nothing hides, and `SOPEN_SCREENSHOT`'s read-back
   contains it. Teardown: `gtk_widget_destroy` and drain, 0.26–1.11 ms (WV-B); the view's network
   process, web process, `bwrap`s and `xdg-dbus-proxy` gone 24 ms after its close, and after
@@ -734,8 +735,9 @@ within 2 s, else 1 with `… ended while ssh stayed for the browser's connection
    off** (16 §7, measured — macOS by its private switches, Linux by WebKitGTK's feature switch
    and setting, each read back); its **failure lines name no `--browser`** (the tunnel's reason
    for a relay that failed: a forwarding B refused, the session gone); and it shows **B's
-   address**, the title `[from <B>] ` first. Scripts as here: on, F2. Measured on macOS and on
-   WebKitGTK 2.54.3 (16 §7; 2.52.6 not run). No display, or an engine that does not hold such a
+   address**, the title `[from <B>] ` first. Scripts as here: on, F2. Asserted on macOS, on
+   WebKitGTK 2.54.3 under X11 and on 2.52.6 under Wayland (16 §7). No display, or an engine that
+   does not hold such a
    page (`Engine::held`: a WebKit without macOS's private switches; a WebKitGTK without its
    feature switches, whose GLib does not keep only the tunnel's port off the proxy, or on an X11
    `DISPLAY` other than a local `:<n>`), is exit 1 — never the system browser. Its residuals are
