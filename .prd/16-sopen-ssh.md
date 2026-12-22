@@ -514,8 +514,9 @@ and checked again (A never trusts B's check), its port written; anything else ex
   have. Held as well, as guards (each reaching the other server in the control): XHR,
   EventSource, `sendBeacon`, `<a ping>`, a CSP report, `@font-face`, `<object>`, `<embed>`,
   `<audio>`, a video redirected out, HLS (an outside variant playlist, segment and AES key), a
-  Worker's `fetch` and `importScripts`, a SharedWorker's `fetch`, a service worker's `fetch`es —
-  its install, its activation and its fetch handler on the page it controls. A blocked WebSocket
+  Worker's `fetch` and `importScripts`, a SharedWorker's `fetch`, a service worker's `fetch`es
+  (its script loaded and its own requests held; that it controlled the page, so that its fetch
+  handler ran, is asserted on Linux only). A blocked WebSocket
   is not counted on the bar: WebKit says nothing of it through the delegate that counts the rule
   list's blocks (a reviewer measured: no event), so the bar's `N outside requests blocked` leaves
   WebSockets out. Its residual, the limit it is: **DNS** lookups of names a page writes are not contained (09 §3.3). The tunnel's listener is open to
