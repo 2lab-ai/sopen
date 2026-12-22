@@ -75,7 +75,7 @@ The browser, the previews, the viewers and the page server reach files through
 - **Archives inside archives**: the inner one is taken out and mounted from the copy, always `[ro]`.
 
 `label` stays the archive's host. Where the code asks `label.is_some()` to mean "remote" (17 places in
-`src/gui/browser*` **[S]**), a file inside an archive answers as its host does; AR-ro checks each place.
+`src/gui/browser*` **[S]**), a file inside an archive answers as its host does; ARC-zip checks each place.
 
 ## 4. Reading
 
