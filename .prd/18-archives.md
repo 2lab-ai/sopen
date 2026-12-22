@@ -25,8 +25,8 @@ The owner's words (2026-12-11):
 | # | Run | Observed |
 |---|---|---|
 | AR1 | the bar rests on `down.zip` in preview mode | the other side lists the inside of the archive as a folder: names, sizes, dates, folders first |
-| AR2 | Enter on it | the list goes in; the path reads `~/Downloads/down.zip/ [ro]`; `..` and Backspace at its top go back out with the bar on `down.zip` |
-| AR3 | Enter on `a.html` inside | the page with its own CSS and pictures from the archive; the title reads `~/Downloads/down.zip/a.html` |
+| AR2 | Enter on it | the list goes in; the path reads `…/Downloads/down.zip [ro]`; `..` and Backspace at its top go back out with the bar on `down.zip` |
+| AR3 | Enter on `a.html` inside | the page with its own CSS and pictures from the archive; the title reads `…/Downloads/down.zip/a.html` |
 | AR4 | an image, a video, a text and a binary inside | the same viewer each has outside, on the same keys |
 | AR5 | F5 on files and folders inside, the other side a normal folder | they are copied out, never over anything, with the report of 04 §5 |
 | AR6 | leave the archive, or quit | no temporary folder of that visit is left on any machine; after `kill -9`, the next start removes it |
@@ -67,7 +67,9 @@ does the same, which is also the owner's own picture of it ("임시 폴더 만�
 - **A panel inside** shows the mount's folder: rows from the index, no request to the host. `relist`, Enter, `..` and
   Backspace ask the mount first; leaving at its top is today's `up` (the parent, the bar on the archive).
 - **Enter or a preview on a file inside**: the entry is taken out into the space on a worker, with an opening's progress
-  and Esc, and the copy is opened as this machine's file, read-only, its title the archive's path and the entry's. Every
+  and Esc, and the copy is opened as this machine's file, its title the archive's path and the entry's: read-only while
+  the mount is `[ro]`, writable while it is `[rw]` (§6). A viewer keeps the mode it was opened in; the mode is changed
+  in the list, and the file opened again. Every
   viewer, on both backends, works unchanged, for a local archive and a remote one.
 - **A preview of an archive** is a new kind of preview: its top folder's rows, drawn by the list's own code, taking
   no input (02 §4.4). Today the other side has no view of a folder under the bar (`view.rs:183`), so this is new for
@@ -165,7 +167,7 @@ under `.archives` whose lock is free or gone. Nothing else on the disk is ever s
 ## 7. Terminal, window and command line
 
 The list, the mark and the archive's preview are cells, so both backends show them alike (10). The mark sits after the
-path in the frame's title. Paths are written as they are today, absolute; the owner's `~/Downloads/…` is this path.
+path in the frame's title. Paths are written as everywhere in xtools, whole from `/` (D7).
 `sopen x.zip` and `sopen host:/x.zip` open the browser inside it, as a folder's path does (`--hex` keeps the hex window);
 `sopen x.zip/a.html` opens that file: where the path does not resolve, the nearest part of it that is a file and an
 archive is looked at. `SOPEN_LIST=1` lists the inside.
@@ -187,6 +189,7 @@ archive is looked at. `SOPEN_LIST=1` lists the inside.
 | D4 | One update per operation, at its end | "자동으로 업데이트", without a rebuild per file |
 | D5 | Office files count as zip | today they open only a hex dialog; their pictures and text are then reachable |
 | D6 | The backup sits beside the archive on its host, as a copy and not a hard link | a download would cost its size; a link is the same file, which a program that has it open can still change |
+| D7 | A path inside is spelled as the browser spells every path, not with the owner's `~` | the archive's name in the middle of the path is what the example shows; a path that changed its spelling on entering an archive would read as another place |
 
 ## 10. Units (WIP 1, each its own PR and prerelease)
 
