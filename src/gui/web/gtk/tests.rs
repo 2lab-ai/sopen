@@ -594,6 +594,103 @@ fn a_failed_start_fails_every_later_view_and_a_good_one_runs() {
     );
 }
 
+/// A GTK thread starting, and a held view closed meanwhile: its seal posted to the thread's
+/// queue. The life, the thread's end of the queue, the view's end, and the seal's word.
+fn closed_while_starting() -> (
+    Mutex<Life>,
+    mpsc::Receiver<Cmd>,
+    mpsc::Sender<Cmd>,
+    mpsc::Receiver<()>,
+) {
+    let (tx, queue) = mpsc::channel();
+    let life = Mutex::new(Life::Starting {
+        tx: tx.clone(),
+        waiting: Vec::new(),
+    });
+    let (told, word) = mpsc::channel();
+    assert!(tx.send(Cmd::Seal(1, Some(told))).is_ok());
+    (life, queue, tx, word)
+}
+
+/// [`await_seal`], `at` run at the end of each interval the wait goes on, with that interval's
+/// number: how it ended, and after how many. One still on after 20 is given up on, so a wait
+/// that would never end fails its test.
+fn waited(
+    life: &Mutex<Life>,
+    word: &mpsc::Receiver<()>,
+    mut at: impl FnMut(u32),
+) -> (Sealing, u32) {
+    let mut intervals = 0;
+    let end = await_seal(life, word, Duration::from_millis(10), || {
+        intervals += 1;
+        assert!(intervals < 20, "still waits after {intervals} intervals");
+        at(intervals);
+    });
+    (end, intervals)
+}
+
+/// 16 §6.1: a held view closed while GTK starts, and the start then fails: its thread returns,
+/// the seal waiting in its queue dropped with it. No view was made: the close returns — as does
+/// one whose seal finds the thread gone already.
+#[test]
+fn m40_url_a_close_during_a_start_that_fails_returns() {
+    let (life, queue, tx, word) = closed_while_starting();
+    let mut queue = Some(queue);
+    let end = waited(&life, &word, |_| {
+        fail(&life, "GTK did not start (gtk_init_check: no display)");
+        queue = None;
+    });
+    assert_eq!(end, (Sealing::NeverMade, 1), "the queue dropped");
+    let (told, word) = mpsc::channel();
+    assert!(tx.send(Cmd::Seal(2, Some(told))).is_err());
+    let end = waited(&life, &word, |_| {});
+    assert_eq!(end, (Sealing::NeverMade, 0), "nothing to post to");
+}
+
+/// The same close with the start stuck: the watchdog gives it up while its thread still holds
+/// the queue, the seal in it neither run nor dropped. The close returns at the next interval.
+#[test]
+fn m40_url_a_close_during_a_stuck_start_returns() {
+    let (life, _queue, _tx, word) = closed_while_starting();
+    let end = waited(&life, &word, |_| {
+        fail(&life, "GTK did not start within 20s")
+    });
+    assert_eq!(end, (Sealing::NeverMade, 1));
+}
+
+/// The same close with a start that comes up: it returns only at the thread's word, however
+/// late, the start's watchdog having nothing to say of a thread that runs; and a running thread
+/// gone without its word is that — never a view that was not made.
+#[test]
+fn m40_url_a_close_waits_for_the_word_of_a_thread_that_runs() {
+    let run = |interval, life: &Mutex<Life>| match interval {
+        1 => assert!(started(life), "runs"),
+        2 => fail(life, "GTK did not start within 20s"),
+        _ => {}
+    };
+    let (life, queue, _tx, word) = closed_while_starting();
+    let end = waited(&life, &word, |interval| {
+        run(interval, &life);
+        if interval == 5 {
+            let Ok(Cmd::Seal(1, Some(told))) = queue.try_recv() else {
+                panic!("the seal is in the queue");
+            };
+            assert!(told.send(()).is_ok());
+        }
+    });
+    assert_eq!(end, (Sealing::Sealed, 5));
+
+    let (life, queue, _tx, word) = closed_while_starting();
+    let mut queue = Some(queue);
+    let end = waited(&life, &word, |interval| {
+        run(interval, &life);
+        if interval == 5 {
+            queue = None;
+        }
+    });
+    assert_eq!(end, (Sealing::Gone, 5));
+}
+
 /// 16 §6.1: a held view's filter is macOS's rule list for the tunnel's origin — everything
 /// blocked, then that origin and its WebSocket, anchored at the port's `/` (a longer port or a
 /// user part after it is not let through), `data:` and `blob:` — none for an origin that is not

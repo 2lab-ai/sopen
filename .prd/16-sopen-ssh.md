@@ -375,11 +375,13 @@ and checked again (A never trusts B's check), its port written; anything else ex
   to the dead proxy — the tunnel's port no longer let through — refuses every navigation, every
   frame's (its policy does not say which frame, 09 §3.4), stops what was loading and refuses a
   load or a reload, at the GTK thread too. Its close waits for the GTK thread's word that it is
-  sealed — however long that takes, logged every 2 s, never giving up and going on unsealed —
-  so the window's close, and the tunnel's listener after it, never goes on while the page may
-  still reach the port (the GTK thread never waits on the windows' thread; a GTK thread gone
-  without sealing it, which its loop never yet was, would leave the close waiting for good, the
-  tunnel kept, until the process is ended). Measured:
+  sealed — that sopen has asked WebKit for the seal, in order, before the port goes — however
+  long that takes, logged every 2 s, never giving up and going on unsealed, so the window's
+  close, and the tunnel's listener after it, never goes on before that word (the GTK thread
+  never waits on the windows' thread; a view whose GTK start failed, before the close or while it
+  waits, was never made in WebKit, so there is nothing to seal and the close returns; a GTK
+  thread gone otherwise without sealing it, which its loop never yet was, would leave the close
+  waiting for good, the tunnel kept, until the process is ended). Measured:
   - against the private sshd, the master never touched (still up after), the relay cap full — one
     held to a server that keeps its half-closed connection and writes nothing, 15 whose local
     clients stopped reading — and a 17th in the backlog: within seconds the port refused (still

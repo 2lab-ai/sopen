@@ -847,6 +847,47 @@ fn fail(life: &Mutex<Life>, why: &str) {
     *state = Life::Failed(why.to_string());
 }
 
+/// How a held view's wait for its seal ended ([`await_seal`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Sealing {
+    /// The GTK thread's word: it sealed the view.
+    Sealed,
+    /// The GTK thread's start failed: no view was ever made in WebKit, so there is nothing to
+    /// seal.
+    NeverMade,
+    /// The GTK thread is gone without its word, and its start did not fail.
+    Gone,
+}
+
+/// The wait for the GTK thread's word on `told` that a view is sealed, however long it takes.
+/// Only a start that failed ([`fail`]) or a thread that is gone ends it without the word; the
+/// start is looked at each `every` too, since a stuck one's thread keeps its queue. `waits` is
+/// run at the end of each `every` after which the wait goes on.
+fn await_seal(
+    life: &Mutex<Life>,
+    told: &mpsc::Receiver<()>,
+    every: Duration,
+    mut waits: impl FnMut(),
+) -> Sealing {
+    loop {
+        let gone = match told.recv_timeout(every) {
+            Ok(()) => return Sealing::Sealed,
+            Err(e) => e == mpsc::RecvTimeoutError::Disconnected,
+        };
+        let failed = matches!(
+            *life.lock().unwrap_or_else(PoisonError::into_inner),
+            Life::Failed(_)
+        );
+        if failed {
+            return Sealing::NeverMade;
+        }
+        if gone {
+            return Sealing::Gone;
+        }
+        waits();
+    }
+}
+
 static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
 
 /// `cmd` to the GTK thread, which wakes for it; `false` when its thread is gone (the command
@@ -3907,32 +3948,34 @@ impl GtkView {
         failed
     }
 
-    /// Sealed ([`seal`]) once the GTK thread says so — however long that takes, each
-    /// [`SEAL_WAIT`] of the wait logged — so the window's close, and after it the tunnel's
-    /// listener (16 §6.1), never goes on while the view may still reach the tunnel's port. The
-    /// GTK thread never waits on the windows' thread, so the wait ends once it has run what was
-    /// posted before (`m40_url_a_close_waits_for_a_stalled_gtk_thread`). A view of a
-    /// start that failed was never made: nothing to seal. A GTK thread gone without sealing it —
-    /// its loop does not unwind, so never yet — leaves the view's processes in a state nothing
-    /// can tell: the close waits for good, the tunnel kept, until the process is ended.
+    /// Sealed ([`seal`]) once the GTK thread says so — its word means that sopen has asked
+    /// WebKit for the seal, in order, before the tunnel's port goes — however long that takes,
+    /// each [`SEAL_WAIT`] of the wait logged: the window's close, and after it the tunnel's
+    /// listener (16 §6.1), never goes on before that word. The GTK thread never waits on the
+    /// windows' thread, so the wait ends once it has run what was posted before
+    /// (`m40_url_a_close_waits_for_a_stalled_gtk_thread`). A view of a start that failed, before
+    /// the close or while it waits, was never made: nothing to seal, and the close returns
+    /// ([`await_seal`]). A GTK thread gone otherwise without sealing it — its loop does not
+    /// unwind, so never yet — leaves the view's processes in a state nothing can tell: the close
+    /// waits for good, the tunnel kept, until the process is ended.
     fn seal_and_wait(&mut self) {
         self.sealed = true;
         if self.closed || self.unserved() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let mut posted = post(self.api, &self.tx, Cmd::Seal(self.key, Some(tx)));
+        // Not sent, the command is dropped and `tx` with it: the wait sees that at once.
+        post(self.api, &self.tx, Cmd::Seal(self.key, Some(tx)));
         let at = Instant::now();
-        while posted {
-            match rx.recv_timeout(SEAL_WAIT) {
-                Ok(()) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => crate::debug!(
-                    "page view: view {}'s close still waits for its seal ({:.1} s)",
-                    self.key,
-                    at.elapsed().as_secs_f64()
-                ),
-                Err(mpsc::RecvTimeoutError::Disconnected) => posted = false,
-            }
+        let end = await_seal(&LIFE, &rx, SEAL_WAIT, || {
+            crate::debug!(
+                "page view: view {}'s close still waits for its seal ({:.1} s)",
+                self.key,
+                at.elapsed().as_secs_f64()
+            )
+        });
+        if end != Sealing::Gone {
+            return;
         }
         crate::debug!(
             "page view: the GTK thread is gone, view {} not sealed: its close waits for good",
