@@ -6,7 +6,7 @@ tags: [sopen, spec, xtools, archives]
 
 # 18 — An archive is a folder
 
-Status: planned (2026-12-22). Nothing here is built. Answers message 40 item 7
+Status: planned (2026-12-23). Nothing here is built. Answers message 40 item 7
 ([`xtools/ssot.md`](xtools/ssot.md) "Readings of message 40"), unit M40-arc of the xtools loop, cut
 into the units of §10. Code is cited at `0c8cccc`. **[M]** measured · **[S]** read in source ·
 **[추정]** inferred, to be measured by the unit that builds on it.
@@ -148,7 +148,9 @@ under `.archives` whose lock is free or gone. Nothing else on the disk is ever s
     puts the staged bytes into the archive first, and fails its replace when that commit fails. The other order would lose
     edits: the journal goes and the window reads as saved as soon as the copy is replaced (`image/file.rs:214`,
     `image.rs:3565`, `hex.rs:3092`). The layer covers both replaces, `rename_over` (`remote/mod.rs:763`) and the editor's
-    `exchange` (`remote/mod.rs:910`). A closed viewer's Save is waited for with its commit. Such a viewer is opened
+    `exchange` (`remote/mod.rs:910`), commits once per Save, and gives the mount the new archive's fingerprint. Save copy
+    and Export publish a new file beside the copy instead of replacing it, in a folder that goes: they stay off for a file
+    inside, saying why; Save As stays. A closed viewer's Save is waited for with its commit. Such a viewer is opened
     writable only while the mount is `[rw]`.
   - A failed commit is the operation's result: every item not done, the archive untouched, a viewer's edits still
     unsaved. Esc before the commit drops what was staged. The status row says `updating down.zip 40%`; a second
