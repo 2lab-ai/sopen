@@ -10,7 +10,7 @@ Status: shipped (2026-11-26) — §13's VM-1 to VM-8 (VM-7b with them) are on ma
 ([`xtools/loop.done.md`](xtools/loop.done.md)), and VW-zoom's full screen and zoom (§4a; #227,
 2026-12-02), VW-orient's image and video turn (§4a), PL-display's display keys (§4a, 17 §4) and
 PL-transport's player keys (§4a, 17 §5). Still open ([`xtools/loop.md`](xtools/loop.md)):
-VM-9 (09's WV-F) and VM-D0.
+VM-9 (09's WV-F).
 §2–§7 are the contract: the model of which views a file has, which key means what, what a switch
 keeps, and how text is decoded over byte ranges. §8 binds the model to the window (VM-7), §9 to the
 terminal (VM-8, 10 T21): one screen of cells in both, the window's input its own.
@@ -856,7 +856,7 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
 | VM-7b | **What VM-7 left** (2026-11-25): D13 and D14 — the views of one remote file share its stream, kept beside the views, and a hidden view gives its save connection back, so a viewer is back within 06 §6's 1–2 (VM-7 makes every view on a session of its own and keeps it hidden: 1–4); D25's reload half (a view's Cmd/Ctrl+R reload makes the hidden views stale; VM-7 tells only Saves that landed); D10 for empty media and a video none of whose frames decode (open on Hex with the reason; VM-7 has it for an image that does not decode); D29 in the text view (F9 drops the Go to field's focus but leaves it open — already holds: F9 closes it as Esc would, egui's focus loss closing the field; VM-7b pins it, `vm7b::d29_…`); VA-5 and VA-6 | `src/gui/browser/view_set.rs`, `src/gui/browser/prepare.rs`, the media and text windows' hooks | VM-7 | ready |
 | VM-8 | **TUI binding** (§9): §3's slots kept in the terminal (10 T21) and the view keys through 10's translator; its screen half is VM-7's cells (the strip, F8's list) | 10 §17's VM-8 row (X3) | VM-7b, 09's WV-D, X1b | ready |
 | VM-9 | **Page view** in the set (09's WV-F) | per 09 | VM-5, 09, XR-T | after XR-T |
-| VM-D0 | 04 §2 and K-R1 brought to the shipped code (§14) | `.prd/04-file-keys.md` | — | ready |
+| VM-D0 | 04 §2 and K-R1 brought to the shipped code (§14) | `.prd/04-file-keys.md` | — | done 2026-12-22 |
 
 - **Order**: VM-1 → VM-2 → VM-3 and VM-4 side by side (disjoint); VM-5, VM-6 and VM-D0 from the start;
   the bindings after XR-T. Each unit's PR amends the sentences it makes untrue (§14), as 06 §14 did.
@@ -878,13 +878,7 @@ Model units are ready to build; screen units wait for XR-T. Files are disjoint e
 
 ## 14. Text this amends
 
-- **04 §2, now** (VM-D0; the code is the shipped contract, 07 §14 ED3): "In a viewer the slots keep the
-  viewer's meanings — 3 Exit, 4 Edit, and the hex window's 5 Save, 6 Goto, 8 Asc/hx, the image window's
-  5 Save — 1 is Help everywhere, and 2, 7, 9, 10 are empty" becomes "… 3 Exit, 4 Edit; the hex
-  window's 5 Save, 6 Goto, 7 SaveAs, 8 Asc/hx; the image and media windows' 5 Save, 7 SaveAs; the text
-  viewer's 2 Wrap (Unwrap while wrapped). 1 is Help everywhere; a slot not named is empty"
-  (`chrome.rs:140-202`; *trace* §5). With VM-7: 9 View in every view, 8 Encode in Text and Raw.
-- **04 K-R1, now**: the hex row reads `1Help 3Exit 4Edit 5Save 6Goto 7SaveAs 8Asc/hx` (`9View` with VM-7).
+- **04 §2 and K-R1** (VM-D0): done; 04 §2 names every viewer's slots as `chrome.rs` has them.
 - **01 §3** (VM-3): a UTF-16/32 file with no known extension is text, so the CLI route moves with it:
   `sopen` on such a file opens the editor (`main.rs`'s `route`, `Kind::Text => Route::Text`; from
   ED-route xtools's own with terminals, 12 §11) where before VM-3 it opened the binary dialog
