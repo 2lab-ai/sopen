@@ -72,6 +72,21 @@
 //!   outside document's last frame) or the load's end. A load sopen asks for outside the scope
 //!   is refused before WebKit sees it. A response the engine cannot show is refused, never
 //!   downloaded, and a download that starts anyway is cancelled.
+//! - **A page from a session** (16 §6.1, §7; [`Scope::Held`]): an address window's view on the
+//!   tunnel's origin, held to it three ways (asserted, WebKitGTK 2.54.3 and 2.52.6): its own
+//!   filter ([`held_rules`], every URL blocked but the origin, its WebSocket, `data:` and
+//!   `blob:`) and its own proxy ([`held_proxy`]: every connection to [`DEAD_PROXY`] but the
+//!   tunnel's `127.0.0.1:<port>`) — each alone holds the page's outside requests, and the proxy
+//!   alone the bare connection of a click out too — and every frame's navigation kept to the
+//!   origin by the policy, the main frame's held as for an address window, the commit's check
+//!   behind it. WebTransport and the WebRTC setting are off and read back off before the view is
+//!   made ([`held_settings`]); this WebKitGTK's feature switches, GLib's resolver keeping only
+//!   the tunnel's port off the dead proxy and a display on which the web process gets a network
+//!   of its own are checked first ([`held_pieces`]), else no page from a session is shown. At
+//!   the session's end, and as it closes, the view is sealed ([`seal`]): every navigation
+//!   refused, a load or reload refused, what is loading stopped, a block-everything filter added
+//!   and every connection of its context sent to the dead proxy; the close goes on only once the
+//!   GTK thread has sealed it ([`GtkView::seal_and_wait`]).
 
 mod api;
 #[cfg(test)]
@@ -81,7 +96,9 @@ use self::api::{
     text, Api, EventButton, EventFocus, EventKey, EventMotion, EventScroll, GBoolean, GError,
     GInputStreamClass, GType, GTypeQuery, PageStream, P,
 };
-use super::{Engine, Event, Events, Opened, Opening, Placement, View};
+use super::{
+    held_list, Engine, Event, Events, Opened, Opening, Placement, View, SEALED_ID, SEALED_RULES,
+};
 use crate::scheme::{Call, Head, Host, Mode, Read, RequestId, Table};
 use eframe::egui;
 use std::cell::RefCell;
@@ -103,7 +120,7 @@ const RULES: &str = r#"[
 ]"#;
 
 /// The filter's name in its store.
-const RULES_ID: &std::ffi::CStr = c"sopen-file-view";
+const RULES_ID: &str = "sopen-file-view";
 
 /// The temp folder of a process's filter is this, its pid and a random suffix
 /// ([`make_rules_dir`]).
@@ -290,7 +307,8 @@ impl WebKitGtk {
         WebKitGtk { api, version }
     }
 
-    /// A new view; a file view contained as `contain` says (both, but in the tests' controls).
+    /// A new view; a file view or a page from a session contained as `contain` says (both, but
+    /// in the tests' controls).
     pub(super) fn open_view(&self, opening: Opening, contain: Contain) -> Result<GtkView, String> {
         let api = self.api;
         let tx = sender(&LIFE, &opening.events, START_WAIT, move |rx, tx| {
@@ -304,9 +322,12 @@ impl WebKitGtk {
         let scope = match &opening.content {
             Opened::Page { host, .. } => Scope::Page(host.clone()),
             Opened::Address { origin: address } => Scope::Address(origin(address)),
-            // Never held here ([`Engine::held`]): refused before anything starts.
-            Opened::Held { .. } => return Err(HELD_UNMEASURED.to_string()),
+            Opened::Held { origin: address } => {
+                held_rules(address).ok_or_else(|| format!("not a tunnel's origin: {address}"))?;
+                Scope::Held(origin(address))
+            }
         };
+        let held = matches!(scope, Scope::Held(_));
         let open = Open {
             key,
             content: opening.content,
@@ -328,6 +349,8 @@ impl WebKitGtk {
             forward: Forward::default(),
             told: None,
             max_side: MAX_SIDE,
+            held,
+            sealed: false,
             closed: false,
         })
     }
@@ -356,21 +379,286 @@ impl Engine for WebKitGtk {
             .map(|view| Box::new(view) as Box<dyn View>)
     }
 
-    /// A page from a session is not held here: whether the filter, a dead proxy that lets only
-    /// the tunnel's port through, and the commit's check contain an address window — a bare
-    /// connection to another loopback port included — is not measured (WV-B's way), so this
-    /// backend refuses one, failing closed (16 §6.1, §7).
+    /// Held by its filter, its proxy that lets only the tunnel's port through, its policy and
+    /// the commit's check, with WebTransport and WebRTC off (asserted on WebKitGTK 2.54.3 and
+    /// 2.52.6:
+    /// `m40_url_a_held_page_reaches_nothing_but_its_origin`) — where this WebKitGTK has the
+    /// feature switches, GLib's resolver keeps only that port off the proxy and the web process
+    /// gets a network of its own ([`held_pieces`]).
     fn held(&self) -> Option<String> {
-        Some(HELD_UNMEASURED.to_string())
+        held_pieces(self.api).err()
     }
 
     /// Linux has no key monitor: sopen never gives the keyboard away (§2.4).
     fn monitor(&self, _on: bool) {}
 }
 
-/// Why WebKitGTK shows no page from a session ([`Engine::held`]).
-const HELD_UNMEASURED: &str =
-    "a page from a sopen ssh session is not held to its tunnel by WebKitGTK yet (not measured)";
+/// Why a WebKitGTK without WebKit's feature switches (2.42) or the WebRTC setting's read-back
+/// (2.38) shows no page from a session (16 §7, fails closed).
+const NO_FEATURE_SWITCH: &str =
+    "this WebKitGTK has no switch for WebTransport and WebRTC, which reach outside a page from a \
+     sopen ssh session";
+
+/// Why a WebKitGTK whose GLib does not keep only the tunnel's `host:port` off a proxy shows no
+/// page from a session ([`resolver_keeps_the_port`]).
+const NO_PORT_PROXY: &str =
+    "GLib's proxy resolver here does not keep only the tunnel's port off the dead proxy, which \
+     holds a page from a sopen ssh session to it";
+
+/// The WebKit features a page from a session runs without (16 §7), as WebKitGTK names them:
+/// WebTransport — off in a new view where it is listed, and `typeof WebTransport` `undefined`
+/// then (asserted; forced on, a page, its frame and its Worker have it, and its session reached
+/// nothing in our runs on 2.54.3) — and WebRTC's `PeerConnection`, where a build lists it
+/// (2.54.3's does not, nor has `RTCPeerConnection` with WebRTC's setting on: printed). A feature
+/// this WebKit does not list is one it does not have. WebRTC's setting is off in every view
+/// ([`settings_for`]) and read back off in a held one ([`held_settings`]).
+const HELD_OFF: [&str; 2] = ["WebTransport", "PeerConnection"];
+
+/// Why WebKitGTK shows no page from a session where its web process would share this machine's
+/// network ([`own_network`]).
+const SHARED_NETWORK: &str =
+    "WebKitGTK's web process shares this machine's network on an X11 display not on its own \
+     local socket, past the proxy that holds a page from a sopen ssh session";
+
+/// Whether WebKit's sandbox gives the web process a network of its own with `display`
+/// (`DISPLAY`): none set, or an X11 display on this machine's local socket, `:<n>` or
+/// `:<n>.<screen>`. Asserted where the engine tests run (the web process's
+/// `/proc/<pid>/ns/net` not sopen's): WebKitGTK 2.52.6 under Wayland, 2.54.3 under X11 `:99`.
+/// Observed once by hand on 2.54.3, not a test: with `127.0.0.1:5` (X11 over TCP) the web process
+/// shares sopen's network, where a socket it opened by itself (a media pipeline's own downloads,
+/// say) would reach this machine's loopback past the network process's proxy. So every other
+/// form of `DISPLAY` is refused, one not UTF-8 too.
+pub(super) fn own_network(display: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    let Some(display) = display.filter(|d| !d.is_empty()) else {
+        return Ok(());
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let local = display
+        .to_str()
+        .and_then(|d| d.strip_prefix(':'))
+        .is_some_and(|n| match n.split_once('.') {
+            Some((number, screen)) => digits(number) && digits(screen),
+            None => digits(n),
+        });
+    match local {
+        true => Ok(()),
+        false => Err(format!(
+            "{SHARED_NETWORK} (DISPLAY={})",
+            display.to_string_lossy()
+        )),
+    }
+}
+
+/// The port [`held_pieces`] asks GLib's resolver about: a dynamic port, as the tunnel's are.
+const PROBE_PORT: u16 = 49152;
+
+/// Whether this library holds a page from a session (16 §7): WebKit's feature switches and the
+/// WebRTC setting's read-back are there (each held view's are turned off and read back as it
+/// opens, [`held_settings`]), and GLib's proxy resolver — the one WebKit's network process gives
+/// libsoup for a custom proxy — keeps only the tunnel's `host:port` off the dead proxy
+/// ([`resolver_keeps_the_port`]), and the web process gets a network of its own here
+/// ([`own_network`]). Once per process, on the windows' thread: GLib only, no WebKit call
+/// (WebKit binds itself to the first thread that calls it, and a view made on another aborts
+/// the process).
+fn held_pieces(api: &Api) -> Result<(), String> {
+    static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let display = std::env::var_os("DISPLAY");
+            // SAFETY: GLib's resolver, made, asked and let go there.
+            pieces(display.as_deref(), &api.more, |r| unsafe {
+                glib_resolver(api, r)
+            })
+        })
+        .clone()
+}
+
+/// [`held_pieces`]'s order, each piece's absence its reason: the display ([`own_network`]), the
+/// feature switches ([`switches`]), GLib's resolver ([`resolver`]), then `ask` of it.
+fn pieces(
+    display: Option<&std::ffi::OsStr>,
+    more: &api::More,
+    ask: impl FnOnce(&Resolver) -> Result<(), String>,
+) -> Result<(), String> {
+    own_network(display)?;
+    switches(more).ok_or_else(|| NO_FEATURE_SWITCH.to_string())?;
+    ask(&resolver(more)?)
+}
+
+/// GLib's resolver's entry points, where this library has them all.
+struct Resolver {
+    new: unsafe extern "C" fn(*const c_char, *const *const c_char) -> P,
+    lookup: unsafe extern "C" fn(P, *const c_char, P, *mut *mut GError) -> *mut *mut c_char,
+    free: unsafe extern "C" fn(*mut *mut c_char),
+}
+
+fn resolver(more: &api::More) -> Result<Resolver, String> {
+    match (
+        more.g_simple_proxy_resolver_new,
+        more.g_proxy_resolver_lookup,
+        more.g_strfreev,
+    ) {
+        (Some(new), Some(lookup), Some(free)) => Ok(Resolver { new, lookup, free }),
+        _ => Err(format!("{NO_PORT_PROXY} (no GSimpleProxyResolver)")),
+    }
+}
+
+/// The feature switches and the WebRTC setting's read-back, where this library has them all.
+struct Switches {
+    all: unsafe extern "C" fn() -> P,
+    len: unsafe extern "C" fn(P) -> usize,
+    get: unsafe extern "C" fn(P, usize) -> P,
+    unref: unsafe extern "C" fn(P),
+    identifier: unsafe extern "C" fn(P) -> *const c_char,
+    set: unsafe extern "C" fn(P, P, GBoolean),
+    read: unsafe extern "C" fn(P, P) -> GBoolean,
+    webrtc: unsafe extern "C" fn(P) -> GBoolean,
+}
+
+fn switches(more: &api::More) -> Option<Switches> {
+    Some(Switches {
+        all: more.webkit_settings_get_all_features?,
+        len: more.webkit_feature_list_get_length?,
+        get: more.webkit_feature_list_get?,
+        unref: more.webkit_feature_list_unref?,
+        identifier: more.webkit_feature_get_identifier?,
+        set: more.webkit_settings_set_feature_enabled?,
+        read: more.webkit_settings_get_feature_enabled?,
+        webrtc: more.webkit_settings_get_enable_webrtc?,
+    })
+}
+
+/// GLib's own resolver, made as WebKit's network process makes it for a held view's proxy
+/// ([`held_proxy`]: [`DEAD_PROXY`], the tunnel's `127.0.0.1:<port>` ignored), asked what
+/// [`resolver_keeps_the_port`] asks.
+///
+/// SAFETY: the library's GLib entry points, any thread.
+unsafe fn glib_resolver(api: &Api, r: &Resolver) -> Result<(), String> {
+    let (new, lookup, free) = (r.new, r.lookup, r.free);
+    let proxy = c_string(DEAD_PROXY);
+    let ignored = c_string(&format!("127.0.0.1:{PROBE_PORT}"));
+    let hosts = [ignored.as_ptr(), std::ptr::null()];
+    // SAFETY: a new resolver of sopen's, asked synchronously, let go once; each answer a
+    // NULL-terminated string array of GLib's, freed once; an error freed once.
+    unsafe {
+        let resolver = new(proxy.as_ptr(), hosts.as_ptr());
+        if resolver.is_null() {
+            return Err(format!("{NO_PORT_PROXY} (no resolver)"));
+        }
+        let ask = |uri: &str| -> Option<String> {
+            let uri = c_string(uri);
+            let mut error: *mut GError = std::ptr::null_mut();
+            let proxies = lookup(resolver, uri.as_ptr(), std::ptr::null_mut(), &mut error);
+            if !error.is_null() {
+                (api.g_error_free)(error);
+            }
+            if proxies.is_null() {
+                return None;
+            }
+            let first = (!(*proxies).is_null()).then(|| text(*proxies));
+            free(proxies);
+            first
+        };
+        let kept = resolver_keeps_the_port(PROBE_PORT, ask);
+        (api.g_object_unref)(resolver);
+        kept
+    }
+}
+
+/// What a held view's proxy must be answered for `port`, the tunnel's (`lookup` gives the first
+/// proxy GLib's resolver names for an address, `direct://` for none): the tunnel's own
+/// `127.0.0.1:<port>`, its WebSocket and `https` direct; another port of the same host, a
+/// default port, `localhost`, `[::1]` and `127.0.0.2` at that port to [`DEAD_PROXY`]. Why not,
+/// the first that differs.
+pub(super) fn resolver_keeps_the_port(
+    port: u16,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let other = port.wrapping_add(1).max(1024);
+    let direct = [
+        format!("http://127.0.0.1:{port}/"),
+        format!("ws://127.0.0.1:{port}/"),
+        format!("https://127.0.0.1:{port}/"),
+    ];
+    let dead = [
+        format!("http://127.0.0.1:{other}/"),
+        format!("ws://127.0.0.1:{other}/"),
+        "http://127.0.0.1/".to_string(),
+        format!("http://localhost:{port}/"),
+        format!("http://[::1]:{port}/"),
+        format!("http://127.0.0.2:{port}/"),
+    ];
+    for (want, uris) in [("direct://", &direct[..]), (DEAD_PROXY, &dead[..])] {
+        for uri in uris {
+            let got = lookup(uri);
+            if got.as_deref() != Some(want) {
+                return Err(format!(
+                    "{NO_PORT_PROXY} ({uri}: {})",
+                    got.as_deref().unwrap_or("no answer")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A held view's `settings` (16 §7): WebRTC's setting read back off, and every [`HELD_OFF`]
+/// feature this WebKit lists turned off and read back off; their names, or why not (a switch
+/// missing, a feature that stays on, no feature list) — then no view.
+///
+/// SAFETY: on the GTK thread; `settings` is a `WebKitSettings`.
+unsafe fn held_settings(api: &Api, settings: P) -> Result<Vec<String>, String> {
+    let s = switches(&api.more).ok_or_else(|| NO_FEATURE_SWITCH.to_string())?;
+    // SAFETY: as the caller says.
+    unsafe { held_off(&s, settings) }
+}
+
+/// [`held_settings`] with `s`, this library's switches.
+///
+/// SAFETY: `s`'s entry points take `settings` (a `WebKitSettings` for WebKit's own).
+unsafe fn held_off(s: &Switches, settings: P) -> Result<Vec<String>, String> {
+    // SAFETY: the settings sopen made; the feature list is WebKit's, each feature borrowed from
+    // it, the list let go once.
+    unsafe {
+        if (s.webrtc)(settings) != 0 {
+            return Err(
+                "this WebKitGTK's WebRTC stays on, which reaches outside a page from a sopen ssh \
+                 session"
+                    .to_string(),
+            );
+        }
+        let list = (s.all)();
+        if list.is_null() {
+            return Err(NO_FEATURE_SWITCH.to_string());
+        }
+        let mut off = vec![];
+        let mut stays = None;
+        for i in 0..(s.len)(list) {
+            let feature = (s.get)(list, i);
+            if feature.is_null() {
+                continue;
+            }
+            let id = text((s.identifier)(feature));
+            if !HELD_OFF.contains(&id.as_str()) {
+                continue;
+            }
+            (s.set)(settings, feature, 0);
+            if (s.read)(settings, feature) != 0 {
+                stays = Some(id);
+                break;
+            }
+            off.push(id);
+        }
+        (s.unref)(list);
+        match stays {
+            Some(id) => Err(format!(
+                "this WebKitGTK's {id} stays on, which reaches outside a page from a sopen ssh \
+                 session"
+            )),
+            None => Ok(off),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // The GTK thread.
@@ -388,6 +676,8 @@ enum Cmd {
     Input(u64, Input),
     /// The view's table has calls to make.
     Drain(u64),
+    /// A page from a session sealed ([`seal`]); told once it is, when asked.
+    Seal(u64, Option<mpsc::Sender<()>>),
     /// The tests' look inside: run on the GTK thread with the view's web view.
     #[cfg(test)]
     Probe(u64, Probe),
@@ -416,6 +706,26 @@ pub(super) static ALLOW_ABOUT: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 pub(super) static COMMITS_SENT_HOME: AtomicU64 = AtomicU64::new(0);
 
+/// The held views sealed, all views (the tests').
+#[cfg(test)]
+pub(super) static SEALS: AtomicU64 = AtomicU64::new(0);
+
+/// The context menus refused, all views (the tests').
+#[cfg(test)]
+pub(super) static MENUS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The tests' hook: a held view whose tunnel's port is this one gets a filter that does not
+/// compile.
+#[cfg(test)]
+pub(super) static BAD_LIST_PORT: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(0);
+
+/// The tests' hook: a held view's close does not seal it first (the control of what the seal
+/// does at the close).
+#[cfg(test)]
+pub(super) static CLOSE_UNSEALED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The tests' hook: a new context is not asked for the sandbox, so its read-back says off.
 #[cfg(test)]
 pub(super) static SKIP_SANDBOX: std::sync::atomic::AtomicBool =
@@ -434,8 +744,9 @@ struct Open {
     contain: Contain,
 }
 
-/// What contains a file view (§3.3, §2.3): its content filter and its dead proxy — both, always,
-/// but in the tests' controls, which take one away to show what the other does.
+/// What contains a file view (§3.3, §2.3) — its content filter and its dead proxy — and a page
+/// from a session (16 §7): its own filter and its proxy, at its open and at its seal. Both,
+/// always, but in the tests' controls, which take one away to show what the other does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Contain {
     pub(super) filter: bool,
@@ -536,14 +847,58 @@ fn fail(life: &Mutex<Life>, why: &str) {
     *state = Life::Failed(why.to_string());
 }
 
+/// How a held view's wait for its seal ended ([`await_seal`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Sealing {
+    /// The GTK thread's word: it sealed the view.
+    Sealed,
+    /// The GTK thread's start failed: no view was ever made in WebKit, so there is nothing to
+    /// seal.
+    NeverMade,
+    /// The GTK thread is gone without its word, and its start did not fail.
+    Gone,
+}
+
+/// The wait for the GTK thread's word on `told` that a view is sealed, however long it takes.
+/// Only a start that failed ([`fail`]) or a thread that is gone ends it without the word; the
+/// start is looked at each `every` too, since a stuck one's thread keeps its queue. `waits` is
+/// run at the end of each `every` after which the wait goes on.
+fn await_seal(
+    life: &Mutex<Life>,
+    told: &mpsc::Receiver<()>,
+    every: Duration,
+    mut waits: impl FnMut(),
+) -> Sealing {
+    loop {
+        let gone = match told.recv_timeout(every) {
+            Ok(()) => return Sealing::Sealed,
+            Err(e) => e == mpsc::RecvTimeoutError::Disconnected,
+        };
+        let failed = matches!(
+            *life.lock().unwrap_or_else(PoisonError::into_inner),
+            Life::Failed(_)
+        );
+        if failed {
+            return Sealing::NeverMade;
+        }
+        if gone {
+            return Sealing::Gone;
+        }
+        waits();
+    }
+}
+
 static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
 
-/// `cmd` to the GTK thread, which wakes for it.
-fn post(api: &Api, tx: &mpsc::Sender<Cmd>, cmd: Cmd) {
-    if tx.send(cmd).is_ok() {
+/// `cmd` to the GTK thread, which wakes for it; `false` when its thread is gone (the command
+/// dropped).
+fn post(api: &Api, tx: &mpsc::Sender<Cmd>, cmd: Cmd) -> bool {
+    let sent = tx.send(cmd).is_ok();
+    if sent {
         // SAFETY: documented as callable from any thread; NULL is the default context.
         unsafe { (api.g_main_context_wakeup)(std::ptr::null_mut()) };
     }
+    sent
 }
 
 /// The GTK thread's state.
@@ -574,8 +929,13 @@ struct Gview {
     /// Each live request's id by its number (the page stream carries the number); forgotten at
     /// its end, failure or stop.
     ids: HashMap<u64, RequestId>,
-    needs_rules: bool,
+    /// The filter the view loads nothing before ([`RULES_ID`], or a held view's own list).
+    rules: Option<String>,
     ruled: bool,
+    /// A page from a session's state.
+    held: Option<Held>,
+    /// A filter it waits for did not compile (said once: [`rules_failed`]).
+    filter_failed: bool,
     /// The view's own page: the last load asked of it, loaded back by the commit's check.
     home: Option<String>,
     /// Where that load stands, for the commit's check ([`Home`]).
@@ -598,6 +958,32 @@ struct Gview {
     finish_on_copy: bool,
     /// The main frame failed since its load started: no `Finished`.
     failed: bool,
+}
+
+/// A page from a session on the GTK thread (16 §6.1).
+struct Held {
+    contain: Contain,
+    /// The block-everything filter its seal adds ([`SEALED_RULES`]), once compiled: the view
+    /// loads nothing before (with its filter on).
+    seal_list: Option<usize>,
+    sealed: bool,
+}
+
+impl Gview {
+    /// Whether a load may go: the view's filter on its content manager, and a held view's seal
+    /// list compiled (with its filter on).
+    fn ready(&self) -> bool {
+        (self.rules.is_none() || self.ruled)
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|h| !h.contain.filter || h.seal_list.is_some())
+    }
+
+    /// A page from a session whose session ended, or that closes ([`seal`]).
+    fn sealed(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.sealed)
+    }
 }
 
 /// A read WebKit waits on.
@@ -712,15 +1098,19 @@ unsafe fn handle(api: &'static Api, cmd: Cmd) {
             Cmd::Open(open) => self::open(api, *open),
             Cmd::Close(key) => close(api, key),
             Cmd::Load(key, url) => {
+                // A sealed view loads nothing (its windows' side refused it already).
+                if with_view(key, |v| v.sealed()).unwrap_or(true) {
+                    return;
+                }
                 with_view(key, |v| v.homing.asked());
                 load(api, key, url)
             }
             Cmd::Reload(key) => {
                 // A user's reload (Cmd/Ctrl+R, F2): a load sopen asked for. With a document
                 // outside the view's scope committed, WebKit's reload would ask for that one
-                // again: the view's own page is loaded instead.
+                // again: the view's own page is loaded instead. A sealed view's: nothing.
                 let again = with_view(key, |v| {
-                    if v.pending.is_some() {
+                    if v.pending.is_some() || v.sealed() {
                         return None;
                     }
                     v.homing.asked();
@@ -752,6 +1142,12 @@ unsafe fn handle(api: &'static Api, cmd: Cmd) {
             }
             Cmd::Input(key, input) => synthesize(api, key, input),
             Cmd::Drain(key) => drain_table(api, key),
+            Cmd::Seal(key, told) => {
+                seal(api, key);
+                if let Some(told) = told {
+                    let _ = told.send(());
+                }
+            }
             #[cfg(test)]
             Cmd::Probe(key, probe) => {
                 let web = with_view(key, |v| v.web).unwrap_or(std::ptr::null_mut());
@@ -849,23 +1245,34 @@ unsafe fn open(api: &'static Api, open: Open) {
         }
         (api.webkit_web_context_set_cache_model)(context, api::WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
         connect(api, context, c"download-started", on_download as P, key);
-        let (scope, table) = match content {
+        let (scope, table, held) = match content {
             Opened::Page { host, server } => {
-                let wake = move || post(api, &tx, Cmd::Drain(key));
+                let wake = move || {
+                    post(api, &tx, Cmd::Drain(key));
+                };
                 let table = Table::new(host.clone(), server, Mode::Pull, wake);
-                (Scope::Page(host), Some(table))
+                (Scope::Page(host), Some(table), None)
             }
-            Opened::Address { origin: address } => (Scope::Address(origin(&address)), None),
-            // `open_view` refuses one before it is posted ([`Engine::held`]).
-            Opened::Held { .. } => {
-                (api.g_object_unref)(context);
-                let why = HELD_UNMEASURED.to_string();
-                events.send(Event::Failed(super::Unavailable::NotContained(why).line()));
-                return;
+            Opened::Address { origin: address } => (Scope::Address(origin(&address)), None, None),
+            Opened::Held { origin: address } => {
+                // `open_view` took only a tunnel's origin, which has a port.
+                let own = origin(&address);
+                match (held_rules(&address), own.as_ref().and_then(|o| o.port)) {
+                    (Some(list), Some(port)) => (Scope::Held(own), None, Some((list, port))),
+                    _ => {
+                        (api.g_object_unref)(context);
+                        let why = format!("not a tunnel's origin: {address}");
+                        events.send(Event::Failed(super::Unavailable::NotContained(why).line()));
+                        return;
+                    }
+                }
             }
         };
         if table.is_some() && contain.proxy {
             dead_proxy(api, context);
+        }
+        if let (Some((_, port)), true) = (&held, contain.proxy) {
+            held_proxy(api, context, *port);
         }
         if table.is_some() {
             let scheme = c_string(crate::scheme::SCHEME);
@@ -880,6 +1287,26 @@ unsafe fn open(api: &'static Api, open: Open) {
         let manager = (api.webkit_user_content_manager_new)();
         let settings = (api.webkit_settings_new)();
         apply(api, settings, &settings_for(scripts));
+        if held.is_some() {
+            // Before the view is made: a switch missing or a feature that stays on, no view.
+            match held_settings(api, settings) {
+                Ok(off) => crate::debug!(
+                    "page view: a held view without WebRTC ({})",
+                    if off.is_empty() {
+                        "no feature to turn off".to_string()
+                    } else {
+                        off.join(", ")
+                    }
+                ),
+                Err(why) => {
+                    (api.g_object_unref)(settings);
+                    (api.g_object_unref)(manager);
+                    (api.g_object_unref)(context);
+                    events.send(Event::Failed(super::Unavailable::NotContained(why).line()));
+                    return;
+                }
+            }
+        }
         let web = (api.g_object_new)(
             (api.webkit_web_view_get_type)(),
             c"web-context".as_ptr(),
@@ -903,7 +1330,19 @@ unsafe fn open(api: &'static Api, open: Open) {
         connect(api, win, c"damage-event", on_damage as P, key);
         (api.gtk_widget_show_all)(win);
         (api.gtk_widget_grab_focus)(web);
-        let needs_rules = table.is_some() && contain.filter;
+        // The view's own filter: the file views' or the held origin's, by its name and JSON.
+        let list = match &held {
+            Some((list, _)) => contain.filter.then(|| list.clone()),
+            None => (table.is_some() && contain.filter)
+                .then(|| (RULES_ID.to_string(), RULES.to_string())),
+        };
+        let rules = list.as_ref().map(|(id, _)| id.clone());
+        let held = held.map(|_| Held {
+            contain,
+            seal_list: None,
+            sealed: false,
+        });
+        let seal_list = held.as_ref().is_some_and(|h| h.contain.filter);
         let view = Gview {
             key,
             win,
@@ -916,8 +1355,10 @@ unsafe fn open(api: &'static Api, open: Open) {
             table,
             requests: HashMap::new(),
             ids: HashMap::new(),
-            needs_rules,
+            rules,
             ruled: false,
+            held,
+            filter_failed: false,
             home: None,
             homing: Home::default(),
             outside: false,
@@ -931,15 +1372,18 @@ unsafe fn open(api: &'static Api, open: Open) {
             failed: false,
         };
         with(|gtk| gtk.views.insert(key, view));
-        if needs_rules {
-            let filter = FILTER
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            match filter {
-                Filter::Ready(filter) => rules_ready(api, key, filter as P),
-                Filter::Failed(why) => rules_failed(key, &why),
-                Filter::Unstarted | Filter::Compiling => {}
+        if let Some((id, json)) = list {
+            match wanted(api, &id, &json) {
+                Some(Ok(filter)) => rules_ready(api, key, filter as P),
+                Some(Err(why)) => rules_failed(key, &why),
+                None => {}
+            }
+        }
+        if seal_list {
+            match wanted(api, SEALED_ID, SEALED_RULES) {
+                Some(Ok(filter)) => seal_list_ready(api, key, filter as P),
+                Some(Err(why)) => rules_failed(key, &why),
+                None => {}
             }
         }
     }
@@ -1022,13 +1466,17 @@ unsafe fn close(api: &Api, key: u64) {
     );
 }
 
-/// A load asked of view `key`: waits for the filter in a file view that has none yet.
+/// A load asked of view `key`: waits for the filter in a file view that has none yet, and in a
+/// held view for its filter and its seal's; nothing in a sealed view.
 ///
 /// SAFETY: on the GTK thread.
 unsafe fn load(api: &Api, key: u64, url: String) {
     let web = with_view(key, |v| {
+        if v.sealed() {
+            return None;
+        }
         v.home = Some(url.clone());
-        if v.needs_rules && !v.ruled {
+        if !v.ready() {
             v.pending = Some(url.clone());
             None
         } else {
@@ -1188,40 +1636,48 @@ unsafe fn apply(api: &Api, settings: P, values: &[(Setting, c_int)]) {
 // ---------------------------------------------------------------------------------------------
 // The content filter (§3.3).
 
-/// Where the filter stands: compiled once per process.
+/// Where a filter stands: each compiled once per process, by its identifier.
 #[derive(Clone)]
 enum Filter {
-    Unstarted,
     Compiling,
     /// The compiled `WebKitUserContentFilter`, kept for the process.
     Ready(usize),
     Failed(String),
 }
 
-static FILTER: Mutex<Filter> = Mutex::new(Filter::Unstarted);
+/// Every filter asked for: the file views' ([`RULES_ID`], from the GTK thread's start), a held
+/// view's own ([`held_rules`]) and the seal's ([`SEALED_ID`]), from the first view that needs
+/// each.
+static FILTERS: Mutex<Vec<(String, Filter)>> = Mutex::new(Vec::new());
 
 /// The filter's folder, once made: removed at exit.
 static RULES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The filter compiles into this process's folder, once; the views waiting get it when it is
-/// ready, on the GTK thread.
+/// Filter `id`'s state.
+fn filter(id: &str) -> Option<Filter> {
+    let filters = FILTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    filters
+        .iter()
+        .find(|(f, _)| f == id)
+        .map(|(_, f)| f.clone())
+}
+
+/// The file views' filter compiles into this process's folder, once; the views waiting get it
+/// when it is ready, on the GTK thread.
 ///
 /// SAFETY: on the GTK thread.
 unsafe fn compile(api: &Api) {
-    {
-        let mut filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*filter, Filter::Unstarted) {
-            return;
-        }
-        *filter = Filter::Compiling;
+    if filter(RULES_ID).is_some() {
+        return;
     }
     let temp = std::env::temp_dir();
     sweep(&temp);
     let dir = match make_rules_dir(&temp) {
         Ok(dir) => dir,
         Err(e) => {
+            set_filter(RULES_ID, Filter::Compiling);
             // SAFETY: on the GTK thread.
-            unsafe { compiled(api, Err(format!("the filter's folder: {e}"))) };
+            unsafe { compiled(api, RULES_ID, Err(format!("the filter's folder: {e}"))) };
             return;
         }
     };
@@ -1229,30 +1685,100 @@ unsafe fn compile(api: &Api) {
         // SAFETY: a plain function, run once at exit.
         unsafe { libc::atexit(remove_rules_dir) };
     }
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
-        // SAFETY: on the GTK thread.
-        unsafe { compiled(api, Err("the filter's folder has a NUL in its name".into())) };
+    // SAFETY: on the GTK thread.
+    unsafe { compile_list(api, RULES_ID, RULES) };
+}
+
+/// Filter `id`'s state for a view that needs it: ready or failed, or — compiling, its view told
+/// later ([`compiled`]) — `None`; one not asked for yet starts compiling `json` (a held view's
+/// lists; the file views' compiles from the GTK thread's start), its outcome — even one known at
+/// once, a folder never made — told the view by [`compiled`] alone, so said once.
+///
+/// SAFETY: on the GTK thread.
+unsafe fn wanted(api: &Api, id: &str, json: &str) -> Option<Result<usize, String>> {
+    if filter(id).is_none() {
+        match id {
+            // SAFETY: on the GTK thread.
+            RULES_ID => unsafe { compile(api) },
+            // SAFETY: on the GTK thread.
+            _ => unsafe { compile_list(api, id, json) },
+        }
+        return None;
+    }
+    match filter(id) {
+        Some(Filter::Ready(f)) => Some(Ok(f)),
+        Some(Filter::Failed(why)) => Some(Err(why)),
+        Some(Filter::Compiling) | None => None,
+    }
+}
+
+fn set_filter(id: &str, state: Filter) {
+    let mut filters = FILTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    match filters.iter_mut().find(|(f, _)| f == id) {
+        Some((_, f)) => *f = state,
+        None => filters.push((id.to_string(), state)),
+    }
+}
+
+/// Filter `id` (`json`) compiling into the process's folder, unless it was asked for already.
+///
+/// SAFETY: on the GTK thread.
+unsafe fn compile_list(api: &Api, id: &str, json: &str) {
+    if filter(id).is_some() {
         return;
+    }
+    #[cfg(test)]
+    let bad = BAD_LIST_PORT.load(Ordering::SeqCst);
+    #[cfg(test)]
+    let json = match bad != 0 && id.ends_with(&format!("-{bad}")) {
+        true => "not a rule list",
+        false => json,
     };
+    set_filter(id, Filter::Compiling);
+    use std::os::unix::ffi::OsStrExt;
+    let path = match RULES_DIR
+        .get()
+        .map(|dir| CString::new(dir.as_os_str().as_bytes()))
+    {
+        Some(Ok(path)) => path,
+        Some(Err(_)) => {
+            // SAFETY: on the GTK thread.
+            unsafe {
+                compiled(
+                    api,
+                    id,
+                    Err("the filter's folder has a NUL in its name".into()),
+                )
+            };
+            return;
+        }
+        None => {
+            // SAFETY: on the GTK thread.
+            unsafe { compiled(api, id, Err("the filter's folder was not made".into())) };
+            return;
+        }
+    };
+    let name = c_string(id);
     // SAFETY: a store in sopen's own folder, the JSON as bytes, the callback's prototype is
-    // `GAsyncReadyCallback`; the store's reference is let go in it.
+    // `GAsyncReadyCallback`; the store's reference is let go in it, with the identifier's box.
     unsafe {
         let store = (api.webkit_user_content_filter_store_new)(path.as_ptr());
-        let bytes = (api.g_bytes_new)(RULES.as_ptr().cast(), RULES.len());
+        let bytes = (api.g_bytes_new)(json.as_ptr().cast(), json.len());
         (api.webkit_user_content_filter_store_save)(
             store,
-            RULES_ID.as_ptr(),
+            name.as_ptr(),
             bytes,
             std::ptr::null_mut(),
             on_compiled as P,
-            std::ptr::null_mut(),
+            Box::into_raw(Box::new(id.to_string())).cast(),
         );
         (api.g_bytes_unref)(bytes);
     }
 }
 
-unsafe extern "C" fn on_compiled(store: P, result: P, _data: P) {
+unsafe extern "C" fn on_compiled(store: P, result: P, data: P) {
+    // SAFETY: the box `compile_list` gave the call, taken back once.
+    let id = unsafe { Box::from_raw(data.cast::<String>()) };
     let Some(api) = loaded() else {
         return;
     };
@@ -1272,46 +1798,100 @@ unsafe extern "C" fn on_compiled(store: P, result: P, _data: P) {
         outcome
     };
     // SAFETY: on the GTK thread.
-    unsafe { compiled(api, outcome) };
+    unsafe { compiled(api, &id, outcome) };
 }
 
-/// The filter's outcome to every view waiting for it.
+/// Filter `id`'s outcome to every view waiting for it: its own list, or a held view's seal.
 ///
 /// SAFETY: on the GTK thread.
-unsafe fn compiled(api: &Api, outcome: Result<usize, String>) {
-    *FILTER.lock().unwrap_or_else(PoisonError::into_inner) = match &outcome {
-        Ok(filter) => Filter::Ready(*filter),
-        Err(why) => Filter::Failed(why.clone()),
-    };
-    let waiting: Vec<u64> = with(|gtk| {
+unsafe fn compiled(api: &Api, id: &str, outcome: Result<usize, String>) {
+    set_filter(
+        id,
+        match &outcome {
+            Ok(filter) => Filter::Ready(*filter),
+            Err(why) => Filter::Failed(why.clone()),
+        },
+    );
+    let waiting: Vec<(u64, bool, bool)> = with(|gtk| {
         gtk.views
             .values()
-            .filter(|v| v.needs_rules && !v.ruled)
-            .map(|v| v.key)
+            .filter_map(|v| {
+                let own = v.rules.as_deref() == Some(id) && !v.ruled;
+                let seal = id == SEALED_ID
+                    && v.held
+                        .as_ref()
+                        .is_some_and(|h| h.contain.filter && h.seal_list.is_none());
+                (own || seal).then_some((v.key, own, seal))
+            })
             .collect()
     })
     .unwrap_or_default();
-    for key in waiting {
+    for (key, own, seal) in waiting {
         match &outcome {
             // SAFETY: on the GTK thread; the filter is kept for the process.
-            Ok(filter) => unsafe { rules_ready(api, key, *filter as P) },
+            Ok(filter) => unsafe {
+                if own {
+                    rules_ready(api, key, *filter as P);
+                }
+                if seal {
+                    seal_list_ready(api, key, *filter as P);
+                }
+            },
             Err(why) => rules_failed(key, why),
         }
     }
 }
 
-/// The filter goes on view `key`'s content manager; its waiting load goes.
+/// The view's filter goes on view `key`'s content manager; its waiting load goes, if nothing
+/// else is waited for.
 ///
-/// SAFETY: on the GTK thread; `filter` is the compiled filter.
+/// SAFETY: on the GTK thread; `filter` is a compiled filter.
 unsafe fn rules_ready(api: &Api, key: u64, filter: P) {
     let Some(manager) = with_view(key, |v| (!v.ruled).then_some(v.manager)).flatten() else {
         return;
     };
     // SAFETY: the view's content manager and the process's filter.
     unsafe { (api.webkit_user_content_manager_add_filter)(manager, filter) };
+    with_view(key, |v| v.ruled = true);
+    // SAFETY: on the GTK thread.
+    unsafe { load_pending(api, key) };
+}
+
+/// A held view's seal list is compiled: kept for its seal, its waiting load goes if nothing else
+/// is waited for — or, sealed already (it loaded nothing), the list goes on now.
+///
+/// SAFETY: on the GTK thread; `filter` is the compiled seal list.
+unsafe fn seal_list_ready(api: &Api, key: u64, filter: P) {
+    let state = with_view(key, |v| {
+        let held = v.held.as_mut()?;
+        if held.seal_list.is_some() {
+            return None;
+        }
+        held.seal_list = Some(filter as usize);
+        Some((held.sealed, v.manager))
+    })
+    .flatten();
+    match state {
+        // SAFETY: the view's content manager and the process's filter.
+        Some((true, manager)) => unsafe {
+            (api.webkit_user_content_manager_add_filter)(manager, filter)
+        },
+        // SAFETY: on the GTK thread.
+        Some((false, _)) => unsafe { load_pending(api, key) },
+        None => {}
+    }
+}
+
+/// View `key`'s waiting load, once it may go.
+///
+/// SAFETY: on the GTK thread.
+unsafe fn load_pending(api: &Api, key: u64) {
     let pending = with_view(key, |v| {
-        v.ruled = true;
-        v.pending.take()
+        if v.ready() && !v.sealed() {
+            v.pending.take()
+        } else {
+            None
+        }
     })
     .flatten();
     if let Some(url) = pending {
@@ -1320,9 +1900,14 @@ unsafe fn rules_ready(api: &Api, key: u64, filter: P) {
     }
 }
 
+/// A filter view `key` waits for did not compile: nothing loads in it, said once (a held view
+/// waits for two).
 fn rules_failed(key: u64, why: &str) {
     with_view(key, |v| {
         v.pending = None;
+        if std::mem::replace(&mut v.filter_failed, true) {
+            return;
+        }
         let line = format!("the content filter did not compile: {why}");
         v.events.send(Event::Failed(line));
     });
@@ -1348,6 +1933,76 @@ unsafe fn dead_proxy(api: &Api, context: P) {
         );
         (api.webkit_network_proxy_settings_free)(settings);
     }
+}
+
+/// A page from a session's proxy (16 §7): every connection of its context goes to
+/// [`DEAD_PROXY`] but the tunnel's own `127.0.0.1:<port>` — an entry of GLib's `ignore_hosts`
+/// with a port matches that host at that port only (asserted on WebKitGTK 2.54.3 and 2.52.6: the
+/// origin, its `fetch` and its WebSocket direct; another port of the same host, `localhost`,
+/// `[::1]` and `127.0.0.2`, at the tunnel's port and another, refused at the proxy, and a click
+/// out's bare connection with them; [`held_pieces`] asks GLib the same at run time). A view's
+/// `[::1]` and `127.0.0.2` are never the tunnel, which listens on `127.0.0.1` alone.
+///
+/// SAFETY: on the GTK thread; `context` is a new context of sopen's.
+unsafe fn held_proxy(api: &Api, context: P, port: u16) {
+    let uri = c_string(DEAD_PROXY);
+    let tunnel = c_string(&format!("127.0.0.1:{port}"));
+    let ignored = [tunnel.as_ptr(), std::ptr::null()];
+    // SAFETY: the context's own data manager; the settings (and the list, which they copy) are
+    // copied by it and freed here.
+    unsafe {
+        let manager = (api.webkit_web_context_get_website_data_manager)(context);
+        let settings = (api.webkit_network_proxy_settings_new)(uri.as_ptr(), ignored.as_ptr());
+        (api.webkit_website_data_manager_set_network_proxy_settings)(
+            manager,
+            api::WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+            settings,
+        );
+        (api.webkit_network_proxy_settings_free)(settings);
+    }
+}
+
+/// How often a held view's close, waiting for the GTK thread to have sealed it ([`seal`]), says
+/// it still waits.
+const SEAL_WAIT: Duration = Duration::from_secs(2);
+
+/// View `key`, a page from a session, sealed (16 §6.1) — at its session's end, and as it
+/// closes, before the tunnel's listener goes: from now on its policy refuses every navigation,
+/// a load or reload asked of it does nothing, what is loading is stopped, the block-everything
+/// filter goes on its content manager (compiled before the view's first load; a view still
+/// waiting for it has loaded nothing and gets it once it is) and every connection of its
+/// context goes to [`DEAD_PROXY`], the tunnel's port no longer let through ([`dead_proxy`]).
+/// The page stays on screen as it was. Once per view.
+///
+/// SAFETY: on the GTK thread.
+unsafe fn seal(api: &Api, key: u64) {
+    let found = with_view(key, |v| {
+        let (web, context, manager) = (v.web, v.context, v.manager);
+        let held = v.held.as_mut()?;
+        if std::mem::replace(&mut held.sealed, true) {
+            return None;
+        }
+        let found = (web, context, manager, held.contain, held.seal_list);
+        v.pending = None;
+        Some(found)
+    })
+    .flatten();
+    let Some((web, context, manager, contain, list)) = found else {
+        return;
+    };
+    // SAFETY: the view's own load, content manager and context.
+    unsafe {
+        (api.webkit_web_view_stop_loading)(web);
+        if let (true, Some(list)) = (contain.filter, list) {
+            (api.webkit_user_content_manager_add_filter)(manager, list as P);
+        }
+        if contain.proxy {
+            dead_proxy(api, context);
+        }
+    }
+    #[cfg(test)]
+    SEALS.fetch_add(1, Ordering::SeqCst);
+    crate::debug!("page view: view {key} sealed");
 }
 
 /// A new filter folder of this process in `temp`: `sopen-web-rules-<pid>-<64 random bits>`.
@@ -1417,11 +2072,13 @@ extern "C" fn remove_rules_dir() {
 // ---------------------------------------------------------------------------------------------
 // Scope and navigation (§3.4, §7).
 
-/// What a view keeps to: its scheme host (a file view) or its origin (an address window).
+/// What a view keeps to: its scheme host (a file view), its origin (an address window), or the
+/// tunnel's origin in every frame (a page from a session).
 #[derive(Clone, Debug)]
 pub(super) enum Scope {
     Page(Host),
     Address(Option<Origin>),
+    Held(Option<Origin>),
 }
 
 /// `scheme://host:port`, lower-cased, the port explicit.
@@ -1468,7 +2125,7 @@ impl Scope {
     pub(super) fn keeps(&self, url: &str) -> bool {
         match self {
             Scope::Page(host) => host.path_of(url).is_some(),
-            Scope::Address(own) => own.is_some() && origin(url) == *own,
+            Scope::Address(own) | Scope::Held(own) => own.is_some() && origin(url) == *own,
         }
     }
 
@@ -1478,9 +2135,16 @@ impl Scope {
             Scope::Page(host) => host
                 .path_of(url)
                 .map_or_else(|| url.to_string(), |p| decoded(p.trim_start_matches('/'))),
-            Scope::Address(_) => url.to_string(),
+            Scope::Address(_) | Scope::Held(_) => url.to_string(),
         }
     }
+}
+
+/// A held view's filter for the tunnel's `address` and its identifier ([`held_list`], the list
+/// both engines use); `None` for any other origin.
+pub(super) fn held_rules(address: &str) -> Option<(String, String)> {
+    let own = origin(address)?;
+    held_list(&own.scheme, &own.host, own.port)
 }
 
 /// What a navigation gets ([`navigation`]).
@@ -1503,8 +2167,11 @@ pub(super) enum Nav {
 /// `about:blank`, and a meta refresh or a script to `about:srcdoc` (`#x`, `?x` too), reached the
 /// screen — fail closed, `<iframe srcdoc>` included. An address window's frames load as in a
 /// browser, and its main frame is held to its origin as its main resource starts: there only a
-/// click out and a new window are refused here. The commit's check ([`commit_out`]) is the last
-/// line behind both.
+/// click out and a new window are refused here. A page from a session keeps every frame to the
+/// tunnel's origin, as a file view keeps its scheme host — a frame's `data:`, `blob:` and
+/// `about:` documents allowed unless clicked (no request; the main frame's `data:` and `blob:`
+/// held as its main resource starts, its `about:` by the commit's check) — and refuses the rest,
+/// said. The commit's check ([`commit_out`]) is the last line behind all three.
 pub(super) fn navigation(scope: &Scope, url: &str, clicked: bool, new_window: bool) -> Nav {
     if scope.keeps(url) {
         return if new_window { Nav::InView } else { Nav::Allow };
@@ -1512,6 +2179,7 @@ pub(super) fn navigation(scope: &Scope, url: &str, clicked: bool, new_window: bo
     let other = match scope {
         Scope::Page(_) => in_process(url) && !scheme_is(url, "about"),
         Scope::Address(_) => true,
+        Scope::Held(_) => in_process(url),
     };
     if other && !clicked && !new_window {
         return Nav::Allow;
@@ -1644,15 +2312,18 @@ unsafe extern "C" fn on_decide(_web: P, decision: P, kind: c_int, data: P) -> GB
         let clicked = (api.webkit_navigation_action_get_navigation_type)(action)
             == api::WEBKIT_NAVIGATION_TYPE_LINK_CLICKED;
         let new_window = kind == api::WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION;
-        let verdict = with_view(key, |v| navigation(&v.scope, &url, clicked, new_window));
+        let verdict = with_view(key, |v| {
+            (navigation(&v.scope, &url, clicked, new_window), v.sealed())
+        });
         #[cfg(test)]
-        let verdict = verdict.map(|nav| {
+        let verdict = verdict.map(|(nav, sealed)| {
             let let_in = ALLOW_ABOUT.load(Ordering::SeqCst) && scheme_is(&url, "about");
-            if let_in {
-                Nav::Allow
-            } else {
-                nav
-            }
+            (if let_in { Nav::Allow } else { nav }, sealed)
+        });
+        // A sealed view (its session ended) keeps nothing: every navigation refused.
+        let verdict = verdict.map(|(nav, sealed)| match sealed {
+            true => Nav::Refuse { clicked },
+            false => nav,
         });
         match verdict {
             Some(Nav::Allow) => (api.webkit_policy_decision_use)(decision),
@@ -2042,7 +2713,7 @@ unsafe extern "C" fn on_main_request(resource: P, request: P, redirected: P, dat
 /// SAFETY: on the GTK thread; `web` is view `key`'s.
 unsafe fn hold_main(api: &Api, key: u64, web: P, url: &str) {
     let out = with_view(key, |v| {
-        let out = main_out(&v.scope, url);
+        let out = main_out(&v.scope, url) || v.sealed();
         if out {
             v.events.send(Event::Refused {
                 target: url.to_string(),
@@ -2219,8 +2890,11 @@ unsafe extern "C" fn refuse2(_web: P, _what: P, _data: P) -> GBoolean {
     1
 }
 
-/// Handled, nothing shown: the context menu.
+/// Handled, nothing shown: the context menu — in every view, so a page from a session's offers
+/// nothing to hand a link off with (16 §6.1).
 unsafe extern "C" fn refuse4(_web: P, _menu: P, _event: P, _hit: P, _data: P) -> GBoolean {
+    #[cfg(test)]
+    MENUS_REFUSED.fetch_add(1, Ordering::SeqCst);
     1
 }
 
@@ -3249,23 +3923,67 @@ pub(super) struct GtkView {
     told: Option<(i32, i32, f32)>,
     /// The renderer's largest texture side, as the last pass said.
     max_side: usize,
+    /// A page from a session ([`Scope::Held`]): sealed at its session's end and as it closes.
+    held: bool,
+    sealed: bool,
     closed: bool,
 }
 
 impl GtkView {
     fn send(&mut self, cmd: Cmd) {
-        if self.closed {
-            return;
-        }
-        // A start that failed is final: nothing more is queued for a thread that serves nothing.
-        if matches!(
-            *LIFE.lock().unwrap_or_else(PoisonError::into_inner),
-            Life::Failed(_)
-        ) {
-            self.closed = true;
+        if self.closed || self.unserved() {
             return;
         }
         post(self.api, &self.tx, cmd);
+    }
+
+    /// A start that failed is final: nothing more is queued for a thread that serves nothing, and
+    /// no view of the process was ever made in WebKit.
+    fn unserved(&mut self) -> bool {
+        let failed = matches!(
+            *LIFE.lock().unwrap_or_else(PoisonError::into_inner),
+            Life::Failed(_)
+        );
+        self.closed |= failed;
+        failed
+    }
+
+    /// Sealed ([`seal`]) once the GTK thread says so — its word means that sopen has asked
+    /// WebKit for the seal, in order, before the tunnel's port goes — however long that takes,
+    /// each [`SEAL_WAIT`] of the wait logged: the window's close, and after it the tunnel's
+    /// listener (16 §6.1), never goes on before that word. The GTK thread never waits on the
+    /// windows' thread, so the wait ends once it has run what was posted before
+    /// (`m40_url_a_close_waits_for_a_stalled_gtk_thread`). A view of a start that failed, before
+    /// the close or while it waits, was never made: nothing to seal, and the close returns
+    /// ([`await_seal`]). A GTK thread gone otherwise without sealing it — its loop does not
+    /// unwind, so never yet — leaves the view's processes in a state nothing can tell: the close
+    /// waits for good, the tunnel kept, until the process is ended.
+    fn seal_and_wait(&mut self) {
+        self.sealed = true;
+        if self.closed || self.unserved() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        // Not sent, the command is dropped and `tx` with it: the wait sees that at once.
+        post(self.api, &self.tx, Cmd::Seal(self.key, Some(tx)));
+        let at = Instant::now();
+        let end = await_seal(&LIFE, &rx, SEAL_WAIT, || {
+            crate::debug!(
+                "page view: view {}'s close still waits for its seal ({:.1} s)",
+                self.key,
+                at.elapsed().as_secs_f64()
+            )
+        });
+        if end != Sealing::Gone {
+            return;
+        }
+        crate::debug!(
+            "page view: the GTK thread is gone, view {} not sealed: its close waits for good",
+            self.key
+        );
+        loop {
+            std::thread::park();
+        }
     }
 }
 
@@ -3395,9 +4113,10 @@ impl View for GtkView {
         }
     }
 
-    /// A load asked of the view: refused outside its scope before WebKit sees it.
+    /// A load asked of the view: refused outside its scope before WebKit sees it, and every one
+    /// once a held view is sealed.
     fn load(&mut self, url: &str) {
-        if !self.scope.keeps(url) {
+        if self.sealed || !self.scope.keeps(url) {
             self.events.send(Event::Refused {
                 target: url.to_string(),
                 clicked: false,
@@ -3408,7 +4127,17 @@ impl View for GtkView {
     }
 
     fn reload(&mut self) {
-        self.send(Cmd::Reload(self.key));
+        if !self.sealed {
+            self.send(Cmd::Reload(self.key));
+        }
+    }
+
+    /// A held view's session ended (16 §6.1): nothing loads from now on ([`seal`]).
+    fn seal(&mut self) {
+        if self.held && !self.sealed && !self.closed {
+            self.sealed = true;
+            self.send(Cmd::Seal(self.key, None));
+        }
     }
 
     fn set_scripts(&mut self, on: bool) {
@@ -3441,6 +4170,17 @@ impl View for GtkView {
 
     fn close(&mut self) {
         if !self.closed {
+            // A page from a session is sealed before it goes, and the GTK thread has sealed it
+            // before this returns, however long it takes (as macOS's close, 16 §6.1): its web
+            // process, its workers and its service worker may outlive the view a little, and the
+            // tunnel's port is let go after the window's close.
+            #[cfg(test)]
+            let unsealed = CLOSE_UNSEALED.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let unsealed = false;
+            if self.held && !unsealed {
+                self.seal_and_wait();
+            }
             self.send(Cmd::Close(self.key));
             self.closed = true;
             self.texture = None;

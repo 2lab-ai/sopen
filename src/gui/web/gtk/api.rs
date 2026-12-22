@@ -7,6 +7,11 @@
 //! The C layouts sopen writes into — GDK's input events, `GInputStreamClass` for the page
 //! stream's class — are declared here, and the class's sizes are checked against GLib's own
 //! `g_type_query` before any is used ([`stream_layout`]).
+//!
+//! A few entry points only a page from a session needs ([`More`]: WebKit's feature switches,
+//! WebKitGTK 2.42 on, and GLib's proxy resolver) are looked up the same way but may be missing:
+//! a library without them still shows file views and address windows, and shows no page from a
+//! session (`gtk::held_pieces`).
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 
@@ -24,6 +29,8 @@ macro_rules! api {
     ($($(#[$meta:meta])* $name:ident: $ty:ty;)*) => {
         pub(super) struct Api {
             $($(#[$meta])* pub(super) $name: $ty,)*
+            /// The entry points that may be missing.
+            pub(super) more: More,
         }
 
         impl Api {
@@ -44,6 +51,8 @@ macro_rules! api {
                         // type is the symbol's prototype.
                         unsafe { std::mem::transmute_copy::<P, $ty>(&found) }
                     },)*
+                    // SAFETY: as above; each field's type is its symbol's prototype.
+                    more: unsafe { More::resolve(handle) },
                 })
             }
         }
@@ -187,6 +196,53 @@ api! {
     webkit_color_chooser_request_cancel: unsafe extern "C" fn(P);
     webkit_authentication_request_cancel: unsafe extern "C" fn(P);
     webkit_authentication_request_get_scheme: unsafe extern "C" fn(P) -> c_int;
+}
+
+/// The entry points [`Api`] may lack, each `None` where the library has no such symbol.
+macro_rules! more {
+    ($($(#[$meta:meta])* $name:ident: $ty:ty;)*) => {
+        pub(super) struct More {
+            $($(#[$meta])* pub(super) $name: Option<$ty>,)*
+        }
+
+        impl More {
+            /// Every entry point `handle` has.
+            ///
+            /// SAFETY: `handle` is a live `dlopen` handle; each field's type is the library's
+            /// prototype of the symbol it names.
+            unsafe fn resolve(handle: P) -> More {
+                More {
+                    $($name: {
+                        let name = concat!(stringify!($name), "\0");
+                        // SAFETY: `handle` came from dlopen; the name is a C string.
+                        let found = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
+                        // SAFETY: a function pointer the size of a data pointer; the field's
+                        // type is the symbol's prototype.
+                        (!found.is_null())
+                            .then(|| unsafe { std::mem::transmute_copy::<P, $ty>(&found) })
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+more! {
+    // WebKit's feature switches (WebKitGTK 2.42).
+    webkit_settings_get_all_features: unsafe extern "C" fn() -> P;
+    webkit_feature_list_get_length: unsafe extern "C" fn(P) -> usize;
+    webkit_feature_list_get: unsafe extern "C" fn(P, usize) -> P;
+    webkit_feature_list_unref: unsafe extern "C" fn(P);
+    webkit_feature_get_identifier: unsafe extern "C" fn(P) -> *const c_char;
+    webkit_settings_set_feature_enabled: unsafe extern "C" fn(P, P, GBoolean);
+    webkit_settings_get_feature_enabled: unsafe extern "C" fn(P, P) -> GBoolean;
+    // The WebRTC setting's read-back (WebKitGTK 2.38).
+    webkit_settings_get_enable_webrtc: unsafe extern "C" fn(P) -> GBoolean;
+    // GLib's resolver, the one WebKit's network process gives libsoup for a custom proxy.
+    g_simple_proxy_resolver_new: unsafe extern "C" fn(*const c_char, *const *const c_char) -> P;
+    g_proxy_resolver_lookup:
+        unsafe extern "C" fn(P, *const c_char, P, *mut *mut GError) -> *mut *mut c_char;
+    g_strfreev: unsafe extern "C" fn(*mut *mut c_char);
 }
 
 // SAFETY: function pointers into libraries that stay loaded for the process; calling them is
