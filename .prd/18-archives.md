@@ -29,7 +29,7 @@ The owner's words (2026-12-11):
 | AR3 | Enter on `a.html` inside | the page with its own CSS and pictures from the archive; the title reads `…/Downloads/down.zip/a.html` |
 | AR4 | an image, a video, a text and a binary inside | the same viewer each has outside, on the same keys |
 | AR5 | F5 on files and folders inside, the other side a normal folder | they are copied out, never over anything, with the report of 04 §5 |
-| AR6 | leave the archive, or quit | no temporary folder of that visit is left on any machine; after `kill -9`, the next start removes it |
+| AR6 | leave the archive, or quit | no temporary folder of that visit is left on any machine; after `kill -9`, or a quit while a file was still being taken out, the next start removes it |
 | AR7 | the same on `host:/…/down.zip` and `host:/…/logs.tar.gz` | the same; what crossed the network is on the status row of a receipt (AR7's numbers: §4) |
 | AR8 | a write key inside while `[ro]` | nothing changes; the status row says `[ro] — Cmd/Ctrl+T makes this archive writable` |
 | AR9 | Cmd/Ctrl+T, or a click on `[ro]` | the mark reads `[rw]`; F2, F5 and F6 into it, F7, F8, an editor's Save and a viewer's Save each update the archive by themselves when the operation ends |
@@ -50,14 +50,14 @@ another name whose first bytes are a zip's is offered on the status row of its h
 | one compressed file | `.gz .bz2 .xz .zst` that is not a tar | a folder holding that one file | no |
 | others | `.7z .rar .iso .cpio .deb .rpm .cab` | the host's `bsdtar` (libarchive) when it has one; else the hex viewer as today, saying what is missing | no |
 
-Enter goes in; F3 on an archive opens the hex viewer Enter opens today, so nothing is lost. An encrypted zip entry lists with a lock mark and refuses to open: no password is asked
-in this version.
+Enter goes in; F3 on an archive opens the hex viewer Enter opens today, so nothing is lost. An encrypted zip entry, or one packed by a method sopen does not unpack, lists with a mark and
+refuses to open, naming why; no password is asked in this version.
 
 ## 3. How it is built: a mount, and what is taken out
 
 A file at a revision already works this way (03 §6.2): git's bytes are written into a private folder of this window
-(`cache::RevisionSpace`, `cache.rs:741`), and the ordinary viewer for its kind opens that copy read-only under a title
-of its own (`Browser::start_open_with` with `ReadOnly { title, edit }`, `browser.rs:1367`) **[S]**. An archive's file
+(`cache::RevisionSpace`, `cache.rs:741`), and the ordinary viewer for its kind opens that copy read-only
+(`Browser::start_open_with` with `ReadOnly { title, edit }`, `browser.rs:1367`) **[S]**. An archive's file
 does the same, which is also the owner's own picture of it ("임시 폴더 만들어서"):
 
 - **`Mount`**: one archive entered or previewed: its host and absolute path, its kind, its fingerprint at open, its
@@ -69,8 +69,16 @@ does the same, which is also the owner's own picture of it ("임시 폴더 만�
 - **Enter or a preview on a file inside**: the entry is taken out into the space on a worker, with an opening's progress
   and Esc, and the copy is opened as this machine's file, its title the archive's path and the entry's: read-only while
   the mount is `[ro]`, writable while it is `[rw]` (§6). A viewer keeps the mode it was opened in; the mode is changed
-  in the list, and the file opened again. Every
-  viewer, on both backends, works unchanged, for a local archive and a remote one.
+  in the list, and the file opened again. The viewers and both backends are the same for a local archive and a remote
+  one. Three things are added to the revisions' route:
+  - a shown name that the image, media and hex windows use in place of the copy's path, which only the text window does
+    today (`view_set.rs:504`; `image.rs:2564`, `media.rs:2579`, `hex.rs:2408`);
+  - the read-only reason as a parameter (today it says "a file at a revision");
+  - a preview's hand-over to Enter's viewer that keeps the copy's path, its local connection, the title and read-only.
+    Today it hands over a writable viewer on the host's connection (`browser.rs:2088-2140`, `:2412-2432`), so an edit
+    would be saved into the copy and go with it.
+- **A preview never asks.** It takes out an entry of at most 64 MiB unpacked, and of a remote archive at most 32 MiB
+  packed; past either it is the info card with `Enter opens it` (`prepare.rs:1027`).
 - **A preview of an archive** is a new kind of preview: its top folder's rows, drawn by the list's own code, taking
   no input (02 §4.4). Today the other side has no view of a folder under the bar (`view.rs:183`), so this is new for
   archives only; folders keep what they do.
@@ -91,7 +99,7 @@ cannot be read from its middle, and one that is stored could be; reading those i
 ## 4. Reading
 
 ### 4.1 Zip
-The end record and the central directory only: the last 64 KiB, then the directory's own bytes, by positional reads on
+The end record and the central directory only: the last 65,557 bytes (an end record with the longest comment), then the directory's own bytes, by positional reads on
 the mount's connection (`into_ranged` on a remote, the file itself here). Bounded at 200,000
 entries and 64 MiB of directory; past either, the archive is refused with the number. Zip64 is read. Names decode
 as UTF-8 when the flag or the bytes say so, else CP949 for a Korean name as Windows writes it, else CP437.
@@ -132,13 +140,16 @@ under `.archives` whose lock is free or gone. Nothing else on the disk is ever s
 
 ## 6. Writing (`[rw]`)
 
-- **The key** is Cmd/Ctrl+T in the list and the archive's preview (free in every context **[S]**), and a click on the
-  mark. The mode is the mount's: it ends when the browser leaves the archive, and is `[ro]` again next time.
+- **The key** is Cmd/Ctrl+T in the list inside the archive (free there **[S]**), and a click on the mark. The mode is the mount's: it ends when the browser leaves the archive, and is `[ro]` again next time.
 - **When**: once at the end of an operation, not once per file: F5 of a hundred files is one update.
   - A file operation into, inside or out of the archive runs over the `ArchiveFs`, whose write calls only stage changes in
     the mount; the worker that ran `fileops::run` (`browser.rs:438` and `:448`) then calls the mount's `commit`.
-  - A viewer's or editor's Save writes the taken-out copy as it writes any local file, and then commits that entry.
-    Such a viewer is opened writable only while the mount is `[rw]`.
+  - A viewer's or editor's Save commits as its own last step, **before** the copy is replaced: the copy's file layer
+    puts the staged bytes into the archive first, and fails its replace when that commit fails. The other order would lose
+    edits: the journal goes and the window reads as saved as soon as the copy is replaced (`image/file.rs:214`,
+    `image.rs:3565`, `hex.rs:3092`). The layer covers both replaces, `rename_over` (`remote/mod.rs:763`) and the editor's
+    `exchange` (`remote/mod.rs:910`). A closed viewer's Save is waited for with its commit. Such a viewer is opened
+    writable only while the mount is `[rw]`.
   - A failed commit is the operation's result: every item not done, the archive untouched, a viewer's edits still
     unsaved. Esc before the commit drops what was staged. The status row says `updating down.zip 40%`; a second
     operation waits.
@@ -193,7 +204,9 @@ archive is looked at. `SOPEN_LIST=1` lists the inside.
 
 ## 10. Units (WIP 1, each its own PR and prerelease)
 
-In this order; each needs the ones above it, and each leaves the tool whole if the next never comes.
+In this order; each needs the ones above it, and each leaves the tool whole if the next never comes. Until their units
+land: AR8's line is `[ro]` alone, without the key; F5 out of an archive and F4 on a file inside say why not; a page file
+inside opens as its source, saying so; `sopen x.zip/<text file>` opens the viewer, not the editor.
 
 | Unit | What | Receipt |
 |---|---|---|
