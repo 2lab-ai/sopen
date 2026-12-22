@@ -44,7 +44,7 @@ another name whose first bytes are a zip's is offered on the status row of its h
 
 | Kind | Names | Read by | Writable (`[rw]`) |
 |---|---|---|---|
-| zip | `.zip .jar .war .apk .aab .ipa .whl .xpi .vsix .epub .cbz .nupkg`; Office and OpenDocument files | sopen (the central directory) | yes |
+| zip | `.zip .jar .war .apk .aab .ipa .whl .xpi .vsix .epub .cbz .nupkg` | sopen (the central directory) | yes |
 | tar | `.tar` | sopen (its headers) | yes |
 | compressed tar | `.tar.gz .tgz .tar.bz2 .tbz2 .tar.xz .txz .tar.zst .tzst` | one decompress pass (§4.2) | yes, up to 256 MiB unpacked work through this machine on a remote |
 | one compressed file | `.gz .bz2 .xz .zst` that is not a tar | a folder holding that one file | no |
@@ -200,7 +200,7 @@ archive is looked at. `SOPEN_LIST=1` lists the inside.
 | D2 | sopen reads zip and tar itself; the host's `tar` only lists and takes out of a remote tar | zip needs a few KiB from anywhere; a remote tar.gz would otherwise cross the network whole |
 | D3 | Only what is opened or copied is taken out, not the whole archive | the owner's "임시 폴더" without unpacking 5 GB to look at one page |
 | D4 | One update per operation, at its end | "자동으로 업데이트", without a rebuild per file |
-| D5 | Office files count as zip | today they open only a hex dialog; their pictures and text are then reachable |
+| D5 | Office and OpenDocument files open as they do today, though they are zips | a document is not an archive to the person who opens it, and the owner named zip and tgz; ARC-more may offer their inside |
 | D6 | The backup sits beside the archive on its host, as a copy and not a hard link | a download would cost its size; a link is the same file, which a program that has it open can still change |
 | D7 | A path inside is spelled as the browser spells every path, not with the owner's `~` | the archive's name in the middle of the path is what the example shows; a path that changed its spelling on entering an archive would read as another place |
 
@@ -214,10 +214,10 @@ inside opens as its source, saying so; `sopen x.zip/<text file>` opens the viewe
 |---|---|---|
 | ARC-zip | `Mount`, the zip index, the preview and Enter, the title and `[ro]`, the viewers on a taken-out copy, the space and its removal, §4.3; the command line; `[ro]` only | AR1, AR2, AR4, AR6, AR8 local and remote; bytes read to list a 1 GiB remote zip |
 | ARC-fs | `ArchiveFs`: pages with their neighbours, copying out (F5) | AR3, AR5 local and remote |
-| ARC-tar | the tar family, local and remote; one-file compressions | AR1–AR6 on `.tar`, `.tar.gz`, `.tar.zst`, local and remote; bytes that crossed for a remote 1 GiB `.tar.gz` |
+| ARC-tar | the tar family, local and remote | AR1–AR6 on `.tar`, `.tar.gz`, `.tar.zst`, local and remote; bytes that crossed for a remote 1 GiB `.tar.gz` |
 | ARC-rw | Cmd/Ctrl+T, `commit`, the ranged server copy, zip updates, backup, conflict | AR8–AR11 on a zip, local and remote; the untouched entries byte-identical |
 | ARC-rw-tar | updates of the tar family | AR9–AR11 on `.tar.gz` |
-| ARC-more | `bsdtar` kinds, nested archives | AR1–AR5 on `.7z`, `.iso`, a zip in a zip |
+| ARC-more (after the rest of message 40: the owner named zip, the tar family and writing) | `bsdtar` kinds, nested archives, one-file compressions, a document's inside | AR1–AR5 on `.7z`, `.iso`, a zip in a zip |
 
 Tests every unit owes: a hostile-name corpus (§4.3), a truncated and a corrupted archive at every 64th byte, an
 entry that unpacks past its size, a `kill -9` between each step of an update, and the remote half against the real
