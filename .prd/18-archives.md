@@ -55,21 +55,23 @@ in this version.
 
 ## 3. How it is built: one file layer over another
 
-The browser, the previews, the viewers, the page server and the file operations all reach files through
-[`RemoteFs`](../src/remote/mod.rs) (`remote/mod.rs:523`) and [`FileOps`](../src/remote/ops.rs) (`remote/ops.rs`), made by one closure per
-browser (`Connect`, `browser.rs:94`) **[S]**. So an archive is a layer, not a mode of each window:
+The browser, the previews, the viewers and the page server reach files through
+[`RemoteFs`](../src/remote/mod.rs) (`remote/mod.rs:523`), made by one closure per browser (`Connect`,
+`browser.rs:94`); the file operations through [`FileOps`](../src/remote/ops.rs), made by another (`OpsConnect`,
+`browser.rs:196`) **[S]**. So an archive is a layer, not a mode of each window:
 
 - **`Layered { base, mounts }`** implements both traits. A path under a mounted archive is answered by that
-  archive; every other path goes to `base` unchanged. `Connect` returns it, so each viewer's own connection knows
-  the same mounts.
+  archive; every other path goes to `base` unchanged. **Both** closures return it over the browser's one `mounts`
+  table, so each viewer's and each operation's own connection knows the same archives.
 - **`mounts`** is one table per browser: the archive's absolute path, its kind, its fingerprint at open, its index,
   its mode (`[ro]` / `[rw]`), its temporary folder. A path is inside an archive only when a mount says so. Nothing
   guesses from a name: a real folder called `x.zip` stays a folder.
 - **`into_ranged`** of a file inside takes it out to the temporary folder first (progress and Esc as an opening
   has today) and then reads the local copy. A zip entry that is stored, not deflated, is read in place through the
   base's own ranged reads, so a video in an uncompressed zip on a remote streams.
-- **Across the edge** (one side inside, one outside) a file operation runs as `Hosts::Two`, the bytes through this
-  machine; a rename or a server-side copy is never tried across it.
+- **Across the edge** a file operation runs as `Hosts::Two`, the bytes through this machine. Today the choice is
+  made by host alone (`browser.rs:437-441`: one host is `Hosts::Same` **[S]**); it becomes "one host and the same
+  mount, or neither side in one". A rename or a server-side copy is never tried across the edge.
 - **Archives inside archives**: the inner one is taken out and mounted from the copy, always `[ro]`.
 
 `label` stays the archive's host. Where the code asks `label.is_some()` to mean "remote" (17 places in
@@ -85,9 +87,11 @@ as UTF-8 when the flag or the bytes say so, else CP949 for a Korean name as Wind
 ### 4.2 Tar and compressed tar
 No index exists, so listing means reading all of it once.
 - On this machine: one pass on a worker, rows shown as they are found, Esc stops it.
-- On a remote: the host's own `tar` lists it over the ssh master, so the content never crosses the network
+- On a remote: the host's own `tar` lists it, so the content never crosses the network. The command runs over the
+  ssh master as the git panel's do (`remote/exec.rs` `command_args`, 03 §3.2): no prompt, stoppable, its output bounded
   (GNU `--full-time --quoting-style=escape`, libarchive's `-tvv`; both parsers tested on recorded output). A host with
   no shell or no `tar`: the bytes are streamed through this machine, and the row says how much will be read.
+- The index has zip's bounds (200,000 entries, 64 MiB of names); past either the listing stops, refused with the number.
 - The index is kept for the process, keyed by host, path, size and time, so going back in costs nothing.
 - One file is taken out by the host's `tar -xOf` in the same way.
 
@@ -95,14 +99,18 @@ No index exists, so listing means reading all of it once.
 An entry name is data. `..`, absolute paths, a drive letter, a NUL, an empty part, a control character and a
 duplicate are shown under a safe name with a mark, and are never used as a path on any disk: a file taken out is
 written to `<temp>/<number>/<its last part, made safe>`. Links inside are listed as links and never followed out
-of the archive. Device entries are listed and not taken out. Taking out stops at the size the index promised plus
-one block, so an entry cannot unpack to more than it said; more than 1 GiB asks first.
+of the archive. Device entries are listed and not taken out. Taking out
+stops, and the file is removed, at the first byte past the size the index promised. What one mount has taken out is
+counted: a file, or a copy out, that would take it past 1 GiB asks first, saying the size and the room left, and
+nothing is taken out that would leave the disk under 1 GiB free.
 
 ## 5. The temporary folder
 
 `<state>/archives/<random>/`, 0700, on this machine, made at the first file taken out, one per mount. It holds a lock
 file taken for the life of the process (`cache::Locked`).
-- Removed when the browser leaves the archive and no viewer still shows one of its files; and at a normal exit.
+- Every user of the mount holds it: the panels, a viewer, a running operation, and a closed viewer whose Save or export
+  is still being written (`Leftover`, `browser.rs:885`). The folder is removed when the last one lets go, never by a
+  count of what is on screen; at a normal exit after the browser has waited for its writes, as it does today.
 - At a start, a folder there whose lock is free belongs to a run that ended: it is removed. Nothing outside
   `<state>/archives` is ever looked at, and a folder without the lock file is left and named.
 - Unsaved edits of a file inside live in 07's journal as any file's do, keyed by the archive's path and the
@@ -112,18 +120,25 @@ file taken for the life of the process (`cache::Locked`).
 
 - **The key** is Cmd/Ctrl+T in the list and the archive's preview (free in every context **[S]**), and a click on the
   mark. The mode is the mount's: it ends when the browser leaves the archive, and is `[ro]` again next time.
-- **When**: once at the end of an operation, not once per file: F5 of a hundred files is one update. A viewer's
-  or editor's Save is one operation. The status row says `updating down.zip 40%`; a second operation waits.
+- **When**: once at the end of an operation, not once per file: F5 of a hundred files is one update. The layer's
+  write calls only stage changes in the mount; the worker that ran the operation then calls the mount's `commit`
+  — after `fileops::run` returns (the one place it is called, `browser.rs:437-448`) and after a viewer's or editor's
+  Save — and its result is the operation's: a failed commit reports every item as not done, the archive untouched. Esc
+  before the commit drops what was staged. The status row says `updating down.zip 40%`; a second operation waits.
 - **How**: a new archive is staged beside the old one, checked, and put in its place by the guarded replace of 07
   §4 (fingerprint compared, atomic, owner and mode kept).
   - zip: entries that did not change are copied as they are, still compressed; on a remote by the server
-    (`copy-data`), so only the new bytes and the new directory cross the network. The staged file's directory is
-    read back and compared before the replace.
+    (`copy-data`), so only the new bytes and the new directory cross the network. sopen's copy call takes a file's
+    first bytes only today (`PatchFs::copy`, `remote/patch.rs:303`), while the SFTP request itself carries both offsets:
+    ARC-rw adds a ranged one. A server without `copy-data` (OpenSSH before 9.0) has the tar family's rule below. A
+    removed entry's bytes are not carried over. The staged file's directory is read back and compared before the
+    replace.
   - tar family: rewritten in one pass; on a remote through this machine up to 256 MiB, refused with the cost above
     it (07's rule for a rewrite).
-- **The original first**: the visit's first update keeps it on its own host as `.<name>.sopen-backup-<UTC stamp>`
-  (01 §5's rule for a remote media Save: a hard link, so no bytes move and no space is used), named on the status
-  row. A place with no hard links gets a copy; with no room for one, the update is refused.
+- **The original first**: the visit's first update keeps it on its own host as `.<name>.sopen-backup-<UTC stamp>`, named
+  on the status row: a copy the host makes itself (a clone or a plain copy here, `copy-data` there), so a program that
+  still has the old file open cannot change it. Its fingerprint is compared with the mount's after the copy. Where the
+  host cannot copy, the bytes go through this machine up to 256 MiB; past that, or with no room, the update is refused.
 - **Refused**: a changed fingerprint (AR11), a signed package (`.apk .aab .ipa .xpi`: changing one breaks its
   signature, so it asks once and says so), an encrypted archive, a multi-disk zip, a nested archive.
 - **What is kept** of each entry: name bytes, time, mode, comment, extra fields. A changed file keeps its name and
@@ -151,15 +166,17 @@ command line: `sopen ~/Downloads/down.zip/a.html`.
 | D3 | Only what is opened or copied is taken out, not the whole archive | the owner's "임시 폴더" without unpacking 5 GB to look at one page |
 | D4 | One update per operation, at its end | "자동으로 업데이트", without a rebuild per file |
 | D5 | Office files count as zip | today they open only a hex dialog; their pictures and text are then reachable |
-| D6 | The backup sits beside the archive on its host | the rule a remote media Save already follows; a download of the original would cost its size |
+| D6 | The backup sits beside the archive on its host, as a copy and not a hard link | a download would cost its size; a link is the same file, which a program that has it open can still change |
 
 ## 10. Units (WIP 1, each its own PR and prerelease)
+
+In this order; each needs the ones above it, and each leaves the tool whole if the next never comes.
 
 | Unit | What | Receipt |
 |---|---|---|
 | ARC-zip | `Layered`, mounts, the zip index, preview and Enter, the path, viewers, copying out, the temporary folder and its removal, §4.3; `[ro]` only | AR1–AR6, AR8 local; AR7's zip row: bytes read for a listing of a 1 GiB remote zip |
 | ARC-tar | the tar family, local and remote; one-file compressions | AR1–AR7 on `.tar`, `.tar.gz`, `.tar.zst`; bytes that crossed for a remote 1 GiB `.tar.gz` |
-| ARC-rw | Cmd/Ctrl+T, zip updates, backup, conflict | AR8–AR11 on a zip, local and remote; the untouched entries byte-identical |
+| ARC-rw | Cmd/Ctrl+T, `commit`, the ranged server copy, zip updates, backup, conflict | AR8–AR11 on a zip, local and remote; the untouched entries byte-identical |
 | ARC-rw-tar | updates of the tar family | AR9–AR11 on `.tar.gz` |
 | ARC-more | `bsdtar` kinds, nested archives | AR1–AR5 on `.7z`, `.iso`, a zip in a zip |
 
