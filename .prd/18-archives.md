@@ -136,11 +136,14 @@ file taken for the life of the process (`cache::Locked`).
   - tar family: rewritten in one pass; on a remote through this machine up to 256 MiB, refused with the cost above
     it (07's rule for a rewrite).
 - **The original first**: the visit's first update keeps it on its own host as `.<name>.sopen-backup-<UTC stamp>`, named
-  on the status row: a copy the host makes itself (a clone or a plain copy here, `copy-data` there), so a program that
+  on the status row. The name is created exclusively, never over anything (`-2`, `-3`, … when it is taken). It is a copy the host makes itself (a clone or a plain copy here, `copy-data` there), so a program that
   still has the old file open cannot change it. Its fingerprint is compared with the mount's after the copy. Where the
   host cannot copy, the bytes go through this machine up to 256 MiB; past that, or with no room, the update is refused.
 - **Refused**: a changed fingerprint (AR11), a signed package (`.apk .aab .ipa .xpi`: changing one breaks its
-  signature, so it asks once and says so), an encrypted archive, a multi-disk zip, a nested archive.
+  signature, so it asks once and says so), an encrypted archive and a multi-disk zip. An archive inside an archive (§3)
+  opens `[ro]` and Cmd/Ctrl+T there says that it stays so.
+- **One archive per operation**: a move from one `[rw]` archive into another is refused, and the status row says to copy
+  and then delete; a copy between two archives updates only the one it goes into.
 - **What is kept** of each entry: name bytes, time, mode, comment, extra fields. A changed file keeps its name and
   mode and gets the time of the Save.
 
