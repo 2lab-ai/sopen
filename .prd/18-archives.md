@@ -38,8 +38,9 @@ The owner's words (2026-12-11):
 
 ## 2. Which files are archives
 
-Decided by content (magic bytes, read from the 8 KiB kind sniff), then by name where the bytes say
-less than the name:
+By name first, since the list knows no more than the name (`Browser::enter`, `browser.rs:2381`): a file named as below
+is tried as that kind. Where its bytes are not one, it opens as it does today and the status row says so. A file of
+another name whose first bytes are a zip's is offered on the status row of its hex view, not entered by itself.
 
 | Kind | Names | Read by | Writable (`[rw]`) |
 |---|---|---|---|
@@ -47,40 +48,49 @@ less than the name:
 | tar | `.tar` | sopen (its headers) | yes |
 | compressed tar | `.tar.gz .tgz .tar.bz2 .tbz2 .tar.xz .txz .tar.zst .tzst` | one decompress pass (§4.2) | yes, up to 256 MiB unpacked work through this machine on a remote |
 | one compressed file | `.gz .bz2 .xz .zst` that is not a tar | a folder holding that one file | no |
-| others | `.7z .rar .iso .cpio .deb .rpm .cab` | the host's `bsdtar` (libarchive) when it has one; else the binary dialog as today, saying what is missing | no |
+| others | `.7z .rar .iso .cpio .deb .rpm .cab` | the host's `bsdtar` (libarchive) when it has one; else the hex viewer as today, saying what is missing | no |
 
-An archive shows its inside by default. Its other views (08's `1`…`3`) and F3's hex stay reachable, so nothing
-that opens today is lost. An encrypted zip entry lists with a lock mark and refuses to open: no password is asked
+Enter goes in; F3 on an archive opens the hex viewer Enter opens today, so nothing is lost. An encrypted zip entry lists with a lock mark and refuses to open: no password is asked
 in this version.
 
-## 3. How it is built: one file layer over another
+## 3. How it is built: a mount, and what is taken out
 
-The browser, the previews, the viewers and the page server reach files through
-[`RemoteFs`](../src/remote/mod.rs) (`remote/mod.rs:523`), made by one closure per browser (`Connect`,
-`browser.rs:94`); the file operations through [`FileOps`](../src/remote/ops.rs), made by another (`OpsConnect`,
-`browser.rs:196`) **[S]**. So an archive is a layer, not a mode of each window:
+A file at a revision already works this way (03 §6.2): git's bytes are written into a private folder of this window
+(`cache::RevisionSpace`, `cache.rs:741`), and the ordinary viewer for its kind opens that copy read-only under a title
+of its own (`Browser::start_open_with` with `ReadOnly { title, edit }`, `browser.rs:1367`) **[S]**. An archive's file
+does the same, which is also the owner's own picture of it ("임시 폴더 만들어서"):
 
-- **`Layered { base, mounts }`** implements both traits. A path under a mounted archive is answered by that
-  archive; every other path goes to `base` unchanged. **Both** closures return it over the browser's one `mounts`
-  table, so each viewer's and each operation's own connection knows the same archives.
-- **`mounts`** is one table per browser: the archive's absolute path, its kind, its fingerprint at open, its index,
-  its mode (`[ro]` / `[rw]`), its temporary folder. A path is inside an archive only when a mount says so. Nothing
-  guesses from a name: a real folder called `x.zip` stays a folder.
-- **`into_ranged`** of a file inside takes it out to the temporary folder first (progress and Esc as an opening
-  has today) and then reads the local copy. A zip entry that is stored, not deflated, is read in place through the
-  base's own ranged reads, so a video in an uncompressed zip on a remote streams.
-- **Across the edge** a file operation runs as `Hosts::Two`, the bytes through this machine. Today the choice is
-  made by host alone (`browser.rs:437-441`: one host is `Hosts::Same` **[S]**); it becomes "one host and the same
-  mount, or neither side in one". A rename or a server-side copy is never tried across the edge.
+- **`Mount`**: one archive entered or previewed: its host and absolute path, its kind, its fingerprint at open, its
+  index, its mode (`[ro]` / `[rw]`), its space (§5) and one connection of its own, from the browser's `connect`. The
+  browser's panels, viewers and operations share it (`Arc`). A panel is inside an archive only because it holds a mount;
+  nothing guesses from a path, so a real folder called `x.zip` stays a folder.
+- **A panel inside** shows the mount's folder: rows from the index, no request to the host. `relist`, Enter, `..` and
+  Backspace ask the mount first; leaving at its top is today's `up` (the parent, the bar on the archive).
+- **Enter or a preview on a file inside**: the entry is taken out into the space on a worker, with an opening's progress
+  and Esc, and the copy is opened as this machine's file, read-only, its title the archive's path and the entry's. Every
+  viewer, on both backends, works unchanged, for a local archive and a remote one.
+- **A preview of an archive** is a new kind of preview: its top folder's rows, drawn by the list's own code, taking
+  no input (02 §4.4). Today the other side has no view of a folder under the bar (`view.rs:183`), so this is new for
+  archives only; folders keep what they do.
+- **A page inside** needs its neighbours, which are not on the disk. It is served over the mount by the page server's
+  remote route, which reads through a `RemoteFs` (`stream/page.rs` `serve`): a small **`ArchiveFs`** answers `realpath`,
+  `stat`, `list_entries` and `into_ranged` from the mount, taking a neighbour out when the page asks for it. The
+  page's root is the archive's top, never a folder above it (`page::root` is given the mount's).
+- **Copying out** (F5) uses the same `ArchiveFs` as the source of `Hosts::Two`: today one host means `Hosts::Same`
+  (`browser.rs:437`), so a side inside a mount is asked first. A rename or a server-side copy never crosses the edge.
+- **What does not apply inside**: git detection is not asked (it would fail on a path below a file); the tree (F10) opens
+  at the archive's own folder; F4 and Shift+F4 to VS Code or Zed say why not; a switch to another machine (F12) lands
+  on the archive's folder with the bar on it.
 - **Archives inside archives**: the inner one is taken out and mounted from the copy, always `[ro]`.
 
-`label` stays the archive's host. Where the code asks `label.is_some()` to mean "remote" (17 places in
-`src/gui/browser*` **[S]**), a file inside an archive answers as its host does; ARC-zip checks each place.
+What this costs: a file inside is unpacked whole before its first screen, a video in a remote zip too. A deflated entry
+cannot be read from its middle, and one that is stored could be; reading those in place is left out until asked for.
 
 ## 4. Reading
 
 ### 4.1 Zip
-The end record and the central directory only: the last 64 KiB, then the directory's own bytes. Bounded at 200,000
+The end record and the central directory only: the last 64 KiB, then the directory's own bytes, by positional reads on
+the mount's connection (`into_ranged` on a remote, the file itself here). Bounded at 200,000
 entries and 64 MiB of directory; past either, the archive is refused with the number. Zip64 is read. Names decode
 as UTF-8 when the flag or the bytes say so, else CP949 for a Korean name as Windows writes it, else CP437.
 
@@ -106,25 +116,30 @@ nothing is taken out that would leave the disk under 1 GiB free.
 
 ## 5. The temporary folder
 
-`<state>/archives/<random>/`, 0700, on this machine, made at the first file taken out, one per mount. It holds a lock
-file taken for the life of the process (`cache::Locked`).
-- Every user of the mount holds it: the panels, a viewer, a running operation, and a closed viewer whose Save or export
-  is still being written (`Leftover`, `browser.rs:885`). The folder is removed when the last one lets go, never by a
-  count of what is on screen; at a normal exit after the browser has waited for its writes, as it does today.
-- At a start, a folder there whose lock is free belongs to a run that ended: it is removed. Nothing outside
-  `<state>/archives` is ever looked at, and a folder without the lock file is left and named.
-- Unsaved edits of a file inside live in 07's journal as any file's do, keyed by the archive's path and the
-  entry's, never in this folder: a crash loses no edit when the folder goes.
+A space as the revisions have, `<cache>/.archives/<random>/` (0700, each file in a numbered folder, 0600), one per mount,
+made when the first file is taken out, its lock beside it (`cache::Locked`). The type is shared with `RevisionSpace`, so
+its rules hold: it removes only while the path still names the folder it made, and making one first sweeps the folders
+under `.archives` whose lock is free or gone. Nothing else on the disk is ever swept.
+- The mount removes it when its last holder lets go: the panels, a preview, a viewer (its `hold`), a running operation,
+  a page's server, and a closed viewer whose Save is still being written (`Leftover`, `browser.rs:861`). At a normal exit
+  the browser waits for its writes first, as it does today. A thread nobody waits for may outlive `main`: its folder
+  goes at the next start, as after `kill -9`.
+- A start sweeps on the thread that sweeps old previews now (`browser.rs:1190`), so AR6 holds without entering an archive.
+- In `[rw]` an edit not saved yet is in 07's journal, keyed by the archive and the entry, never by the copy's path: a
+  crash loses no edit when the folder goes.
 
 ## 6. Writing (`[rw]`)
 
 - **The key** is Cmd/Ctrl+T in the list and the archive's preview (free in every context **[S]**), and a click on the
   mark. The mode is the mount's: it ends when the browser leaves the archive, and is `[ro]` again next time.
-- **When**: once at the end of an operation, not once per file: F5 of a hundred files is one update. The layer's
-  write calls only stage changes in the mount; the worker that ran the operation then calls the mount's `commit`
-  — after `fileops::run` returns (the one place it is called, `browser.rs:437-448`) and after a viewer's or editor's
-  Save — and its result is the operation's: a failed commit reports every item as not done, the archive untouched. Esc
-  before the commit drops what was staged. The status row says `updating down.zip 40%`; a second operation waits.
+- **When**: once at the end of an operation, not once per file: F5 of a hundred files is one update.
+  - A file operation into, inside or out of the archive runs over the `ArchiveFs`, whose write calls only stage changes in
+    the mount; the worker that ran `fileops::run` (`browser.rs:438` and `:448`) then calls the mount's `commit`.
+  - A viewer's or editor's Save writes the taken-out copy as it writes any local file, and then commits that entry.
+    Such a viewer is opened writable only while the mount is `[rw]`.
+  - A failed commit is the operation's result: every item not done, the archive untouched, a viewer's edits still
+    unsaved. Esc before the commit drops what was staged. The status row says `updating down.zip 40%`; a second
+    operation waits.
 - **How**: a new archive is staged beside the old one, checked, and put in its place by the guarded replace of 07
   §4 (fingerprint compared, atomic, owner and mode kept).
   - zip: entries that did not change are copied as they are, still compressed; on a remote by the server
@@ -147,24 +162,26 @@ file taken for the life of the process (`cache::Locked`).
 - **What is kept** of each entry: name bytes, time, mode, comment, extra fields. A changed file keeps its name and
   mode and gets the time of the Save.
 
-## 7. Terminal and window
+## 7. Terminal, window and command line
 
-The list, the mark and the preview are cells, so both backends show them alike (10). The mark sits after the path
-in the frame's title. `SOPEN_LIST=1 sopen host:/x.zip/` lists the inside, and a path into an archive opens from the
-command line: `sopen ~/Downloads/down.zip/a.html`.
+The list, the mark and the archive's preview are cells, so both backends show them alike (10). The mark sits after the
+path in the frame's title. Paths are written as they are today, absolute; the owner's `~/Downloads/…` is this path.
+`sopen x.zip` and `sopen host:/x.zip` open the browser inside it, as a folder's path does (`--hex` keeps the hex window);
+`sopen x.zip/a.html` opens that file: where the path does not resolve, the nearest part of it that is a file and an
+archive is looked at. `SOPEN_LIST=1` lists the inside.
 
 ## 8. Limits said out loud
 
 - A compressed tar on a slow host is as slow as its decompression; the row shows bytes read of the total.
-- A page inside an archive has 09's rules: its folder is the archive's root, and nothing outside it is served.
-- F4's hand-off to VS Code or Zed is not offered inside an archive: they need a path on a disk.
+- A page inside an archive has 09's rules, with the archive's top as its root; nothing outside it is served.
+- A big file inside is unpacked whole before it shows (§3); past 1 GiB it asks (§4.3).
 - The git panel and the directory tree treat an archive as a file.
 
 ## 9. Decisions (reversible)
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | A layer under the file traits, not an "archive mode" in each window | every viewer, the page server and the file operations work inside at once; one place to test |
+| D1 | A file inside is taken out and opened as a read-only local copy, not streamed through a layer under every viewer | viewers open a local file by its path, not through the file traits (some 30 places), so a layer would work for remote archives only; the revision files already prove this route |
 | D2 | sopen reads zip and tar itself; the host's `tar` only lists and takes out of a remote tar | zip needs a few KiB from anywhere; a remote tar.gz would otherwise cross the network whole |
 | D3 | Only what is opened or copied is taken out, not the whole archive | the owner's "임시 폴더" without unpacking 5 GB to look at one page |
 | D4 | One update per operation, at its end | "자동으로 업데이트", without a rebuild per file |
@@ -177,15 +194,16 @@ In this order; each needs the ones above it, and each leaves the tool whole if t
 
 | Unit | What | Receipt |
 |---|---|---|
-| ARC-zip | `Layered`, mounts, the zip index, preview and Enter, the path, viewers, copying out, the temporary folder and its removal, §4.3; `[ro]` only | AR1–AR6, AR8 local; AR7's zip row: bytes read for a listing of a 1 GiB remote zip |
-| ARC-tar | the tar family, local and remote; one-file compressions | AR1–AR7 on `.tar`, `.tar.gz`, `.tar.zst`; bytes that crossed for a remote 1 GiB `.tar.gz` |
+| ARC-zip | `Mount`, the zip index, the preview and Enter, the title and `[ro]`, the viewers on a taken-out copy, the space and its removal, §4.3; the command line; `[ro]` only | AR1, AR2, AR4, AR6, AR8 local and remote; bytes read to list a 1 GiB remote zip |
+| ARC-fs | `ArchiveFs`: pages with their neighbours, copying out (F5) | AR3, AR5 local and remote |
+| ARC-tar | the tar family, local and remote; one-file compressions | AR1–AR6 on `.tar`, `.tar.gz`, `.tar.zst`, local and remote; bytes that crossed for a remote 1 GiB `.tar.gz` |
 | ARC-rw | Cmd/Ctrl+T, `commit`, the ranged server copy, zip updates, backup, conflict | AR8–AR11 on a zip, local and remote; the untouched entries byte-identical |
 | ARC-rw-tar | updates of the tar family | AR9–AR11 on `.tar.gz` |
 | ARC-more | `bsdtar` kinds, nested archives | AR1–AR5 on `.7z`, `.iso`, a zip in a zip |
 
 Tests every unit owes: a hostile-name corpus (§4.3), a truncated and a corrupted archive at every 64th byte, an
 entry that unpacks past its size, a `kill -9` between each step of an update, and the remote half against the real
-`sftp-server`.
+`sftp-server`, its listing connection included (the browser fixtures give a local one even for a remote host).
 
 ## 11. Tensions
 
