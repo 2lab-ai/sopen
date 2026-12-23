@@ -9,7 +9,7 @@ tags: [sopen, spec, browser, keys, file-operations]
 Status: shipped (2026-11-24) on macOS and for the file keys — 02 §8's slices S1, S5, S6 and S7 are on
 main ([`browser/loop.done.md`](browser/loop.done.md)). Still open ([`browser/loop.md`](browser/loop.md)):
 K-F3 (§8, the owner's receipt of §6.2's key half on the Mac's own keyboard), K-L2 and §9's Linux units
-(KL-W); 08's VM-D0 brings §2 and K-R1 to the shipped code.
+(KL-W).
 
 Owner message 15 (spec §1; [`browser/ssot.md`](browser/ssot.md) items 5 and 6): F2 renames, F5 copies,
 F6 moves; the rest of the default keys follow the most common file-manager convention; and the
@@ -53,10 +53,12 @@ AGENTS.md "Rules" (file operations exist and never overwrite).
   the owner's word for the tree and Alt+F10 keeps Norton Commander's and Total Commander's tree key
   (keys.md §2, §3.1). F11 and F12 stay unused (macOS takes F11 for "show desktop").
 - **The row changes with the context**, as PC Shell's does ("the functions on it will change
-  depending upon what you are doing", PC Tools 6 manual p. 67, keys.md §3.3). In a viewer the slots
-  keep the viewer's meanings — 3 Exit, 4 Edit, and the hex window's 5 Save, 6 Goto, 8 Asc/hx, the
-  image window's 5 Save — 1 is Help everywhere, and 2, 7, 9, 10 are empty. With VM-7 (08 §8): 9 View
-  in every view, 8 Encode in Text and Raw. The git panel's row is 03 §9.1's; the tree's is
+  depending upon what you are doing", PC Tools 6 manual p. 67, keys.md §3.3). In the browser's viewer
+  the slots are the viewer's: 3 Exit, 4 Edit and 9 View in every view; the hex view's 5 Save, 6 Goto,
+  7 SaveAs, 8 Asc/hx; the image and media views' 5 Save, 7 SaveAs; the text viewer's 2 Wrap (Unwrap
+  while wrapped) and 8 Encode, in Raw too; the page view's 2 JS on (JS off while scripts run) and,
+  while its row names a link it did not follow, 5 for copying it (`chrome.rs`, `*_KEYS`). 1 is Help
+  everywhere; a slot not named is empty. The git panel's row is 03 §9.1's; the tree's is
   05 §7's. A mis-press of 5 or 6 in the list costs a dialog, never a write (§5.1).
 - **A viewer's own letters are its window's**, not this table's: the image and media windows match
   them in their own pass, exact modifiers, a held toggle once (08 §4a: `F`, `0`, `A`, `R` / `L`,
