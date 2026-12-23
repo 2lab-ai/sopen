@@ -304,8 +304,8 @@ fn m40_split_the_left_sides_border_is_the_line_but_for_its_scroll_bar() {
 }
 
 /// What stands over the line covers it — a dialog's box and all its modal's room, the key help —
-/// and the screens with one pane have none: a press there and a move leave the split as it was.
-/// Each is left again, and the line is there.
+/// and the screens with one pane have none, on no row of either of its columns: a press there and
+/// a move leave the split as it was. Each is left again, and the line is there.
 #[test]
 fn m40_split_a_dialog_the_help_the_viewer_and_the_wide_panel_cover_the_line() {
     let covered = |fx: &mut Fx, what: &str| {
@@ -314,6 +314,11 @@ fn m40_split_a_dialog_the_help_the_viewer_and_the_wide_panel_cover_the_line() {
         }
         fx.drv.idle(&mut fx.b, 1);
         what.to_string()
+    };
+    let none = |fx: &Fx, what: &str| {
+        let on = |x: u16, y: u16| split::on_line(&fx.drv.ctx, at(x, y));
+        let still: Vec<u16> = (0..43).filter(|&y| on(61, y) || on(62, y)).collect();
+        assert_eq!(still, [0; 0], "{what}: rows the line is still on");
     };
     let back = |fx: &mut Fx, what: String| {
         fx.settle();
@@ -334,7 +339,9 @@ fn m40_split_a_dialog_the_help_the_viewer_and_the_wide_panel_cover_the_line() {
     let what = covered(&mut fx, "the key help");
     fx.key(Key::Escape);
     back(&mut fx, what);
+    assert!(split::on_line(&fx.drv.ctx, at(62, 10)), "the control");
     fx.open("notes.txt");
+    none(&fx, "the viewer");
     let what = covered(&mut fx, "the viewer");
     fx.key(Key::Escape);
     fx.settle();
@@ -351,6 +358,7 @@ fn m40_split_a_dialog_the_help_the_viewer_and_the_wide_panel_cover_the_line() {
     g.with(Key::G, shift);
     g.settle();
     assert_eq!(g.shown(), [g.git(), g.git()], "the panel over both sides");
+    none(&g.fx, "the wide git panel");
     let what = covered(&mut g.fx, "the wide git panel");
     g.with(Key::G, shift);
     g.settle();
@@ -370,6 +378,158 @@ fn m40_split_the_help_opened_in_a_drag_ends_it() {
     fx.key(Key::Escape);
     fx.sp_move(40, 10);
     assert_eq!(split(&fx), 70);
+}
+
+/// A dialog or a menu opened by a key while the line is held ends the drag: the pointer moved on
+/// with the button down moves no line under it, the release does nothing to it, and once it is
+/// closed the line is where it was as it opened. One the key opens in the very pass of the press
+/// ends it too.
+#[test]
+fn m40_split_a_dialog_or_a_menu_opened_in_a_drag_ends_it() {
+    // `up`: what the key opened is on screen.
+    let ends = |fx: &mut Fx, key: Key, up: fn(&Browser) -> bool, what: &str| {
+        let line = split(fx);
+        fx.sp_press(line, 10);
+        fx.sp_move(line + 5, 10);
+        fx.key(key);
+        assert!(up(&fx.b), "{what}: up");
+        fx.sp_move(line + 15, 10);
+        fx.sp_release(line + 15, 10);
+        fx.drv.idle(&mut fx.b, 1);
+        assert!(up(&fx.b), "{what}: up after the release");
+        fx.key(Key::Escape);
+        fx.settle();
+        assert!(!up(&fx.b), "{what}: closed");
+        assert_eq!(split(fx), line + 5, "{what}: the line as it opened");
+        fx.sp_move(line - 5, 10);
+        assert_eq!(split(fx), line + 5, "{what}: no button down");
+    };
+    let mut fx = fixture();
+    fx.select("notes.txt");
+    fx.settle();
+    let asks: fn(&Browser) -> bool = |b| b.ops.holds_keyboard();
+    ends(&mut fx, Key::F7, asks, "F7's dialog");
+    ends(&mut fx, Key::F5, asks, "F5's dialog");
+    ends(&mut fx, Key::F8, asks, "F8's dialog");
+    // F7 and the press in one pass.
+    let line = split(&fx);
+    let f7 = |pressed| Event::Key {
+        key: Key::F7,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    fx.sp_move(line, 10);
+    fx.sp_pass(vec![f7(true), f7(false), button(at(line, 10), true)]);
+    assert!(asks(&fx.b), "F7 in the press's pass");
+    fx.sp_move(line + 10, 10);
+    fx.sp_release(line + 10, 10);
+    fx.key(Key::Escape);
+    fx.settle();
+    assert_eq!(split(&fx), line, "F7 in the press's pass: no drag under it");
+
+    let Some(git) = fixture::git() else {
+        return;
+    };
+    let mut g = Gx::new(small(&git));
+    g.wait_for_the_panel();
+    g.tab_into_git();
+    g.bar_to("third");
+    let menu: fn(&Browser) -> bool = |b| (b.git.panels.iter()).any(|p| p.view.dialog_up());
+    ends(&mut g.fx, Key::F10, menu, "the git panel's menu");
+}
+
+/// Another button's press ends a drag where it is; the wheel, a trackpad's momentum after the press,
+/// does not. Both are passed on, and the next press on the line drags again.
+#[test]
+fn m40_split_another_button_ends_a_drag_and_the_wheel_does_not() {
+    let mut fx = fixture();
+    let other = |b: PointerButton| {
+        move |pos: Pos2| Event::PointerButton {
+            pos,
+            button: b,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }
+    };
+    let wheel = |_: Pos2| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let (right, middle) = (
+        other(PointerButton::Secondary),
+        other(PointerButton::Middle),
+    );
+    type Made<'a> = &'a dyn Fn(Pos2) -> Event;
+    let events: [(Made, &str, u16); 3] = [
+        (&right, "the right button", 0),
+        (&middle, "the middle button", 0),
+        (&wheel, "the wheel", 10),
+    ];
+    for (event, what, goes_on) in events {
+        let line = split(&fx);
+        fx.sp_press(line, 10);
+        fx.sp_move(line + 5, 10);
+        let event = event(at(line + 5, 10));
+        fx.sp_pass(vec![event.clone()]);
+        let seen = fx.drv.ctx.input(|i| i.events.contains(&event));
+        assert!(seen, "{what}: passed on");
+        fx.sp_move(line + 15, 10);
+        assert_eq!(split(&fx), line + 5 + goes_on, "{what}: the next move");
+        fx.sp_release(line + 15, 10);
+        assert_eq!(split(&fx), line + 5 + goes_on, "{what}: the release");
+        fx.sp_move(line - 5, 10);
+        assert_eq!(split(&fx), line + 5 + goes_on, "{what}: the drag is over");
+    }
+}
+
+/// The window's focus lost while the line is held ends the drag: its release may never come.
+#[test]
+fn m40_split_the_focus_lost_ends_a_drag() {
+    let mut fx = fixture();
+    fx.sp_press(62, 10);
+    fx.sp_move(70, 10);
+    fx.sp_pass(vec![Event::WindowFocused(false)]);
+    fx.sp_pass(vec![Event::WindowFocused(true)]);
+    fx.sp_move(80, 10);
+    assert_eq!(split(&fx), 70);
+}
+
+/// The backend switched while the line is held (F12: `gui::gestures_ended`, which the switch says
+/// to the context it takes the screen from and gives it to): the release went to the other one,
+/// and the drag is over.
+#[test]
+fn m40_split_a_switch_of_backends_ends_a_drag() {
+    let mut fx = fixture();
+    fx.sp_press(62, 10);
+    fx.sp_move(70, 10);
+    crate::gui::gestures_ended(&fx.drv.ctx);
+    fx.sp_move(80, 10);
+    assert_eq!(split(&fx), 70);
+}
+
+/// A press and its release where it was made are no drag, the window resized between them or not:
+/// the line, no longer under the pointer, stays a split nobody dragged.
+#[test]
+fn m40_split_a_press_and_a_release_with_no_move_set_no_share() {
+    let mut fx = fixture();
+    fx.sp_press(62, 10);
+    fx.drv.resize(1600.0, 700.0);
+    fx.drv.idle(&mut fx.b, 2);
+    assert_eq!(split(&fx), 100);
+    // As a window says the release, and as a terminal does: the pointer first.
+    fx.sp_pass(vec![
+        Event::PointerMoved(at(62, 10)),
+        button(at(62, 10), false),
+    ]);
+    fx.settle();
+    assert_eq!(split(&fx), 100, "halves still");
+    let line = fx.b.take_state(&fx.drv.ctx).line();
+    assert!(!line.contains("split"), "{line}");
 }
 
 /// In a window the pointer over the line is the horizontal-resize cursor, and stays it while the

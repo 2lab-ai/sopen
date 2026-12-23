@@ -2411,6 +2411,16 @@ impl<T: Tty, O: Write> Backend<T, O> {
             }),
             other => other.clone(),
         };
+        // The line between two panes is held by moves with the left button down and let go by its
+        // release, which may never come (tmux sends none over another pane or its status line):
+        // any other report ends the drag, before the place it names moves the line.
+        let drags = |k| {
+            use MouseEventKind::{Drag, Up};
+            matches!(k, Drag(MouseButton::Left) | Up(MouseButton::Left))
+        };
+        if matches!(ev, CEvent::Mouse(m) if !drags(m.kind)) {
+            super::browser::split::let_go(&self.ctx);
+        }
         match ev {
             CEvent::Resize(cols, rows) if *cols > 0 && *rows > 0 => {
                 self.size = (*cols, *rows);

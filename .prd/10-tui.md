@@ -152,11 +152,17 @@ switch opens the window (§7.1). **Hand-off box**: the TUI's stand-in for a cont
   and has no line. The press and its release are taken before the pass sees them, so nothing else
   follows from them: no bar, no selection, no active side, no keyboard moves, and nothing opens. What
   stands over the line — a dialog, a menu, the key help — has the press instead; the wide git panel, a
-  viewer and a full screen have no line. In a window the pointer over it, or dragging it, is the
-  horizontal-resize cursor; a terminal reports no pointer without a button down (1003 stays off). A
-  hand-off box beside it keeps every cell but the line's: a click there is the switch still. The
-  browser keeps the left side's share of the columns, for the run and through a resize and a switch
-  (§7.4), and no config key; the editor's column has a share of its own (12 §6.1).
+  viewer and a full screen have no line. A dialog, a menu or the
+  key help opened during a drag, another button, the focus lost and a switch of backends (§7.2) end
+  it where the line is; the pointer leaving the window does not, nor the wheel in a window. A
+  terminal may never send the release (tmux sends none where the button goes up over another pane or
+  its status line): any report but a move with the left button down or its release ends the drag, and
+  the place it names moves nothing. A press let go where it was made is no drag. In a window the
+  pointer over it, or dragging it, is the horizontal-resize cursor; a terminal reports no pointer
+  without a button down (1003 stays off). A hand-off box beside it keeps every cell but the line's: a
+  click there is the switch still. The browser keeps the left side's share of the columns, for the run
+  and through a resize and a switch (§7.4), and no config key; the editor's column has a share of its
+  own (12 §6.1).
 
 ## 5. The screen contract: what 1:1 means
 

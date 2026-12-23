@@ -131,6 +131,11 @@ struct Line {
 }
 
 impl Line {
+    /// No dialog or menu is up over the panes: each is a modal, as the last pass left it.
+    fn free(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.is_above_modal_layer(self.layer))
+    }
+
     /// The pointer's column over `left`, 0 or -1, where `pos` is on the line and nothing stands
     /// over it there: a dialog's layer, and everywhere under a modal one, as egui's own hit test
     /// has it.
@@ -144,13 +149,25 @@ impl Line {
 }
 
 /// The line under the button: `grab`, the pointer's column over the line's as it was pressed;
-/// `to`, where this pass's last event of the pointer put it, in points; `held`, until the release.
+/// `at`, where the pointer was last, in points; `to`, where this pass's moves took it; `held`,
+/// until something ends the drag ([`input_hook`]).
 #[derive(Debug, Clone, Copy)]
 struct Drag {
     of: Of,
     grab: i32,
+    at: f32,
     to: Option<f32>,
     held: bool,
+}
+
+impl Drag {
+    /// The pointer is at `pos`: a move, unless it was there — so a button let go where it was
+    /// pressed moves nothing, wherever a resize took the line meanwhile.
+    fn went(&mut self, pos: Pos2) {
+        if pos.x != self.at {
+            (self.at, self.to) = (pos.x, Some(pos.x));
+        }
+    }
 }
 
 fn line_id() -> egui::Id {
@@ -208,53 +225,56 @@ pub(crate) fn on_line(ctx: &egui::Context, pos: Pos2) -> bool {
 
 /// The shell's input hook, once the key help has taken its pointer events: a press of the primary
 /// button on the line the last pass offered, and its release, are the drag's, before egui sees
-/// them; the moves between are read and passed on. The drag ends with the release, with the focus
-/// lost, and when its line is not on screen or the help is open — which may have had the release —
-/// but not when the pointer leaves the window: it may come back with the button down.
+/// them; the moves between are read and passed on. Another button or the focus lost ends the drag
+/// where it is (and is passed on), and so does what the last pass left over the line — a dialog or
+/// a menu, the key help, which may have had the release — or a screen without it. The pointer
+/// leaving the window does not: it may come back with the button down. Nor does the wheel, which a
+/// trackpad's momentum turns after the press; a terminal's does (`term::Backend::take`).
 pub(crate) fn input_hook(ctx: &egui::Context, events: &mut Vec<Event>) {
     let line = line(ctx);
     let mut drag = drag(ctx)
         .filter(|d| d.held && !help::is_open(ctx))
-        .filter(|d| line.as_ref().is_some_and(|l| l.of == d.of))
+        .filter(|d| line.as_ref().is_some_and(|l| l.of == d.of && l.free(ctx)))
         .map(|d| Drag { to: None, ..d });
-    let held = |d: &mut Option<Drag>, to: Pos2, held: bool| match d {
-        Some(d) if d.held => {
-            (d.to, d.held) = (Some(to.x), held);
-            true
-        }
-        _ => false,
-    };
-    events.retain(|e| match e {
-        Event::PointerButton {
+    events.retain(|e| {
+        if let Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed: true,
             ..
-        } => {
+        } = e
+        {
             let on = (line.as_ref()).and_then(|l| Some((l.of, l.hit(ctx, *pos)?)));
-            drag = on.map(|(of, grab)| Drag {
-                of,
-                grab,
-                to: None,
-                held: true,
-            });
-            drag.is_none()
+            if let Some((of, grab)) = on {
+                drag = Some(Drag {
+                    of,
+                    grab,
+                    at: pos.x,
+                    to: None,
+                    held: true,
+                });
+                return false;
+            }
         }
-        Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed: false,
-            ..
-        } => !held(&mut drag, *pos, false),
-        Event::PointerMoved(pos) => {
-            held(&mut drag, *pos, true);
-            true
+        let Some(d) = drag.as_mut().filter(|d| d.held) else {
+            return true;
+        };
+        match e {
+            Event::PointerMoved(pos) => d.went(*pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } => {
+                d.went(*pos);
+                d.held = false;
+                return false;
+            }
+            Event::PointerButton { .. } | Event::WindowFocused(false) => d.held = false,
+            _ => {}
         }
-        Event::WindowFocused(false) => {
-            drag = None;
-            true
-        }
-        _ => true,
+        true
     });
     ctx.data_mut(|d| match drag {
         Some(drag) => {
@@ -282,7 +302,8 @@ pub(crate) fn end_pass(ctx: &egui::Context) {
     }
 }
 
-/// The backend switched (`gui::gestures_ended`): a drag under way is over.
+/// A drag under way is over, its release gone elsewhere: the backend switched
+/// (`gui::gestures_ended`), or a terminal's report says the button is up (`term::Backend::take`).
 pub(crate) fn let_go(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
 }

@@ -13,7 +13,8 @@
 //! another machine (§7.4), so what crosses is a saved file and where the editor stood; from v5
 //! (ED-sel) its range and the range's kind, a selection or a marked block (12 E41), wherever the
 //! caret is ([`RangeState`]). Beside them, at any version, where the lines between the panes were
-//! dragged to ([`Split`], M40-split): an older reader ignores it and lays halves. No caches, streams or jobs: the receiver opens them again.
+//! dragged to ([`Split`], M40-split): an older reader ignores it and lays halves. No caches,
+//! streams or jobs: the receiver opens them again.
 //!
 //! - **Taking** ([`Browser::take_state`]) reads the browser and changes nothing; taken while a
 //!   given state is still being put back, the parts not back yet are the given ones.

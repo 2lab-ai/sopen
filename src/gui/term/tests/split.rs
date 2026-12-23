@@ -49,6 +49,53 @@ fn m40_split_the_line_is_dragged_by_a_terminals_mouse_reports() {
     assert!(left.starts_with('╔') && left.ends_with('╗'), "{left}");
 }
 
+/// A release over another pane of a multiplexer, or over its status line, never arrives (tmux
+/// sends none): the next report that is no move of the held button — the wheel, another button, a
+/// press, the pointer with none down — ends the drag before the place it names moves the line.
+#[test]
+fn m40_split_a_release_that_never_comes_leaves_no_line_held() {
+    let mut terminal = Decoder::start();
+    for (code, what) in [
+        (64, "the wheel up"),
+        (65, "the wheel down"),
+        (1, "the middle button"),
+        (2, "the right button"),
+        (0, "a press on a row"),
+        (35, "no button down"),
+    ] {
+        let fx = fixture(60);
+        let (mut b, tape, bytes) = backend(&fx, 100, 30, true);
+        let sent = report(0, (50, 10), 'M')
+            + &report(32, (55, 10), 'M')
+            + &report(code, (12, 10), 'M')
+            + &report(32, (20, 10), 'M');
+        let mut events = terminal.decode(sent.as_bytes());
+        assert_eq!(events.len(), 4, "{what}");
+        events.push(ctrl_q());
+        assert_eq!(play(&mut b, &tape, &fx, events), End::Closed);
+        let vt = bytes.vt(100, 30);
+        assert_eq!(split(&vt), [55], "{what} at column 12:\n{}", vt.text());
+    }
+}
+
+/// F7's dialog opened while the line is held ends the drag in a terminal too.
+#[test]
+fn m40_split_a_dialog_opened_in_a_terminals_drag_ends_it() {
+    let fx = fixture(60);
+    let (mut b, tape, bytes) = backend(&fx, 100, 30, true);
+    let mut terminal = Decoder::start();
+    let mut events =
+        terminal.decode((report(0, (50, 10), 'M') + &report(32, (55, 10), 'M')).as_bytes());
+    events.push(plain(KeyCode::F(7)));
+    let on = report(32, (70, 10), 'M') + &report(0, (70, 10), 'm');
+    events.extend(terminal.decode(on.as_bytes()));
+    events.push(plain(KeyCode::Esc));
+    events.push(ctrl_q());
+    assert_eq!(play(&mut b, &tape, &fx, events), End::Closed);
+    let vt = bytes.vt(100, 30);
+    assert_eq!(split(&vt), [55], "{}", vt.text());
+}
+
 /// The song's preview is egui's, one hand-off box over the whole right side (`a_pane_the_window_
 /// draws_in_egui_…`): a drag that starts on its left border column drags the line, and is no
 /// click on the box; the column beside it is the box's still, and so is the border's old place.
