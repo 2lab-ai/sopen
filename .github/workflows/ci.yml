@@ -6,11 +6,6 @@ on:
   # No push trigger: every push to main runs this gate through preview.yml, and a second run of its
   # own only took a second macOS runner. release.yml runs it too, before it publishes anything.
   workflow_call:
-    inputs:
-      skip-clients:
-        description: "Leave out the remote clients and the app with them embedded: preview.yml builds both itself"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -192,10 +187,9 @@ jobs:
               && ldd /usr/local/bin/sopen && sopen --version'
 
   # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5): built, linted and tested for B's four
-  # platforms. `gate-clients-*`: release.yml runs this gate and its own `clients` job in one
-  # run, and artifact names are unique in a run. preview.yml's gate leaves them out (its note).
+  # platforms. `gate-clients-*`: preview.yml and release.yml run this gate and their own `clients`
+  # job in one run, and artifact names are unique in a run.
   clients:
-    if: ${{ !inputs.skip-clients }}
     uses: ./.github/workflows/clients.yml
     with:
       artifact-prefix: gate-clients

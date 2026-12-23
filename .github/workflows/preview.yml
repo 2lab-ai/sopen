@@ -20,12 +20,8 @@ concurrency:
 jobs:
   # The same gate as ci.yml (fmt, clippy, tests on macOS and Linux): a red main
   # never publishes a preview.
-  # Without the clients, which `clients` below builds, lints and tests from the same commit and `build`
-  # embeds and counts: twice only took two more macOS runners. The pull request's run has them.
   gate:
     uses: ./.github/workflows/ci.yml
-    with:
-      skip-clients: true
 
   # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5), built for this publish; the build
   # jobs embed it. `clients-*`, never `sopen-*`: the publish and tap-bump steps take their assets
