@@ -6,7 +6,7 @@ use super::*;
 use crate::gui::cells;
 use crate::gui::chrome;
 use crate::gui::testkit::Driver;
-use eframe::egui::{Key, Modifiers, Pos2};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
 use std::sync::Mutex;
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -3485,6 +3485,147 @@ fn the_status_and_the_thumb_tell_where_in_a_long_line() {
     assert!(thumb > 0.0 && thumb < 1.0, "{thumb}");
     drv.key(&mut win, Key::End, crate::gui::testkit::command(false));
     assert_eq!(win.thumb(), Some(1.0));
+}
+
+/// The middle of row `y` of the viewer's scroll bar, 0 the ↑'s, and how many rows it has.
+pub(super) fn on_bar(drv: &Driver, y: u16) -> (Pos2, u16) {
+    let layers = cells::layers(&drv.ctx);
+    let ink = chrome::PALETTE;
+    let bar = |hit: &&cells::Hit| {
+        let (x, y) = (hit.cells.x, hit.cells.y);
+        layers[hit.layer].buf[(x, y)].bg == cells_ink(ink.track_back)
+    };
+    let end = |glyph: &str| {
+        let found = cells::find(&layers, glyph);
+        let hit = found.iter().find(bar).expect("the scroll bar");
+        layers[hit.layer].rect(hit.cells).center()
+    };
+    let (up, down) = (end("↑"), end("↓"));
+    let rows = ((down.y - up.y) / chrome::CELL.y).round() as u16 + 1;
+    (up + Vec2::new(0.0, f32::from(y) * chrome::CELL.y), rows)
+}
+
+fn cells_ink(c: egui::Color32) -> ratatui_core::style::Color {
+    ratatui_core::style::Color::Rgb(c.r(), c.g(), c.b())
+}
+
+/// 06 §7.2 (M40-bars): over a local file the text follows the thumb, in the pass each move comes in
+/// — by lines, and wrapped by bytes — from where it was pressed: grabbing it moves nothing, and the
+/// ends of the track are the file's. ↑ and ↓ are a row; the track is that place.
+#[test]
+fn m40_bars_a_local_files_text_follows_the_thumb() {
+    for wrap in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        // Lines of one length, each a row, so a share of the bytes is that share of the lines.
+        let body: String = (0..5_000).map(|k| format!("line {k:05}.\n")).collect();
+        let mut win = viewer(tmp.path(), "rows.txt", &body);
+        win.wrap = wrap;
+        let mut drv = Driver::new(600.0, 400.0);
+        drv.until(&mut win, 5, |w| w.ready());
+        let first = |win: &TextWindow| {
+            let page = win.page.as_ref().expect("a page");
+            page.rows[0].line.expect("its number")
+        };
+        let button = |drv: &mut Driver, win: &mut TextWindow, pos: Pos2, pressed: bool| {
+            let button = PointerButton::Primary;
+            let modifiers = Modifiers::NONE;
+            let event = Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            };
+            drv.frame(win, vec![Event::PointerMoved(pos), event], modifiers);
+        };
+        let (_, rows) = on_bar(&drv, 0);
+        let last = 5_000 - win.visible;
+        let at = |drv: &Driver, y: u16| on_bar(drv, y).0;
+        for (y, want) in [(rows - 1, 1), (rows - 1, 2), (0, 1), (0, 0), (rows - 1, 1)] {
+            let p = at(&drv, y);
+            drv.click(&mut win, p);
+            assert_eq!(first(&win), want, "wrap {wrap}: row {y} of the bar");
+        }
+        let (top, end) = (at(&drv, 1), at(&drv, rows - 2));
+        button(&mut drv, &mut win, top, true);
+        assert_eq!(first(&win), 1, "wrap {wrap}: the thumb pressed");
+        // The thumb's share of the lines — wrapped, of the bytes, the last page's among them.
+        let of = if wrap { 5_000 } else { last };
+        for y in [5, 9, 6] {
+            let share = f64::from(y - 1) / f64::from(rows - 3);
+            // (From where it was pressed, a line down.)
+            let share = 1.0 - (1.0 - share) * (1.0 - 1.0 / of as f64);
+            let p = at(&drv, y);
+            drv.move_to(&mut win, p);
+            let want = (of as f64 * share) as u64;
+            let near = first(&win).abs_diff(want);
+            assert!(near <= 1, "wrap {wrap}: row {y}: {} {want}", first(&win));
+        }
+        drv.move_to(&mut win, end);
+        assert_eq!(first(&win), last, "wrap {wrap}: the end");
+        // (Grabbed on the track's first row a line down, it is there again on that row, and at the
+        // start past it.)
+        drv.move_to(&mut win, top);
+        assert_eq!(first(&win), 1, "wrap {wrap}: where it was pressed");
+        let up = at(&drv, 0);
+        drv.move_to(&mut win, up);
+        assert_eq!(first(&win), 0, "wrap {wrap}: the start");
+        drv.move_to(&mut win, end);
+        button(&mut drv, &mut win, end, false);
+        drv.move_to(&mut win, top);
+        assert_eq!(first(&win), last, "wrap {wrap}: let go");
+        // The track: that place at once, and the thumb dragged from there; in one pass too.
+        let middle = at(&drv, rows / 2);
+        button(&mut drv, &mut win, middle, true);
+        let there = first(&win);
+        assert!((2_000..3_000).contains(&there), "wrap {wrap}: {there}");
+        let button_at = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let events = vec![Event::PointerMoved(top), button_at(top, false)];
+        drv.frame(&mut win, events, Modifiers::NONE);
+        assert_eq!(first(&win), 0, "wrap {wrap}: a move and the release");
+        let events = vec![button_at(middle, true), button_at(middle, false)];
+        drv.frame(&mut win, events, Modifiers::NONE);
+        assert_eq!(first(&win), there, "wrap {wrap}: a click");
+        assert!(win.drag.is_none());
+    }
+}
+
+/// The wheel turned, or a key pressed, with the thumb held moves the text, and the drag goes on from
+/// there, not back to where the pointer had it (10 §6).
+#[test]
+fn m40_bars_the_texts_thumb_goes_on_from_where_the_wheel_or_a_key_took_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body: String = (0..5_000).map(|k| format!("line {k:05}.\n")).collect();
+    let mut win = viewer(tmp.path(), "rows.txt", &body);
+    win.wrap = false;
+    let mut drv = Driver::new(600.0, 400.0);
+    drv.until(&mut win, 5, |w| w.ready());
+    let first = |win: &TextWindow| {
+        let page = win.page.as_ref().expect("a page");
+        page.rows[0].line.expect("its number")
+    };
+    let (top, there) = (on_bar(&drv, 1).0, on_bar(&drv, 6).0);
+    drv.move_to(&mut win, top);
+    drv.press(&mut win, PointerButton::Primary);
+    drv.move_to(&mut win, there);
+    let held = first(&win);
+    drv.wheel(&mut win, there, -50.0);
+    assert_eq!(first(&win), held + 150, "the wheel");
+    drv.move_to(&mut win, there + Vec2::new(0.0, 1.0));
+    let on = first(&win);
+    assert!((held + 151..held + 200).contains(&on), "a point on: {on}");
+    drv.key(&mut win, Key::End, crate::gui::testkit::command(false));
+    let last = 5_000 - win.visible;
+    assert_eq!(first(&win), last, "the end, by its key");
+    drv.move_to(&mut win, there);
+    let back = first(&win);
+    assert!((last - 100..last).contains(&back), "a point back: {back}");
+    drv.release(&mut win, PointerButton::Primary);
+    assert_eq!(first(&win), back, "let go");
 }
 
 /// `SOPEN_STATE` `at=OFFSET` (a receipt): the viewer opens with the row that byte is in at the

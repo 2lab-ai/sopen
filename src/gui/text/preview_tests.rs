@@ -1,9 +1,9 @@
 //! The text viewer as a preview (02 §4.2–§4.4): told it is one (`set_preview(true)`), it takes
-//! no input of its own — no key, wheel, click or drag moves it, even with nothing around it
-//! disabling it or withholding events — draws without its bars in a single-lined frame, neither
-//! follows nor re-reads its file, and stops its index after the preview's bytes; handed over
-//! (`set_preview(false)`), it is the viewer again and its index goes on from where it stopped,
-//! reading no byte of the file twice.
+//! no input of its own — no key, wheel, click or drag moves it but on its scroll bar (M40-bars),
+//! even with nothing around it disabling it or withholding events — draws without its bars in a
+//! single-lined frame, neither follows nor re-reads its file, and stops its index after the
+//! preview's bytes; handed over (`set_preview(false)`), it is the viewer again and its index goes
+//! on from where it stopped, reading no byte of the file twice.
 
 use super::*;
 use crate::gui::chrome;
@@ -84,6 +84,48 @@ fn a_previewed_text_viewer_takes_no_input() {
     assert_eq!(place(&win), before, "the preview moved");
     assert!(drv.find_text("row 1").is_some(), "the first page stays");
     assert!(win.close_requested(), "dropping it asks nothing");
+}
+
+/// M40-bars: a preview's scroll bar is the one thing of it that takes the mouse: its rows follow
+/// the thumb and its arrows, and nothing else of it changes; the thumb at the end shows the last
+/// line of what was read (a file past the budget: of its first bytes). Dropping it asks nothing,
+/// and handed over the viewer stands at the same row.
+#[test]
+fn m40_bars_a_previewed_text_viewers_bar_moves_its_rows_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body = body_of(3 * 16_384, false);
+    let path = write(tmp.path(), "six.log", &body);
+    let doc = TextDoc::open_capped(&path, &|| Some(1 << 20), &|| Ok(())).unwrap();
+    let mut win = TextWindow::new(doc, path.display().to_string(), "six.log", Vec::new());
+    win.set_preview(true);
+    let mut drv = Driver::new(600.0, 400.0);
+    drv.until(&mut win, 5, |w| w.ready());
+    let on = |drv: &Driver, y: u16| super::tests::on_bar(drv, y).0;
+    let (_, n) = super::tests::on_bar(&drv, 0);
+    let shows = |drv: &Driver, line: usize| {
+        let found = drv.text_starting_with(&format!("{line:08} "));
+        assert!(found.is_some(), "line {line}");
+    };
+    // (Wrapped, a line of 64 bytes is a row of this window.)
+    let down = on(&drv, n - 1);
+    for line in [1, 2] {
+        drv.click(&mut win, down);
+        assert_eq!((win.top, win.wrap, win.left), (64 * line, true, 0));
+    }
+    let (from, to) = (on(&drv, 1), on(&drv, n - 2));
+    drv.drag(&mut win, PointerButton::Primary, from, to);
+    shows(&drv, 16_383);
+    assert!(drv.find_text("preview of the first 1 MiB").is_some());
+    assert_eq!(drv.ctx.memory(|m| m.focused()), None, "no keyboard");
+    assert!(win.close_requested(), "dropping it asks nothing");
+    let middle = on(&drv, n / 2);
+    drv.click(&mut win, middle);
+    let top = win.top;
+    assert!((400_000..650_000).contains(&top), "{top}");
+    win.set_preview(false);
+    drv.idle(&mut win, 1);
+    drv.until(&mut win, 5, |w| w.ready());
+    assert_eq!(win.top, top, "handed over at that row");
 }
 
 /// P5 (text): a preview draws its lines inside its own frame, single-lined (inactive), without

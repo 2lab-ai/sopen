@@ -1397,6 +1397,128 @@ fn a_previews_pass_stops_at_4_mib_and_the_hand_over_goes_on_from_there() {
     );
 }
 
+/// M40-bars: a streamed preview's scroll bar goes over the 4 MiB its pass read (02 §4.3) and no
+/// further — its thumb at the end shows the last lines of those — so nothing past them is fetched
+/// for it but the block after them, the margin of the reader that reads those lines (06 §4); handed
+/// over, the viewer stands at the same row.
+#[test]
+fn m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib() {
+    bounded(
+        "m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib",
+        || {
+            let body = numbered(220_000);
+            let total = body.len() as u64;
+            assert!(total > (5 << 20));
+            let mut net = net(body.as_bytes(), gate());
+            let mut win = net.window("big.log");
+            win.preview_index = Some(4 << 20);
+            Window::set_preview(&mut win, true);
+            let mut drv = Driver::new(800.0, 500.0);
+            run(&mut drv, &mut win, &mut net, "the pass", |w, _| {
+                w.doc.size() >= (4 << 20)
+            });
+            let calm = |drv: &mut Driver, win: &mut TextWindow, net: &mut Net| {
+                for _ in 0..12 {
+                    net.settle();
+                    drv.idle(win, 1);
+                }
+                assert!(win.ready());
+            };
+            calm(&mut drv, &mut win, &mut net);
+            let first = rows(&win)[0].clone();
+            let (_, n) = super::tests::on_bar(&drv, 0);
+            let at = |drv: &Driver, y: u16| super::tests::on_bar(drv, y).0;
+            let ends = |win: &TextWindow| {
+                let page = win.page.as_ref().expect("a page");
+                let last = page.rows.last().expect("a row");
+                last.at + last.start
+            };
+            // A row on, and back; then the thumb to the middle, to the end and to the top.
+            let (up, down) = (at(&drv, 0), at(&drv, n - 1));
+            drv.click(&mut win, down);
+            calm(&mut drv, &mut win, &mut net);
+            assert_ne!(rows(&win)[0], first, "a row on");
+            drv.click(&mut win, up);
+            calm(&mut drv, &mut win, &mut net);
+            assert_eq!(rows(&win)[0], first);
+            let (top, middle, end) = (at(&drv, 1), at(&drv, n / 2), at(&drv, n - 2));
+            drv.move_to(&mut win, top);
+            drv.press(&mut win, egui::PointerButton::Primary);
+            drv.move_to(&mut win, middle);
+            calm(&mut drv, &mut win, &mut net);
+            assert!((1 << 20..3 << 20).contains(&win.top), "{:#x}", win.top);
+            drv.move_to(&mut win, end);
+            drv.release(&mut win, egui::PointerButton::Primary);
+            calm(&mut drv, &mut win, &mut net);
+            let foot = ends(&win);
+            assert!(
+                foot < 4 << 20 && foot > (4 << 20) - 400,
+                "the last row is {foot:#x}"
+            );
+            assert_eq!(rows(&win).len() as u64, win.visible, "a whole page");
+            assert!(says(&drv, "preview of the first 4 MiB"));
+            let past: Vec<_> = (net.reads().into_iter())
+                .filter(|r| r.0 >= 4 << 20)
+                .collect();
+            let margin = (4 << 20, BLOCK as u32);
+            assert!(past.iter().all(|r| *r == margin), "{past:?}");
+            assert!(win.close_requested(), "dropping it asks nothing");
+            // Handed over: the same row at the top, and the bar goes over the whole file.
+            let (row, was) = (win.top, rows(&win)[0].clone());
+            Window::set_preview(&mut win, false);
+            run(&mut drv, &mut win, &mut net, "the rest", |w, _| {
+                w.doc.whole() && w.ready()
+            });
+            assert_eq!((win.top, rows(&win)[0].clone()), (row, was));
+            let end = at(&drv, super::tests::on_bar(&drv, 0).1 - 2);
+            drv.click(&mut win, end);
+            run(&mut drv, &mut win, &mut net, "the end", |w, _| {
+                w.ready() && ends(w) > total - 400
+            });
+        },
+    );
+}
+
+/// A preview scrolled to its end and handed over is no longer at the end once the rest of the file is
+/// indexed: the thumb goes up the track to its rows' place, also where the preview's pass stopped
+/// right after a line's end, so no line on the page grew.
+#[test]
+fn m40_bars_a_preview_handed_over_at_its_end_is_not_at_the_files() {
+    bounded("a preview handed over at its end", || {
+        // Lines of 64 bytes, 5.5 MiB of them: the 4 MiB end with line 65535.
+        let pad = "y".repeat(51);
+        let body: String = (0..90_000).map(|i| format!("{i:011} {pad}\n")).collect();
+        assert_eq!(body.len(), 90_000 * 64);
+        let mut net = net(body.as_bytes(), gate());
+        let mut win = net.window("big.log");
+        win.preview_index = Some(4 << 20);
+        Window::set_preview(&mut win, true);
+        let mut drv = Driver::new(800.0, 500.0);
+        run(&mut drv, &mut win, &mut net, "the preview", |w, _| {
+            w.ready() && w.doc.size() >= (4 << 20)
+        });
+        // (The next pass has its last row, `preview of the first 4 MiB`, and a bar a row shorter.)
+        drv.idle(&mut win, 2);
+        assert!(says(&drv, "preview of the first 4 MiB"));
+        let (_, n) = super::tests::on_bar(&drv, 0);
+        let end = super::tests::on_bar(&drv, n - 2).0;
+        drv.click(&mut win, end);
+        run(&mut drv, &mut win, &mut net, "its end", |w, _| {
+            w.ready()
+                && rows(w)
+                    .last()
+                    .is_some_and(|r| r.starts_with("00000065535 "))
+        });
+        Window::set_preview(&mut win, false);
+        run(&mut drv, &mut win, &mut net, "the rest", |w, _| {
+            w.doc.whole() && w.ready()
+        });
+        drv.idle(&mut win, 2);
+        let at = win.thumb().expect("a thumb");
+        assert!((0.7..0.75).contains(&at), "the thumb at {at}");
+    });
+}
+
 /// 06 §5 through the window (W8a): told it is held without being drawn
 /// (`Window::set_shown(false)`: a browser preview behind a viewer), the text viewer's stream
 /// does not poll — nothing is asked of the remote; shown again, it polls every 2 s.

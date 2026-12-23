@@ -39,6 +39,7 @@ text goes to VS Code / Zed, as `Shift+F4` does from the browser.
 | --- | --- |
 | arrows, `Home` `End` `PgUp` `PgDn` | move the caret; with `Cmd`: a word, the file's ends |
 | `Shift` + a move, a drag, `Shift`+click | select; typing, a paste, `Del` or `Backspace` replace or delete the selection |
+| the wheel, the scroll bar | scroll; the caret and the selection stay |
 | `Cmd+A` | select all |
 | `Tab` / `Shift+Tab` | a tab (or spaces to the next stop); with lines selected, indent / unindent them |
 | `Insert` | Insert ↔ Overwrite |

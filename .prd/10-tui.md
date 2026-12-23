@@ -156,8 +156,10 @@ switch opens the window (§7.1). **Hand-off box**: the TUI's stand-in for a cont
   key help opened during a drag, another button, the focus lost and a switch of backends (§7.2) end
   it where the line is; the pointer leaving the window does not, nor the wheel in a window. A
   terminal may never send the release (tmux sends none where the button goes up over another pane or
-  its status line): any report but a move with the left button down or its release ends the drag, and
-  the place it names moves nothing. A press let go where it was made is no drag. In a window the
+  its status line): any report but a move with the left button down or its release lets the button go
+  where the pointer last was, before the place it names moves anything — this line's drag and every
+  other, a scroll bar's (§6) or a selection's, once for all of them (`Backend::let_go`, M40-bars). A
+  press let go where it was made is no drag. In a window the
   pointer over it, or dragging it, is the horizontal-resize cursor; a terminal reports no pointer
   without a button down (1003 stays off). A hand-off box beside it keeps every cell but the line's: a
   click there is the switch still. The browser keeps the left side's share of the columns, for the run
@@ -223,8 +225,24 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   room, its texts lose their last rows, and what still does not fit is cut there, never drawn
   over them.
 - **Dialog and list text cannot be selected** (egui's labels could) until cell selection lands.
-- **A dialog's scroll bar** (the report's): ↑ and ↓ a row, a click on the track a page, the DOS
-  way (egui's scroll area jumped there), the thumb dragged.
+- **Every scroll bar moves with the mouse, by one rule** (M40-bars; owner message 40 item 8,
+  `xtools/ssot.md`; `src/gui/scroll_bar.rs`), in the window and in a terminal alike: a dialog's, the two
+  lists', the tree's, the git panel's six (03 §4.2), the editor's, the text and hex viewers' and their
+  previews' (02 §4.4); the key help's, which has the whole pointer while it is open, by a code of its
+  own.
+  - ↑ and ↓ are a row, once let go on them. The track is a page towards the pointer, the DOS way (egui's
+    scroll area jumped there); in the text and hex viewers it is that place, at once.
+  - The thumb is dragged live, from where it was pressed: a thumb of one cell stands for many rows, and
+    grabbing it moves none. Where the pointer is at an end of the track (past it, where the thumb was
+    grabbed on that end's own cell) the rows are at that end. A track pressed and dragged brings the
+    thumb under the pointer. Rows that move under the held thumb — the wheel, a key, a page that
+    landed — stay, and the drag goes on from there.
+  - **Only the rows move**, as with the wheel: the list's bar, the selection, the editor's caret and the
+    keyboard stay, a git panel is given no keyboard, and no row is clicked.
+  - The press and its release are taken before the pass sees them, as the line's between the panels are
+    (§4), and what stands over a bar, and what ends a drag, are as there. The left side's bar stands in
+    the column beside that line, on its own rows.
+  - A stream is read only where the thumb rests or is let go (06 §7.1, §7.2).
 
 ## 7. The switch (T4)
 

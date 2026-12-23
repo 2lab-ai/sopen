@@ -49,6 +49,8 @@ mod tests_f_git_ids;
 #[cfg(test)]
 mod tests_f_menu_file;
 #[cfg(test)]
+mod tests_m40_bars;
+#[cfg(test)]
 mod tests_s3;
 #[cfg(test)]
 mod tests_s4;
@@ -95,7 +97,7 @@ use crate::git::runner::LogEntry;
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen};
 use crate::gui::chrome::{self, FKey};
 use crate::gui::DialogId;
-use crate::gui::{help, Status};
+use crate::gui::{help, scroll_bar, Status};
 use eframe::egui;
 // The panel's test modules take `Key` from here (`use super::*`); the panel itself reads keys
 // through `keys` since its dialogs moved to `dialogs.rs` (X4-dialogs2).
@@ -410,6 +412,22 @@ impl Scroll {
     fn wheel(&mut self, lines: f32, len: usize) {
         let max_top = len.saturating_sub(self.visible);
         self.top = (self.top as f32 + lines).round().clamp(0.0, max_top as f32) as usize;
+    }
+
+    /// The pointer on the scroll bar of the list at cells `area` of `grid`, room for `visible` rows
+    /// of `len`, on the border beside them ([`scroll_bar::rows`]), scrolls its rows (the bar stays
+    /// where it is); `id` the bar's, the panel's own.
+    fn drag(
+        &mut self,
+        ui: &egui::Ui,
+        (grid, area): (&Grid, Cells),
+        id: egui::Id,
+        visible: usize,
+        len: usize,
+    ) {
+        let bar = Cells::new(area.right(), area.y, 1, area.height);
+        let max_top = len.saturating_sub(visible);
+        self.top = scroll_bar::rows(ui, grid, bar, id, visible, self.top, max_top);
     }
 }
 
@@ -1546,21 +1564,23 @@ impl GitView {
         }
     }
 
-    /// More rows, once, when the bar has come within one screen of the last loaded row (03 §4.5).
+    /// More rows, once, when the bar has come within one screen of the last loaded row, or the rows
+    /// on screen have come to it (03 §4.5).
     fn ask_more(&mut self) -> Option<GitAction> {
+        let near = |s: &Scroll, len: usize| {
+            s.bar + s.visible >= len.saturating_sub(1) || s.top + s.visible >= len
+        };
         if let Some(s) = &mut self.search {
-            let near = s.scroll.bar + s.scroll.visible >= s.rows.len().saturating_sub(1);
+            let near = near(&s.scroll, s.rows.len());
             if matches!(s.paging, Paging::More(_)) && !s.more_asked && near {
                 s.more_asked = true;
                 return Some(GitAction::MoreResults);
             }
             return None;
         }
-        let near =
-            self.graph_scroll.bar + self.graph_scroll.visible >= self.rows.len().saturating_sub(1);
         if matches!(self.paging, Paging::More(_))
             && !self.more_asked
-            && near
+            && near(&self.graph_scroll, self.rows.len())
             && !self.rows.is_empty()
         {
             self.more_asked = true;

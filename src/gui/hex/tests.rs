@@ -4775,6 +4775,52 @@ mod stream {
         assert!(sx.shows(&pattern_row(sx.win.top_row * ROW)));
     }
 
+    /// 10 §6 (M40-bars): ↑ and ↓ on the scroll bar move a row, and the thumb is dragged from where
+    /// it was pressed: pressed and let go it moves nothing, though its cell stands for thousands of
+    /// rows. The track is that place at once, and the cursor stays through all of it.
+    #[test]
+    fn m40_bars_the_arrows_move_a_row_and_the_thumb_is_no_jump() {
+        let mut sx = sx(MODEL);
+        sx.settle();
+        let cell = crate::gui::chrome::CELL.y;
+        // The bar's middles: the ↑'s above the track's first place, the ↓'s below its last.
+        let (up, down) = (sx.bar(0.0).y - cell, sx.bar(1.0).y + cell);
+        let x = sx.bar(0.0).x;
+        for (y, want) in [(down, 1), (down, 2), (up, 1), (up, 0), (up, 0), (down, 1)] {
+            sx.drv.click(&mut sx.win, Pos2::new(x, y));
+            assert_eq!(sx.win.top_row, want);
+        }
+        let at = sx.bar(0.0);
+        sx.drv.move_to(&mut sx.win, at);
+        sx.drv.press(&mut sx.win, PointerButton::Primary);
+        assert_eq!(sx.win.top_row, 1, "the thumb pressed");
+        let end = sx.bar(1.0);
+        sx.drv.move_to(&mut sx.win, end);
+        let last = MODEL.div_ceil(ROW) - sx.win.visible;
+        assert_eq!(sx.win.top_row, last, "dragged to the end");
+        sx.drv.release(&mut sx.win, PointerButton::Primary);
+        let half = sx.bar(0.5);
+        sx.drv.move_to(&mut sx.win, half);
+        sx.drv.press(&mut sx.win, PointerButton::Primary);
+        assert_eq!(sx.win.top_row, last.div_ceil(2), "the track: that place");
+        // Two clicks on ↓ in one pass are two rows.
+        sx.drv.release(&mut sx.win, PointerButton::Primary);
+        let pos = Pos2::new(x, down);
+        let click = [true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        sx.drv.frame(
+            &mut sx.win,
+            [click.clone(), click].concat(),
+            Modifiers::NONE,
+        );
+        assert_eq!(sx.win.top_row, last.div_ceil(2) + 2);
+        assert_eq!(sx.win.cursor.at, 0, "the cursor stays");
+    }
+
     /// One reader, one read a frame: scrolling on with the wheel leaves the cursor behind, and
     /// its byte — long gone from the page cache — is never asked for again. Every read of the
     /// screen runs on from the one before: no jump.

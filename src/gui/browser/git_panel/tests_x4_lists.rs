@@ -129,7 +129,7 @@ fn command() -> Modifiers {
 // Fixtures.
 
 /// `n` log entries, newest first, a second apart; the second failed.
-fn entries(n: usize) -> Vec<LogEntry> {
+pub(super) fn entries(n: usize) -> Vec<LogEntry> {
     (0..n)
         .map(|k| {
             let (ending, stderr) = match k {
@@ -146,7 +146,7 @@ fn entries(n: usize) -> Vec<LogEntry> {
 }
 
 /// The fixture's panel with the log of `log` open, drawn once in a `w`×`h` window.
-fn log_fx(w: f32, h: f32, log: Vec<LogEntry>) -> Fx {
+pub(super) fn log_fx(w: f32, h: f32, log: Vec<LogEntry>) -> Fx {
     let mut fx = Fx::new(w, h, fixture_view());
     fx.view_mut().open_log(log);
     fx.idle();
@@ -155,7 +155,7 @@ fn log_fx(w: f32, h: f32, log: Vec<LogEntry>) -> Fx {
 
 /// The fixture's panel with the Backups list of `records` open, drawn once (its first pass
 /// painted) in a `w`×`h` window.
-fn backups_fx(w: f32, h: f32, records: Vec<Record>) -> Fx {
+pub(super) fn backups_fx(w: f32, h: f32, records: Vec<Record>) -> Fx {
     let mut fx = Fx::new(w, h, fixture_view());
     fx.view_mut().set_repo(repo());
     fx.view_mut().open_backups(records);
@@ -188,7 +188,7 @@ fn group(stamp: &str, message: &str, refs: Vec<(BackupKind, &str, char, &str)>) 
 }
 
 /// `n` groups of one branch each, newest first.
-fn many_groups(n: usize) -> Vec<Record> {
+pub(super) fn many_groups(n: usize) -> Vec<Record> {
     (0..n)
         .map(|k| {
             let stamp = format!("20261123T10{:02}{:02}Z", k / 60, k % 60);

@@ -2111,6 +2111,8 @@ pub(crate) struct Backend<T: Tty, O: Write> {
     pushed: bool,
     /// The terminal is held (raw mode, the alternate screen, the modes).
     held: bool,
+    /// The cell the left button was last reported down at, until its release ([`Backend::take`]).
+    button: Option<Position>,
     /// A close the last pass asked for, delivered with the next one.
     close_pending: bool,
     /// The backend's own line on the status row (a switch that did not happen), until the next
@@ -2167,6 +2169,7 @@ impl<T: Tty, O: Write> Backend<T, O> {
             screen_in_force: None,
             pushed: false,
             held: false,
+            button: None,
             close_pending: false,
             said: None,
             hand_offs: vec![],
@@ -2260,6 +2263,8 @@ impl<T: Tty, O: Write> Backend<T, O> {
         if !std::mem::take(&mut self.held) {
             return;
         }
+        // A button held now is let go elsewhere (`gui::gestures_ended`).
+        self.button = None;
         let mut bytes = String::new();
         if let Some(drawer) = self.term.pictures.as_mut() {
             bytes.push_str(&drawer.leave());
@@ -2394,7 +2399,8 @@ impl<T: Tty, O: Write> Backend<T, O> {
     }
 
     /// One crossterm event: egui's events of it, and whether it is a click on a hand-off box
-    /// (the switch). A key or a click puts away the backend's line; a resize lays out anew.
+    /// (the switch). A key or a click puts away the backend's line; a resize lays out anew. A
+    /// release the terminal never sent comes first ([`Backend::let_go`]).
     /// During a receipt run only a resize is read.
     fn take(&mut self, ev: &CEvent) -> (Vec<egui::Event>, bool) {
         // A receipt is `SOPEN_KEYS`'s alone, as a window's is (10 §15): what the terminal sends
@@ -2411,16 +2417,10 @@ impl<T: Tty, O: Write> Backend<T, O> {
             }),
             other => other.clone(),
         };
-        // The line between two panes is held by moves with the left button down and let go by its
-        // release, which may never come (tmux sends none over another pane or its status line):
-        // any other report ends the drag, before the place it names moves the line.
-        let drags = |k| {
-            use MouseEventKind::{Drag, Up};
-            matches!(k, Drag(MouseButton::Left) | Up(MouseButton::Left))
+        let mut events = match ev {
+            CEvent::Mouse(m) => self.let_go(m),
+            _ => vec![],
         };
-        if matches!(ev, CEvent::Mouse(m) if !drags(m.kind)) {
-            super::browser::split::let_go(&self.ctx);
-        }
         match ev {
             CEvent::Resize(cols, rows) if *cols > 0 && *rows > 0 => {
                 self.size = (*cols, *rows);
@@ -2451,12 +2451,45 @@ impl<T: Tty, O: Write> Backend<T, O> {
                     super::browser::split::on_line(&self.ctx, at)
                 };
                 if left && free && self.hand_offs.iter().any(|r| r.contains(at)) && !line() {
-                    return (vec![], true);
+                    self.button = None;
+                    return (events, true);
                 }
             }
             _ => {}
         }
-        (self.input.translate(ev), false)
+        events.extend(self.input.translate(ev));
+        (events, false)
+    }
+
+    /// The release of the left button that never came, before what mouse report `m` is. A drag —
+    /// of anything: the line between two panes, a scroll bar, a selection — is held by the reports
+    /// of moves with the button down and let go by its release, which tmux sends none of where the
+    /// button goes up over another pane or its status line. Any other report says it is up: it was
+    /// let go where the pointer last was, before the place `m` names moves anything.
+    fn let_go(&mut self, m: &MouseEvent) -> Vec<egui::Event> {
+        use MouseEventKind::{Down, Drag, Up};
+        let at = Position::new(m.column, m.row);
+        let held = match m.kind {
+            Drag(MouseButton::Left) => {
+                self.button = self.button.map(|_| at);
+                None
+            }
+            Up(MouseButton::Left) => {
+                self.button = None;
+                None
+            }
+            _ => self.button.take(),
+        };
+        if m.kind == Down(MouseButton::Left) {
+            self.button = Some(at);
+        }
+        let up = |at: Position| egui::Event::PointerButton {
+            pos: super::term_input::cell_centre(at.x, at.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: self.input.modifiers(),
+        };
+        held.map(up).into_iter().collect()
     }
 
     /// Runs `win` in the terminal until it closes or a signal comes: one pass per event and

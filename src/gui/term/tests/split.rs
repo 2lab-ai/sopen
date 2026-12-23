@@ -8,12 +8,12 @@ use crate::gui::term_input::tests::Decoder;
 
 /// The left button's report at cell (`x`, `y`), from 0: `code` 0 the button, 32 with the pointer
 /// moving; `end` `M` down or moving, `m` up.
-fn report(code: u8, (x, y): (u16, u16), end: char) -> String {
+pub(super) fn report(code: u8, (x, y): (u16, u16), end: char) -> String {
     format!("\x1b[<{code};{};{}{end}", x + 1, y + 1)
 }
 
 /// A drag's bytes from `from` through each of `to`, let go at the last.
-fn dragged(from: (u16, u16), to: &[(u16, u16)]) -> Vec<u8> {
+pub(super) fn dragged(from: (u16, u16), to: &[(u16, u16)]) -> Vec<u8> {
     let mut bytes = report(0, from, 'M');
     for at in to {
         bytes += &report(32, *at, 'M');
@@ -51,7 +51,8 @@ fn m40_split_the_line_is_dragged_by_a_terminals_mouse_reports() {
 
 /// A release over another pane of a multiplexer, or over its status line, never arrives (tmux
 /// sends none): the next report that is no move of the held button — the wheel, another button, a
-/// press, the pointer with none down — ends the drag before the place it names moves the line.
+/// press, the pointer with none down — ends the drag before the place it names moves the line
+/// (`Backend::let_go`, for every drag alike: `super::bars`).
 #[test]
 fn m40_split_a_release_that_never_comes_leaves_no_line_held() {
     let mut terminal = Decoder::start();

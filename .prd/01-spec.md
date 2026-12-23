@@ -262,7 +262,9 @@ too, where F3 closes it as ⌘W does.
   first frame with its size and duration, a sound's waveform — of its first 10 minutes when it is
   longer — with its whole duration; a file over a preview budget, 02 §4.3, or one that cannot be
   read as an info card saying why); on a folder or `..` it shows its own list, or — when the
-  folder is inside a git work tree — the git panel of that repository (below). A preview takes no key, click, drag or wheel, claims nothing in the cache and
+  folder is inside a git work tree — the git panel of that repository (below). A preview takes no key,
+  click, drag or wheel but on the
+  scroll bar of a text or of hex rows (10 §6; 02 §4.4), claims nothing in the cache and
   writes nothing to disk (a remote file of any kind is read through a stream on the window's one
   preview connection, which becomes the stream's transport: an image in a window through the
   image window, its pictures as its bytes arrive and read to its end while the bar rests (M40),
@@ -356,8 +358,9 @@ too, where F3 closes it as ⌘W does.
   around the end); Enter or F3 on a file opens its viewer (F3 leaves folders alone); F4 on a text
   file edits it in xtools's own editor (12 §6); F4 on a folder and Shift+F4 on any entry open it
   in the external editor, VS Code then Zed, chosen as A2 chooses (§3);
-  a click puts the bar on a row, a double click opens it; the wheel scrolls the rows, and the
-  next key brings them back to the bar; the line between the panels, dragged, makes one wider and
+  a click puts the bar on a row, a double click opens it; the wheel and the scroll bar scroll the
+  rows (10 §6), and the next key brings them back to the bar; the line between the panels, dragged,
+  makes one wider and
   the other narrower and does nothing else (10 §4). While a file is being made ready only Esc works (it
   stops the opening); while a folder is listed, no key; a preview being prepared holds no key, and a
   running file operation only a second operation (02 §6).
@@ -442,8 +445,10 @@ too, where F3 closes it as ⌘W does.
     character is never decoded cut in two at a read's edge. The status row says which
     lines are on screen and, when the top row is inside a line, how far into it (`line 7 (12 % of
     it) of 120`); the scroll bar's thumb goes by bytes (rows cannot be counted without reading
-    everything), and a click on it, or a drag let go, is a jump there (a place the thumb only
-    passes is not read). A narrower or wider window, or a new index, puts the top back on the start of the
+    everything); a press on its track, and each place the thumb is dragged to, is a jump there — at
+    once over a local file, so the text follows the thumb; over a stream once the thumb has rested
+    there 100 ms or is let go (a place it only passes is not read) — and ↑ and ↓ are a row (10 §6). A
+    narrower or wider window, or a new index, puts the top back on the start of the
     row it is in. A highlighted line's colours run on across its rows.
   - **Unwrapped** (W or F2 again): one row per line, ↑/↓, PgUp/PgDn (a page keeps one line of
     context), Cmd/Ctrl+Home/End (start and end of the file), the wheel scrolls; a page reads at
@@ -1162,7 +1167,8 @@ once the primary button is up, and take rows off the grid's bottom.
   in hex grouped 8 + 8, and the ASCII column (non-printable bytes as `.`). Only the rows on screen are
   read and painted: the file is read through a small page cache (at most 64 pages of 4 KiB; the least
   recently used goes first), never whole, so a file of any size scrolls the same. The grid has its
-  own scroll bar (row positions are kept as 64-bit row numbers, not as pixels). Over a stream
+  own scroll bar (row positions are kept as 64-bit row numbers, not as pixels): ↑ and ↓ a row, the
+  track that place, the thumb dragged from where it was pressed (10 §6). Over a stream
   ([06](06-streaming.md) §7.1) a page not here yet shows `··` in the dim colour and the status row
   says `loading 0x…`; a failed one says why and is retried; the stream's warning (the file changed
   or was replaced on the remote, a failed read) stays in the rows below the grid, and Cmd/Ctrl+R

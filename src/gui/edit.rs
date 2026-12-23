@@ -49,7 +49,7 @@
 use super::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use super::chrome::{self, cga, FKey, Strip};
 use super::text::{self, Highlight, Line, LineSource, Pool, Runs, Slot, HIGHLIGHT_MAX, LINE_MAX};
-use super::Window;
+use super::{scroll_bar, Window};
 use crate::edit::arm::{save_over, Armed, Backend, Command, Keys, Press};
 use crate::edit::buffer::{Buffer as Doc, Original, Piece, Span};
 use crate::edit::ops::{Clip, Editor, Said, Sel, TAB};
@@ -1606,9 +1606,9 @@ impl EditView {
         });
     }
 
-    /// A click or a drag in the text (the caret, a block), the wheel (scrolling), the frame's
-    /// `[■]` (F3) and `[↕]` (the column); the input method's preedit while the text is what it
-    /// composes for (`composing`), else none.
+    /// A click or a drag in the text (the caret, a block), the wheel and the scroll bar
+    /// (scrolling), the frame's `[■]` (F3) and `[↕]` (the column); the input method's preedit while
+    /// the text is what it composes for (`composing`), else none.
     fn mouse(
         &mut self,
         ui: &mut egui::Ui,
@@ -1676,6 +1676,16 @@ impl EditView {
             self.wheel_rest = rows - whole;
             let last = self.ed.buffer().lines().saturating_sub(1);
             self.top = self.top.saturating_add_signed(whole as i64).min(last);
+        }
+        // And so does the pointer on their scroll bar, on the frame's right border: no press there
+        // is the text's. (The wheel alone goes past the last page.)
+        let bar = Cells::new(text.right(), text.y, 1, text.height);
+        let page = usize::from(text.height);
+        let last = self.ed.buffer().lines().saturating_sub(page as u64);
+        let was = self.top.min(last) as usize;
+        let now = scroll_bar::rows(ui, grid, bar, id.with("bar"), page, was, last as usize);
+        if now != was {
+            self.top = now as u64;
         }
         let pressed = response.drag_started() || response.clicked();
         if !(pressed || response.dragged()) {

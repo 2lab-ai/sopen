@@ -1246,12 +1246,15 @@ fn typing_in_go_to_is_not_the_windows_keys() {
     });
 }
 
-/// The thumb dragged along the scroll bar fetches nothing until it is let go (06 §11: a place
-/// the thumb only passes is not an `input`): held at the end of the drag, with the transport
-/// pumped, nothing is asked for and the page stays. Let go, it is one jump, to the byte the
-/// pointer was let go at.
+/// The thumb dragged along the scroll bar of a stream fetches only where it has rested 100 ms, or
+/// is let go (06 §7.2, §11: a place it only passes is not an `input`) — the hex viewer's rule.
+/// (Until M40-bars it fetched nothing before it was let go, and this test held it to that.)
+/// Passing, with the transport pumped, nothing is asked for and the page stays; rested, it is one
+/// jump, to the byte under the pointer, and the text is there with the button still down. A place
+/// it leaves before its demand went out is never asked for. Let go, it is one jump at once; let go
+/// where it had rested, none.
 #[test]
-fn a_dragged_thumb_jumps_once_where_it_is_let_go() {
+fn a_dragged_thumb_jumps_only_where_it_rests_or_is_let_go() {
     bounded("the thumb, dragged", || {
         let size = 4u64 << 30;
         let half = size / 2;
@@ -1260,6 +1263,7 @@ fn a_dragged_thumb_jumps_once_where_it_is_let_go() {
         let (column, _) = bar_share(&drv, 0.0);
         let x = column.center().x;
         let (from, to) = (column.top() + 40.0, column.top() + column.height() * 0.8);
+        let there = |drv: &Driver, y: f32| byte_at(size, bar_share(drv, y).1);
         let page = rows(&win);
         let (sent, marked) = (net.requests(), inputs(&net).len());
         drv.move_to(&mut win, Pos2::new(x, from));
@@ -1267,9 +1271,10 @@ fn a_dragged_thumb_jumps_once_where_it_is_let_go() {
         for step in 1..=8 {
             let y = from + (to - from) * step as f32 / 8.0;
             drv.move_to(&mut win, Pos2::new(x, y));
+            net.settle();
         }
-        // Held where it stopped: passes go by and the transport is pumped — nothing happens.
-        for _ in 0..6 {
+        // Held where it stopped, not yet for 100 ms of the window's clock.
+        for _ in 0..4 {
             drv.idle(&mut win, 1);
             net.settle();
         }
@@ -1288,20 +1293,17 @@ fn a_dragged_thumb_jumps_once_where_it_is_let_go() {
         assert_eq!(rows(&win), page, "the page moved under the drag");
         // The thumb itself is where the pointer is.
         let thumb = crate::gui::chrome::PALETTE.thumb;
-        let at = drv
-            .rects()
-            .into_iter()
-            .find(|(_, fill, _)| *fill == thumb)
-            .map(|(r, _, _)| r.center().y)
-            .expect("the thumb");
+        let thumb_at = |drv: &Driver| {
+            let mut rects = drv.rects().into_iter();
+            let (r, ..) = rects.find(|(_, fill, _)| *fill == thumb).expect("a thumb");
+            r.center().y
+        };
+        let at = thumb_at(&drv);
         assert!((at - to).abs() <= 12.0, "thumb at {at}, pointer at {to}");
-        // Let go: one jump, to the byte of that place.
-        let (_, share) = bar_share(&drv, to);
-        let byte = byte_at(size, share);
+        // Rested: one jump, to the byte of that place, and its rows come with the button down.
+        let byte = there(&drv, to);
         let reads = net.reads().len();
-        drv.release(&mut win, egui::PointerButton::Primary);
-        // (The pass after the release reads the page of the jump.)
-        drv.idle(&mut win, 1);
+        drv.idle(&mut win, 4);
         net.out();
         let asked = jump_blocks(byte, size);
         assert_eq!(net.reads()[reads..], asked, "the jump's one ask");
@@ -1314,7 +1316,36 @@ fn a_dragged_thumb_jumps_once_where_it_is_let_go() {
         quiesce(&mut drv, &mut win, &mut net, 400);
         assert_eq!(rows(&win)[0], short_line((byte - half) / LINE));
         assert_eq!(net.reads()[reads..], asked, "nothing more was asked for");
+        assert!(win.drag.is_some(), "still held");
+        // Rested elsewhere, and left before the demand went out: it never does.
+        let left = column.top() + column.height() * 0.6;
+        drv.move_to(&mut win, Pos2::new(x, left));
+        drv.idle(&mut win, 7);
+        assert_eq!(inputs(&net).len(), marked + 2, "it had rested");
+        let on = column.top() + column.height() * 0.7;
+        drv.move_to(&mut win, Pos2::new(x, on));
+        net.settle();
+        assert_eq!(net.reads()[reads..], asked, "left before it was sent");
+        // Let go: one jump at once.
+        let byte = there(&drv, on);
+        let reads = net.reads().len();
+        drv.release(&mut win, egui::PointerButton::Primary);
+        net.out();
+        let asked = jump_blocks(byte, size);
+        assert_eq!(net.reads()[reads..], asked, "let go");
+        quiesce(&mut drv, &mut win, &mut net, 400);
+        assert_eq!(rows(&win)[0], short_line((byte - half) / LINE));
+        assert_eq!(inputs(&net).len(), marked + 3);
+        assert_eq!(net.reads()[reads..], asked, "nothing more was asked for");
         assert!(win.drag.is_none());
+        // Rested, then let go there: asked for once.
+        let on = Pos2::new(x, column.top() + column.height() * 0.9);
+        drv.move_to(&mut win, on);
+        drv.press(&mut win, egui::PointerButton::Primary);
+        drv.idle(&mut win, 7);
+        drv.release(&mut win, egui::PointerButton::Primary);
+        quiesce(&mut drv, &mut win, &mut net, 400);
+        assert_eq!(inputs(&net).len(), marked + 4);
     });
 }
 

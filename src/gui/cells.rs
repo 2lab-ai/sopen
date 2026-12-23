@@ -1142,9 +1142,14 @@ pub fn scroll_bar(buf: &mut Buffer, x: u16, top: u16, rows: u16, at: Option<f32>
     if rows < 3 {
         return;
     }
-    let room = f32::from(rows - 3);
-    let y = top + 1 + (room * at.unwrap_or(0.0).clamp(0.0, 1.0)).round() as u16;
+    let y = top + thumb_row(rows, at);
     fill(buf, Cells::new(x, y, 1, 1), Pen::new(p.track, p.thumb));
+}
+
+/// The row of a [`scroll_bar`] of `rows` rows (three at least) its thumb is on, 0 the ↑'s.
+pub fn thumb_row(rows: u16, at: Option<f32>) -> u16 {
+    let room = f32::from(rows.max(3) - 3);
+    1 + (room * at.unwrap_or(0.0).clamp(0.0, 1.0)).round() as u16
 }
 
 /// Whether the cell of `buf` at `at`, one of a frame's border, is a [`scroll_bar`]'s: the frame's

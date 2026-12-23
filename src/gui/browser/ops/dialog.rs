@@ -92,7 +92,7 @@ use crate::gui::cells::{self, Buffer, Cells, Grid, Pen, Position};
 /// (F-box-jump).
 pub use crate::gui::cells::{fit_start_in, width_in};
 use crate::gui::chrome::{self, cga, CELL};
-use crate::gui::term;
+use crate::gui::{scroll_bar, term};
 use eframe::egui::{self, Color32, Key, Sense};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -1470,64 +1470,12 @@ fn wheel_rows(ctx: &egui::Context) -> f32 {
     })
 }
 
-/// The scroll bar at cells `bar` (a column: ↑, the track, ↓) of rows that show from `first` of
-/// `max_top + 1` places, as egui's scroll area took the pointer: ↑ and ↓ a row, a click on the
-/// track a page towards it, the track dragged — the thumb, or anywhere on it — the place under
-/// the pointer. Never focusable: Tab's order is the dialog's controls'.
-fn scroll_bar_input(
-    ui: &mut egui::Ui,
-    grid: &Grid,
-    bar: Cells,
-    id: egui::Id,
-    first: usize,
-    max_top: usize,
-) -> usize {
-    let one = |y: u16| grid.rect(Cells::new(bar.x, y, 1, 1));
-    let (top_y, end_y) = (bar.y, bar.bottom() - 1);
-    let mut first = first;
-    if bar.height < 3 {
-        return first;
-    }
-    let up = ui.interact(one(top_y), id.with("scroll-up"), Sense::CLICK);
-    let down = ui.interact(one(end_y), id.with("scroll-down"), Sense::CLICK);
-    let track_cells = Cells::new(bar.x, top_y + 1, 1, bar.height - 2);
-    let track = grid.rect(track_cells);
-    let sense = Sense::CLICK | Sense::DRAG;
-    let on_track = ui.interact(track, id.with("scroll-track"), sense);
-    if up.clicked() {
-        first = first.saturating_sub(1);
-    }
-    if down.clicked() {
-        first = (first + 1).min(max_top);
-    }
-    // The thumb's cell on the track, as `cells::scroll_bar` draws it.
-    let room = f32::from(bar.height - 3);
-    let thumb = |first: usize| (room * first as f32 / max_top as f32).round();
-    let row_of = |p: egui::Pos2| ((p.y - track.top()) / CELL.y).floor().clamp(0.0, room);
-    let page = usize::from(bar.height);
-    if on_track.dragged() {
-        if let Some(p) = on_track.interact_pointer_pos() {
-            first = (row_of(p) / room.max(1.0) * max_top as f32).round() as usize;
-        }
-    } else if on_track.clicked() {
-        if let Some(p) = on_track.interact_pointer_pos() {
-            let (row, at) = (row_of(p), thumb(first));
-            if row < at {
-                first = first.saturating_sub(page);
-            } else if row > at {
-                first = (first + page).min(max_top);
-            }
-        }
-    }
-    first.min(max_top)
-}
-
 /// Where rows that show from `top` of `max_top + 1` places stand after the pass's wheel — read
-/// only `over` them, the pointer over their cells — and their scroll bar in column `bar` (ids
-/// under `id`, [`scroll_bar_input`]): the lists', the message fields', the rows that scroll and
+/// only `over` them, the pointer over their cells — and the pointer on their scroll bar in column
+/// `bar`, `id`'s ([`scroll_bar::rows`]): the lists', the message fields', the rows that scroll and
 /// the runs of choices'.
 fn wheel_and_bar(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     grid: &Grid,
     over: bool,
     (bar, id): (Cells, egui::Id),
@@ -1540,7 +1488,8 @@ fn wheel_and_bar(
         top = moved.clamp(0.0, max_top as f32) as usize;
     }
     if max_top > 0 {
-        top = scroll_bar_input(ui, grid, bar, id, top, max_top);
+        let id = id.with("scroll-bar");
+        top = scroll_bar::rows(ui, grid, bar, id, bar.height.into(), top, max_top);
     }
     top.min(max_top)
 }
@@ -2247,7 +2196,7 @@ fn choice_rows_pass(
 /// Shows `layout` as a modal `id` at its cells for one pass: one buffer of cells — the shadow,
 /// the frame, the texts — and each control an egui interaction at its cells, in the order of the
 /// parts (Tab's order); the fields' engines at their cells; the wheel over the box and the scroll
-/// bar ([`scroll_bar_input`]) scroll its rows — over a list, a message field or a run of choices
+/// bar ([`scroll_bar::rows`]) scroll its rows — over a list, a message field or a run of choices
 /// that scrolls ([`choice_rows_pass`]), those.
 /// Painted once every control has had its say, so the focus it shows is this pass's.
 pub fn show(ctx: &egui::Context, id: egui::Id, layout: &Layout, inputs: Inputs) -> Shown {

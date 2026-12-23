@@ -9,8 +9,9 @@
 //! most a span; a longer line is followed by a mark, so its end is known without reading it. A
 //! preview's pass (the file browser's, 02 §4.3) stops after its budget, 4 MiB, keeping where it
 //! stopped and its marks; the hand-over resumes it from there ([`TextDoc::resume`]), so no byte is
-//! indexed twice. A preview draws without its bars, takes no input and neither follows nor re-reads
-//! its file ([`Window::set_preview`]).
+//! indexed twice. A preview draws without its bars, takes no input but its scroll bar's (which goes
+//! over what its pass read, no further) and neither follows nor re-reads its file
+//! ([`Window::set_preview`]).
 //!
 //! The index's memory is bounded (06 §7.2): at [`MARKS_MAX`] marks, 16 MiB, the line spacing
 //! doubles and the marks no longer due are dropped ([`Scan::thin`]) — never one whose going
@@ -122,6 +123,7 @@ mod wrap;
 use super::browser::ops::dialog;
 use super::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use super::chrome::CELL;
+use super::scroll_bar::{self, Track};
 use super::{chrome, Embedded, Outcome, Status, Window};
 use crate::encoding::{Around, Encoding, Pick};
 use crate::stream::{Bytes, ReadError, ReaderKind, Source};
@@ -352,6 +354,8 @@ struct Stream {
     /// A jump's readers (06 §7.2): one for each block it asks for, each asking for one byte
     /// of its block — a demand with no margin beside it — so the jump is one ask.
     pins: Vec<Box<dyn Bytes + Send>>,
+    /// The window is a preview, whose rows stop where its pass did ([`TextDoc::held`]).
+    held: bool,
     /// What reads a jump's blocks once they are here: a Bulk reader out of sequence, which
     /// fetches nothing beside what it is asked.
     quiet: Option<Box<dyn Bytes + Send>>,
@@ -632,6 +636,7 @@ impl TextDoc {
             blocking: None,
             cap: HIGHLIGHT_MAX,
             pins: Vec::new(),
+            held: false,
             quiet: None,
             near: None,
             seen: None,
@@ -879,6 +884,21 @@ impl TextDoc {
             .is_some_and(|s| s.scan.at < s.total.min(s.cap))
     }
 
+    /// The window is a preview (or, handed over, is none).
+    fn hold(&mut self, on: bool) {
+        if let Backing::Stream(stream) = &mut self.backing {
+            stream.held = on;
+        }
+    }
+
+    /// A stream's preview whose pass has stopped short of the file (02 §4.3): its scroll bar goes
+    /// over the lines known, and no row past them is shown. (Not inside a line longer than all of
+    /// them: none is known whole.)
+    fn held(&self) -> bool {
+        let short = self.stream().is_some_and(|s| s.held) && !self.whole() && !self.passing();
+        short && self.known().0 > 0
+    }
+
     /// The pass asks for nothing more (Go to was stopped, or found its line): what it had
     /// queued is not sent, and only what was on its way arrives.
     fn stop_pass(&mut self) {
@@ -887,6 +907,16 @@ impl TextDoc {
                 .into_iter()
                 .flatten()
             {
+                let _ = reader.try_read(0, 0);
+            }
+        }
+    }
+
+    /// The page a jump asked for is not waited for any more: what of it was not sent yet is not
+    /// (a read of no length is a reader's move away, 06 §7.1).
+    fn withdraw(&mut self) {
+        if let Backing::Stream(stream) = &mut self.backing {
+            for reader in stream.pins.iter_mut().chain([&mut stream.reader]) {
                 let _ = reader.try_read(0, 0);
             }
         }
@@ -1214,6 +1244,7 @@ impl TextDoc {
                     blocking: None,
                     cap: stream.cap,
                     pins: Vec::new(),
+                    held: false,
                     quiet: None,
                     near: None,
                     seen: None,
@@ -1946,14 +1977,14 @@ impl TextDoc {
     /// What follows `span` in the file: the next line of the index, or past it the line (or
     /// piece) that starts where `span` ends. `None` at the end of the file — and at the end of
     /// the lines known while the pass is on its way (06 §7.2: scrolling stops there, and is
-    /// not held).
+    /// not held), and in a preview ([`TextDoc::held`]).
     fn span_after(&mut self, span: &Span, window: &mut Window_) -> Result<Option<Span>> {
         let (lines, known) = self.known();
         if let Some(line) = span.line {
             if line + 1 < lines {
                 return Ok(self.spans(line + 1, 1)?.into_iter().next());
             }
-            if self.whole() || self.passing() {
+            if self.whole() || self.passing() || self.held() {
                 return Ok(None);
             }
         }
@@ -1989,13 +2020,14 @@ impl TextDoc {
     }
 
     /// The file's last line (or piece); `None` for a file with no line. `known`: the last
-    /// line known, while the pass is on its way (where scrolling stops meanwhile).
+    /// line known, while the pass is on its way (where scrolling stops meanwhile) and in a preview
+    /// ([`TextDoc::held`]).
     fn last_span(&mut self, known: bool, window: &mut Window_) -> Result<Option<Span>> {
         let (lines, _) = self.known();
         if self.lines == 0 {
             return Ok(None);
         }
-        if self.whole() || (known && self.passing()) {
+        if self.whole() || (known && (self.passing() || self.held())) {
             return Ok(self.spans(lines.saturating_sub(1), 1)?.into_iter().next());
         }
         let total = self.total();
@@ -3967,9 +3999,12 @@ struct TextWindow {
     asked: bool,
     /// Lines the highlighter's copy of the index has: a page past them is shown plain.
     hl_lines: u64,
-    /// The scroll bar's thumb is being dragged: where to (0 to 1). The jump is made when it
-    /// is let go (a place the thumb only passes is not fetched).
-    drag: Option<f32>,
+    /// The scroll bar's thumb is being dragged: where to (0 to 1), and where of that the page was
+    /// last asked for — at once over a local file; over a stream once the thumb has rested, or is
+    /// let go (a place it only passes is not fetched).
+    drag: Option<f64>,
+    dragged_to: Option<f64>,
+    rest: scroll_bar::Rest,
     /// `SOPEN_STATE` `loading=1` (06 §11): a streamed window is ready to be shot at its first
     /// frame drawn with rows from the stream, what is still on its way shot as it is.
     shoot_loading: bool,
@@ -4007,8 +4042,8 @@ struct TextWindow {
     /// A local file (followed at its end); a remote one's cached copy is not.
     live: bool,
     /// A preview in the file browser (02 §4.2): drawn without bars in a single-lined frame, no
-    /// input of its own, no following and no re-read. Its index may stop short of the file (the
-    /// preview's 4 MiB); the hand-over ([`Window::set_preview`] `false`) resumes it.
+    /// input but its scroll bar's, no following and no re-read. Its index may stop short of the
+    /// file (the preview's 4 MiB); the hand-over ([`Window::set_preview`] `false`) resumes it.
     preview: bool,
     /// How much of a stream its index pass reads while the window is a preview: 02 §4.3's
     /// budget for text, given by the route that opened it ([`embed_source`]). `None`: no
@@ -4225,6 +4260,8 @@ impl TextWindow {
             asked: false,
             hl_lines: 0,
             drag: None,
+            dragged_to: None,
+            rest: scroll_bar::Rest::default(),
             shoot_loading: false,
             memo: wrap::Memo::default(),
             room: 0,
@@ -4257,6 +4294,8 @@ impl TextWindow {
         }
         self.restoring = false;
         self.jump = Some(jump);
+        // Not the held thumb's own ([`TextWindow::scroll_bar_input`]): it goes on from there.
+        (self.drag, self.dragged_to) = (None, None);
         let place = match jump {
             Jump::FileStart | Jump::Home | Jump::End => return,
             Jump::FileEnd => self.doc.total(),
@@ -5251,6 +5290,10 @@ impl TextWindow {
         let whole = self.doc.whole();
         let (lines, known) = self.doc.known();
         let waits = || Err(anyhow::Error::new(Pending));
+        // A preview's rows end with the lines its pass read, wherever its scroll bar is taken.
+        if let (Some(Jump::Byte(at)), true) = (&mut self.jump, self.doc.held()) {
+            *at = (*at).min(known - 1);
+        }
         if self.memo.rewidth(self.room) {
             self.resnap = true;
         }
@@ -5830,8 +5873,8 @@ impl TextWindow {
 
     /// Where the scroll bar's thumb is (0 at the top, 1 at the end; `None`: nothing to scroll).
     /// By bytes while the line count is not known — and wrapped, always: rows cannot be counted
-    /// without reading every line — else by lines (06 §7.2).
-    fn thumb(&self) -> Option<f32> {
+    /// without reading every line — else by lines (06 §7.2). While it is dragged, where to.
+    fn thumb(&self) -> Option<f64> {
         if let Some(at) = self.drag {
             return Some(at);
         }
@@ -5845,30 +5888,40 @@ impl TextWindow {
                     (true, true) => None,
                     (true, false) => Some(1.0),
                     _ if p.is_empty() => None,
-                    _ => Some((p.top + p.top_off) as f32 / self.doc.total().max(1) as f32),
+                    _ => Some(((p.top + p.top_off) as f64 / self.span().max(1) as f64).min(1.0)),
                 }
             }
             page => {
                 let max_top = self.doc.line_count().saturating_sub(self.visible);
                 let top = page.as_ref().and_then(|p| p.top_line).or(self.line);
                 let top = top.unwrap_or(0);
-                (max_top > 0).then(|| top.min(max_top) as f32 / max_top as f32)
+                scroll_bar::share(top, max_top)
             }
         }
     }
 
-    /// The scroll bar was clicked, or its thumb let go, at `at` (0 to 1): a jump (06 §7.2) —
-    /// by lines when the thumb is by lines, else to that share of the file's bytes.
-    fn scroll_to(&mut self, at: f32) {
-        let at = f64::from(at.clamp(0.0, 1.0));
+    /// The bytes the scroll bar goes over: the file's — a stream's preview, those its index pass
+    /// reads (02 §4.3), so a preview is not made to read on.
+    fn span(&self) -> u64 {
         let total = self.doc.total();
+        match self.preview && self.doc.is_stream() {
+            true => total.min(self.pass_cap()),
+            false => total,
+        }
+    }
+
+    /// The scroll bar's thumb was taken to `at` (0 to 1): a jump (06 §7.2) — by lines when the
+    /// thumb is by lines, else to that share of the bytes it goes over.
+    fn scroll_to(&mut self, at: f64) {
+        let at = at.clamp(0.0, 1.0);
+        let total = self.span();
         if total == 0 {
             return;
         }
         let jump = if self.doc.whole() && !self.wrap {
             let max_top = self.doc.line_count().saturating_sub(self.visible);
             Jump::Line((max_top as f64 * at).round() as u64, 0)
-        } else if at >= 1.0 {
+        } else if at >= 1.0 && total == self.doc.total() {
             Jump::FileEnd
         } else {
             Jump::Byte(((total as f64 * at) as u64).min(total - 1))
@@ -5877,39 +5930,52 @@ impl TextWindow {
         self.jump_to(jump);
     }
 
-    /// The scroll bar at `bar` of `grid` (a column: ↑, the track, ↓): ↑ and ↓ a row (not
-    /// wrapped: a line), as the DOS bar steps; a click on the track is a jump there, and the
-    /// thumb dragged is one where it is let go (06 §7.2) — while it is dragged only the thumb
-    /// moves: a place it passes is not read.
-    fn scroll_bar_input(&mut self, ui: &mut egui::Ui, grid: &Grid, bar: Cells) {
-        if bar.height < 3 {
-            return;
-        }
+    /// The pointer on the scroll bar at `bar` of `grid` ([`scroll_bar::input`], 10 §6): ↑ and ↓ a
+    /// row (not wrapped: a line), as the DOS bar steps; the track, and the thumb dragged from where
+    /// it was pressed, are a jump there (06 §7.2), one for each place the thumb comes to. Over a
+    /// local file each is made at once, so the text follows it; over a stream once the thumb has
+    /// rested there, or is let go: a place it only passes is not read, and one it leaves before its
+    /// page came is read no more. No jump while the file is read again, as the keys wait then.
+    fn scroll_bar_input(&mut self, ui: &egui::Ui, grid: &Grid, bar: Cells) {
         let ctx = ui.ctx().clone();
         let id = ui.scope_id().with("sopen-text-scroll");
-        let one = |y: u16| grid.rect(Cells::new(bar.x, y, 1, 1));
-        let up = ui.interact(one(bar.y), id.with("up"), egui::Sense::click());
-        let down = ui.interact(one(bar.bottom() - 1), id.with("down"), egui::Sense::click());
-        let track = grid.rect(Cells::new(bar.x, bar.y + 1, 1, bar.height - 2));
-        let response = ui.interact(track, id, egui::Sense::click_and_drag());
-        let step = i64::from(down.clicked()) - i64::from(up.clicked());
-        if step != 0 {
-            self.moved += step;
-            ctx.request_repaint();
+        if self.moved != 0 {
+            // The wheel or a key moved the rows under the held thumb: it goes on from there.
+            (self.drag, self.dragged_to) = (None, None);
         }
-        let room = (track.height() - CELL.y).max(1.0);
-        let at = response
-            .interact_pointer_pos()
-            .map(|pos| ((pos.y - track.top() - CELL.y / 2.0) / room).clamp(0.0, 1.0));
-        if response.dragged() {
-            self.drag = at.or(self.drag);
-        }
-        if response.clicked() || response.drag_stopped() {
-            if let Some(at) = at.or(self.drag) {
-                self.scroll_to(at);
+        let (mut rows, mut to) = (0, None);
+        let at = self.thumb();
+        let held = scroll_bar::input(ui, grid, bar, id, Track::Place, at, |ask| {
+            match ask {
+                scroll_bar::Ask::Row(by) | scroll_bar::Ask::Page(by) => rows += by,
+                scroll_bar::Ask::To(place) => to = Some(place),
             }
-            self.drag = None;
-            ctx.request_repaint();
+            to.or(at).unwrap_or(0.0)
+        });
+        let free = !self.waiting && self.reindex.is_none() && !self.stream_frozen();
+        self.drag = to.or(self.drag);
+        if to.is_some() {
+            self.moved = 0;
+        }
+        if let Some(to) = self.drag {
+            if self.dragged_to.is_some_and(|last| last != to) {
+                self.dragged_to = None;
+                if self.pending && self.jump.take().is_some() {
+                    self.doc.withdraw();
+                }
+            }
+            let there = !held || !self.doc.is_stream() || self.rest.on(&ctx, to.to_bits());
+            if free && there && self.dragged_to != Some(to) {
+                self.scroll_to(to);
+                (self.drag, self.dragged_to) = (Some(to), Some(to));
+            }
+        }
+        if free {
+            self.moved += rows;
+        }
+        if !held {
+            (self.drag, self.dragged_to) = (None, None);
+            self.rest.end();
         }
     }
 
@@ -5963,6 +6029,7 @@ impl TextWindow {
             self.start_resume(&ctx);
         }
         self.grow_index(&ctx);
+        self.doc.hold(self.preview);
         self.pick_syntax();
         let lines = self.doc.line_count();
         self.visible = u64::from(rows.height).max(1);
@@ -6056,6 +6123,14 @@ impl TextWindow {
                 };
             }
         }
+        // The pointer on the scroll bar, on the right border beside the rows, before the page is
+        // read: the page this pass shows is where it took the thumb. A preview's too, the one thing
+        // of it that takes the mouse (02 §4.4).
+        let bar = Cells::new(inner.right(), rows.y, 1, rows.height);
+        let has_bar = frame.width >= 2 && rows.height > 0;
+        if has_bar {
+            self.scroll_bar_input(ui, grid, bar);
+        }
         // A checkpoint read that ended is in before the page is read (08 §7.4); one the page
         // asked for starts after it.
         self.poll_phases();
@@ -6068,14 +6143,10 @@ impl TextWindow {
             #[cfg(test)]
             FOLLOWS.with(|n| n.set(n.get() + 1));
         }
-        // The scroll bar on the right border, beside the rows: a click or a drag first, then
-        // the thumb where it is now.
-        if frame.width >= 2 && rows.height > 0 {
-            let bar = Cells::new(inner.right(), rows.y, 1, rows.height);
-            if !self.preview && !self.waiting && self.reindex.is_none() && !self.stream_frozen() {
-                self.scroll_bar_input(ui, grid, bar);
-            }
-            cells::scroll_bar(buf, bar.x, bar.y, bar.height, self.thumb());
+        // The scroll bar, the thumb where the page is now.
+        if has_bar {
+            let at = self.thumb().map(|at| at as f32);
+            cells::scroll_bar(buf, bar.x, bar.y, bar.height, at);
         }
         // The gutter: a line's number where the index reaches it; past that its byte offset
         // (06 §7.2), with `…` before it when it is not known to be a line's start.
@@ -6516,6 +6587,7 @@ impl Window for TextWindow {
             // (`keys`), retries nothing — whenever in the pass that reload ends. One gesture is
             // one attempt.
             let reloading = self.reloading;
+            let used = scroll_bar::used(&ctx);
             self.input = !reloading
                 && ctx.input(|i| {
                     i.events.iter().any(|e| {
@@ -6525,7 +6597,7 @@ impl Window for TextWindow {
                                 | egui::Event::PointerButton { pressed: true, .. }
                                 | egui::Event::MouseWheel { .. }
                         )
-                    })
+                    }) || used
                 });
             // Cmd/Ctrl+G opens the Go to field in the status row (06 §7.2), which then has the
             // typing: no key of the window acts from there.
@@ -6601,8 +6673,8 @@ impl Window for TextWindow {
     }
 
     /// A preview (02 §4.2): no bars, a single-lined frame, no keys or wheel, no following and no
-    /// re-read. `false` (the hand-over) brings all of that back; an index the preview stopped
-    /// short goes on from where it stopped on the next pass.
+    /// re-read. `false` (the hand-over) brings all of that back, at the same row; an index the
+    /// preview stopped short goes on from where it stopped on the next pass.
     fn set_preview(&mut self, on: bool) {
         self.preview = on;
     }

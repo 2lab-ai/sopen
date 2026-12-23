@@ -397,7 +397,8 @@ pub(super) const PAINTS_CELLS: bool = true;
 /// buffer (10 §4, X4-lists): the header dim in the heads' row, then one row an entry — a failed
 /// one in the error colour — the bar on its entry, cut by cells in one walk ([`row_shown`]), and
 /// the scroll bar on the border right of `area`; and the entry shown whole, over everything, on
-/// `grid`. Only the rows on screen are drawn; the wheel scrolls them by `CELL.y`, the bar stays.
+/// `grid`. Only the rows on screen are drawn; the wheel scrolls them by `CELL.y`, and the scroll
+/// bar by its own rules ([`crate::gui::scroll_bar`]); the bar stays.
 /// Each row is an `interact` rect at its cells, its id the log's panel's ([`LogView::in_panel`]:
 /// two repositories' panels draw into one `ui`), sensing clicks alone (`Sense::CLICK`, never the
 /// keyboard's focus), and nothing under them: a click reaches only the rect it falls in (the
@@ -456,6 +457,8 @@ pub fn draw(
         view.scroll.visible = visible;
         view.scroll.wheel(lines, len);
     }
+    let bar = view.panel.with("sopen-git-log-scroll-bar");
+    view.scroll.drag(ui, (grid, list), bar, visible, len);
     view.scroll.settle(visible, len);
     let range = view.scroll.range(len);
     let shown = range.start..range.end.min(range.start + usize::from(list.height));
