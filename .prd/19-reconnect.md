@@ -1,6 +1,6 @@
 # 19 — A lost connection comes back by itself (M40-net)
 
-Status: planned (2026-12-23). Owner, message 40 item 1 (`xtools/ssot.md`): xtools opened on a remote folder should make its connection
+Status: planned (settled 2026-12-23, after two reviews and a run of its premises on a private sshd). Owner, message 40 item 1 (`xtools/ssot.md`): xtools opened on a remote folder should make its connection
 again by itself when the network changes; today it stays disconnected until it is opened again.
 
 **Done when**: xtools is open on `host:/dir`; the network changes, or the machine sleeps and wakes, or the link is gone for a minute and
@@ -36,12 +36,15 @@ While none of these happens no process and no session is started; the master's o
 socket there is nothing to look through). It works: `Up`, and when it went over another master than the lists', or theirs was reported lost,
 that session becomes the lists' (§3) and the generation goes up. It does not: `Down`, and at once:
 
-- **A new master.** Every start on that path, `ensure_master`'s for the lists, the previews, the tree, the operations and git too, is made under a
-  lock file beside the socket (`flock`), after a check inside it: two starts at once both succeed, and the one that lost stays as a process with a
-  connection of its own that nothing ends (measured: 79 of 88 pairs started within 150 ms). Then: when the master there is still the one
-  that was looked through (`-O check` names its pid), `ssh -O stop`, which lets go of the path and leaves its sessions alone, another run's too (measured:
-  a running command finished, an open session still answered, on a silent link as well), never `-O exit`; when another has taken its place meanwhile, that one is looked through instead. Then the start that never asks (`start_unasked`: BatchMode, no askpass), whoever started the browser. Each process has a time
-  limit and is killed, with its group, at it: `ssh -G` and `-O` 5 s, a start 35 s (`ConnectTimeout=15` covers the way to the banner; silence after it took 30 s); one over its limit is a failed try.
+- **A new master**, and never two. The check, the stop and the start are one step under a lock file beside the socket (`flock`), and every start on
+  that path takes it: `ensure_master`'s for the lists, the previews, the tree, the operations and git too. (Without it, as today, two starts at
+  once both succeed, and the one that lost the path stays as a process with a connection of its own that nothing ends: 79 of 88 pairs.)
+  - The master there is still the one that was looked through (`-O check` names its pid): `ssh -O stop`, which lets go of the path and leaves its
+    sessions alone, another run's too (measured: a running command finished and an open session answered, on a silent link as well). Never
+    `-O exit`. Another one has taken its place meanwhile: that one is looked through instead.
+  - Then the start that never asks (`start_unasked`: BatchMode, no askpass), whoever started the browser.
+  - Each process has a time limit and is killed, with its group, at it: `ssh -G` and `-O` 5 s, a start 35 s (`ConnectTimeout=15` covers the way to the
+    banner; silence after it took 30 s). One over its limit is a failed try.
 - **Tries**, each wait counted from the end of the one before: at once, then after 1, 2, 4, 8 and every 15 s; after five minutes every 60 s; after an hour none by itself. An address change, a
   wake, the window coming to the front or a key that needs the host: at once, the count from the start.
 - **ssh refused for want of an answer** (a password, a passphrase, an unknown host key) or a **changed host key**: `NeedsLogin`, ssh's own words on
