@@ -1100,9 +1100,10 @@ pub fn own_keys_with(
 /// context, a field's included, and said to the pass ([`switch_asked`]). In the terminal
 /// backend's context only ([`mark_terminal`]) Alt+1…0 are F1…F10 too and Alt+G is the switch
 /// (10 §9, T7, T33): in a window Option+digit and Option+G type characters on macOS. While the
-/// key help is open, the pointer is its own after the mode button's ([`help::input_hook`]).
-/// Then, while the file browser's viewer is open, its view keys are taken (08 §8,
-/// [`route_view_keys`]). Then [`help::begin_pass`] before the window's pass and [`help::end_pass`] after it, and last the
+/// key help is open, the pointer is its own after the mode button's ([`help::input_hook`]); a
+/// press on the line between two panes is the line's ([`browser::split::input_hook`]). Then,
+/// while the file browser's viewer is open, its view keys are taken (08 §8, [`route_view_keys`]).
+/// Then [`help::begin_pass`] before the window's pass and [`help::end_pass`] after it, and last the
 /// page views' after-frame step ([`web::after_pass`], 09 §2.2), so that a view under the help or
 /// anything else painted above it is hidden in the same frame. Around all of a pass — first
 /// before it, last after it — whether it is shown in an ambiguous-wide terminal and whether it
@@ -1151,6 +1152,7 @@ impl egui::Plugin for FKeyInput {
             .is_some()
         {
             self.mode = false;
+            browser::split::let_go(ctx);
         }
         // The focus as the last pass left it: what has the typing now, and whether the editor
         // has the keyboard (12 E5).
@@ -1171,6 +1173,7 @@ impl egui::Plugin for FKeyInput {
             chrome::mode_button_rect(ctx),
         );
         help::input_hook(ctx, &mut input.events);
+        browser::split::input_hook(ctx, &mut input.events);
         // The viewer's view keys (08 §8), once the digits that are F-keys are F-keys.
         route_view_keys(ctx, &mut input.events);
         // This pass's word only: a switch nothing took is not left for a later pass.
@@ -1189,6 +1192,7 @@ impl egui::Plugin for FKeyInput {
         }
         // First: every hook and the window's pass after it lay dialogs out for this pass.
         cells::begin_pass(ui.ctx());
+        browser::split::begin_pass(ui.ctx());
         help::begin_pass(ui.ctx());
         // Full screen is asked for again by every pass that keeps it ([`full_screen`]).
         ui.ctx()
@@ -1199,6 +1203,7 @@ impl egui::Plugin for FKeyInput {
         if span_pass(ui.ctx().viewport_id()) {
             return;
         }
+        browser::split::end_pass(ui.ctx());
         help::end_pass(ui.ctx());
         web::after_pass(ui.ctx());
         // Last: the hooks before it ran inside the pass.

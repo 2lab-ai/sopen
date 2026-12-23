@@ -66,6 +66,8 @@ pub struct Driver {
     /// The last pass's input method output (`PlatformOutput::ime`), as eframe hands it to
     /// egui-winit: the input method is allowed while it is set (12 E10).
     pub ime: Option<egui::output::IMEOutput>,
+    /// The pointer's shape the last pass asked for (`PlatformOutput::cursor_icon`).
+    pub cursor: egui::CursorIcon,
     /// The full screen the last pass ended with ([`super::full_screen_after`]: what it asked for,
     /// none in a pass a close went through — in shell mode, [`Driver::as_shell`]), as the shell
     /// applies it; each change is recorded among the viewport commands as egui's `Fullscreen`.
@@ -298,6 +300,7 @@ impl Driver {
             focused: true,
             layers: Vec::new(),
             ime: None,
+            cursor: egui::CursorIcon::Default,
             full_screen: None,
             displays: None,
             moves: Vec::new(),
@@ -407,6 +410,7 @@ impl Driver {
         self.layers = cells::layers(&self.ctx);
         self.commands.append(&mut out.platform_output.commands);
         self.ime = out.platform_output.ime;
+        self.cursor = out.platform_output.cursor_icon;
         let mut sent = Vec::new();
         for (_, viewport) in std::mem::take(&mut out.viewport_output) {
             sent.extend(viewport.commands);

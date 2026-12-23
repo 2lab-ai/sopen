@@ -115,6 +115,7 @@ the Git tab, the File menu, and 160×40.
   title row holds the menu names and the F-key row is the hint line.
 - **Widths** [M *editor* §2.3]: at 80 columns the column takes 24 cells and the editor 56, of which 49
   are text (the frame, the gutter and the scroll bar take the rest). At 160 columns: 40, 120 and 113.
+  So until the line between them is dragged (§6.1).
 - **Text is not wrapped** while editing (E16), as in Turbo C's editor (TC2-UG p. 91): one row per
   line, scrolled sideways to keep the caret in view. The viewer's wrap (01 A11) returns when editing
   ends.
@@ -206,7 +207,7 @@ encodings, and cites Turbo's and PC Tools' meaning of each. This table is the re
 | F10 | Menu |
 | F12 · Alt+G in a terminal | the switch (10 §7) |
 | Ctrl/⌘+Q · Ctrl/⌘+W | sopen's close (§5.3) |
-| a click · a drag · the wheel | the caret (a selection ends) · a selection · scrolling. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there; a tab's name switches to it; the F-key row's slots act |
+| a click · a drag · the wheel | the caret (a selection ends) · a selection · scrolling. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there, the line beside it dragged sets its width (§6.1); a tab's name switches to it; the F-key row's slots act |
 
 - **Replace all** (Find's N, with G or not) is one pass and one undo step (ED-ops). The caret goes
   after the last replacement, and a block marker inside the replaced text goes to its start. A
@@ -361,10 +362,13 @@ and one rule. The rule sits right after rule 1 (a viewer covers both sides, `:11
   it. Inside the editor, Ctrl/⌘+Shift+G in the Git tab toggles `editor.wide` — the git panel over
   the whole area, the editor kept underneath — which rule 1a reads.
 - **The column's width**: 30 % of the columns, at least 20 cells and at most 40 — 24 of 80, 40 of 160
-  [M *editor* §2.3].
-  - `panels_ui` (`browser.rs:2642-2698`) cuts the area into two halves of cells, the left one
-    `floor(cols / 2)` wide (`cells::halves`, `:2681`), as XW-grid made it (10 §17). Rule 1a is one
-    more cut.
+  [M *editor* §2.3] — until its line, the column between it and the text, is dragged as the panels'
+  is (10 §4, M40-split): 12 cells at least (its two tabs) and half the columns at most, a share of its
+  own, kept for the run and by the next F4; under 24 columns there is no line. The drag moves neither
+  the caret nor the keyboard.
+  - `panels_ui` (`src/gui/browser.rs`) cuts the area in two at the panels' own line, halves until that
+    is dragged (`split::Split::here`, `cells::parted`), as XW-grid made it (10 §17). Rule 1a is one
+    more cut, by the same owner.
 
 ### 6.2 Where F4 comes from
 

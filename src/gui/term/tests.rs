@@ -4888,6 +4888,7 @@ mod questions;
 mod regions;
 mod remote_screen;
 mod save_lines;
+mod split;
 mod text;
 mod video;
 mod wide_rest;

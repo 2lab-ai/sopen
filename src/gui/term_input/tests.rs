@@ -36,8 +36,8 @@ const MARK: &str = "@@mark ";
 /// How long one answer of the child may take (a loaded CI runner starting a test binary).
 const WAIT: Duration = Duration::from_secs(30);
 
-/// crossterm's parser, in a pty of this test's own.
-struct Decoder {
+/// crossterm's parser, in a pty of this test's own (the terminal backend's tests too).
+pub(in crate::gui) struct Decoder {
     master: File,
     child: Child,
     lines: VecDeque<String>,
@@ -48,7 +48,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn start() -> Decoder {
+    pub(in crate::gui) fn start() -> Decoder {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: two out-pointers to live ints; no name, termios or size asked for.
         let made = unsafe {
@@ -153,7 +153,7 @@ impl Decoder {
     }
 
     /// The events crossterm decodes from `bytes`, written at once as a terminal sends one key.
-    fn decode(&mut self, bytes: &[u8]) -> Vec<CEvent> {
+    pub(in crate::gui) fn decode(&mut self, bytes: &[u8]) -> Vec<CEvent> {
         let mut events = vec![];
         self.write(bytes);
         if bytes.ends_with(b"\x1b") {

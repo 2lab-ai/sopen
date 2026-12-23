@@ -27,7 +27,8 @@ which part of 01 it amends; that part of 01 is rewritten when the doc's work lan
 
 ## 1. Words used here
 
-- **Side**: the left or the right half of the browser's window. Each side owns a directory **panel**
+- **Side**: the left or the right part of the browser's window — its halves, until the line between
+  them is dragged (10 §4, M40-split). Each side owns a directory **panel**
   (`Panel` in `src/gui/browser/panel.rs`: its folder, its entries, its bar). A panel keeps its state
   while its side shows something else.
 - **Active side**: the side that has the keyboard (its frame is the double line, 01 §3a).

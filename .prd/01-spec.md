@@ -208,7 +208,8 @@ Owner message 25 (2026-11-27) adds llmux's channel commands; it adds no edit:
 ## 3a. The file browser (A11, msg 12)
 
 A folder opens in a sopen window titled `host:/abs` (the local path for a local folder). Its rows
-are where PC Shell puts them: the program's name on the top row; two file panels side by side,
+are where PC Shell puts them: the program's name on the top row; two file panels side by side —
+halves, until the line between them is dragged (10 §4, M40-split) —
 each in a frame with its folder (`host:/abs`) centred in the top border and the active panel's
 frame drawn heavier; the status row (an opening's or an operation's progress, the last result, else what the keys do);
 the bottom row lists the F-keys that work there and nothing else (the list, since slices S1 and S5
@@ -356,7 +357,8 @@ too, where F3 closes it as ⌘W does.
   file edits it in xtools's own editor (12 §6); F4 on a folder and Shift+F4 on any entry open it
   in the external editor, VS Code then Zed, chosen as A2 chooses (§3);
   a click puts the bar on a row, a double click opens it; the wheel scrolls the rows, and the
-  next key brings them back to the bar. While a file is being made ready only Esc works (it
+  next key brings them back to the bar; the line between the panels, dragged, makes one wider and
+  the other narrower and does nothing else (10 §4). While a file is being made ready only Esc works (it
   stops the opening); while a folder is listed, no key; a preview being prepared holds no key, and a
   running file operation only a second operation (02 §6).
 - **Enter on a file** opens the viewer for its kind (§3: extension, then the sniff) in the same

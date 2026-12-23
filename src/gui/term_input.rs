@@ -292,4 +292,4 @@ pub fn key_of(code: KeyCode) -> Option<Key> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

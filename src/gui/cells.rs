@@ -92,7 +92,12 @@ impl Grid {
 /// `r` as two sides next to each other: the left one half its columns, rounded down, the right
 /// one the rest — the odd column is the right side's.
 pub fn halves(r: Cells) -> [Cells; 2] {
-    let left = r.width / 2;
+    parted(r, r.width / 2)
+}
+
+/// `r` as two panes next to each other: `left` of its columns, and the rest.
+pub fn parted(r: Cells, left: u16) -> [Cells; 2] {
+    let left = left.min(r.width);
     [
         Cells::new(r.x, r.y, left, r.height),
         Cells::new(r.x + left, r.y, r.width - left, r.height),
@@ -1140,6 +1145,13 @@ pub fn scroll_bar(buf: &mut Buffer, x: u16, top: u16, rows: u16, at: Option<f32>
     let room = f32::from(rows - 3);
     let y = top + 1 + (room * at.unwrap_or(0.0).clamp(0.0, 1.0)).round() as u16;
     fill(buf, Cells::new(x, y, 1, 1), Pen::new(p.track, p.thumb));
+}
+
+/// Whether the cell of `buf` at `at`, one of a frame's border, is a [`scroll_bar`]'s: the frame's
+/// own cells are on the body's colour, its bar's on the track's or the thumb's.
+pub fn on_scroll_bar(buf: &Buffer, at: Position) -> bool {
+    let p = chrome::PALETTE;
+    [rgb(p.track_back), rgb(p.thumb)].contains(&buf[at].bg)
 }
 
 // ---------------------------------------------------------------------------------------------

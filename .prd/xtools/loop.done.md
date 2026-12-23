@@ -1047,3 +1047,43 @@ Message 40 item 9, shipped as #251 (merge `97a44fb`).
 | ID | Status | What | Who |
 |---|---|---|---|
 | M40-url | ✅ done 2026-12-16 | Message 40 item 9: inside a `sopen <B>` session, `sopen <address>` opens on A's screen the address as B reaches it, through a tunnel over the session; 16 §4 and §7 rewritten (B can make A show an address B reaches, in sopen's address window only) | coder |
+
+## R1 (part 27) — a page of another machine opens from a session held on Linux (M40-url-gtk), 2026-12-16 to 12-23
+
+Message 40 item 9 on a Linux A, shipped as #253 (merge `043ead1`).
+
+- **Built**: inside a `sopen <B>` session a Linux A opens B's loopback page in sopen's address window, as macOS did
+  since #251; before, it refused (`not measured on this engine yet`, exit 1). The view is held to the tunnel's origin
+  three ways: macOS's held rule list as its content filter, a dead proxy whose only exception is `127.0.0.1:<port>`,
+  and the navigation policy for every frame. WebTransport is switched off and read back, WebRTC read back off. At the
+  session's end and at the window's close the GTK thread seals the view, and the close waits for its word before the
+  tunnel's port goes. `held()` refuses, exit 1, on a display that is not local, a missing switch, and a proxy resolver
+  that is missing or answers wrongly. 16 §6.1 and §7 and 09 §2.3 and §7 say per engine and version what is asserted.
+- **Review**: rounds 0–3, gpt6-reviewer and opus `code-reviewer`. Round 0 (opus) measured the close going on unsealed
+  after 2 s, the page reaching its port 28 times in the next 1.2 s: the close now waits. Round 1 (gpt6): the documents
+  credited 2.52.6 with outcomes read on 2.54.3, and no test held that the service worker controlled the page. Round 2
+  approved. Round 3 (opus, on three premises round 1's reviewer could not certify): the premises hold; a window closed
+  while GTK was starting never returned when the start then failed. Fixed (`await_seal`), two tests red before it.
+- **Gates**: round 2 (`34a1afa`): macOS lib 4708 passed / 0 failed, cli 133; the Linux laptop lib 4725 / 0, cli 139, both
+  clippys, `gui::web::gtk` 49 / 0 on WebKitGTK 2.52.6 under a private headless compositor. Round 3 (`6e3aa4f`): the
+  WebKitGTK 2.54.3 container, clippy clean, `gui::web::gtk` 51 passed and 1 failed (row F-gtk-restricted-port, on main
+  too); CI 7/7 on the third try
+  (macOS runners not acquired twice). Deploy: Preview's own macOS gate failed once on
+  `m40_url_the_windows_close_leaves_the_port_to_nothing` (row F-mac-close-race: #251's race, not this unit's), then ran twice short of
+  runners; `preview-2026-12-22-1538-043ead1d809d`, installed on the Mac; the laptop is offline.
+- **Receipt**: before, on the installed `0c8cccc4543e` (the laptop as A, the Mac as B): exit 1, `the page view is not
+  contained here`. After, the published
+  `043ead1d809d` between two containers on a network of their own (A: Debian trixie arm64, X11, WebKitGTK 2.54.3; A cannot reach
+  B's loopback itself): `opened http://127.0.0.1:18437/ on <A>`, exit 0; the shot titled `[from boxb] xtools — …`, B's page drawn with
+  its script run and the image on another port not loaded; one GET at B's server; nothing left on A. The same from the Mac, whose
+  held list moved to the shared module: as before. Owed: the laptop's own, Wayland and WebKitGTK 2.52.6 (row F-gtk-laptop).
+- **Also here**: CI's own run on main pushes is gone (F-ci-macos): Preview's gate is the one run on main (it saves main's CI caches). 04 §2 names each
+  viewer's F-key slots as `chrome.rs` has them (VM-D0).
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-url-gtk | ✅ done 2026-12-22 | Message 40 item 9 on a Linux A: WebKitGTK's containment built and measured as macOS's was, 16 §6.1 and §7 rewritten for both engines; the installed receipt on the laptop is row F-gtk-laptop | coder |
+| F-ci-macos | ✅ done 2026-12-22 | A merge to main ran `ci.yml` twice on macOS; CI's push trigger for main dropped, Preview's gate is the one run | orchestrator |
+| VM-D0 | ✅ done 2026-12-22 | 08 §13: 04 §2's viewer slots written as the shipped code has them (K-R1 already was) | orchestrator |

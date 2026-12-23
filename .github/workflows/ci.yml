@@ -3,9 +3,8 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-  push:
-    branches: [main]
-  # preview.yml and release.yml run this same gate before they publish anything.
+  # No push trigger: every push to main runs this gate through preview.yml, and a second run of its
+  # own only took a second macOS runner. release.yml runs it too, before it publishes anything.
   workflow_call:
 
 permissions:

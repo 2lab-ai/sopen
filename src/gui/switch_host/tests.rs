@@ -239,6 +239,7 @@ fn at(root: &str, bar: &str) -> SwitchState {
         git: Vec::new(),
         said: Vec::new(),
         editor: None,
+        split: Default::default(),
     }
 }
 

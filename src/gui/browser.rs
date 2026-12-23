@@ -41,6 +41,7 @@ pub(crate) use ops::shown_wrapped;
 pub(crate) mod panel;
 mod prepare;
 mod preview;
+pub(crate) mod split;
 pub(crate) mod switch_state;
 mod tree;
 pub(crate) mod view;
@@ -967,6 +968,8 @@ pub(crate) struct Browser {
     cache: PathBuf,
     panels: [Panel; 2],
     active: usize,
+    /// Where the lines between two panes stand (M40-split), kept for the run.
+    split: split::Split,
     /// The browser's mode (02 §2): preview (the default) or dual; F9 switches it.
     mode: view::Mode,
     /// The committed display (02 §3.1): what each side shows now.
@@ -1210,6 +1213,7 @@ impl Browser {
             cache: start.cache,
             panels: [Panel::new(&start.abs), Panel::new(&start.abs)],
             active: 0,
+            split: split::Split::default(),
             mode: view::Mode::default(),
             shown: None,
             bar_was: (0, start.abs.clone(), None),
@@ -3249,9 +3253,9 @@ impl Browser {
     }
 
     /// The two sides, side by side: each its list, or — the side opposite the active list, in
-    /// preview mode — the preview of the file under the bar ([`view`]). They are the halves of
-    /// the area's cell grid, the odd column the right side's, each pane at its side's cells
-    /// (10 §4).
+    /// preview mode — the preview of the file under the bar ([`view`]). They are the area's cell
+    /// grid cut at the line between them ([`split`]: halves, the odd column the right side's, until
+    /// it is dragged), each pane at its side's cells (10 §4).
     fn panels_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let area = ui.max_rect();
@@ -3302,9 +3306,12 @@ impl Browser {
         // right click, a key after Find's typing), the pass's paints are kept, and the panel
         // blanks the left side, painted before it, under that box from them (F-menu-own,
         // `git_panel::draw`). Not for a panel on the left, which the right side follows; most
-        // passes have none of these.
-        cells::keep(&ctx, self.git_may_open_on_the_right(&ctx));
-        for (i, side) in cells::halves(grid.all()).into_iter().enumerate() {
+        // passes have none of these, and keep the left side's paints alone, for where its scroll
+        // bar stands (`split::offer`).
+        let may_open = self.git_may_open_on_the_right(&ctx);
+        cells::keep(&ctx, true);
+        let left = self.split.here(&ctx, split::Of::Sides, &grid);
+        for (i, side) in cells::parted(grid.all(), left).into_iter().enumerate() {
             match self.shown.as_ref().map(|s| s[i].clone()) {
                 Some(view::Content::Preview(_)) => {
                     // The cells under a dialog of the list's or of the git panel's (X4-graph).
@@ -3321,6 +3328,12 @@ impl Browser {
                 Some(view::Content::Tree) if self.tree.is_some() => self.tree_ui(ui, &grid, side),
                 Some(view::Content::Git(top)) => self.git_ui(ui, i, &grid, side, &top, &ups),
                 _ => self.panel_cells(ui, i, &grid, side),
+            }
+            if i == 0 {
+                split::offer(ui, split::Of::Sides, &grid, 0..grid.rows, left);
+                if !may_open {
+                    cells::keep(&ctx, false);
+                }
             }
         }
         cells::keep(&ctx, false);
