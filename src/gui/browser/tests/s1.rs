@@ -3754,7 +3754,8 @@ fn counter_clip(tools: &Tools, dst: &Path) {
 }
 
 /// The frames an independent ffmpeg render of `src` without frames 25–49 shows (`trim` and
-/// `concat` on its picture): what a Save of that cut must hold.
+/// `concat` on its picture, at its 25 fps: ffmpeg 7.1.6 loses the last frame of an output given no
+/// rate): what a Save of that cut must hold.
 fn trimmed_independently(tools: &Tools, src: &Path, dst: &Path) -> Vec<i64> {
     let graph = "[0:v]trim=start_frame=0:end_frame=25,setpts=PTS-STARTPTS[a];\
                  [0:v]trim=start_frame=50:end_frame=100,setpts=PTS-STARTPTS[b];\
@@ -3769,6 +3770,8 @@ fn trimmed_independently(tools: &Tools, src: &Path, dst: &Path) -> Vec<i64> {
             graph,
             "-map",
             "[v]",
+            "-r",
+            "25",
             "-c:v",
             "libx264",
             "-crf",

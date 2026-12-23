@@ -1369,7 +1369,9 @@ once the primary button is up, and take rows off the grid's bottom.
   starts late keeps its gap, filled (`fps=…:start_time=0` holds the first picture, `aresample=first_pts=0` gives
   silence) — then counted out to the grid's budget (`trim=end_frame`; `atrim=end_sample` per track at its own rate;
   padded if short), and each stream joined by a `concat` of its own; the joined frames are timed by index (a
-  one-frame piece's frame carried no duration through `concat`, and the next frame took its time and was dropped).
+  one-frame piece's frame carried no duration through `concat`, and the next frame took its time and was dropped),
+  and the output is given that rate (`-r`: without it ffmpeg 7.1.6 gave the last packet no duration, and the file
+  played without its last frame).
   Frame rates are given as fractions (`30000/1001`). Input-side `-t` alone is not exact (AAC came out a frame short), nor a trim right at the seek
   point (AAC 154 samples off, MP3 9); 0.2 s of run-up made both sample-exact. One run opens at most 24 inputs (300
   took 1.6 GB and ran out of descriptors at `ulimit -n 256`); more are rendered in lossless passes (H.264 `-qp 0`;

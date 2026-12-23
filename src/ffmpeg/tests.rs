@@ -936,10 +936,44 @@ fn edit_args_share_inputs_keep_offsets_and_count_frames_and_samples() {
     );
     assert_eq!(
         strs(&args.outputs).join(" "),
-        "-map [vo] -map [ca0] -map_chapters -1 -map_metadata:s:a:0 0:s:a:0 -c:v libx264 \
-         -preset veryfast -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart \
-         /o/v.mp4"
+        "-map [vo] -r 25/1 -map [ca0] -map_chapters -1 -map_metadata:s:a:0 0:s:a:0 \
+         -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k \
+         -movflags +faststart /o/v.mp4"
     );
+}
+
+/// An edited video's output is given the rate its frames are timed at, the final render's and an
+/// intermediate's alike: without it ffmpeg 7.1 gives the last frame no duration, and the file is
+/// played without that frame. A video whose rate is not known, and sound alone, are given none.
+#[test]
+fn an_edited_videos_output_is_given_its_rate() {
+    let rate_of = |fps: Option<f64>, kind: MediaKind, encode: Encode| {
+        let spec = EditSpec {
+            fps,
+            ..edit(vec![span(0, 1.0, 1.0)], vec![track(2, 48_000, "fltp")])
+        };
+        let args = edit_args(
+            &[&Input::path(Path::new("/c/v.mkv"))],
+            Path::new("/o/v.mkv"),
+            &spec.budget(),
+            kind,
+            &ExportPlan::basic(None),
+            encode,
+        )
+        .unwrap();
+        let outputs = strs(&args.outputs);
+        let at = outputs.iter().position(|arg| arg == "-r");
+        assert_eq!(outputs.last().unwrap(), "/o/v.mkv", "the output comes last");
+        at.map(|at| outputs[at + 1].clone())
+    };
+    for encode in [Encode::Final, Encode::Lossless] {
+        for (fps, want) in [(25.0, "25/1"), (30000.0 / 1001.0, "30000/1001")] {
+            let rate = rate_of(Some(fps), MediaKind::Video, encode);
+            assert_eq!(rate.as_deref(), Some(want), "{encode:?}");
+        }
+        assert_eq!(rate_of(None, MediaKind::Video, encode), None, "{encode:?}");
+        assert_eq!(rate_of(None, MediaKind::Audio, encode), None, "{encode:?}");
+    }
 }
 
 /// Each audio track is counted at its own rate; Mono → Stereo pans only the mono tracks; an
