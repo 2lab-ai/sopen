@@ -156,11 +156,16 @@ fn the_sessions_end_keeps_the_port_bound_and_refusing() {
     assert!(!tunnel.ended());
     drop(write);
     let until = Instant::now() + Duration::from_secs(20);
-    while !tunnel.ended() {
-        assert!(Instant::now() < until, "the session's end not heard");
+    // The tunnel says it ended, then wakes the window: its thread may be between the two.
+    while !tunnel.ended() || !woken.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < until,
+            "heard: the session's end {}, the window's wake {}",
+            tunnel.ended(),
+            woken.load(Ordering::SeqCst)
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(woken.load(Ordering::SeqCst), "the window was woken");
     assert_eq!(tunnel.said().as_deref(), Some("the session to b has ended"));
     refuses(port);
     drop(tunnel);

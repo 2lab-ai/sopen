@@ -1713,7 +1713,10 @@ fn sealed(mtm: MainThreadMarker) {
     // The session ends: `sopen B`'s pipe.
     drop(write);
     wait("the session's end", PATIENCE, || tunnel.ended());
-    assert!(woken.load(Ordering::SeqCst), "the window was woken");
+    // The tunnel says it ended, then wakes the window: its thread may be between the two.
+    wait("the window was woken", PATIENCE, || {
+        woken.load(Ordering::SeqCst)
+    });
     wait("the relays ended", PATIENCE, || tunnel.relays().is_empty());
     spin(0.5, || false);
     let before = origin.accepted();
