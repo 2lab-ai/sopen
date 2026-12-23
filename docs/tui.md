@@ -79,8 +79,9 @@ or output not a terminal (a pipe, a launcher) it goes to VS Code / Zed.
   arrives as in the window. Elsewhere Ctrl+digits and some Ctrl+Shift chords cannot arrive, so
   **Alt+1…0 are F1…F10** (on a Mac the terminal must send Option as Alt). Ctrl is the window's
   Cmd/Ctrl on every machine: Ctrl+Q quits, Ctrl+C copies.
-- **Mouse**: clicks and the wheel act on the rows and the F-key row; to select text with the
-  terminal itself, hold Shift while dragging (in most terminals).
+- **Mouse**: clicks and the wheel act on the rows and the F-key row, and the line between the panels
+  is dragged to resize them; to select text with the terminal itself, hold Shift while dragging (in
+  most terminals).
 - **Copy** goes to the clipboard through the terminal (OSC 52; some terminals ask first, or need it
   turned on), up to 256 KiB — a larger copy says so on the status row instead; paste with the
   terminal's own paste.

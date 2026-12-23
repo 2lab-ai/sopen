@@ -7,9 +7,10 @@ sopen --tui notes.txt            # in this terminal, its folder beside it
 ```
 
 In the file browser, `F4` on a text file edits it in place: the list narrows into a column at the
-left (its **Dir** and **Git** tabs, `Tab` between them) and the editor takes the other side. `F6`
-moves the keyboard between the column and the text. A text file above 256 MiB opens in the viewer
-instead. The keys follow Turbo C's editor; `Cmd` below is `Ctrl` on Linux and in a terminal.
+left (its **Dir** and **Git** tabs, `Tab` between them; drag the line beside it to resize it) and
+the editor takes the other side. `F6` moves the keyboard between the column and the text. A text
+file above 256 MiB opens in the viewer instead. The keys follow Turbo C's editor; `Cmd` below is
+`Ctrl` on Linux and in a terminal.
 
 `sopen file.txt` typed in a terminal (its input and output both that terminal) opens the same
 editor — in a window where there is a display, in the terminal where there is none (Linux over ssh)

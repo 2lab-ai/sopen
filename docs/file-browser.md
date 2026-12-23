@@ -119,6 +119,7 @@ link (never what it points at); `Esc` stops it between entries.
 | `F10` (or `Alt+F10`) | the directory tree; in it `→` / `←` open and close a folder, `Space` sizes a row now (`Esc` stops that), `⌘R` reads a row again, `Enter` lists the folder in the panel, `Esc` / `F10` close the tree |
 | `⌘R` · `⌘U` · `⌘←` / `⌘→` | re-read · swap the panels · this folder in the left / right panel |
 | `⌘1`…`⌘0`, or a click on the bottom row | `F1`…`F10` (Ctrl on Linux) |
+| drag the line between the panels | one side wider, the other narrower (27 columns each at least), in the window and in a terminal; the editor's column has such a line too |
 | `Esc` / `F3` in a viewer | back to the list, the bar where it was |
 | `1` / `2` / `3` in a viewer | the file's own view / its bytes in the hex editor (any file) / the other view: Raw (text unhighlighted) for text, the text of a binary; the title row names them (`1 Text · 2 Hex · 3 Raw`). Where digits are typed (the hex editor being edited, a field), `F9` then the digit |
 | `F8` / `E` in a text or Raw view | the list of encodings (ASCII, UTF-8, UTF-16LE/BE, UCS-2LE/BE, UTF-32LE/BE, Latin-1, CP437, CP949): `↑` `↓` and `Enter` read the file again in the one chosen, `Esc` keeps it |

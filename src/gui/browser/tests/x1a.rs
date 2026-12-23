@@ -1013,6 +1013,70 @@ fn f_menu_own_a_right_clicks_menu_stands_over_the_list_blanked() {
     );
 }
 
+/// The right click's menu again after the line between the panels was dragged (M40-split): the
+/// list is as wide as the drag left it, and the cells under the menu's box are blanked on that
+/// side, not on half the grid. Some of these widths puts a Hangul glyph of the title half under
+/// the box (the control); at each, what the window paints beside it is what the terminal shows.
+#[test]
+fn f_menu_own_a_menu_opened_after_a_drag_of_the_line_blanks_the_other_side() {
+    let Some(git) = crate::git::history::fixture::git() else {
+        return;
+    };
+    let w = RIGHT_CLICK_WIDTH;
+    let gr = grid(w, 320.0);
+    let mut g = on_hangul_folder(&git, w);
+    let button = |at, button, pressed| Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut line = gr.cols / 2;
+    let mut straddles = 0;
+    for to in line + 6..line + 14 {
+        let [from, at] = [line, to].map(|x| gr.rect(cells::Cells::new(x, 5, 1, 1)).center());
+        let drag = vec![
+            Event::PointerMoved(from),
+            button(from, PointerButton::Primary, true),
+            Event::PointerMoved(at),
+            button(at, PointerButton::Primary, false),
+        ];
+        g.fx.drv.frame(&mut g.fx.b, drag, Modifiers::NONE);
+        line = to;
+        g.settle();
+        let layers = cells::layers(&g.fx.drv.ctx);
+        let hit = (cells::find(&layers, "third").into_iter())
+            .find(|h| h.cells.x >= line)
+            .expect("third's row in the panel");
+        let at = layers[hit.layer].rect(hit.cells).center();
+        let click = vec![
+            Event::PointerMoved(at),
+            button(at, PointerButton::Secondary, true),
+            button(at, PointerButton::Secondary, false),
+        ];
+        g.fx.drv.frame(&mut g.fx.b, click, Modifiers::NONE);
+        let frame = painted_frame(&g.fx.drv.ctx, &[]).expect("drawn in the pass of the click");
+        let layers = cells::layers(&g.fx.drv.ctx);
+        let side = cells::Cells::new(0, 0, line, gr.rows);
+        let list = (layers.iter())
+            .position(|l| l.buf.area == side && l.origin == gr.origin)
+            .unwrap_or_else(|| panic!("the list's cells over its {line} columns"));
+        let (_, straddled) = under_box(&layers[list], frame);
+        straddles += straddled.len();
+        let unlike = edge_unlike_screen(&g.fx.drv.ctx, &gr, frame);
+        assert_eq!(unlike, [], "{line} columns: beside the menu");
+        assert_eq!(
+            under_box(&cells::with_later(&layers, list), frame),
+            (vec![], vec![]),
+            "{line} columns: left under {frame:?}"
+        );
+        g.key(Key::Escape);
+        g.settle();
+        assert!(g.b().git_covered(&gr, None).is_empty(), "the menu closed");
+    }
+    assert!(straddles > 0, "the control: a glyph half under a box");
+}
+
 /// The same through Find: the panel's Find open with `t`, then `h`, Esc and F10 in one pass —
 /// Find types `h` in the draw, its Esc hands the rest to the graph's keys there, and F10 opens
 /// the bar's row's menu in the draw, after the list was painted. The window paints beside the

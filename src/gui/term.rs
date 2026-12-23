@@ -2435,7 +2435,12 @@ impl<T: Tty, O: Write> Backend<T, O> {
                 let left = m.kind == MouseEventKind::Down(MouseButton::Left);
                 // While the key help is open every click is its own (`help::input_hook`).
                 let free = !super::help::is_open(&self.ctx);
-                if left && free && self.hand_offs.iter().any(|r| r.contains(at)) {
+                // The line between two panes is dragged, a box's border column under it too.
+                let line = || {
+                    let at = super::term_input::cell_centre(at.x, at.y);
+                    super::browser::split::on_line(&self.ctx, at)
+                };
+                if left && free && self.hand_offs.iter().any(|r| r.contains(at)) && !line() {
                     return (vec![], true);
                 }
             }

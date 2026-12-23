@@ -3434,19 +3434,17 @@ fn blank_over(painter: &egui::Painter, grid: &Grid, buf: &mut Buffer, covers: &[
     cells::paint(painter, grid.origin, &patch, None);
 }
 
-/// `covers` blanked on the other side of `grid` than `side`, the panel's, where that side was
-/// painted before the panel this pass (F-menu-own): it read the panel's covers then
-/// (`Browser::git_covered`), before a box the panel's draw opened, and the browser kept what it
-/// painted (`cells::keep`) — its layer of cells over its whole side, on `painter`'s egui layer —
-/// which [`blank_over`] blanks as the panel's own. A side painted after the panel reads the
-/// covers with that box in them.
+/// `covers` blanked on the side of `grid` left of `side`, the panel's — all the columns before it,
+/// wherever the line between the two stands (M40-split) — painted before the panel this pass
+/// (F-menu-own): it read the panel's covers then (`Browser::git_covered`), before a box the
+/// panel's draw opened, and the browser kept what it painted (`cells::keep`) — its layer of cells
+/// over its whole side, on `painter`'s egui layer — which [`blank_over`] blanks as the panel's
+/// own. A side painted after the panel reads the covers with that box in them.
 fn blank_beside(painter: &egui::Painter, grid: &Grid, side: Cells, covers: &[Cells], body: Pen) {
-    let beside: Vec<Cells> = (cells::halves(grid.all()).into_iter())
-        .filter(|h| *h != side)
-        .collect();
+    let [beside, _] = cells::parted(grid.all(), side.x);
     let ctx = painter.ctx();
     for l in cells::kept(ctx) {
-        let theirs = beside.contains(&l.buf.area) && l.origin == grid.origin;
+        let theirs = l.buf.area == beside && l.origin == grid.origin;
         if theirs && l.layer == painter.layer_id() {
             let on = egui::Painter::new(ctx.clone(), l.layer, l.clip);
             blank_over(&on, grid, &mut l.buf.clone(), covers, body);

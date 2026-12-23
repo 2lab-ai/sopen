@@ -487,6 +487,7 @@ fn a_sparse_line_reads_and_other_versions_are_refused() {
             git: Vec::new(),
             said: Vec::new(),
             editor: None,
+            split: Default::default(),
         }
     );
     assert_eq!(
@@ -546,6 +547,7 @@ fn paths_are_rewritten_out_and_back_by_the_callers_map() {
         git: Vec::new(),
         said: Vec::new(),
         editor: None,
+        split: Default::default(),
     };
     let out_map = |source: &str| {
         crate::forward::source_for("laptop", source, Some("mac.local"), |p| Ok(p.to_string()))

@@ -2096,7 +2096,7 @@ impl Browser {
         let Some(shown) = self.shown.clone() else {
             return;
         };
-        let column_w = view::column_width(grid.cols);
+        let column_w = self.split.here(&ctx, split::Of::Column, &grid);
         let column = Cells::new(0, 1, column_w, middle.height);
         let pressed_at = ui.input(|i| {
             (i.pointer.any_pressed())
@@ -2110,11 +2110,14 @@ impl Browser {
             }
             [view::Content::Editor, _] => Some(middle),
             [col, _] => {
+                cells::keep(&ctx, true);
                 match col {
                     view::Content::Git(top) => self.git_ui(ui, 0, &grid, column, top, &ups),
                     view::Content::NoWorkTree => self.no_work_tree(ui, &grid, column),
                     _ => self.panel_cells(ui, self.active, &grid, column),
                 }
+                split::offer(ui, split::Of::Column, &grid, 1..last, column_w);
+                cells::keep(&ctx, false);
                 for (at, tab) in self.column_tabs(ui, &grid, column) {
                     let id = ui.scope_id().with(("sopen-column-tab", at.x));
                     if ui.interact(grid.rect(at), id, Sense::CLICK).clicked() {

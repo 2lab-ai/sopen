@@ -74,7 +74,8 @@ switch opens the window (§7.1). **Hand-off box**: the TUI's stand-in for a cont
   look is colour only, and the caret is the cursor (T37). A screen declares its regions (a cell rect
   and `Picture`, `Video` or `Web`). Layout is a function of the grid size only.
 - **The terminal backend** (`src/gui/term.rs`): crossterm 0.29 printing the core's layers —
-  alternate screen, raw mode, SGR mouse reporting so the row, the mode button and rows click [M]
+  alternate screen, raw mode, SGR mouse reporting so the row, the mode button and rows click [M] and
+  the line between the panels drags (M40-split)
   (the terminal's own selection then needs Shift+drag in most terminals [추정]); the kitty keyboard
   protocol (flag 1) pushed by default whenever the terminal answers `CSI ? u`; platform output —
   egui's `CopyText` as OSC 52, the terminal's paste as bracketed `Paste` (Ctrl+V brings nothing in a
@@ -142,6 +143,20 @@ switch opens the window (§7.1). **Hand-off box**: the TUI's stand-in for a cont
   where the old half was 496 [M spike].
   *tui* option C's projector (egui shapes laid onto cells) stays only as a lint over them: off-grid
   counts may not grow past *tui* §1.3's rerun; a screen leaves it in the step that moves it (T1).
+- **The line between the panels** (M40-split; owner message 40 item 8, `xtools/ssot.md`;
+  `src/gui/browser/split.rs`) is dragged with the mouse, in the window and in a terminal alike. It is the
+  right side's left border column over the panels' whole height, and the left side's right border
+  column beside it on the rows where that side's scroll bar does not stand. A press of the primary
+  button there and a move put it under the pointer in that pass, by whole columns, at least 27 left to
+  each side (a list's Name, Ext and Size columns inside its border); a grid under 54 columns is halves
+  and has no line. The press and its release are taken before the pass sees them, so nothing else
+  follows from them: no bar, no selection, no active side, no keyboard moves, and nothing opens. What
+  stands over the line — a dialog, a menu, the key help — has the press instead; the wide git panel, a
+  viewer and a full screen have no line. In a window the pointer over it, or dragging it, is the
+  horizontal-resize cursor; a terminal reports no pointer without a button down (1003 stays off). A
+  hand-off box beside it keeps every cell but the line's: a click there is the switch still. The
+  browser keeps the left side's share of the columns, for the run and through a resize and a switch
+  (§7.4), and no config key; the editor's column has a share of its own (12 §6.1).
 
 ## 5. The screen contract: what 1:1 means
 
@@ -327,7 +342,9 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
   `v`**: the tree's bar and open rows (X4); the git panel's bar, marks, details and filters, and the
   planner's unsaved plan, which asks first as unsaved edits do (X4); the editor's file, caret and
   where it stood (ED-layout, v4, 12 §9.6); the editor's range with its kind, a selection or a marked
-  block (ED-sel, v5, 12 E41). Unknown fields are ignored.
+  block (ED-sel, v5, 12 E41). Unknown fields are ignored. Where the lines between the panes were
+  dragged to (`split`, M40-split) moves no screen and bumps nothing: it is written only once one was
+  dragged, and a reader that does not know it lays its own halves.
 - **Every running job that writes** — a Save, a file operation, a git fetch, push or rebase, an
   export, `stems` — makes the switch wait (`waiting for <it>…`), as a running Save makes 08's view
   switch wait. Reads are dropped and started again on the other side.
@@ -972,7 +989,7 @@ passes from one to the next in the order given. The gate is §15's.
 | XW-cells | Cell core: grid (`Grid::over`, `rect`), painter (background runs, a glyph per cell, the wide-glyph second-cell fix), layer record, cell API, read-back | `src/gui/cells.rs` (new) | ≈450 (451 [M]) | XW-0 | no change: nothing draws through it yet |
 | XW-kit | Test kit: text queries answer from cells; a column/range query; runs stop at frame glyphs | `src/gui/testkit.rs` | ≈190 (+190 [M], 13 of them the spike's flip log, dropped) | XW-cells | no change: every test passes as before |
 | XW-help | Neutral key names (T27): `Mods::prefix`, help's `aliases()` and `describe` | `src/gui/help.rs`; `src/gui/browser/keys.rs` (`prefix` and its tests only) | ≈60 [추정] | XW-0 | the window's help reads `Ctrl/⌘+…` |
-| XW-grid | Grid and hosting: `panels_ui` splits the central area into cells (the odd column to the right), today's panes at `grid.rect(side)`, the Enter viewer in a scope at `grid.rect(all)`; 3 one-call test fixes (`framed` → `framed_right`) | `src/gui/browser.rs` (`panels_ui`, the viewer scope); `src/gui/browser/tests.rs`, `tests/s1.rs` (those calls) | ≈50 (≈46 [M]) | XW-kit | the window as today, panes 504 pt wide |
+| XW-grid | Grid and hosting: `panels_ui` splits the central area into cells (the odd column to the right; since M40-split at the line, where it was dragged: §4), today's panes at `grid.rect(side)`, the Enter viewer in a scope at `grid.rect(all)`; 3 one-call test fixes (`framed` → `framed_right`) | `src/gui/browser.rs` (`panels_ui`, the viewer scope); `src/gui/browser/tests.rs`, `tests/s1.rs` (those calls) | ≈50 (≈46 [M]) | XW-kit | the window as today, panes 504 pt wide |
 | XW-list | The list, title, status and F-key rows in cells; `panel_ui` deleted; 2 geometry tests rewritten | `src/gui/browser/list_cells.rs` (new); `src/gui/browser.rs` (after XW-grid); `src/gui/chrome.rs` (the rows' drawing); `src/gui/browser/tests.rs` (the 2 tests) | ≈220 (list and title 216 [M]; status and F-key rows [추정]) | XW-grid | **X1a**: the window's list in cells |
 | XW-input | The translator (§4's rules) and its replays: the key-row table under legacy and kitty, the three test sequences and Hangul | `src/gui/term_input.rs` (new), `src/gui/term_input/tests.rs` (new) | 231 [M] + tests | XW-0; parallel to XW-cells–XW-list | no change: no caller yet |
 | XW-shell | Route B: `create_native`, one event loop per process, `run_app_on_demand` per window; `FKeyInput`'s F12, Alt+digits and Alt+G; the start-up failure path (T31). Then `src/gui/mod.rs` passes to 04's KL-W4 | `src/gui/mod.rs` | [추정] | XW-0 | the window as today, its run re-measured (TW-1's times) |

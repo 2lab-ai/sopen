@@ -12,7 +12,8 @@
 //! ([`EditorState`]), never its text: unsaved edits cross one process as they are and ask before
 //! another machine (§7.4), so what crosses is a saved file and where the editor stood; from v5
 //! (ED-sel) its range and the range's kind, a selection or a marked block (12 E41), wherever the
-//! caret is ([`RangeState`]). No caches, streams or jobs: the receiver opens them again.
+//! caret is ([`RangeState`]). Beside them, at any version, where the lines between the panes were
+//! dragged to ([`Split`], M40-split): an older reader ignores it and lays halves. No caches, streams or jobs: the receiver opens them again.
 //!
 //! - **Taking** ([`Browser::take_state`]) reads the browser and changes nothing; taken while a
 //!   given state is still being put back, the parts not back yet are the given ones.
@@ -47,6 +48,7 @@
 //!   the status row says so (§7.3 does not say: X2-state's choice).
 
 use super::keys::Command;
+use super::split::Split;
 use super::{show, view, Browser, GitAction, GitView, Paging, Status};
 use crate::edit::ops::{Block, Kind};
 use crate::git::actions::ActionId;
@@ -102,6 +104,10 @@ pub(crate) struct SwitchState {
     /// v4: xtools's editor open (12 §9.6).
     #[serde(default)]
     pub editor: Option<EditorState>,
+    /// Where the lines between the panes were dragged to (M40-split): left out while neither was,
+    /// and no version of its own — a reader that does not know it lays its own halves.
+    #[serde(default, skip_serializing_if = "Split::untouched")]
+    pub split: Split,
 }
 
 /// xtools's editor (12 §9.6, v4): the file and where the editor stood on it. Its text never
@@ -651,6 +657,7 @@ impl SwitchState {
         if let Some(t) = &self.tree {
             t.check()?;
         }
+        self.split.check()?;
         within("lines of what was left out", self.said.len(), bound::SAID)?;
         for line in &self.said {
             short("a line of what was left out", line, bound::NAME)?;
@@ -1448,6 +1455,7 @@ impl Browser {
             git: self.git_parts(),
             said: Vec::new(),
             editor: self.editor_part(),
+            split: self.split,
         };
         if let Some(given) = &self.given {
             given.not_back_yet(&mut state);
@@ -1474,6 +1482,7 @@ impl Browser {
         }
         self.mode = state.mode.into();
         self.active = state.active;
+        self.split = state.split;
         let panels = state.panels.clone();
         let git = (state.git.iter().cloned())
             .map(|part| Giving {

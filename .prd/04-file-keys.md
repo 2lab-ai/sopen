@@ -392,6 +392,8 @@ contexts where it acts (list, viewer, git panel, tree, a dialog) and its `Comman
   F-key's key event **once**, in the shell's raw-input hook (`gui/mod.rs`), before any window's pass,
   so every window and the browser's key table see a plain F-key (the same exact-modifier rule then
   applies). F1's key help is part of the same work unit (S1-A, 02 §8).
+- **The line between the panels** has no key: it is dragged with the mouse, in a window and in a
+  terminal that reports one (10 §4, M40-split), as the line beside the editor's column is (12 §6.1).
 
 ### 6.2 macOS: the top row sends F-keys while sopen is in front
 
