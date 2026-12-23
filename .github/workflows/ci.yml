@@ -151,6 +151,13 @@ jobs:
           SOPEN_REQUIRE_SSHD: ${{ runner.os == 'macOS' && '1' || '' }}
         run: cargo test --locked
 
+      # The remote client's crates on macOS arm64: clients.yml builds that client on the Intel runner.
+      - name: cargo clippy and test (the client's crates, macOS arm64)
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --locked -p origin-proto -p sopen-remote --all-targets -- -D warnings
+          cargo test --locked -p origin-proto -p sopen-remote
+
       # The Linux binary loads libasound and glibc's and GCC's own runtime at start: libc, libm,
       # libdl, libpthread, libgcc_s, and libstdc++ for sherpa-onnx / ONNX Runtime (`sopen stems`,
       # linked statically); X11, Wayland, EGL, Vulkan and fontconfig are opened at runtime, and so
