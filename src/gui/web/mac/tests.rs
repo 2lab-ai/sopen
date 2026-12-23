@@ -365,11 +365,18 @@ fn m40_url_a_webkit_without_the_process_list_ends_them_too() {
     webkit("closing-held-unlisted");
 }
 
+/// [`m40_url_a_network_process_held_up_at_the_close_reaches_nothing`] on a WebKit whose list lacks
+/// them: a list is no proof that nothing else is there, the view's own word is asked too.
+#[test]
+fn m40_url_processes_missing_from_webkits_list_are_ended_too() {
+    webkit("closing-held-empty-list");
+}
+
 /// F-mac-close-race: a held view's close ends nothing of another view's. With one open in the same
 /// process — no run of sopen's has one — the page's own web process goes, the other view's web
 /// process and the network process both use stay, and as that one may still have a request of the
-/// page's, the port is not let go: it refuses until the session ends. The window is ordered out
-/// before the wait.
+/// page's, the port is not let go: it refuses for as long as that process is there, past the
+/// wait's bound. The window is ordered out before the wait.
 #[test]
 fn m40_url_a_held_views_close_ends_no_other_views_process() {
     webkit("closing-held-beside");
@@ -413,7 +420,11 @@ fn scenario(name: &str) {
         "closing-held-network" => closing_held(mtm, Some(Stop::Network)),
         "closing-held-web" => closing_held(mtm, Some(Stop::Web)),
         "closing-held-unlisted" => {
-            UNLISTED.with(|u| u.set(true));
+            LIST.with(|l| l.set(List::None));
+            closing_held(mtm, Some(Stop::Network));
+        }
+        "closing-held-empty-list" => {
+            LIST.with(|l| l.set(List::Empty));
             closing_held(mtm, Some(Stop::Network));
         }
         "closing-held-beside" => closing_beside(mtm),
@@ -1882,7 +1893,7 @@ fn closing_held(mtm: MainThreadMarker, stop: Option<Stop>) {
     );
     assert_eq!(rebound.accepted(), 0, "{:?}", rebound.log());
     assert!(!left, "the stopped process outlived the port");
-    UNLISTED.with(|u| u.set(false));
+    LIST.with(|l| l.set(List::WebKits));
     assert_eq!(
         listed().as_deref(),
         Some(&[][..]),
@@ -1910,9 +1921,7 @@ fn closing_beside(mtm: MainThreadMarker) {
     let (web, network) = web_and_network(&view.web());
     assert!(web != theirs.0, "a web process of its own");
     assert_eq!(network, theirs.1, "the network process is every view's");
-    let (read, session) = crate::spawn::pipe().unwrap();
-    tunnel.watch_session(std::fs::File::from(read)).unwrap();
-    // Past the wait's bound: the port as another program finds it, then the session's end.
+    // Past the wait's bound: the port as another program finds it, then the network process ends.
     let later = std::thread::spawn(move || {
         std::thread::sleep(HELD_WAIT + Duration::from_secs(1));
         let bound = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
@@ -1921,8 +1930,10 @@ fn closing_beside(mtm: MainThreadMarker) {
             c.set_read_timeout(Some(Duration::from_secs(10)))?;
             c.read_to_end(&mut got)
         });
-        drop(session);
-        (bound, refused.map_err(|e| e.kind()), got)
+        let there = alive(network);
+        // SAFETY: a signal to the scenario's own network process.
+        unsafe { libc::kill(network, libc::SIGKILL) };
+        (bound, refused.map_err(|e| e.kind()), got, there)
     });
     let start = Instant::now();
     view.page.close();
@@ -1933,7 +1944,7 @@ fn closing_beside(mtm: MainThreadMarker) {
     assert!(rig.window.isVisible());
     close_tunnel(tunnel);
     let took = start.elapsed();
-    let (bound, refused, got) = later.join().unwrap();
+    let (bound, refused, got, there) = later.join().unwrap();
     println!("closing: beside another view the port was kept {took:?}");
     assert!(
         !bound,
@@ -1949,8 +1960,13 @@ fn closing_beside(mtm: MainThreadMarker) {
     assert!(took > HELD_WAIT, "{took:?}");
     assert!(!rig.window.isVisible(), "ordered out before the wait");
     assert!(!alive(web), "the held view's web process is gone");
-    assert_eq!(web_and_network(&other.web()), theirs, "the other view's");
-    assert!(alive(theirs.0) && alive(theirs.1));
+    assert!(there, "the network process was left to the other view");
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "the port went once that process had"
+    );
+    assert_eq!(web_and_network(&other.web()).0, theirs.0, "the other's");
+    assert!(alive(theirs.0));
     // The other view goes on: it loads its page again.
     let before = other.count(&Event::Finished);
     other.page.reload();
@@ -2968,6 +2984,60 @@ fn a_held_views_rule_list_lets_through_only_its_origin() {
 
 // ---------------------------------------------------------------------------------------------
 // Without a window.
+
+/// F-mac-close-race: a process that is not one of WebKit's helpers — a number WebKit gave whose
+/// process has gone, another's since — is never killed, and counts as gone.
+#[test]
+fn a_process_that_is_not_webkits_is_never_ended() {
+    let mut sleep = std::process::Command::new("/bin/sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(sleep.id()).unwrap();
+    let mut ending = Ending::default();
+    ending.end(vec![pid]);
+    std::thread::sleep(Duration::from_millis(200));
+    let lives = sleep.try_wait().unwrap().is_none();
+    let waited_for = ending.pids.contains(&pid);
+    ending.pids.push(pid);
+    let there = ending.is_there();
+    let _ = sleep.kill();
+    let _ = sleep.wait();
+    assert!(lives, "the test's own `sleep` was ended");
+    assert!(!waited_for, "its end is not waited for");
+    assert!(!there, "one of WebKit's that had the number has gone");
+    // The names, as WebKit.framework's XPC services have them.
+    for helper in [
+        "Networking",
+        "GPU",
+        "WebContent",
+        "WebContent.CaptivePortal",
+    ] {
+        assert!(is_helper(&format!("com.apple.WebKit.{helper}")), "{helper}");
+    }
+    for other in ["sleep", "com.apple.WebKit", "com.apple.WebKit.WebContentX"] {
+        assert!(!is_helper(other), "{other}");
+    }
+}
+
+/// F-mac-close-race: what cannot be told costs the whole wait and no more: every process that is
+/// known gone, the page counts as gone then.
+#[test]
+fn what_cannot_be_told_costs_the_wait_and_no_more() {
+    // No main thread here: WebKit is not asked for its list.
+    LIST.with(|l| l.set(List::None));
+    ENDING.with(|e| {
+        *e.borrow_mut() = Some(Ending {
+            unknown: true,
+            ..Ending::default()
+        })
+    });
+    let wait = Duration::from_millis(100);
+    let start = Instant::now();
+    assert!(held_gone(wait, false), "gone after the wait");
+    assert!(start.elapsed() >= wait, "{:?}", start.elapsed());
+    assert!(ENDING.with(|e| e.borrow().is_none()), "nothing is left");
+}
 
 /// The engine is made on the main thread only: anywhere else `Web::new` gets the reason.
 #[test]

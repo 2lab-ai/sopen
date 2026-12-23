@@ -929,24 +929,24 @@ pub fn run_held(url: &Url, from: FromSession, hooks: &Hooks) -> anyhow::Result<(
     ran
 }
 
-/// How long a closed page from a session is waited for ([`super::held_gone`]) before its port is
-/// kept ([`close_tunnel`]). Measured on macOS: WebKit's processes are gone within 7 ms of the
-/// view's close; only one that cannot be told, or that the system holds, comes to it.
+/// How long a closed page from a session is waited for ([`super::held_gone`]). Measured on macOS:
+/// WebKit's processes are gone within 7 ms of the view's close. The whole of it is waited only
+/// where WebKit does not name them all — then the port goes ([`close_tunnel`]) — or where the
+/// system holds one of them, which keeps the port.
 pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
 
 /// The tunnel's end once [`run_held`] has returned, however it did (16 §6.1): it refuses, its
 /// relays end, and its port — which a page still running would reach whoever takes it next — goes
-/// only once nothing of the page is left ([`super::held_gone`]). Not gone in [`HELD_WAIT`], the
-/// port is kept: this process stays, its window gone, refusing, until the page is gone or the
-/// session ends — over already, it goes then: a page that cannot be told to be gone (a WebKit
-/// that names no process) would keep it for good.
+/// only once nothing of the page is left ([`super::held_gone`]). A process of the engine's that is
+/// known and still there after [`HELD_WAIT`] keeps the port: this process stays, its window gone,
+/// refusing, until that one has gone.
 pub fn close_tunnel(tunnel: Tunnel) {
     tunnel.refuse();
     let mut gone = super::held_gone(HELD_WAIT, true);
     if !gone {
-        crate::debug!("the page's processes are not known to be gone: the tunnel's port is kept");
+        crate::debug!("a process of the page's is there still: the tunnel's port is kept");
     }
-    while !gone && !tunnel.ended() {
+    while !gone {
         std::thread::sleep(Duration::from_millis(200));
         gone = super::held_gone(Duration::ZERO, true);
     }

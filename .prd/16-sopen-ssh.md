@@ -436,7 +436,10 @@ and checked again (A never trusts B's check), its port written; anything else ex
   `m40_url_a_web_process_held_up_at_the_close_reaches_nothing`).
   - **All of them, at once.** The web processes (the page's, its workers'), the network process
     and the GPU process get a SIGKILL as the view closes, by the pids WebKit gives in that same
-    turn of the main loop: gone 2–7 ms later, a stopped one too. WebKit's own calls
+    turn of the main loop: gone 2–7 ms later, a stopped one too. Each only while its executable is
+    one of WebKit's helpers by name (`com.apple.WebKit.WebContent` and its variants,
+    `.Networking`, `.GPU`): a number that is another program's since is passed over, its process
+    gone. WebKit's own calls
     (`_terminateNetworkProcess`, `_terminateAllWebContentProcesses`) left a stopped process there,
     20 s on, its pid no longer said. One kind alone is not enough: with the web processes ended
     WebKit started one again for the page's workers, with the network process ended the requests of
@@ -445,20 +448,25 @@ and checked again (A never trusts B's check), its port written; anything else ex
   - **The time.** They are gone 2–7 ms after the SIGKILL; what that adds to the whole close, until
     the port is free, was not told apart from the spread of a loaded Mac.
   - **Nothing of another view's.** The network process is every view's of a run. This run has one
-    view; were another open in it, only the page's own web process would be ended and the port
-    kept (`m40_url_a_held_views_close_ends_no_other_views_process`).
-  - **A WebKit that does not list its processes** (`+[WKProcessPool _webContentProcessInfo]`,
-    `_networkingProcessInfo`, `_gpuProcessInfo`) is asked for the view's own instead (the view's
-    `_webProcessIdentifier`, its store's `_networkProcessIdentifier`); they are all there are where
-    the view's pool counts no other web process
-    (`m40_url_a_webkit_without_the_process_list_ends_them_too`). One that does not answer those
-    either has ended what could be told, and the rest is not known to be gone.
-  - **Not known to be gone in 5 s, the port is kept**: the child stays, its window ordered out,
-    refusing, until they are gone or the session ends — B's `sopen` returns then. With the session
-    over already it goes at the 5 s, the port with it: nothing would ever end a child that cannot
-    tell. A quit that is not the window's close (the Dock's, a logout) waits the same 5 s at most
-    inside macOS's own callback, after which macOS ends the process. A child that is killed ends
-    nothing of WebKit's: its port is free at once, before they are gone.
+    view; were another open in it, only the page's own web process would be ended, and the port
+    kept while the network process is there
+    (`m40_url_a_held_views_close_ends_no_other_views_process`).
+  - **Which there are** is asked twice, and both answers are ended: WebKit's list
+    (`+[WKProcessPool _webContentProcessInfo]`, `_networkingProcessInfo`, `_gpuProcessInfo`) and
+    the view's own word (its `_webProcessIdentifier`, its store's `_networkProcessIdentifier`,
+    `_gpuProcessIdentifier`), so one the list lacks goes too
+    (`m40_url_processes_missing_from_webkits_list_are_ended_too`). A WebKit without the list has
+    named them all where the view's pool counts no other web process
+    (`m40_url_a_webkit_without_the_process_list_ends_them_too`).
+  - **What it did not name costs 5 s and no more.** Where it may not have named them all (no list,
+    and a worker's web process beside the page's), the port goes after the whole 5 s once every
+    process that is known has gone: a leak would then need the unnamed one to be busy for longer
+    than that (`what_cannot_be_told_costs_the_wait_and_no_more`).
+  - **A process that is known and still there after 5 s keeps the port**: the child stays, its
+    window ordered out, refusing, until that one has gone; B's `sopen` returns then. A quit that is
+    not the window's close (the Dock's, a logout) waits the same 5 s at most inside macOS's own
+    callback, after which macOS ends the process. A child that is killed ends nothing of WebKit's:
+    its port is free at once, before they are gone.
 
   The master's own end (`-O exit`) without `sopen B`'s is a load that fails: `the session to <B>
   has ended`. Nothing on A outlives the window, and nothing reaches B after `sopen B`: no relaying

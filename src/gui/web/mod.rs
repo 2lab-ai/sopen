@@ -1135,8 +1135,9 @@ pub(crate) fn teardown_window(key: WindowKey) {
 /// processes — what frees the tunnel's port — waited for up to `wait`. On macOS their views'
 /// closes ended WebKit's processes, which are waited for here: with `turn` the window ordered out
 /// first and the main loop turned meanwhile, as it leaves the screen only then — never inside the
-/// window's own callbacks (winit panics on a window event that comes while it handles one). `false`: not gone yet, or not to be
-/// told — the port is kept. On Linux a view's close has waited for its seal already.
+/// window's own callbacks (winit panics on a window event that comes while it handles one).
+/// Processes that could not be told cost the whole `wait` and no more; `false`: one that is known
+/// is there still — the port is kept. On Linux a view's close has waited for its seal already.
 pub(crate) fn held_gone(wait: std::time::Duration, turn: bool) -> bool {
     #[cfg(target_os = "macos")]
     return mac::held_gone(wait, turn);

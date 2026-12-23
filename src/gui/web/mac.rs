@@ -1234,13 +1234,16 @@ impl Inner {
 
 /// WebKit's helper processes of this app as WebKit counts them now, each alive: the web processes
 /// (a worker's of its own too), the network process and the GPU process — private, read
-/// defensively: `None` where this WebKit has no such list.
+/// defensively: `None` where this WebKit has no such list. One it lacks may be there still:
+/// [`own_processes`] is asked beside it.
 fn listed() -> Option<Vec<i32>> {
     use objc2::runtime::AnyClass;
     use objc2_foundation::NSArray;
     #[cfg(test)]
-    if UNLISTED.with(Cell::get) {
-        return None;
+    match LIST.with(Cell::get) {
+        List::WebKits => {}
+        List::None => return None,
+        List::Empty => return Some(vec![]),
     }
     let pool = AnyClass::get(c"WKProcessPool")?;
     // SAFETY: class methods asked of a class that answers them, on the main thread: two arrays of
@@ -1265,10 +1268,18 @@ fn listed() -> Option<Vec<i32>> {
     }
 }
 
+/// What [`listed`] gives in a test: WebKit's own list, none, or an empty one.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum List {
+    WebKits,
+    None,
+    Empty,
+}
+
 #[cfg(test)]
 thread_local! {
-    /// The tests' WebKit without [`listed`]'s list.
-    static UNLISTED: Cell<bool> = const { Cell::new(false) };
+    static LIST: Cell<List> = const { Cell::new(List::WebKits) };
 }
 
 /// A process's identifier (a `pid_t`) as `of` says it by its private `id`; 0 where there is none,
@@ -1298,28 +1309,60 @@ fn web_processes(web: &WKWebView) -> Vec<i32> {
     .collect()
 }
 
-/// [`listed`]'s fallback, `web`'s own word: its web processes, the network and GPU processes;
+/// The network process `web`'s store uses, every view's; 0 where there is none or it is not said.
+fn network_process(web: &WKWebView) -> i32 {
+    // SAFETY: the view's configuration and its store, on the main thread.
+    let store = unsafe { web.configuration().websiteDataStore() };
+    pid(&store, sel!(_networkProcessIdentifier))
+}
+
+/// `web`'s own word, beside [`listed`]'s: its web processes, the network and GPU processes;
 /// whether those are all — its pool counts no other web process, and the network process has a
 /// pid.
 fn own_processes(web: &WKWebView) -> (Vec<i32>, bool) {
     let mut pids = web_processes(web);
-    // SAFETY: the view's configuration, its store and its pool, on the main thread; the count (an
+    // SAFETY: the view's configuration and its pool, on the main thread; the count (an
     // `NSUInteger`) asked only of a pool that answers it.
-    let (counted, store) = unsafe {
-        let config = web.configuration();
-        let pool: Option<Retained<AnyObject>> = msg_send![&*config, processPool];
-        let counted = pool.is_some_and(|pool| {
+    let counted = unsafe {
+        let pool: Option<Retained<AnyObject>> = msg_send![&*web.configuration(), processPool];
+        pool.is_some_and(|pool| {
             let answers: bool = msg_send![&*pool, respondsToSelector: sel!(_webProcessCount)];
             answers && {
                 let count: usize = msg_send![&*pool, _webProcessCount];
                 count <= pids.len()
             }
-        });
-        (counted, config.websiteDataStore())
+        })
     };
-    let network = pid(&store, sel!(_networkProcessIdentifier));
+    let network = network_process(web);
     pids.extend([network, pid(web, sel!(_gpuProcessIdentifier))]);
     (pids, counted && network > 0)
+}
+
+/// The name of the executable process `pid` runs; `None` where it has gone.
+fn executable(pid: i32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: a buffer of the size given.
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = std::str::from_utf8(path.get(..usize::try_from(n).ok()?)?).ok()?;
+    let name = Path::new(path).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// Whether `name` is the executable of a helper process of WebKit's that may have something of a
+/// page's: its network process, its GPU process or a web process — of which there are variants
+/// (`com.apple.WebKit.WebContent.CaptivePortal`, Lockdown Mode's).
+fn is_helper(name: &str) -> bool {
+    match name.strip_prefix("com.apple.WebKit.") {
+        Some("Networking" | "GPU" | "WebContent") => true,
+        Some(variant) => variant.starts_with("WebContent."),
+        None => false,
+    }
+}
+
+/// Whether the number `pid` is no helper process of WebKit's: that one has gone, and it is
+/// another's since.
+fn is_anothers(pid: i32) -> bool {
+    executable(pid).is_some_and(|name| !is_helper(&name))
 }
 
 /// What a held view's close ended ([`end_processes`]), until it is seen gone ([`held_gone`]).
@@ -1327,23 +1370,38 @@ fn own_processes(web: &WKWebView) -> (Vec<i32>, bool) {
 struct Ending {
     /// The processes, each sent its SIGKILL once: its number may be another's later.
     pids: Vec<i32>,
-    /// Some of them could not be told: gone is never said.
+    /// The network process, where another view uses it: not ended, and while it is there the page
+    /// is not gone.
+    shared: Option<i32>,
+    /// There may be others that could not be told: the whole wait is given them, and no more.
     unknown: bool,
     /// The view's window, ordered out before a wait.
     window: Option<Retained<NSWindow>>,
 }
 
 impl Ending {
-    /// Ends each of `pids` not ended yet — read of WebKit in this same turn of the main loop, so
-    /// each is its process's still.
+    /// Ends each of `pids` not ended yet — read of WebKit in this same turn of the main loop, and
+    /// each a helper process of WebKit's by its executable's name: a number that is another's is
+    /// passed over.
     fn end(&mut self, pids: Vec<i32>) {
         for pid in pids {
-            if pid > 0 && !self.pids.contains(&pid) {
-                // SAFETY: a signal to a helper process WebKit runs for this one.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                self.pids.push(pid);
+            if pid <= 0 || self.pids.contains(&pid) {
+                continue;
             }
+            match executable(pid) {
+                Some(name) if !is_helper(&name) => continue,
+                // SAFETY: a signal to a helper process WebKit runs for this one.
+                Some(_) => _ = unsafe { libc::kill(pid, libc::SIGKILL) },
+                // Gone, or not told: looked at again until it is ([`Ending::is_there`]).
+                None => {}
+            }
+            self.pids.push(pid);
         }
+    }
+
+    /// Whether a process known to have had something of the page's is there still.
+    fn is_there(&self) -> bool {
+        (self.pids.iter().chain(&self.shared)).any(|pid| alive(*pid) && !is_anothers(*pid))
     }
 }
 
@@ -1363,29 +1421,41 @@ fn no_view_open() -> bool {
 /// one again for the page's workers, with the network process alone ended the requests of a page
 /// held up still get out; with both, neither (measured).
 ///
+/// The view's own word and WebKit's list are both asked, and what either names is ended: a list
+/// that lacks one is no proof that it is not there. With a list they count as all of them.
+///
 /// Nothing of another view's is ended: the network process is every view's, so with one open here
 /// — no run of sopen's that shows a page from a session has one — only the page's own web process
-/// goes, and gone is never said.
+/// goes, and the page is not gone while the network process is there.
 fn end_processes(web: &WKWebView, window: Option<Retained<NSWindow>>) {
     let mut ending = ENDING.with(RefCell::take).unwrap_or_default();
-    let (pids, all) = match listed() {
-        _ if !no_view_open() => (web_processes(web), false),
-        Some(pids) => (pids, true),
-        None => own_processes(web),
-    };
-    ending.end(pids);
-    ending.unknown |= !all;
+    if no_view_open() {
+        let (own, all) = own_processes(web);
+        let list = listed();
+        ending.unknown |= !all && list.is_none();
+        ending.end(own);
+        ending.end(list.unwrap_or_default());
+    } else {
+        ending.shared = Some(network_process(web)).filter(|pid| *pid > 0);
+        ending.unknown = true;
+        ending.end(web_processes(web));
+    }
     crate::debug!(
         "page view: a held view closed: WebKit's processes ended: {:?}{}",
         ending.pids,
-        if ending.unknown { ", not all" } else { "" }
+        if ending.unknown {
+            ", maybe not all"
+        } else {
+            ""
+        }
     );
     ending.window = window;
     ENDING.with(|e| *e.borrow_mut() = Some(ending));
 }
 
 /// [`super::held_gone`]: whether WebKit's processes that held views' closes ended are gone, and
-/// none started since, waited for up to `wait` — the whole of it where not all could be told.
+/// none started since, waited for up to `wait` — the whole of it where not all could be told, and
+/// then those that are known decide.
 pub(super) fn held_gone(wait: Duration, turn: bool) -> bool {
     let Some(mut ending) = ENDING.with(RefCell::take) else {
         return true;
@@ -1396,14 +1466,15 @@ pub(super) fn held_gone(wait: Duration, turn: bool) -> bool {
             // One started since the close.
             ending.end(listed().unwrap_or_default());
         }
-        if !ending.unknown && !ending.pids.iter().any(|pid| alive(*pid)) {
+        let waited = start.elapsed() >= wait;
+        if !ending.is_there() && (waited || !ending.unknown) {
             crate::debug!(
                 "page view: WebKit's processes are gone, waited for {:?}",
                 start.elapsed()
             );
             return true;
         }
-        if start.elapsed() >= wait {
+        if waited {
             ENDING.with(|e| *e.borrow_mut() = Some(ending));
             return false;
         }
