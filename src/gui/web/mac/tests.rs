@@ -12,26 +12,29 @@
 //! tests need no window and always run.
 
 use super::*;
+use crate::gui::web::address::{close_tunnel, HELD_WAIT};
 use crate::gui::web::{
     after_pass, compose, set_parent, snapshots, Content, Settings, Snapshot, Web,
 };
+use crate::origin::tunnel::{Spec, Tunnel};
 use crate::scheme::{Head, Reply, Request, Server};
 use objc2::rc::Weak as ObjcWeak;
 use objc2::ClassType;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindowStyleMask,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 /// Set in the child: the scenario it runs.
 const CHILD: &str = "SOPEN_WEBKIT_CHILD";
 /// The child's last line when its scenario passed.
 const PASSED: &str = "sopen-webkit-scenario-passed";
+/// The child's line for each process it stops ([`Stopped`]), its pid after it: the parent
+/// continues one the child left stopped, however the child ended.
+const STOPPED: &str = "sopen-webkit-stopped ";
 /// A child still running after this long ends itself, failing its test ([`CHILD_WATCHDOG`] sets
 /// another, in milliseconds).
 const WATCHDOG: Duration = Duration::from_secs(90);
@@ -150,9 +153,16 @@ fn child(name: &str, temp: &std::path::Path, env: &[(&str, &str)], deadline: Dur
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let stdout = stdout.join().unwrap();
+    for pid in stdout.lines().filter_map(|l| l.strip_prefix(STOPPED)) {
+        if let Some(pid) = pid.parse().ok().filter(|pid| alive(*pid)) {
+            // SAFETY: SIGCONT, which does nothing to a process that is not stopped.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+    }
     Ran {
         status,
-        stdout: stdout.join().unwrap(),
+        stdout,
         stderr: stderr.join().unwrap(),
         killed,
         took: start.elapsed(),
@@ -324,11 +334,45 @@ fn m40_url_a_sealed_view_loads_nothing() {
 }
 
 /// 16 §6.1, M40-url round 4: the window's close leaves no moment where the closed page reaches
-/// the freed port: the view sealed as it closes, the tunnel refusing while its relays end, the
-/// listener last — a listener of the test's that takes the port right after sees nothing.
+/// the freed port: the view sealed as it closes, the tunnel refusing while its relays end and
+/// WebKit's processes go, the listener last — a listener of the test's that takes the port right
+/// after sees nothing.
 #[test]
 fn m40_url_the_windows_close_leaves_the_port_to_nothing() {
     webkit("closing-held");
+}
+
+/// F-mac-close-race: the same with WebKit's network process stopped (SIGSTOP) at the close, as a
+/// loaded machine can hold it, and continued once the port is another's: it is gone before the
+/// port is free, so what the page had asked of it is never carried out. A seal alone is a message
+/// it reads too late (RED: the page's requests reached the port).
+#[test]
+fn m40_url_a_network_process_held_up_at_the_close_reaches_nothing() {
+    webkit("closing-held-network");
+}
+
+/// [`m40_url_a_network_process_held_up_at_the_close_reaches_nothing`], with the page's web
+/// process the one stopped.
+#[test]
+fn m40_url_a_web_process_held_up_at_the_close_reaches_nothing() {
+    webkit("closing-held-web");
+}
+
+/// [`m40_url_a_network_process_held_up_at_the_close_reaches_nothing`] on a WebKit that does not
+/// list its processes ([`listed`]): the view's own word for them does.
+#[test]
+fn m40_url_a_webkit_without_the_process_list_ends_them_too() {
+    webkit("closing-held-unlisted");
+}
+
+/// F-mac-close-race: a held view's close ends nothing of another view's. With one open in the same
+/// process — no run of sopen's has one — the page's own web process goes, the other view's web
+/// process and the network process both use stay, and as that one may still have a request of the
+/// page's, the port is not let go: it refuses until the session ends. The window is ordered out
+/// before the wait.
+#[test]
+fn m40_url_a_held_views_close_ends_no_other_views_process() {
+    webkit("closing-held-beside");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -365,7 +409,14 @@ fn scenario(name: &str) {
         "held-vectors" => held(mtm, HeldPart::Vectors),
         "held-menu" => held(mtm, HeldPart::Menu),
         "sealed" => sealed(mtm),
-        "closing-held" => closing_held(mtm),
+        "closing-held" => closing_held(mtm, None),
+        "closing-held-network" => closing_held(mtm, Some(Stop::Network)),
+        "closing-held-web" => closing_held(mtm, Some(Stop::Web)),
+        "closing-held-unlisted" => {
+            UNLISTED.with(|u| u.set(true));
+            closing_held(mtm, Some(Stop::Network));
+        }
+        "closing-held-beside" => closing_beside(mtm),
         other => panic!("no scenario {other}"),
     });
 }
@@ -1590,7 +1641,6 @@ fn held(mtm: MainThreadMarker, part: HeldPart) {
 }
 
 fn sealed(mtm: MainThreadMarker) {
-    use crate::origin::tunnel::{Spec, Tunnel};
     // As sopen's own `main` has it (std's start sets it; this child runs before that start, from
     // its initializer): a write to a connection or pipe the other end closed is an error, never
     // the process's end — the tunnel's copies write to both.
@@ -1695,66 +1745,220 @@ fn sealed(mtm: MainThreadMarker) {
     );
 }
 
-/// The window's close, in its order (round 4): a held page behind a real tunnel polling every
-/// way it can; the view closes (sealed as it goes), then the tunnel (refusing while its relays
-/// end, the listener last); a listener of the test's takes the port at once and, for 3 s,
-/// nothing reaches it.
-fn closing_held(mtm: MainThreadMarker) {
-    use crate::origin::tunnel::{Spec, Tunnel};
-    // As in [`sealed`]: a write to a closed connection is an error, not this process's end.
-    // SAFETY: signal(2) with a constant disposition.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-    let rig = Rig::new(mtm);
-    let engine = WebKit::start(mtm);
-    let origin = SwOrigin::start();
-    let stub = std::env::temp_dir().join("nc-ssh");
-    crate::testutil::write_stub(
-        &stub,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -W ] && t=$2; shift; done\n\
-         exec nc \"${t%:*}\" \"${t##*:}\"\n",
-    );
-    let tunnel = Tunnel::open(Spec {
-        ssh: stub.into_os_string(),
-        connection: vec![],
-        dest: "b".into(),
-        target: format!("127.0.0.1:{}", origin.port),
-    })
-    .unwrap();
-    let port = tunnel.port();
-    let own = format!("http://127.0.0.1:{port}");
-    let (events, rx) = Events::new();
-    let page = engine
-        .open_page(Opening {
-            content: Opened::Held {
-                origin: own.clone(),
-            },
-            preview: false,
-            scripts: true,
-            events,
+/// A held page behind a real tunnel (its relays a stand-in ssh, `nc`, to the page's server),
+/// polling every way it can.
+struct Tunnelled {
+    tunnel: Tunnel,
+    port: u16,
+    view: Shown,
+}
+
+impl Tunnelled {
+    fn open(rig: &Rig, engine: &WebKit) -> Self {
+        // As in [`sealed`]: a write to a closed connection is an error, not this process's end.
+        // SAFETY: signal(2) with a constant disposition.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let origin = SwOrigin::start();
+        let stub = std::env::temp_dir().join("nc-ssh");
+        crate::testutil::write_stub(
+            &stub,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -W ] && t=$2; shift; done\n\
+             exec nc \"${t%:*}\" \"${t##*:}\"\n",
+        );
+        let tunnel = Tunnel::open(Spec {
+            ssh: stub.into_os_string(),
+            connection: vec![],
+            dest: "b".into(),
+            target: format!("127.0.0.1:{}", origin.port),
         })
         .unwrap();
-    let mut view = Shown::new(page, Host::new(), rx);
-    view.show(&rig, rig.full());
-    view.page.load(&format!("{own}/page"));
-    view.until("the page finished", |e| e.contains(&Event::Finished));
-    wait("every poller reaches the page's server", PATIENCE, || {
-        let log = origin.log();
-        ["GET /poll", "GET /w-poll", "GET /s-poll", "GET /sw-poll"]
-            .iter()
-            .all(|want| log.iter().any(|l| l.starts_with(want)))
+        let port = tunnel.port();
+        let own = format!("http://127.0.0.1:{port}");
+        let (events, rx) = Events::new();
+        let page = engine
+            .open_page(Opening {
+                content: Opened::Held {
+                    origin: own.clone(),
+                },
+                preview: false,
+                scripts: true,
+                events,
+            })
+            .unwrap();
+        let mut view = Shown::new(page, Host::new(), rx);
+        view.show(rig, rig.full());
+        view.page.load(&format!("{own}/page"));
+        view.until("the page finished", |e| e.contains(&Event::Finished));
+        wait("every poller reaches the page's server", PATIENCE, || {
+            let log = origin.log();
+            ["GET /poll", "GET /w-poll", "GET /s-poll", "GET /sw-poll"]
+                .iter()
+                .all(|want| log.iter().any(|l| l.starts_with(want)))
+        });
+        Tunnelled { tunnel, port, view }
+    }
+}
+
+/// The view's web process and the network process it uses (WebKit's own word, for these tests).
+fn web_and_network(view: &WKWebView) -> (i32, i32) {
+    // SAFETY: this WebKit answers both, on the main thread.
+    let pids: (i32, i32) = unsafe {
+        let store = view.configuration().websiteDataStore();
+        (
+            msg_send![view, _webProcessIdentifier],
+            msg_send![&*store, _networkProcessIdentifier],
+        )
+    };
+    assert!(pids.0 > 0 && pids.1 > 0, "a web and a network process");
+    pids
+}
+
+/// Which of WebKit's processes [`closing_held`] stops at the close.
+#[derive(Clone, Copy)]
+enum Stop {
+    Network,
+    Web,
+}
+
+/// The window's close, in its order (round 4): a held page behind a real tunnel polling every
+/// way it can; the view closes (sealed as it goes), then the tunnel ([`close_tunnel`], as the run
+/// ends it); a listener of the test's takes the port at once and, for 3 s, nothing reaches it —
+/// with one of WebKit's processes stopped at the close (`stop`) and continued once the port is the
+/// test's.
+fn closing_held(mtm: MainThreadMarker, stop: Option<Stop>) {
+    let rig = Rig::new(mtm);
+    let engine = WebKit::start(mtm);
+    let Tunnelled {
+        tunnel,
+        port,
+        mut view,
+    } = Tunnelled::open(&rig, &engine);
+    let (web, network) = web_and_network(&view.web());
+    // Longer than the scenario needs it, shorter than its watchdog.
+    let stall = Duration::from_secs(45);
+    let stopped = stop.map(|stop| match stop {
+        Stop::Network => {
+            let stopped = Stopped::new(network, stall);
+            // The page asks for something while it is stopped: on its way, not carried out.
+            let asked = Rc::new(Cell::new(false));
+            let into = asked.clone();
+            let done = RcBlock::new(move |_: *mut AnyObject, _: *mut NSError| into.set(true));
+            let script = "fetch('/late').catch(()=>0);\
+                          new WebSocket('ws://'+location.host+'/late-ws');1";
+            // SAFETY: a script for the test's own page; the block runs on the main thread.
+            unsafe {
+                view.web()
+                    .evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done));
+            }
+            wait("the page asked", PATIENCE, || asked.get());
+            stopped
+        }
+        Stop::Web => {
+            let stopped = Stopped::new(web, stall);
+            // Two of the page's 200 ms polls: each of its pollers is due when it is continued.
+            spin(0.4, || false);
+            stopped
+        }
     });
-    // The window's close: the view, then the tunnel.
+    if let Some(stopped) = &stopped {
+        assert!(stopped.is_stopped(), "stopped at the close");
+    }
+    let start = Instant::now();
     view.page.close();
     assert!(view.log().contains(&Glue::Sealed), "sealed as it closed");
-    drop(tunnel);
+    close_tunnel(tunnel);
+    let took = start.elapsed();
     let rebound = Http::bind(port);
+    let left = stopped.as_ref().is_some_and(|stopped| alive(stopped.pid));
+    // Continued, if it is still there.
+    drop(stopped);
     spin(3.0, || false);
     println!(
-        "closing: after the window's close, at the rebound port: {} connections {:?}",
+        "closing: the port free {:.1} ms after the close began; at the rebound port: {} \
+         connections {:?}; the stopped process still there: {left}",
+        took.as_secs_f64() * 1000.0,
         rebound.accepted(),
         rebound.log()
     );
     assert_eq!(rebound.accepted(), 0, "{:?}", rebound.log());
+    assert!(!left, "the stopped process outlived the port");
+    UNLISTED.with(|u| u.set(false));
+    assert_eq!(
+        listed().as_deref(),
+        Some(&[][..]),
+        "no process of WebKit's is left, none was started again"
+    );
+}
+
+/// A held view's close with another view open in the same process (the test's own case: sopen has
+/// one view in a run that shows a page from a session).
+fn closing_beside(mtm: MainThreadMarker) {
+    let rig = Rig::new(mtm);
+    let engine = WebKit::start(mtm);
+    let site = Site::with(&[("/index.html", "text/html", QUADRANTS.as_bytes())]);
+    let mut other = rig.page(&engine, &site, false);
+    other.show(&rig, rig.full());
+    let index = other.host.url("index.html");
+    other.page.load(&index);
+    other.until("the other page finished", |e| e.contains(&Event::Finished));
+    let theirs = web_and_network(&other.web());
+    let Tunnelled {
+        tunnel,
+        port,
+        mut view,
+    } = Tunnelled::open(&rig, &engine);
+    let (web, network) = web_and_network(&view.web());
+    assert!(web != theirs.0, "a web process of its own");
+    assert_eq!(network, theirs.1, "the network process is every view's");
+    let (read, session) = crate::spawn::pipe().unwrap();
+    tunnel.watch_session(std::fs::File::from(read)).unwrap();
+    // Past the wait's bound: the port as another program finds it, then the session's end.
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(HELD_WAIT + Duration::from_secs(1));
+        let bound = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        let mut got = vec![];
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut c| {
+            c.set_read_timeout(Some(Duration::from_secs(10)))?;
+            c.read_to_end(&mut got)
+        });
+        drop(session);
+        (bound, refused.map_err(|e| e.kind()), got)
+    });
+    let start = Instant::now();
+    view.page.close();
+    // A quit's wait, inside the window's own callback: the main loop is not turned there, the
+    // window left as it is.
+    let gone = crate::gui::web::held_gone(Duration::from_millis(50), false);
+    assert!(!gone, "gone, with the network process there");
+    assert!(rig.window.isVisible());
+    close_tunnel(tunnel);
+    let took = start.elapsed();
+    let (bound, refused, got) = later.join().unwrap();
+    println!("closing: beside another view the port was kept {took:?}");
+    assert!(
+        !bound,
+        "the port was free while WebKit's processes were there"
+    );
+    // Accepted and reset, the connect itself or the read after it seeing that.
+    let reset = std::io::ErrorKind::ConnectionReset;
+    assert!(
+        refused == Ok(0) || refused == Err(reset),
+        "the port refuses: {refused:?}"
+    );
+    assert!(got.is_empty(), "nothing sent back: {got:?}");
+    assert!(took > HELD_WAIT, "{took:?}");
+    assert!(!rig.window.isVisible(), "ordered out before the wait");
+    assert!(!alive(web), "the held view's web process is gone");
+    assert_eq!(web_and_network(&other.web()), theirs, "the other view's");
+    assert!(alive(theirs.0) && alive(theirs.1));
+    // The other view goes on: it loads its page again.
+    let before = other.count(&Event::Finished);
+    other.page.reload();
+    other.until("the other page loaded again", |e| {
+        e.iter().filter(|e| **e == Event::Finished).count() > before
+    });
+    assert_eq!(other.count(&Event::ProcessEnded), 0);
+    other.page.close();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2053,6 +2257,7 @@ struct Stopped {
 
 impl Stopped {
     fn new(pid: i32, stall: Duration) -> Self {
+        println!("{STOPPED}{pid}");
         // SAFETY: a signal to the scenario's own web process.
         let sent = unsafe { libc::kill(pid, libc::SIGSTOP) };
         assert_eq!(sent, 0, "SIGSTOP: {}", std::io::Error::last_os_error());
@@ -2076,6 +2281,15 @@ impl Stopped {
             pid,
             thread: Some(thread),
         }
+    }
+
+    /// Whether the process is stopped now, as `ps` says it.
+    fn is_stopped(&self) -> bool {
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", &self.pid.to_string()])
+            .output()
+            .unwrap();
+        ps.stdout.trim_ascii_start().starts_with(b"T")
     }
 
     /// When the thread continued the process, if it was still there then (the stop held it).

@@ -251,14 +251,21 @@ impl Tunnel {
             .collect()
     }
 
-    /// Closes the tunnel (the window's close; its view sealed first): the listener refuses at
-    /// once, the relays end ([`Shared::end_relays`], if the session's end has not ended them
-    /// already) — the port still the tunnel's while they do — and the listener goes last: the
-    /// accept loop sees the stop within [`TICK`], from its capacity wait too.
-    pub fn close(&mut self) {
+    /// The first half of [`Tunnel::close`]: the listener refuses at once and the relays end
+    /// ([`Shared::end_relays`], if the session's end has not ended them already); the port stays
+    /// the tunnel's until the close — while WebKit's processes of the closed window go
+    /// (`gui::web::address::close_tunnel`).
+    pub fn refuse(&self) {
         self.shared.refuse.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
         self.shared.end_relays();
+    }
+
+    /// Closes the tunnel (the window's close; its view sealed first): it refuses
+    /// ([`Tunnel::refuse`]) — the port still the tunnel's while its relays end — and the listener
+    /// goes last: the accept loop sees the stop within [`TICK`], from its capacity wait too.
+    pub fn close(&mut self) {
+        self.refuse();
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
         if let Some(accept) = self.accept.take() {

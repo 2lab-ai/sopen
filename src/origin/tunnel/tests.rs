@@ -83,13 +83,59 @@ fn always_a_random_dynamic_port() {
     assert!(got >= 49152 && u64::from(got - 49152) < span, "{got}");
 }
 
+/// The tunnel's `port` stays bound (nobody else can take it) and refuses: a connection is
+/// accepted and reset at once, nothing sent back.
+fn refuses(port: u16) {
+    use std::io::Read as _;
+    for _ in 0..3 {
+        let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        refused
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut got = Vec::new();
+        match refused.read_to_end(&mut got) {
+            Ok(_) => assert!(got.is_empty(), "nothing sent back: {got:?}"),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ),
+                "{e:?}"
+            ),
+        }
+    }
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the port stays the tunnel's"
+    );
+}
+
+/// The window closed, its page not gone yet (F-mac-close-race): the tunnel refuses and keeps its
+/// port for as long as it is not dropped, the session still up.
+#[test]
+fn a_closing_tunnel_refuses_and_keeps_its_port() {
+    let tunnel = Tunnel::open(Spec {
+        ssh: "/nonexistent/ssh".into(),
+        connection: vec![],
+        dest: "b".into(),
+        target: "127.0.0.1:9".into(),
+    })
+    .unwrap();
+    let port = tunnel.port();
+    tunnel.refuse();
+    refuses(port);
+    assert!(!tunnel.ended(), "the session is not over");
+    drop(tunnel);
+    let gone = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.kind());
+    assert_eq!(gone.err(), Some(io::ErrorKind::ConnectionRefused));
+}
+
 /// The session's end through [`Tunnel::watch_session`] — a real pipe's end, as `sopen B`'s going
 /// gives it: the window's wake is called, the tunnel says it ended, and its port stays bound
 /// (nobody else can take it) and refuses — a connection accepted and reset at once, nothing
 /// sent back — until the tunnel goes (the window's close), when a connect is refused.
 #[test]
 fn the_sessions_end_keeps_the_port_bound_and_refusing() {
-    use std::io::Read as _;
     let spec = Spec {
         ssh: "/nonexistent/ssh".into(),
         connection: vec![],
@@ -112,27 +158,7 @@ fn the_sessions_end_keeps_the_port_bound_and_refusing() {
     }
     assert!(woken.load(Ordering::SeqCst), "the window was woken");
     assert_eq!(tunnel.said().as_deref(), Some("the session to b has ended"));
-    for _ in 0..3 {
-        let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        refused
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut got = Vec::new();
-        match refused.read_to_end(&mut got) {
-            Ok(_) => assert!(got.is_empty(), "nothing sent back: {got:?}"),
-            Err(e) => assert!(
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-                ),
-                "{e:?}"
-            ),
-        }
-    }
-    assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
-        "the port stays the tunnel's"
-    );
+    refuses(port);
     drop(tunnel);
     // Gone with the window: a connect is refused (a bind is no proof on Linux, where a closed
     // connection's TIME_WAIT can keep the port unbindable a while with no listener on it).
