@@ -1087,3 +1087,62 @@ Message 40 item 9 on a Linux A, shipped as #253 (merge `043ead1`).
 | M40-url-gtk | ✅ done 2026-12-22 | Message 40 item 9 on a Linux A: WebKitGTK's containment built and measured as macOS's was, 16 §6.1 and §7 rewritten for both engines; the installed receipt on the laptop is row F-gtk-laptop | coder |
 | F-ci-macos | ✅ done 2026-12-22 | A merge to main ran `ci.yml` twice on macOS; CI's push trigger for main dropped, Preview's gate is the one run | orchestrator |
 | VM-D0 | ✅ done 2026-12-22 | 08 §13: 04 §2's viewer slots written as the shipped code has them (K-R1 already was) | orchestrator |
+
+## R1 (part 28) — the line between the panels is dragged with the mouse (M40-split), 2026-12-22 to 12-23
+
+Message 40 item 8, first half, shipped as #254 (merge `2d0c068`), with the archive contract (`../18-archives.md`), part 27 and
+F-ci-macos' workflow change.
+
+- **Built**: `browser/split.rs` owns where the line stands: a share of the columns for the panels' two sides and one for the
+  editor's column, none until dragged. The press and the release are read in the shell's input hook before the pass, so no row, bar or
+  keyboard follows them; the left pane's scroll bar keeps its rows of the shared border. Least widths: 27 columns a side, 12 the
+  editor's column. A resize keeps the share, the switch to another machine carries it, an older sopen ignores it. In a terminal the
+  same through SGR reports, beside a hand-off box too. 10 §4, 12 §6.1, 02, 04, 01.
+- **Review**: gpt6-reviewer by reading, opus by running it. opus found that a dialog or a menu opened under the button left the drag going, that
+  tmux sends no release when the button goes up over another pane (the line then followed the wheel), and one test green without the
+  line it claimed; all fixed with tests. gpt6's cost finding was measured and dropped (99,200 bytes a pass, no growth, the time below
+  the noise); its last one, that a window resize should end a drag, was refused: the line follows the pointer until the release.
+- **Gates**: macOS lib 4723 passed / 0 failed and cli 133 before the review round, its modules after it; CI on the PR green on macOS and Ubuntu.
+  The Linux container (Debian 13, as root): clippy clean, and every failure fails on main there too (row F-cut-ffmpeg7 came from
+  that); `gui::hex`' `a_cached_copy_changed_during_an_upload_is_refused_by_the_next_save` once under load, then 3 of 3 alone (F-timing).
+- **Seen on the way**: #254 was merged with two of its seven checks, the macOS clients, still waiting for a runner: the drive's merge
+  script gave up waiting after 75 minutes and took that for green. Preview's gate ran them before the publish; the script now waits.
+- **Deploy**: with #255 (the macOS builds on GitHub's Intel runner) and #256, `preview-2026-12-23-1515-bd6787abc74b`, installed on the Mac; the laptop is
+  offline. `b6c199f`'s own preview was never published: its macOS gate met F-mac-close-race again.
+- **Receipt**: the installed build with a scripted drag of the window's middle (`SOPEN_KEYS='Home,drag:-160/0'`, `200/0`, `-500/0`). Before
+  (`043ead1d809d`): the panels' pixels the same in all four shots. After: the line 20 columns to the left, 25 to the right, and at 27 columns, the
+  lists laid out anew in each.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-split | ✅ done 2026-12-23 | Message 40 item 8, first half: the line between the two panels, and the editor's column line, dragged to resize them, kept for the run — the window and a terminal that reports the mouse; 02/10/12/04 rows | coder |
+
+## R1 (part 29) — nothing of a closed page reaches the freed port on macOS (F-mac-close-race), and an edited video keeps its last frame (F-cut-ffmpeg7), 2026-12-23
+
+Two defects found on the way to M40-split's ship, shipped together as #256 (merge `bd6787a`).
+
+- **F-mac-close-race.** Preview's macOS gate for `043ead1` saw one GET of a closed page at the port after the tunnel had let it go. Cause: the seal
+  is a message to WebKit's own processes, and a busy one first carries out what it was already asked. Red without load, by stopping one of
+  them at the close and continuing it once the port was taken again: 2–8 requests in 5 of 5 runs each for the network and the web
+  process. **Built**: the held view's close ends WebKit's processes (SIGKILL, each pid only while its executable is a WebKit helper's), and
+  the port goes once they are gone; 16 §6.1. Green 20 of 20 each; the processes are gone 2–7 ms later.
+- **Review.** gpt6 by reading: a pid's name checked before the signal, a partial list no proof, no unbounded wait for what WebKit does not name. opus by
+  running it: 60 closes of every kind, 0 requests; no helper of another view or another app touched; five mutations of the change red. Its one
+  objection, a helper WebKit is still starting outlives the port, was met in the documents: such a one has nothing of the page's yet, and waiting for it would cost 5 s at every quick close.
+- **F-cut-ffmpeg7.** With ffmpeg 7.1.6 an edited export played without its last frame, and a render in passes lost one at a boundary: the output had no
+  rate, so the last packet had no duration. `-r <rate>` on the output, final and lossless. 10 of 96 tests red before, 96 of 96 green after,
+  on 7.1.6 (built from the signed source) and on 9.1.
+- **Gates**: CI on the PR green on macOS and Ubuntu, 7 of 7 (its first macOS run showed three tests that took the window's wake for
+  granted with the session's end: fixed); the whole macOS lib locally 4732 passed / 7 failed under load, none in the changed files, all green alone (F-timing); cli 133
+- **Deploy and receipt**: `preview-2026-12-23-1515-bd6787abc74b`, installed on the Mac. A page that polls ten times a second, opened from a session to a private
+  sshd: shown, session exit 0, the child's log `WebKit's processes ended: [three pids]` and `are gone`, no WebKit helper and nothing of sopen's left.
+  The last frame's receipt is the tests' on ffmpeg 7.1.6: the Mac has 9.1.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| F-mac-close-race | ✅ done 2026-12-23 | A product race: on macOS one of a held page's requests could reach the tunnel's port after the window had closed and the port was free (#251's, in every preview from 97a44fb) | coder |
+| F-cut-ffmpeg7 | ✅ done 2026-12-23 | With ffmpeg 7.1.6 an edited video's export lost its last frame when played, and a render in passes one frame at a pass boundary | coder |
