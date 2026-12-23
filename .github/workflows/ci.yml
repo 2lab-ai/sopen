@@ -192,8 +192,8 @@ jobs:
               && ldd /usr/local/bin/sopen && sopen --version'
 
   # The client `sopen B` puts on B (.prd/16-sopen-ssh.md §5): built, linted and tested for B's four
-  # platforms. `gate-clients-*`: preview.yml and release.yml run this gate and their own `clients`
-  # job in one run, and artifact names are unique in a run.
+  # platforms. `gate-clients-*`: release.yml runs this gate and its own `clients` job in one
+  # run, and artifact names are unique in a run. preview.yml's gate leaves them out (its note).
   clients:
     if: ${{ !inputs.skip-clients }}
     uses: ./.github/workflows/clients.yml
