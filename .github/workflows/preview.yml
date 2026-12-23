@@ -67,11 +67,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Built on the Intel runner, both: clients.yml's note.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             name: sopen-macos-aarch64
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             name: sopen-macos-x86_64
           # Linux binaries link the runner's glibc: build on 22.04 (glibc 2.35) so they
           # also run on older distributions than the newest runner image.
@@ -133,6 +134,10 @@ jobs:
         run: |
           set -euo pipefail
           cp "target/${{ matrix.target }}/release/sopen" "${{ matrix.name }}"
+          # macOS on arm64 kills a binary without a signature at its start: the linker's own is there.
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            codesign --verify --strict "${{ matrix.name }}"
+          fi
           # The app carries its four clients' markers, one each, and its own once: a build without
           # its clients, or one that lost its marker, is never published (each match counted, not
           # each line; a test holds these lines to the code).

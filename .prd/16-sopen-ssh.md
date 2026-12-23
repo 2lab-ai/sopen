@@ -190,7 +190,7 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS â†
   and `stdc++` for the root package) build the app as before; `-p origin-proto -p sopen-remote` reach
   the two crates (AGENTS.md "Gate").
 - CI: a reusable workflow `clients.yml` builds `x86_64`/`aarch64-unknown-linux-musl` (musl-tools; the
-  arm runner) and macOS arm64/x86_64 and tests both crates; an input names its artifacts. ci.yml calls
+  arm runner) and macOS arm64/x86_64 (both on the Intel runner) and tests both crates there; ci.yml's macOS check tests them on arm64; an input names its artifacts. ci.yml calls
   it (artifacts `gate-clients-*`), and one gate lane builds the app with `SOPEN_REMOTE_CLIENTS_DIR` set
   from them, so the embedding compiles on every PR. preview.yml and release.yml also call it as their
   own job `clients` (artifacts `clients-*`), beside their `gate`, and their build jobs have
