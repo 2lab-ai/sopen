@@ -88,7 +88,11 @@ fn always_a_random_dynamic_port() {
 fn refuses(port: u16) {
     use std::io::Read as _;
     for _ in 0..3 {
-        let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut refused = match TcpStream::connect(("127.0.0.1", port)) {
+            // Accepted and reset before the connect returned (a loaded machine).
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+            connected => connected.unwrap(),
+        };
         refused
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

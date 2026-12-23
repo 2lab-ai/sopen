@@ -231,7 +231,7 @@ today's egui windows (the same rect, given by egui) when it has not; WV-F binds 
   a web process (and a network process) per `WebKitWebContext`; every view has its own ephemeral
   context, so its processes are its own. **Contract**: after a view closes, its web content process
   ends (the macOS Networking process may stay for other views; a page from a session's close ends
-  every process of WebKit's in its run, 16 §6.1) and nothing more of that view reaches
+  WebKit's processes in its run, 16 §6.1) and nothing more of that view reaches
   the network; after the address half's input reaches EOF (§7), and after sopen itself dies (SIGKILL
   included), no web or network process of sopen's survives — WV-L1, measured by WV-A and WV-B.
 - **No stored data**: `WKWebsiteDataStore.nonPersistentDataStore`; on Linux the ephemeral context.

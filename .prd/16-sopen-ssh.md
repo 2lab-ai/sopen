@@ -425,7 +425,7 @@ and checked again (A never trusts B's check), its port written; anything else ex
     test takes either outcome; one run found it bindable again a minute later).
 
   **On macOS the close ends WebKit's processes** (F-mac-close-race; `mac::end_processes`,
-  `web::held_gone`, `address::close_tunnel`), and the port goes only once they are gone. The seal
+  `web::held_gone`, `address::close_tunnel`), and the port goes only once those it names are gone. The seal
   is a message to them, and a busy one first carries out what was on its way: requests of the
   closed page, B's paths and queries in them, reached the program that had taken the port (in CI,
   and in 2 of 50 runs on a loaded Mac). Measured on macOS 26.7.1 with one of them stopped
@@ -462,6 +462,12 @@ and checked again (A never trusts B's check), its port written; anything else ex
     and a worker's web process beside the page's), the port goes after the whole 5 s once every
     process that is known has gone: a leak would then need the unnamed one to be busy for longer
     than that (`what_cannot_be_told_costs_the_wait_and_no_more`).
+  - **One WebKit is starting still is not named, and is not waited for.** A close within 150 ms of
+    the first load, or within milliseconds of a helper's crash, left such a process alive with the
+    port free. It has nothing of the page's yet: in 60 closes, those among them, nothing reached
+    the rebound port, with such a process stopped and continued too. Its work would come from a
+    turn of this process's main loop [inferred, not read in WebKit], which turns no more after
+    `close_tunnel`; it ends with this process. Waiting for it would cost 5 s at every quick close.
   - **A process that is known and still there after 5 s keeps the port**: the child stays, its
     window ordered out, refusing, until that one has gone; B's `sopen` returns then. A quit that is
     not the window's close (the Dock's, a logout) waits the same 5 s at most inside macOS's own

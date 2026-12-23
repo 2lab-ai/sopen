@@ -1422,7 +1422,9 @@ fn no_view_open() -> bool {
 /// held up still get out; with both, neither (measured).
 ///
 /// The view's own word and WebKit's list are both asked, and what either names is ended: a list
-/// that lacks one is no proof that it is not there. With a list they count as all of them.
+/// that lacks one is no proof that it is not there. With a list they count as all of them but one
+/// WebKit is starting still, which neither names: it has nothing of the page's yet (measured: in 60
+/// closes, some within 150 ms of the first load or just after a crash, nothing reached the port).
 ///
 /// Nothing of another view's is ended: the network process is every view's, so with one open here
 /// — no run of sopen's that shows a page from a session has one — only the page's own web process

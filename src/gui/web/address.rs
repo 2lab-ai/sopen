@@ -937,7 +937,8 @@ pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
 
 /// The tunnel's end once [`run_held`] has returned, however it did (16 §6.1): it refuses, its
 /// relays end, and its port — which a page still running would reach whoever takes it next — goes
-/// only once nothing of the page is left ([`super::held_gone`]). A process of the engine's that is
+/// only once the engine's processes that may have something of the page's are gone
+/// ([`super::held_gone`]). A process of the engine's that is
 /// known and still there after [`HELD_WAIT`] keeps the port: this process stays, its window gone,
 /// refusing, until that one has gone.
 pub fn close_tunnel(tunnel: Tunnel) {
