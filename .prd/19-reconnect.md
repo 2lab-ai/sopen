@@ -38,7 +38,7 @@ that session becomes the lists' (§3) and the generation goes up. It does not: `
 
 - **A new master.** Every start on that path, `ensure_master`'s for the lists, the previews, the tree, the operations and git too, is made under a
   lock file beside the socket (`flock`), after a check inside it: two starts at once both succeed, and the one that lost stays as a process with a
-  connection of its own that nothing ends (measured, 74 of 88 pairs). Then: when the master there is still the one
+  connection of its own that nothing ends (measured: 79 of 88 pairs started within 150 ms). Then: when the master there is still the one
   that was looked through (`-O check` names its pid), `ssh -O stop`, which lets go of the path and leaves its sessions alone, another run's too (measured:
   a running command finished, an open session still answered, on a silent link as well), never `-O exit`; when another has taken its place meanwhile, that one is looked through instead. Then the start that never asks (`start_unasked`: BatchMode, no askpass), whoever started the browser. Each process has a time
   limit and is killed, with its group, at it: `ssh -G` and `-O` 5 s, a start 35 s (`ConnectTimeout=15` covers the way to the banner; silence after it took 30 s); one over its limit is a failed try.
