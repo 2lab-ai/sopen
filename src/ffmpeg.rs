@@ -1961,6 +1961,12 @@ pub fn edit_args_as(
     };
     if video {
         push(&mut outputs, &["-map", &v_out]);
+        // The graph gives the joined frames their times but the output no rate: ffmpeg 7.1.6 then
+        // writes the last packet with no duration, the track ends a frame early and is played
+        // without that frame (measured; 9.1 writes it whole either way).
+        if let Some(fps) = spec.fps {
+            push(&mut outputs, &["-r", &rate_arg(fps)]);
+        }
     }
     for label in &a_out {
         push(&mut outputs, &["-map", label]);

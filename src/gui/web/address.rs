@@ -45,6 +45,7 @@ use super::{Content, Event, Keyboard, Settings, Unavailable, Web};
 use crate::gui::browser::keys::{self, Mods};
 use crate::gui::cells::{self, Cells, Grid, Pen};
 use crate::gui::{chrome, Hooks, Window};
+use crate::origin::tunnel::Tunnel;
 use crate::url::{self, Url};
 use eframe::egui::{self, Key};
 use std::cell::RefCell;
@@ -926,6 +927,31 @@ pub fn run_held(url: &Url, from: FromSession, hooks: &Hooks) -> anyhow::Result<(
         anyhow::bail!("{why}: a page from a sopen ssh session opens only in sopen's own window");
     }
     ran
+}
+
+/// How long a closed page from a session is waited for ([`super::held_gone`]). Measured on macOS:
+/// WebKit's processes are gone within 7 ms of the view's close. The whole of it is waited only
+/// where WebKit does not name them all — then the port goes ([`close_tunnel`]) — or where the
+/// system holds one of them, which keeps the port.
+pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
+
+/// The tunnel's end once [`run_held`] has returned, however it did (16 §6.1): it refuses, its
+/// relays end, and its port — which a page still running would reach whoever takes it next — goes
+/// only once the engine's processes that may have something of the page's are gone
+/// ([`super::held_gone`]). A process of the engine's that is
+/// known and still there after [`HELD_WAIT`] keeps the port: this process stays, its window gone,
+/// refusing, until that one has gone.
+pub fn close_tunnel(tunnel: Tunnel) {
+    tunnel.refuse();
+    let mut gone = super::held_gone(HELD_WAIT, true);
+    if !gone {
+        crate::debug!("a process of the page's is there still: the tunnel's port is kept");
+    }
+    while !gone {
+        std::thread::sleep(Duration::from_millis(200));
+        gone = super::held_gone(Duration::ZERO, true);
+    }
+    drop(tunnel);
 }
 
 /// Shows `url` in the address window until it is closed (09 §7): with `hold`, HOST's half of a

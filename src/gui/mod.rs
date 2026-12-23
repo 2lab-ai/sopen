@@ -2496,6 +2496,12 @@ impl<W: Window> eframe::App for Shell<W> {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(key) = self.web {
             web::teardown_window(key);
+            // Not the window's close: a quit from outside (the Dock's, a logout), after which
+            // macOS ends this process, a tunnel's port with it. No close after this one waits
+            // for a page from a session to be gone ([`web::address::close_tunnel`]).
+            if !self.closed.load(Ordering::SeqCst) {
+                web::held_gone(web::address::HELD_WAIT, false);
+            }
         }
     }
 

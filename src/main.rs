@@ -520,8 +520,10 @@ fn from_origin_address(dest: &str, dirs: &Dirs) -> Result<u8> {
         address.shown(),
         tunnel.port()
     );
-    address::run_held(&url, from, &gui::Hooks::from_env()?)?;
-    drop(tunnel);
+    let hooks = gui::Hooks::from_env()?;
+    let ran = address::run_held(&url, from, &hooks);
+    address::close_tunnel(tunnel);
+    ran?;
     Ok(0)
 }
 

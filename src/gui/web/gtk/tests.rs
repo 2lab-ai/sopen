@@ -3335,7 +3335,11 @@ fn m40_url_a_sealed_view_loads_nothing() {
     // The session ends: `sopen B`'s pipe.
     drop(write);
     assert!(spin(30.0, || tunnel.ended()), "the session's end");
-    assert!(woken.load(Ordering::SeqCst), "the window was woken");
+    // The tunnel says it ended, then wakes the window: its thread may be between the two.
+    assert!(
+        spin(30.0, || woken.load(Ordering::SeqCst)),
+        "the window was woken"
+    );
     assert!(
         spin(30.0, || tunnel.relays().is_empty()),
         "the relays ended"
