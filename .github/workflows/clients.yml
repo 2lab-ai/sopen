@@ -34,15 +34,17 @@ jobs:
             os: ubuntu-22.04-arm
             name: linux-aarch64
             test: true
+          # Both macOS clients on the Intel runner: on 2026-12-23 it was there for 24 of 25 jobs, the
+          # arm64 one for 24 of 87. The arm64 client is built here, not run; ci.yml's macOS check,
+          # which needs the arm64 runner anyway, lints and tests its crates on it.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             name: macos-aarch64
-            test: true
-          # Built on the arm64 runner, as preview.yml's x86_64 macOS app: built, not run.
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            name: macos-x86_64
             test: false
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            name: macos-x86_64
+            test: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -105,6 +107,10 @@ jobs:
           if LC_ALL=C grep -qF 'sopen-app: the sopen application itself, a real sopen to its remote clients' "$bin"; then
             echo "::error::the client holds the app's marker"
             exit 1
+          fi
+          # macOS on arm64 kills a binary without a signature at its start: the linker's own is there.
+          if [ "${{ runner.os }}" = macOS ]; then
+            if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then codesign --verify --strict "$bin"; fi
           fi
           cp "$bin" "client-${{ matrix.name }}"
 
