@@ -9,7 +9,7 @@ place they were, and what was on the screen stayed there meanwhile, with one lin
 
 ## 1. Today (read at `b6c199f`)
 
-- Everything on a host goes over sopen's one ssh master (`<state>/cm-%C`, ControlPersist 60 s, keepalive 3 × 10 s). `ssh -O check` asks the
+- Everything on a host goes over sopen's one ssh master (`<state>/cm-%C`, ControlPersist 60 s, keepalive 3 × 10 s: it ends 31–40 s after the link went silent). `ssh -O check` asks the
   local process alone, so a master whose link is dead is used again until its keepalive ends it.
 - A listing, a preview's preparation, a Save's first look and git's reads connect once more when they fail. A stream does when it is read
   again. The tree, a page view and a running file operation never do. An idle list notices nothing.
@@ -22,31 +22,43 @@ nor for `--from-origin`, where the session's end is final (16 §6). It is `Up`, 
 
 **It looks again** when, and only when:
 
-1. the master's control socket is gone (a `stat` of the path every 2 s: the list's own session keeps a living master there);
+1. the master's control socket is gone, or is another one than the lists' session was made over (a `stat` of the path every 2 s: device,
+   inode and ctime; another run's new master leaves the path empty for 0.14 s at most). The lists' session keeps a living master there, and the
+   master asks the host itself: 31–40 s after a link went silent it ends, and its socket goes. A shorter silence needs nothing, TCP
+   carries on (25 s measured);
 2. this machine's addresses changed (`getifaddrs`, every 2 s: the set of up, non-loopback addresses; link-local ones left out);
 3. the wall clock ran ahead of the monotonic one by over 10 s between two looks: the machine slept (`Instant` stops in sleep on both systems);
 4. somebody on this host reports a request that ended without the server's answer (§4), or git a lost or timed-out read.
 
-Nothing is asked of the network while none of these happens: a probe would keep the master up for good (16 §6.1).
+While none of these happens no process and no session is started; the master's own keepalive alone passes (80 bytes every 10 s, as today).
 
-**The look** is a new SFTP session over the master, 5 s at most. It works: `Up`, and that session becomes the lists' (§3) if theirs was
-reported lost. It does not: `Down`, and at once:
+**The look** is a new SFTP session over the master that is there, 5 s at most, its client killed at that (`ensure_master` is not in its way; with no
+socket there is nothing to look through). It works: `Up`, and when it went over another master than the lists', or theirs was reported lost,
+that session becomes the lists' (§3) and the generation goes up. It does not: `Down`, and at once:
 
-- **A new master.** Under a lock file beside the socket (`flock`; two sopen runs on one host, one start): when the master there is still the one
-  that was looked through (`-O check` names its pid), `ssh -O stop`, which lets go of the socket and leaves its sessions to end by
-  themselves, never `-O exit`; when another has taken its place meanwhile, that one is looked through instead. Then the start that never asks (`start_unasked`: BatchMode, no askpass), whoever started the browser. Every one of these
-  processes has a time limit.
-- **Tries**: at once, then after 1, 2, 4, 8 and every 15 s; after five minutes every 60 s. An address change or a wake: at once, the count from the start.
-- **ssh refused for want of an answer** (a password, a passphrase, an unknown host key): `NeedsLogin`, no more tries by itself but on 2 and
-  3. A key that lists goes the way it goes today, where ssh may ask.
+- **A new master.** Every start on that path, `ensure_master`'s for the lists, the previews, the tree, the operations and git too, is made under a
+  lock file beside the socket (`flock`), after a check inside it: two starts at once both succeed, and the one that lost stays as a process with a
+  connection of its own that nothing ends (measured, 74 of 88 pairs). Then: when the master there is still the one
+  that was looked through (`-O check` names its pid), `ssh -O stop`, which lets go of the path and leaves its sessions alone, another run's too (measured:
+  a running command finished, an open session still answered, on a silent link as well), never `-O exit`; when another has taken its place meanwhile, that one is looked through instead. Then the start that never asks (`start_unasked`: BatchMode, no askpass), whoever started the browser. Each process has a time
+  limit and is killed, with its group, at it: `ssh -G` and `-O` 5 s, a start 35 s (`ConnectTimeout=15` covers the way to the banner; silence after it took 30 s); one over its limit is a failed try.
+- **Tries**, each wait counted from the end of the one before: at once, then after 1, 2, 4, 8 and every 15 s; after five minutes every 60 s; after an hour none by itself. An address change, a
+  wake, the window coming to the front or a key that needs the host: at once, the count from the start.
+- **ssh refused for want of an answer** (a password, a passphrase, an unknown host key) or a **changed host key**: `NeedsLogin`, ssh's own words on
+  the status row, no more tries by itself but on 2 and 3. A failed start always exits 255, so its words decide; and with ControlPersist a jump host's
+  words never arrive (`Connection closed by UNKNOWN port 65535` for a password, an unknown key and a closed port alike). When a start says only
+  that, one more run that never asks, `-S none` without ControlPersist and under the same limit, tells why. (`would_have_asked` in
+  `sftp/master.rs` believes the opposite today, and its stand-in test prints a line that ssh does not give there: both change.) The Link itself never asks,
+  whoever started it. Only a key that lists, pressed by the person in front of it, may: the way it goes today (`start_asking`, and not once a TUI has
+  held the terminal).
 
-`Up` after `Down` raises the link's **generation**, and asks the window for a pass. A hidden window catches up in its next pass.
+`Up` after `Down`, or over another master, raises the link's **generation**, and asks the window for a pass. A hidden window catches up in its next pass.
 
 ## 3. What comes back, by itself
 
 | Who | While down | Once up |
 |---|---|---|
-| Lists | rows, bar, selection stay. A listing under way is given up when the link is `Down` (its worker keeps the old connection to itself), so the keys are free | a new connection in the old one's place (the `Arc`, not the lock's inside); both sides list their folder again with the bar and the selection by name and **the top row** kept |
+| Lists | rows, bar, selection stay. A listing under way is given up when the link is `Down`: the panel drops its receiver, so a late answer is never read, and the keys are free at once; the worker ends by its own request's limit, holding the old connection and its lock, which nobody else waits for any more | a new connection in the old one's place (the `Arc`, not the lock's inside); both sides list their folder again with the bar and the selection by name and **the top row** kept; a name that is gone leaves the bar at its row's number |
 | Preview | what it shows stays; a card made of a lost link says so | a failed one is prepared again; a stream in `Failed` is asked once |
 | An open viewer (text, hex, image, video, sound) | the screen stays; the reason on its row | its Source is asked to retry once (06 §5): the same file is `Live` with its cache, another is `Changed` as today; a video's reason goes when its frame comes |
 | Git panel | rows stay | the soft refresh the focus gives (03 §5) |
@@ -74,10 +86,10 @@ connects again on `LinkLost` alone, not on a server's refusal.
 
 | Unit | Owns | Accept |
 |---|---|---|
-| NET-core | §2, §4, the lists, the preview, an open viewer, the git panel | the lists and a text viewer over a real `sshd` behind a proxy that goes silent, is cut, and comes back: no key pressed, the same bar, selection and top row; two browsers on one host start one master; a password host ends in `NeedsLogin` without a prompt; an idle hour asks the network nothing |
+| NET-core | §2, §4, the lists, the preview, an open viewer, the git panel | the lists and a text viewer over a real `sshd` behind a proxy that goes silent, is cut, and comes back: no key pressed, the same bar, selection and top row; two browsers on one path start one master and leave no process without a socket, and the one whose master was replaced lists again; a password host, and one behind a jump host that wants a password, end in `NeedsLogin` without a prompt; an idle hour starts no process and no session, counted; every process over its limit is gone |
 | NET-rest | the tree, the page, the video's and the sound's reasons | each over the same proxy |
 
-**Tests.** The clock, the addresses and the socket's `stat` are given to the `Link` by a trait, so a wake and a change are said, not waited for;
+**Tests.** The clock, the addresses and the socket's `stat` are given to the `Link` by a trait, so a wake and a change are said, not waited for (`Instant` is `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` on Linux, which stand still in sleep; std does not promise it, a comment names them);
 a TCP proxy for `PrivateSshd` (`tests/cli.rs`) that can go silent, be cut and come back, on both systems. **Receipt**: the installed build on a
 throwaway `sshd` behind that proxy, with screenshots before, during and after.
 
