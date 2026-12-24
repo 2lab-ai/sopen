@@ -466,8 +466,8 @@ const RENAMED: char = '→';
 /// wrapped them — every text cut by cells, never half a wide glyph. The pane's bar (while the
 /// keyboard is the pane's) in the active bar's colours when `active`, else the idle bar's; the
 /// scroll bar on the border right of `area`, as the graph's. `viewed` says which files were
-/// opened (`√`). The wheel scrolls the lines by cells; each line is an `interact` rect at its
-/// cells: returns the line clicked, and whether the click is the second of a double click on it
+/// opened (`√`). The wheel and the scroll bar scroll the lines; each line is an `interact` rect at
+/// its cells: returns the line clicked, and whether the click is the second of a double click on it
 /// (the browser's `second_click`: egui alone misses a double click right after a click on another
 /// line); the lines' ids and the pair are the pane's panel's ([`Pane::in_panel`]).
 pub(super) fn draw(
@@ -502,6 +502,8 @@ pub(super) fn draw(
         pane.scroll.visible = visible;
         pane.scroll.wheel(lines, len);
     }
+    let bar = pane.panel.with("sopen-git-pane-scroll-bar");
+    pane.scroll.drag(ui, (grid, area), bar, visible, len);
     pane.scroll.settle(visible, len);
     let range = pane.scroll.range(len);
     let shown = range.start..range.end.min(range.start + usize::from(area.height));

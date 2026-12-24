@@ -238,7 +238,7 @@ bar does not have to move).
 
 | Resource | Budget |
 |---|---|
-| bytes a preview may read from a remote | every remote file is previewed through a stream (06 §13), and reads only what it shows, whatever its size: one 64 KiB block for hex rows; the first block and the 4 MiB index pass for text; for a video or a sound, what `ffprobe` and `ffmpeg` ask of its byte server for the probe and the first frame, or the waveform's first 10 minutes. A remote image in a window previews through a stream in the streamed image window (06 §7.3, M40): its header first, the Exif thumbnail where it has one and the pictures of the bytes so far as they arrive (at 25, 50 and 75 % for JPEG and PNG), read to its end while the bar rests — up to **512 MiB**, the window's own memory line; over it the preview reads its header only and shows its size line, the thumbnail where there is one and `over the preview limit: Enter opens it`, and Enter asks as the window does. In a terminal an image is still read whole before it shows (10 §8, until M40-term), so there an image of over 32 MiB is the card, decided from the stat before anything is read (and from the handle's size when the stream opens) |
+| bytes a preview may read from a remote | every remote file is previewed through a stream (06 §13), and reads only what it shows, whatever its size: one 64 KiB block for hex rows, and for each place their scroll bar is taken to (§4.4); the first block and the 4 MiB index pass for text, whose scroll bar goes over those bytes and fetches at most the block or two after them (§4.4); for a video or a sound, what `ffprobe` and `ffmpeg` ask of its byte server for the probe and the first frame, or the waveform's first 10 minutes. A remote image in a window previews through a stream in the streamed image window (06 §7.3, M40): its header first, the Exif thumbnail where it has one and the pictures of the bytes so far as they arrive (at 25, 50 and 75 % for JPEG and PNG), read to its end while the bar rests — up to **512 MiB**, the window's own memory line; over it the preview reads its header only and shows its size line, the thumbnail where there is one and `over the preview limit: Enter opens it`, and Enter asks as the window does. In a terminal an image is still read whole before it shows (10 §8, until M40-term), so there an image of over 32 MiB is the card, decided from the stat before anything is read (and from the handle's size when the stream opens) |
 | image | **64 megapixels** decoded (≤ 256 MiB of RGBA), checked from the image header before decoding — a remote one in a window then shows its header (size line, thumbnail) and `image is W×H; Enter opens it`, read no further until Enter, where its window reads on; and 64 MiB encoded for an image read whole first (a local one, a terminal's) |
 | text | the index pass stops after the first **4 MiB** of the file; the preview shows those lines and its last row says `preview of the first 4 MiB` |
 | video | `ffprobe` 5 s, then the first frame 5 s; above 8 bits, then the encoder question 5 s — each step its own time |
@@ -415,13 +415,23 @@ bar does not have to move).
     viewer opens its own session on first use. An image's placeholder answers what the server can
     do from the preview connection (asked of it before its stream opened); a viewer that reads on
     through its stream answers yes until its first Save asks (06 §2).
-- **A previewed viewer gets no input.** The requirement: no key, click, drag or wheel changes a
-  previewed viewer; it never holds unsaved changes; dropping it never asks anything or waits for a
-  write; it never takes a key the list needs (so 02 §3.2's keys hold while a preview shows). The
+- **A previewed viewer gets no input but its scroll bar's.** The requirement: no key, click, drag or
+  wheel changes a previewed viewer — but that the scroll bar of a text or of hex rows moves the rows it
+  shows, and nothing else of it (M40-bars, 10 §6: the shell reads a bar's pointer, `gui::scroll_bar`, and
+  the viewer is given none of it); it never holds unsaved changes; dropping it never asks anything or
+  waits for a write; it never takes a key the list needs (so 02 §3.2's keys hold while a preview
+  shows). The
   means: the browser draws the preview inside a child UI that is **disabled** (`ui.disable()`, with
   `disabled_alpha` 1.0 so it is not greyed), and withholds the frame's keyboard, pointer and wheel
   events during its pass. Withholding alone is not enough: egui computes clicks from the pointer
-  state at the start of the frame, and the media window's Play button is clickable.
+  state at the start of the frame, and the media window's Play button is clickable. The list keeps
+  its bar and the keyboard while the preview is scrolled. A preview's bar goes over what the preview
+  reads: of a text, the bytes its index pass read (§4.3), so a stream is asked for nothing past them
+  but the block after them (its reader's margin, 06 §4; two inside a long line of combining
+  letters), by its ↓ either; of hex rows, the file, a stream's place fetched where the thumb rests (06 §7.1). The rows of a stream's text end with the last
+  whole line the pass read; where the line it stopped in is longer than 64 KiB (a minified file), with
+  the last byte it read, that line's rows after the short ones before it. The hand-over keeps the rows
+  where they were scrolled to, the hex cursor on the first of them.
 - **A previewed medium never plays** and opens no audio output.
 - **F4** edits the file in xtools's editor, as from the list (12 §6.2); **Shift+F4** opens it in VS
   Code / Zed (01 A2).
@@ -459,7 +469,8 @@ P1 and the final acceptance run after the text-wrap branch has landed (§4.2).
   no ffmpeg process outlives its preview, and nothing is written to the cache.
 - P5. For each kind (text, image, video, audio, hex), previewed: real clicks (the media window's
   Play button included), drags, the wheel, `C`, `P`, Space, Cmd/Ctrl+V and typing over it → nothing
-  changes in the viewer (its dirty state stays clean), no audio output is opened (a stand-in output
+  changes in the viewer (its dirty state stays clean; the scroll bar of a text or of hex rows moves
+  their rows alone), no audio output is opened (a stand-in output
   counts opens), the list's keys still act, and moving the bar away asks nothing. The preview draws as
   inactive and without bars (screenshot).
 - P6. Press Enter on a previewed remote image → the image window opens at once; the file crossed

@@ -13,7 +13,7 @@ use crate::gui::browser::switch_state;
 use crate::gui::{cells, term};
 
 /// The screen's cells, and how many columns it has.
-fn screen(fx: &Fx) -> (cells::Buffer, u16) {
+pub(super) fn screen(fx: &Fx) -> (cells::Buffer, u16) {
     let ctx = &fx.drv.ctx;
     let size = ctx.content_rect().size();
     let (cols, rows) = ((size.x / 8.0) as u16, (size.y / 16.0) as u16);
@@ -25,7 +25,7 @@ fn screen(fx: &Fx) -> (cells::Buffer, u16) {
 
 /// The column the right frame starts at: the one place on the frames' top row (the screen's
 /// second) where a frame's corner ends and another's begins.
-fn split(fx: &Fx) -> u16 {
+pub(super) fn split(fx: &Fx) -> u16 {
     let (buf, cols) = screen(fx);
     let is = |x: u16, corners: [&str; 2]| corners.contains(&buf[(x, 1)].symbol());
     let at: Vec<u16> = (1..cols)
@@ -38,11 +38,11 @@ fn split(fx: &Fx) -> u16 {
 }
 
 /// The centre of the screen's cell (`x`, `y`), in points.
-fn at(x: u16, y: u16) -> Pos2 {
+pub(super) fn at(x: u16, y: u16) -> Pos2 {
     Pos2::new(f32::from(x) * 8.0 + 4.0, f32::from(y) * 16.0 + 8.0)
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
+pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -52,39 +52,39 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 impl Fx {
-    fn sp_pass(&mut self, events: Vec<Event>) {
+    pub(super) fn sp_pass(&mut self, events: Vec<Event>) {
         self.drv.frame(&mut self.b, events, Modifiers::NONE);
     }
 
     /// The pointer comes to a cell and the button goes down there: two passes.
-    fn sp_press(&mut self, x: u16, y: u16) {
+    pub(super) fn sp_press(&mut self, x: u16, y: u16) {
         self.sp_pass(vec![Event::PointerMoved(at(x, y))]);
         self.sp_pass(vec![button(at(x, y), true)]);
     }
 
-    fn sp_move(&mut self, x: u16, y: u16) {
+    pub(super) fn sp_move(&mut self, x: u16, y: u16) {
         self.sp_pass(vec![Event::PointerMoved(at(x, y))]);
     }
 
-    fn sp_release(&mut self, x: u16, y: u16) {
+    pub(super) fn sp_release(&mut self, x: u16, y: u16) {
         self.sp_pass(vec![button(at(x, y), false)]);
     }
 
     /// A whole drag from cell (`from`, `y`) to column `to`, a pass an event.
-    fn sp_drag(&mut self, from: u16, to: u16, y: u16) {
+    pub(super) fn sp_drag(&mut self, from: u16, to: u16, y: u16) {
         self.sp_press(from, y);
         self.sp_move(to, y);
         self.sp_release(to, y);
     }
 
-    fn sp_sized(&mut self, cols: u16) {
+    pub(super) fn sp_sized(&mut self, cols: u16) {
         self.drv.resize(f32::from(cols) * 8.0, 700.0);
         self.drv.idle(&mut self.b, 3);
         self.settle();
     }
 
     /// F4 on `name`, and the editor open and drawn.
-    fn sp_edit(&mut self, name: &str) {
+    pub(super) fn sp_edit(&mut self, name: &str) {
         self.select(name);
         self.settle();
         self.key(Key::F4);
@@ -94,24 +94,32 @@ impl Fx {
     }
 }
 
-/// What a drag of the line leaves as it was: the active side, each list's bar, scroll and
-/// selection, the git panel's bar, the tree's, who has the keyboard, and that nothing opened.
-fn kept(fx: &Fx) -> String {
+/// What a drag of the line leaves as it was: what one of a scroll bar's does ([`still`]), and
+/// where each list, the git panel and the tree are scrolled to.
+pub(super) fn kept(fx: &Fx) -> String {
+    let b = &fx.b;
+    let tops = b.panels.each_ref().map(|p| p.top);
+    let tree = b.tree.as_ref().map(|t| t.view.top);
+    let git: Vec<_> = (b.git.panels.iter()).map(|p| p.view.bar_place()).collect();
+    format!("{} tops {tops:?} git's {git:?} tree's {tree:?}", still(fx))
+}
+
+/// What a scroll bar's drag leaves as it was: the active side, each list's bar and selection, the
+/// git panel's bar, the tree's, who has the keyboard, the editor's caret and selection, and that
+/// nothing opened.
+pub(super) fn still(fx: &Fx) -> String {
     let b = &fx.b;
     let lists = b.panels.each_ref();
     format!(
-        "active {} lists {:?} git {:?} tree {:?} keyboard {:?} open {:?}",
+        "active {} lists {:?} git {:?} tree {:?} keyboard {:?} editor {:?} open {:?}",
         b.active,
-        lists.map(|p| (p.highlight, p.top, p.selection().len())),
+        lists.map(|p| (p.highlight, p.selection().len())),
         (b.git.panels.iter())
-            .map(|p| p.view.bar_place())
+            .map(|p| p.view.bar_place().0)
             .collect::<Vec<_>>(),
-        b.tree.as_ref().map(|t| (t.view.bar, t.view.top)),
-        (
-            b.git.focus,
-            fx.drv.ctx.memory(|m| m.focused()),
-            b.editing.as_ref().map(|e| e.focus)
-        ),
+        b.tree.as_ref().map(|t| t.view.bar),
+        (b.git.focus, fx.drv.ctx.memory(|m| m.focused())),
+        (b.editing.as_ref()).map(|e| (e.focus, e.view.editor().caret(), e.view.editor().shown())),
         (b.viewer.is_some(), b.opening.is_some(), b.git.wide),
     )
 }

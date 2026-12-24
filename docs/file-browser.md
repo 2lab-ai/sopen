@@ -119,6 +119,7 @@ link (never what it points at); `Esc` stops it between entries.
 | `F10` (or `Alt+F10`) | the directory tree; in it `→` / `←` open and close a folder, `Space` sizes a row now (`Esc` stops that), `⌘R` reads a row again, `Enter` lists the folder in the panel, `Esc` / `F10` close the tree |
 | `⌘R` · `⌘U` · `⌘←` / `⌘→` | re-read · swap the panels · this folder in the left / right panel |
 | `⌘1`…`⌘0`, or a click on the bottom row | `F1`…`F10` (Ctrl on Linux) |
+| a scroll bar, in every list, viewer and preview | `↑` `↓` move a row, the track a page (in a viewer: that place), the thumb drags the rows — in the window and in a terminal; the bar, the selection and the keyboard stay where they are |
 | drag the line between the panels | one side wider, the other narrower (27 columns each at least), in the window and in a terminal; the editor's column has such a line too |
 | `Esc` / `F3` in a viewer | back to the list, the bar where it was |
 | `1` / `2` / `3` in a viewer | the file's own view / its bytes in the hex editor (any file) / the other view: Raw (text unhighlighted) for text, the text of a binary; the title row names them (`1 Text · 2 Hex · 3 Raw`). Where digits are typed (the hex editor being edited, a field), `F9` then the digit |
@@ -147,8 +148,9 @@ between any two characters, never before closing punctuation such as `。` or `�
 to the next stop of four cells. A row starting with a Hebrew or Arabic word still reads left to
 right: its English stays as written, each right-to-left word reads right to left. The file is still read a chunk at a time — a line of hundreds of
 megabytes too, from wherever you are in it. Inside a line longer than the window the status row
-says how far into it you are (`line 7 (12 % of it) of 120`), and the scroll bar goes by bytes; a
-click on it jumps there. A remote file's lines are numbered as far as they have been read (its
+says how far into it you are (`line 7 (12 % of it) of 120`), and the scroll bar goes by bytes: its
+track jumps there, and the text follows its thumb — a remote file's once the thumb rests for a
+moment or is let go. A remote file's lines are numbered as far as they have been read (its
 first 16 MiB in the background); past that the gutter shows byte offsets (`0x…`) until you get
 there.
 

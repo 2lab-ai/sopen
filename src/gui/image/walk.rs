@@ -2663,6 +2663,67 @@ mod tests {
         );
     }
 
+    /// F-discard-journal, through the browser Esc makes of the window: an edit answered Discard
+    /// while its generation is held on the journal's disk. The preview is up meanwhile; once the
+    /// write is let go it settles, with no journal left on disk — and Enter and an edit there are
+    /// kept, that edit alone.
+    #[test]
+    fn a_discard_during_a_write_leaves_nothing_and_the_next_edit_is_kept() {
+        let (tmp, dir) = folder();
+        let cache = tmp.path().join("cache");
+        let (maker, _asked) = folder_maker(&cache);
+        let walk = Walk::local(cache.clone(), Hooks::default()).with_folder(Some(maker));
+        let abs = format!("{dir}/2.png");
+        let Ready::Decoded(parts) = read_local(&abs, &cache) else {
+            panic!("2.png decodes");
+        };
+        let (file, doc) = *parts;
+        let mut image =
+            ImageWindow::new(file, doc, Selection::default(), DEFAULT_BLOCK, Vec::new());
+        let gates = Arc::new(super::super::save_tests::GatedDisk::default());
+        gates.write_held.store(true, SeqCst);
+        let host = {
+            let file = image.file.lock().unwrap();
+            image.keeper = super::super::file::Keeper::at(gates.clone(), &file);
+            file.origin.host().to_string()
+        };
+        let journals = || super::super::edit_tests::journal_dirs_of(&cache, &host, Path::new(&abs));
+        let settle = Box::new(|_| Some(Outcome::default()));
+        let (mut w, _settles) = Walking::new(Box::new(image), abs.clone(), walk, settle);
+        let mut drv = Driver::new(900.0, 600.0);
+        drv.as_shell();
+        drv.until(&mut w, 20, |w| w.ready());
+        until_laid_out(&mut drv, &mut w);
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(2.0), picture.center());
+        drv.drag(&mut w, PointerButton::Primary, a, b);
+        drv.key(&mut w, Key::C, Modifiers::NONE);
+        drv.until(&mut w, 20, |_| gates.write_reached.load(SeqCst));
+        drv.key(&mut w, Key::Escape, Modifiers::NONE);
+        until_labelled(&mut drv, &mut w, "Discard");
+        drv.click_text(&mut w, "Discard");
+        let previewed = |w: &Walking| w.browser.as_ref().is_some_and(|b| b.preview_shown());
+        drv.until(&mut w, 30, previewed);
+        assert!(!w.ready(), "the write is still held");
+        assert_eq!(journals().len(), 1, "on disk until it is in");
+        gates.write_held.store(false, SeqCst);
+        drv.until(&mut w, 30, |w| previewed(w) && w.ready());
+        assert!(journals().is_empty(), "{:?}", journals());
+        drv.key(&mut w, Key::Enter, Modifiers::NONE);
+        drv.until(&mut w, 30, |w| {
+            w.browsing().is_some_and(|(_, _, v)| v) && w.ready()
+        });
+        let picture = *drv.pictures().first().expect("the picture");
+        let (a, b) = (picture.left_top() + Vec2::splat(1.0), picture.center());
+        drv.drag(&mut w, PointerButton::Primary, a, b);
+        drv.key(&mut w, Key::P, Modifiers::NONE);
+        drv.until(&mut w, 20, |w| w.ready());
+        let kept = journals();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let current = super::super::edit_tests::current(&kept[0]);
+        assert_eq!(super::super::edit_tests::words(&current), ["pixelize"]);
+    }
+
     /// M40-esc, Esc's close prompt answered Save on a remote image read whole: once the Save has
     /// landed the window is the browser's preview of the file it saved, and nothing of the file is
     /// read again for it.

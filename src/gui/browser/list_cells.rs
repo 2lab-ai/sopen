@@ -5,10 +5,12 @@
 //! a buffer of the side's cells and painted by [`cells::paint`],
 //! a glyph per cell. Every width is a count of cells (unicode-width), so a Hangul name takes
 //! two cells a glyph and a cut never splits one (10 §10, 01 §3a). The pointer stays egui's: each
-//! row is an `interact` rect at its cells, the wheel is read over the side.
+//! row is an `interact` rect at its cells, the wheel is read over the side; the scroll bar's is
+//! [`scroll_bar`]'s.
 
 use super::*;
 use crate::gui::cells::{Buffer, Cells, Pen};
+use crate::gui::scroll_bar;
 
 /// The columns, in cells: Ext, Size, Date and Time; Name takes what is left.
 const EXT: u16 = 5;
@@ -109,6 +111,17 @@ impl Browser {
                 .round()
                 .clamp(0.0, max_top as f32) as usize;
         }
+        // And so does the pointer on their scroll bar, on the right border beside the head and the
+        // rows; the list it is in is not made active. (Only the pointer: a window made taller and
+        // put back shows the rows it did, the bar's among them.)
+        let bar = Cells::new(inner.right(), inner.y, 1, rule - inner.y);
+        let max_top = panel.entries.len().saturating_sub(visible);
+        let id = list_id().with(("bar", i));
+        let was = panel.top.min(max_top);
+        let now = scroll_bar::rows(ui, grid, bar, id, visible, was, max_top);
+        if now != was {
+            panel.top = now;
+        }
         if i == self.active {
             panel.follow(visible);
         }
@@ -158,10 +171,9 @@ impl Browser {
                 clicked = Some((idx, second_click(&resp, pair)));
             }
         }
-        // The scroll bar on the right border, beside the rows; the rule across the frame.
-        let max_top = panel.entries.len().saturating_sub(visible);
+        // The scroll bar; the rule across the frame.
         let at = (max_top > 0).then(|| panel.top as f32 / max_top as f32);
-        cells::scroll_bar(&mut buf, inner.right(), inner.y, rule - inner.y, at);
+        cells::scroll_bar(&mut buf, bar.x, bar.y, bar.height, at);
         cells::rule(&mut buf, side, rule, active);
         // The foot, centred when it fits inside the frame; else without the free space; else
         // the count from the left, its end cut — the count is never lost.

@@ -1,6 +1,7 @@
 //! The hex window as a preview (02 §4.2–§4.4): told it is one (`set_preview(true)`), it shows
 //! its first rows in a single-lined frame, without its toolbar, status row, cursor or
-//! disclosures; no key, typing, click, drag or wheel changes it, and it never takes the keyboard
+//! disclosures; no key, typing, click, drag or wheel changes it but on its scroll bar, which moves
+//! its rows alone (M40-bars), and it never takes the keyboard
 //! (E3: the grid asked for focus on every pass, disabled or not, hex.rs grid); handed over
 //! (`set_preview(false)`), it is the hex window again.
 
@@ -64,9 +65,8 @@ fn state(fx: &Fx) -> String {
     )
 }
 
-/// P5 (hex): typing, the keys the window knows, Cmd/Ctrl+G and F6, clicks on a byte, a drag, the
-/// wheel and the scroll bar change nothing, and the grid never takes the keyboard; dropping it
-/// asks nothing.
+/// P5 (hex): typing, the keys the window knows, Cmd/Ctrl+G and F6, clicks on a byte, a drag and the
+/// wheel change nothing, and the grid never takes the keyboard; dropping it asks nothing.
 #[test]
 fn a_previewed_hex_viewer_takes_no_input_and_never_takes_the_keyboard() {
     let mut fx = previewed();
@@ -104,13 +104,6 @@ fn a_previewed_hex_viewer_takes_no_input_and_never_takes_the_keyboard() {
         Pos2::new(400.0, 300.0),
     );
     fx.drv.wheel(&mut fx.win, Pos2::new(300.0, 250.0), -5.0);
-    // Where the scroll bar is, on the frame's right border.
-    fx.drv.drag(
-        &mut fx.win,
-        PointerButton::Primary,
-        Pos2::new(687.0, 60.0),
-        Pos2::new(687.0, 400.0),
-    );
     fx.drv.idle(&mut fx.win, 2);
     assert_eq!(state(&fx), before, "the preview changed");
     assert!(fx.win.close_requested(), "dropping it asks nothing");
@@ -261,4 +254,54 @@ fn a_previewed_hex_viewer_fits_its_rows_and_draws_no_path_row() {
     let path_row =
         |t: &str| t == path || t.strip_prefix('…').is_some_and(|end| path.ends_with(end));
     assert!(fx.drv.texts().iter().any(|(_, _, t)| path_row(t)), "{path}");
+}
+
+/// M40-bars: a preview's scroll bar, on its frame's right border, is the one thing of it that takes
+/// the mouse: ↑ and ↓ a row, the thumb dragged, the track that place. The rows move and nothing
+/// else does — no byte, no cursor, no keyboard — and dropping it asks nothing. At another width the
+/// same bytes stay at the top, and handed over it is the hex window at them, the cursor there.
+#[test]
+fn m40_bars_a_previewed_hex_viewers_bar_moves_its_rows_alone() {
+    let mut fx = previewed();
+    let top = |fx: &Fx| fx.win.top_row;
+    let still = |fx: &mut Fx| {
+        let was = std::mem::replace(&mut fx.win.top_row, 0);
+        let said = state(fx);
+        fx.win.top_row = was;
+        said
+    };
+    let before = still(&mut fx);
+    // The middle of row `y` of the bar, 0 the ↑'s: 29 rows for the file's 4096.
+    let layers = cells::layers(&fx.drv.ctx);
+    let hit = &cells::find(&layers, "↑")[0];
+    let up = layers[hit.layer].rect(hit.cells).center();
+    let at = |y: u16| up + Vec2::new(0.0, f32::from(y) * chrome::CELL.y);
+    let last = 4096 - fx.win.visible;
+    assert_eq!(fx.win.visible, 29);
+    for (y, want) in [(28, 1), (28, 2), (0, 1), (14, last.div_ceil(2))] {
+        fx.drv.click(&mut fx.win, at(y));
+        assert_eq!(top(&fx), want, "row {y}");
+        assert_eq!(still(&mut fx), before, "row {y}");
+    }
+    fx.drv
+        .drag(&mut fx.win, PointerButton::Primary, at(14), at(27));
+    assert_eq!(top(&fx), last, "the thumb at the end");
+    assert_eq!(still(&mut fx), before);
+    assert!(
+        fx.drv.find_text("65520(FFF0)").is_some(),
+        "the last row's bytes"
+    );
+    assert!(fx.win.close_requested(), "dropping it asks nothing");
+    // A side too narrow for sixteen bytes a row: the bytes at the top stay there.
+    fx.drv
+        .drag(&mut fx.win, PointerButton::Primary, at(27), at(14));
+    let place = top(&fx) * 16;
+    fx.drv.resize(496.0, 500.0);
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!(top(&fx) * 8, place);
+    fx.win.set_preview(false);
+    fx.drv.idle(&mut fx.win, 2);
+    assert_eq!((top(&fx) * 16, fx.win.cursor.at), (place, place));
+    fx.drv.key(&mut fx.win, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!((top(&fx) * 16, fx.win.cursor.at), (place, place + 16));
 }

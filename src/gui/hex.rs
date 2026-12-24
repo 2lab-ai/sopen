@@ -35,7 +35,8 @@
 //! Shift+Tab walking them; Enter or Space presses one, Esc gives the keyboard back to the grid.
 //!
 //! As the file browser's preview (02 §4.2, [`super::Window::set_preview`]) the window shows its
-//! first rows without toolbar, status row or cursor, takes no input and never takes the keyboard.
+//! rows from the first without toolbar, status row or cursor, takes no input but its scroll bar's
+//! (10 §6) and never takes the keyboard.
 //!
 //! A file at a revision (03 §6.3, [`super::Window::set_read_only`]) is shown, moved through and
 //! gone to as any other, but no byte is typed over and no Save, Save copy, Save As or Write in
@@ -50,6 +51,7 @@ use super::cells::{self, Buffer, Cells, Grid, Pen, Position};
 use super::chrome::{self, HEX_KEYS};
 use super::image::{AT_A_REVISION, CANNOT_REPLACE};
 use super::save_as::{self, SaveAs};
+use super::scroll_bar::{self, Track};
 use super::{Hooks, Outcome, Status};
 use crate::journal::{self, Journal, Keep, Schedule};
 use crate::remote::{patch, Fingerprint, HASH_CHECK_MAX};
@@ -1715,8 +1717,6 @@ const EDITS_FULL: &str = "too many changes for one save — save first";
 
 /// A reload is on its way: nothing is edited or saved until it has landed.
 const RELOADING: &str = "reloading…";
-/// How long the scroll bar's thumb rests on a place before it is fetched, in seconds (06 §7.1).
-const THUMB_REST: f64 = 0.1;
 
 /// Closing was asked for while a save runs.
 const CLOSES_AFTER_SAVE: &str = "the window closes when the save is done";
@@ -1933,6 +1933,8 @@ pub(super) struct HexWindow {
     /// Where a save still in flight goes if the window is dropped anyway; its opener waits.
     leftover: Arc<Mutex<Option<Job>>>,
     painted: bool,
+    /// The bytes a row the last pass laid out: a narrow preview's are eight.
+    per: u64,
     /// The grid as last laid out, and how many rows the last pass painted.
     layout: Option<Layout>,
     rows_painted: u64,
@@ -1972,16 +1974,16 @@ pub(super) struct HexWindow {
     /// Cmd/Ctrl+R was pressed and the reload has not landed: nothing is edited or saved. Its
     /// worker waits for the stream (an open and an `fstat` on its connection), not a frame.
     reloading: Option<Receiver<std::result::Result<(), String>>>,
-    /// The first row the scroll bar's thumb last put on top, and since when (the window's
-    /// clock): a place is fetched once the thumb has rested there (06 §7.1).
-    thumb: Option<(u64, f64)>,
+    /// How long the scroll bar's thumb, held, has rested on the first row it put on top: a place
+    /// is fetched once it has rested there (06 §7.1).
+    thumb: scroll_bar::Rest,
     /// The stats line's `first` was marked (06 §11): a frame drew bytes from the stream.
     marked_first: bool,
     /// The screen (its first offset) whose rows are on their way, marked as an `input` (or the
     /// open's own first rows): the frame that shows that screen marks `ready` (or `first`).
     awaiting: Option<u64>,
-    /// A preview in the file browser (02 §4.2): its first rows in a single-lined frame, no
-    /// toolbar, status row, cursor or disclosures, no input of its own, and it never takes the
+    /// A preview in the file browser (02 §4.2): its rows in a single-lined frame, no toolbar,
+    /// status row, cursor or disclosures, no input but its scroll bar's, and it never takes the
     /// keyboard.
     preview: bool,
     /// A file at a revision ([`super::Window::set_read_only`]): a viewer only — nothing is
@@ -2477,6 +2479,7 @@ impl HexWindow {
             close_when_done: false,
             leftover,
             painted: false,
+            per: ROW,
             layout: None,
             rows_painted: 0,
             read_only: None,
@@ -2495,7 +2498,7 @@ impl HexWindow {
             state_patches: VecDeque::new(),
             blocked: None,
             reloading: None,
-            thumb: None,
+            thumb: scroll_bar::Rest::default(),
             marked_first: false,
             awaiting: None,
             preview: false,
@@ -2602,7 +2605,7 @@ impl HexWindow {
     }
 
     /// The frame's one read of the stream (06 §7.1), for the `len` bytes at `off` the screen
-    /// shows; `on_bar` while the button is down on the scroll bar. Then what arrived is used:
+    /// shows; `on_bar` while the button holds the scroll bar's thumb. Then what arrived is used:
     /// `SOPEN_STATE` patches land, a reload that landed is taken, and the stats line's events
     /// are marked.
     fn read_screen(&mut self, ctx: &egui::Context, off: u64, len: u64, on_bar: bool) {
@@ -2615,25 +2618,17 @@ impl HexWindow {
         let failed = matches!(state, crate::stream::State::Failed(_));
         let ask = if on_bar {
             // A place the thumb passes is not fetched: only where it has rested 100 ms, or
-            // where it is let go (the next frame, off the bar).
-            let now = ctx.input(|i| i.time);
-            let since = match self.thumb {
-                Some((row, since)) if row == self.top_row => since,
-                _ => now,
-            };
-            self.thumb = Some((self.top_row, since));
-            let rested = now - since;
-            if rested >= THUMB_REST {
-                Ask::Read
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(THUMB_REST - rested));
-                Ask::Wait
+            // where it is let go.
+            match self.thumb.on(ctx, self.top_row) {
+                true => Ask::Read,
+                false => Ask::Wait,
             }
         } else {
-            self.thumb = None;
+            self.thumb.end();
             // A failed stream is retried by the next key, click or scroll (06 §5), not by a
             // frame the stream itself woke.
-            let input = ctx.input(|i| i.events.iter().any(super::user_input));
+            let input =
+                ctx.input(|i| i.events.iter().any(super::user_input)) || scroll_bar::used(ctx);
             if failed && !input {
                 Ask::Failed
             } else {
@@ -5145,6 +5140,7 @@ impl HexWindow {
         } else {
             ROW
         };
+        self.lay_rows(per);
         // The file's name on the first line, a blank line, then the rows. A preview has no
         // bars: the side's frame names the file.
         let head = if self.preview { 0 } else { 2 };
@@ -5176,15 +5172,15 @@ impl HexWindow {
         let max_top = total.saturating_sub(visible);
         let (cw, row_h) = (chrome::CELL.x, chrome::CELL.y);
 
-        // A preview takes no click, drag or wheel, and never the keyboard (it belongs to the
-        // list beside it, 02 §4.4).
+        // A preview takes no click, drag or wheel but on its scroll bar, and never the keyboard (it
+        // belongs to the list beside it, 02 §4.4).
         let sense = if self.preview {
             Sense::hover()
         } else {
             Sense::click_and_drag()
         };
         let resp = ui.interact(rows_rect, grid_id(), sense);
-        let bar_resp = ui.interact(bar, grid_id().with("bar"), sense);
+        let bar_resp = ui.interact(bar, grid_id().with("bar"), Sense::hover());
         // The grid holds the keyboard (arrows and Tab act on the cursor, not on focus), except
         // while a field (Go to, the read-only path field), a row's control or a question has it.
         if self.prompt || self.dialog_up() {
@@ -5234,15 +5230,17 @@ impl HexWindow {
                 };
             }
         }
-        // The scroll bar: the thumb (a cell, between the arrows) follows the pointer while the
-        // button is down on the bar.
-        if bar_resp.is_pointer_button_down_on() && max_top > 0 {
-            if let Some(at) = bar_resp.interact_pointer_pos() {
-                let room = (bar.height() - 3.0 * row_h).max(1.0);
-                let frac = ((at.y - bar.top() - 1.5 * row_h) / room).clamp(0.0, 1.0);
-                self.top_row = (f64::from(frac) * max_top as f64).round() as u64;
-            }
-        }
+        // The scroll bar (10 §6): ↑ and ↓ a row; the thumb is dragged from where it was pressed,
+        // and the track is that place, the thumb then dragged from there.
+        let on_bar = {
+            let id = grid_id().with("scroll-bar");
+            let at = scroll_bar::share(self.top_row, max_top);
+            let top = &mut self.top_row;
+            scroll_bar::input(ui, &grid, bar_cells, id, Track::Place, at, |ask| {
+                *top = scroll_bar::asked(ask, visible, *top, max_top);
+                scroll_bar::share(*top, max_top).unwrap_or(0.0)
+            })
+        };
 
         let hex_at = rows_cells.x + offset_chars + 1;
         let ascii_at = hex_at + per as u16 * 3 + 2;
@@ -5288,7 +5286,6 @@ impl HexWindow {
         let rows = room.min(total - self.top_row);
         // The frame's one read, now that the rows on screen are known.
         let screen = self.top_row * per;
-        let on_bar = bar_resp.is_pointer_button_down_on();
         self.read_screen(&ctx, screen, (rows * per).min(size - screen), on_bar);
 
         let body = Pen::new(p.text, p.back);
@@ -5371,6 +5368,14 @@ impl HexWindow {
             ascii_x,
         });
         self.painted = true;
+    }
+
+    /// Rows of `per` bytes from now on, the same bytes at the top.
+    fn lay_rows(&mut self, per: u64) {
+        let was = std::mem::replace(&mut self.per, per);
+        if was != per {
+            self.top_row = self.top_row * was / per;
+        }
     }
 
     /// Where the window's questions stand (10 §6): its grid between its top and its own F-key
@@ -5786,7 +5791,7 @@ impl super::Window for HexWindow {
         self.under = self.questions_cover();
         // A report that lands while the button is down waits until it is let go. Its rows sit
         // below the grid: they take rows off its bottom, never move its top or its rows.
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        if !ctx.input(|i| i.pointer.primary_down()) && !scroll_bar::is_held(&ctx) {
             if let Some(next) = self.pending_notices.take() {
                 self.notices = next;
             }
@@ -5881,9 +5886,15 @@ impl super::Window for HexWindow {
         HEX_KEYS
     }
 
-    /// A preview (02 §4.2) shows its first rows without bars or cursor and takes no input or
-    /// focus; `false` (the hand-over) makes it the hex window again, at the same rows.
+    /// A preview (02 §4.2) shows its rows without the window's bars or a cursor and takes no input
+    /// but its scroll bar's, and no focus; `false` (the hand-over) makes it the hex window again,
+    /// at the same rows — the cursor on the first of them once they are not the file's first, so an
+    /// arrow goes on from there.
     fn set_preview(&mut self, on: bool) {
+        if self.preview && !on && self.top_row > 0 {
+            self.lay_rows(ROW);
+            self.cursor.at = (self.top_row * ROW).min(self.doc.size().saturating_sub(1));
+        }
         self.preview = on;
     }
 

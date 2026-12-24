@@ -165,6 +165,12 @@ The journal and §3.1's save reconciliation are **the workstream's reading** of 
     browser the closed viewer stays among what is still writing until then, its claim on the
     cached copy with it, and a switch waiting for it says `waiting for the end of the kept edits
     of <file>…` (10 §7.4).
+  - A window that lives on without its edits — an image's that Esc made the browser's preview of
+    its file (08 §4a), after Discard or Undo — ends its journal the same way, the preview up: the
+    first pass that draws it once the generation still being written is in leaves nothing of the
+    dropped edits on disk (let go before that, it ends as a window that goes). An edit made there
+    (Enter) before that is kept once the old journal is gone, in one of its own — asked to be kept
+    (focus loss), also where the window goes without a question before then.
 - **When it is kept.** On any other ending (a crash, a kill, a power loss). The lock is then free.
   - A scripted run (`SOPEN_SCREENSHOT`, `SOPEN_AUTOSAVE`) keeps nothing when it ends: its edits
     are its `SOPEN_STATE`'s, not the owner's, and would otherwise come back as a recovery row. The
@@ -787,10 +793,11 @@ size rule. Image and media upload their output, as today.
   then starts; a close or leaving the viewer meanwhile waits for it as for a running Save.
   The look for earlier journals runs on a worker too, and no generation is written while it
   is out (it would take a journal being made for an earlier one's). A generation due for a
-  picture that has nothing to keep any more is dropped, not waited for. The journal's removal
-  once nothing is unsaved waits for a generation being written, and a newer edit meanwhile
-  cancels it; Discard's does not. Either one the window leaves waiting as it goes is done off it,
-  and sopen waits for it before it exits (§3 "When it is removed").
+  picture that has nothing to keep any more is dropped, not waited for. The journal's removal,
+  Discard's or once nothing is unsaved, waits for a generation being written; a newer edit
+  meanwhile does not cancel it, and its own generation is written after it. One the window leaves
+  waiting as it goes is done off it, and sopen waits for it before it exits (§3 "When it is
+  removed").
 - **A temp asked about** (§3.1: phase `naming`, or one that no longer equals the record) is
   bound to its journal's record and to the file as it was when asked — its stat and, up to
   256 MiB, its content's SHA-256. The record stays until the question is answered, also when

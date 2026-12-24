@@ -229,7 +229,8 @@ pub(crate) fn on_line(ctx: &egui::Context, pos: Pos2) -> bool {
 /// where it is (and is passed on), and so does what the last pass left over the line — a dialog or
 /// a menu, the key help, which may have had the release — or a screen without it. The pointer
 /// leaving the window does not: it may come back with the button down. Nor does the wheel, which a
-/// trackpad's momentum turns after the press; a terminal's does (`term::Backend::take`).
+/// trackpad's momentum turns after the press; a terminal's does, as the release that never came
+/// (`term::Backend::let_go`).
 pub(crate) fn input_hook(ctx: &egui::Context, events: &mut Vec<Event>) {
     let line = line(ctx);
     let mut drag = drag(ctx)
@@ -303,7 +304,7 @@ pub(crate) fn end_pass(ctx: &egui::Context) {
 }
 
 /// A drag under way is over, its release gone elsewhere: the backend switched
-/// (`gui::gestures_ended`), or a terminal's report says the button is up (`term::Backend::take`).
+/// (`gui::gestures_ended`).
 pub(crate) fn let_go(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
 }

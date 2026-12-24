@@ -23,6 +23,7 @@ pub mod image;
 pub mod media;
 pub mod playback;
 pub mod save_as;
+mod scroll_bar;
 mod select;
 pub mod streamed;
 pub mod switch_host;
@@ -1101,7 +1102,8 @@ pub fn own_keys_with(
 /// backend's context only ([`mark_terminal`]) Alt+1…0 are F1…F10 too and Alt+G is the switch
 /// (10 §9, T7, T33): in a window Option+digit and Option+G type characters on macOS. While the
 /// key help is open, the pointer is its own after the mode button's ([`help::input_hook`]); a
-/// press on the line between two panes is the line's ([`browser::split::input_hook`]). Then,
+/// press on the line between two panes is the line's ([`browser::split::input_hook`]), one on a
+/// scroll bar the bar's ([`scroll_bar::input_hook`]). Then,
 /// while the file browser's viewer is open, its view keys are taken (08 §8, [`route_view_keys`]).
 /// Then [`help::begin_pass`] before the window's pass and [`help::end_pass`] after it, and last the
 /// page views' after-frame step ([`web::after_pass`], 09 §2.2), so that a view under the help or
@@ -1153,6 +1155,7 @@ impl egui::Plugin for FKeyInput {
         {
             self.mode = false;
             browser::split::let_go(ctx);
+            scroll_bar::let_go(ctx);
         }
         // The focus as the last pass left it: what has the typing now, and whether the editor
         // has the keyboard (12 E5).
@@ -1174,6 +1177,7 @@ impl egui::Plugin for FKeyInput {
         );
         help::input_hook(ctx, &mut input.events);
         browser::split::input_hook(ctx, &mut input.events);
+        scroll_bar::input_hook(ctx, &mut input.events);
         // The viewer's view keys (08 §8), once the digits that are F-keys are F-keys.
         route_view_keys(ctx, &mut input.events);
         // This pass's word only: a switch nothing took is not left for a later pass.
@@ -1193,6 +1197,7 @@ impl egui::Plugin for FKeyInput {
         // First: every hook and the window's pass after it lay dialogs out for this pass.
         cells::begin_pass(ui.ctx());
         browser::split::begin_pass(ui.ctx());
+        scroll_bar::begin_pass(ui.ctx());
         help::begin_pass(ui.ctx());
         // Full screen is asked for again by every pass that keeps it ([`full_screen`]).
         ui.ctx()

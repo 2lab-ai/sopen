@@ -16,6 +16,7 @@ mod f_ime_rest;
 mod f_ime_window;
 mod f_tree_viewer_esc;
 mod f_window_refusal;
+mod m40_bars;
 mod m40_split;
 mod page;
 mod pl_loop_list;
@@ -929,7 +930,9 @@ fn a_point_on_the_edge_two_sides_share_is_one_sides() {
 }
 
 /// A press on the edge the git panel on the left shares with the list on the right is the
-/// list's: the keyboard does not go into the git panel (10 §4).
+/// list's: the keyboard does not go into the git panel (10 §4). Nor does it by the panel's last
+/// column, which on this row is its scroll bar's (M40-bars: a bar moves rows and no keyboard; until
+/// then a press there gave it), but by the column before.
 #[test]
 fn a_press_on_the_edge_beside_the_git_panel_is_not_the_git_panels() {
     let Some(git) = crate::git::history::fixture::git() else {
@@ -948,7 +951,9 @@ fn a_press_on_the_edge_beside_the_git_panel_is_not_the_git_panels() {
     g.fx.drv.click(&mut g.fx.b, Pos2::new(496.0, 300.0));
     assert!(!g.fx.b.git.focus, "the edge is the list's");
     g.fx.drv.click(&mut g.fx.b, Pos2::new(495.0, 300.0));
-    assert!(g.fx.b.git.focus, "the git panel's last column is its own");
+    assert!(!g.fx.b.git.focus, "the git panel's scroll bar");
+    g.fx.drv.click(&mut g.fx.b, Pos2::new(487.0, 300.0));
+    assert!(g.fx.b.git.focus, "the column beside it is the panel's");
 }
 
 /// Cells `x..x + w` of row `y` of the central area's grid in points: under the title row (a

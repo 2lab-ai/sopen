@@ -622,15 +622,16 @@ impl Host {
 
     /// The side at cells `side` of `grid` (10 §4): its frame — single-lined, the side does not
     /// have the keyboard — titled with the file, and in it the preview, drawn disabled with this
-    /// pass's input withheld (02 §4.4: no key, click, drag or wheel reaches a previewed viewer), or
-    /// what is known of its preparation. The frame and that line are cells — those `under` a
-    /// dialog of the list's, and under the key help, blanked first (cells.rs: one buffer over
-    /// another) — and a text or hex preview paints its own cells inside them, as an image's does
-    /// in a terminal (TP-kitty). A preview egui still draws (a video, a sound, a page, the info
-    /// card; an image in a window) keeps egui's frame, its line egui's too, until X6: its side is
-    /// egui's whole, one hand-off box in a terminal, never a box in a frame. Which frame
-    /// ([`Frame`]): a ready preview's own; else the last ready one's of the same file (it is
-    /// prepared again); else the file's name's ([`Host::frame_by_name`]).
+    /// pass's input withheld (02 §4.4: no key, click, drag or wheel reaches a previewed viewer; its
+    /// scroll bar's pointer is the shell's to read, `scroll_bar::input_hook`), or what is known of
+    /// its preparation. The frame and that line are cells — those `under` a dialog of the list's,
+    /// and under the key help, blanked first (cells.rs: one buffer over another) — and a text or
+    /// hex preview paints its own cells inside them, as an image's does in a terminal (TP-kitty). A
+    /// preview egui still draws (a video, a sound, a page, the info card; an image in a window)
+    /// keeps egui's frame, its line egui's too, until X6: its side is egui's whole, one hand-off
+    /// box in a terminal, never a box in a frame. Which frame ([`Frame`]): a ready preview's own;
+    /// else the last ready one's of the same file (it is prepared again); else the file's name's
+    /// ([`Host::frame_by_name`]).
     pub fn ui(&mut self, ui: &mut egui::Ui, grid: &Grid, side: Cells, under: &[Cells]) {
         let Some(want) = self.display.clone() else {
             return;

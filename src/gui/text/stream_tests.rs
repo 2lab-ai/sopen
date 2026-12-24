@@ -1397,6 +1397,218 @@ fn a_previews_pass_stops_at_4_mib_and_the_hand_over_goes_on_from_there() {
     );
 }
 
+/// M40-bars: a streamed preview's scroll bar goes over the 4 MiB its pass read (02 §4.3) and no
+/// further — its thumb at the end shows the last lines of those — so nothing past them is fetched
+/// for it but the block after them, the margin of the reader that reads those lines (06 §4); handed
+/// over, the viewer stands at the same row.
+#[test]
+fn m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib() {
+    bounded(
+        "m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib",
+        || {
+            let body = numbered(220_000);
+            let total = body.len() as u64;
+            assert!(total > (5 << 20));
+            let mut net = net(body.as_bytes(), gate());
+            let mut win = net.window("big.log");
+            win.preview_index = Some(4 << 20);
+            Window::set_preview(&mut win, true);
+            let mut drv = Driver::new(800.0, 500.0);
+            run(&mut drv, &mut win, &mut net, "the pass", |w, _| {
+                w.doc.size() >= (4 << 20)
+            });
+            let calm = |drv: &mut Driver, win: &mut TextWindow, net: &mut Net| {
+                for _ in 0..12 {
+                    net.settle();
+                    drv.idle(win, 1);
+                }
+                assert!(win.ready());
+            };
+            calm(&mut drv, &mut win, &mut net);
+            let first = rows(&win)[0].clone();
+            let (_, n) = super::tests::on_bar(&drv, 0);
+            let at = |drv: &Driver, y: u16| super::tests::on_bar(drv, y).0;
+            let ends = |win: &TextWindow| {
+                let page = win.page.as_ref().expect("a page");
+                let last = page.rows.last().expect("a row");
+                last.at + last.start
+            };
+            // A row on, and back; then the thumb to the middle, to the end and to the top.
+            let (up, down) = (at(&drv, 0), at(&drv, n - 1));
+            drv.click(&mut win, down);
+            calm(&mut drv, &mut win, &mut net);
+            assert_ne!(rows(&win)[0], first, "a row on");
+            drv.click(&mut win, up);
+            calm(&mut drv, &mut win, &mut net);
+            assert_eq!(rows(&win)[0], first);
+            let (top, middle, end) = (at(&drv, 1), at(&drv, n / 2), at(&drv, n - 2));
+            drv.move_to(&mut win, top);
+            drv.press(&mut win, egui::PointerButton::Primary);
+            drv.move_to(&mut win, middle);
+            calm(&mut drv, &mut win, &mut net);
+            assert!((1 << 20..3 << 20).contains(&win.top), "{:#x}", win.top);
+            drv.move_to(&mut win, end);
+            drv.release(&mut win, egui::PointerButton::Primary);
+            calm(&mut drv, &mut win, &mut net);
+            let foot = ends(&win);
+            assert!(
+                foot < 4 << 20 && foot > (4 << 20) - 400,
+                "the last row is {foot:#x}"
+            );
+            assert_eq!(rows(&win).len() as u64, win.visible, "a whole page");
+            assert!(says(&drv, "preview of the first 4 MiB"));
+            for _ in 0..3 {
+                drv.click(&mut win, down);
+                calm(&mut drv, &mut win, &mut net);
+                assert_eq!(ends(&win), foot, "↓ at the end");
+            }
+            let past: Vec<_> = (net.reads().into_iter())
+                .filter(|r| r.0 >= 4 << 20)
+                .collect();
+            let margin = (4 << 20, BLOCK as u32);
+            assert!(past.iter().all(|r| *r == margin), "{past:?}");
+            assert!(win.close_requested(), "dropping it asks nothing");
+            // Handed over: the same row at the top, and the bar goes over the whole file.
+            let (row, was) = (win.top, rows(&win)[0].clone());
+            Window::set_preview(&mut win, false);
+            run(&mut drv, &mut win, &mut net, "the rest", |w, _| {
+                w.doc.whole() && w.ready()
+            });
+            assert_eq!((win.top, rows(&win)[0].clone()), (row, was));
+            let end = at(&drv, super::tests::on_bar(&drv, 0).1 - 2);
+            drv.click(&mut win, end);
+            run(&mut drv, &mut win, &mut net, "the end", |w, _| {
+                w.ready() && ends(w) > total - 400
+            });
+        },
+    );
+}
+
+/// A streamed preview whose pass stops inside a line longer than a span — a minified file — after
+/// `head` short lines (a licence, a preamble): its page is full of rows, the long line's after the
+/// short ones; its scroll bar goes over all of the 4 MiB, the rows following it to the last of them;
+/// and past the block after them nothing is asked for, by ↓ either (02 §4.4).
+fn inside_a_long_line(head: usize) {
+    const CAP: u64 = 4 << 20;
+    let mut body: String = (0..head)
+        .map(|k| format!("/* header {k:02} */\n"))
+        .collect();
+    body.extend((0..600_000u32).map(|k| format!("w{k:07}, ")));
+    let mut net = net(body.as_bytes(), gate());
+    let mut win = net.window("bundle.min.txt");
+    win.preview_index = Some(CAP);
+    Window::set_preview(&mut win, true);
+    let mut drv = Driver::new(800.0, 900.0);
+    run(&mut drv, &mut win, &mut net, "the pass", |w, _| {
+        w.doc.size() >= CAP
+    });
+    let calm = |drv: &mut Driver, win: &mut TextWindow, net: &mut Net| {
+        for _ in 0..12 {
+            net.settle();
+            drv.idle(win, 1);
+        }
+        assert!(win.ready());
+        assert_eq!(rows(win).len() as u64, win.visible, "{head}: a full page");
+    };
+    calm(&mut drv, &mut win, &mut net);
+    // Read again after the pass: narrower.
+    drv.resize(720.0, 900.0);
+    calm(&mut drv, &mut win, &mut net);
+    let foot = |win: &TextWindow| {
+        let page = win.page.as_ref().expect("a page");
+        let last = page.rows.last().expect("a row");
+        last.at + last.start
+    };
+    let (first, n) = super::tests::on_bar(&drv, 1);
+    let place = |k: f64| {
+        let track = f64::from(n - 3) * k * f64::from(chrome::CELL.y);
+        first + egui::Vec2::new(0.0, track as f32)
+    };
+    drv.move_to(&mut win, place(0.0));
+    drv.press(&mut win, egui::PointerButton::Primary);
+    for k in [0.25, 0.5, 0.75] {
+        drv.move_to(&mut win, place(k));
+        calm(&mut drv, &mut win, &mut net);
+        let (top, want) = (win.top + win.top_off, (CAP as f64 * k) as u64);
+        assert!(
+            top.abs_diff(want) < SPAN,
+            "{head}, {k}: {top:#x}, {want:#x}"
+        );
+    }
+    drv.move_to(&mut win, place(1.0));
+    calm(&mut drv, &mut win, &mut net);
+    let last = foot(&win);
+    assert!((CAP - 400..CAP).contains(&last), "{head}: {last:#x}");
+    drv.release(&mut win, egui::PointerButton::Primary);
+    calm(&mut drv, &mut win, &mut net);
+    let end = (win.top, win.top_off);
+    let down = super::tests::on_bar(&drv, n - 1).0;
+    for _ in 0..3 {
+        drv.click(&mut win, down);
+        calm(&mut drv, &mut win, &mut net);
+    }
+    assert_eq!((win.top, win.top_off), end, "{head}: ↓ at the end");
+    let past: Vec<_> = (net.reads().into_iter()).filter(|r| r.0 >= CAP).collect();
+    let margin = (CAP, BLOCK as u32);
+    assert!(past.iter().all(|r| *r == margin), "{head}: {past:?}");
+}
+
+/// The short lines fewer than the rows: no row is left blank under them.
+#[test]
+fn m40_bars_a_preview_of_short_lines_and_a_long_one_is_full_of_rows() {
+    bounded("a preview, 34 short lines", || inside_a_long_line(34));
+}
+
+/// One short line, more of them than a page, none: the bar and the rows go together to the end.
+#[test]
+fn m40_bars_a_preview_that_stops_inside_a_long_line_scrolls_to_its_end() {
+    bounded("a preview inside a long line", || {
+        for head in [1, 80, 0] {
+            inside_a_long_line(head);
+        }
+    });
+}
+
+/// A preview scrolled to its end and handed over is no longer at the end once the rest of the file is
+/// indexed: the thumb goes up the track to its rows' place, also where the preview's pass stopped
+/// right after a line's end, so no line on the page grew.
+#[test]
+fn m40_bars_a_preview_handed_over_at_its_end_is_not_at_the_files() {
+    bounded("a preview handed over at its end", || {
+        // Lines of 64 bytes, 5.5 MiB of them: the 4 MiB end with line 65535.
+        let pad = "y".repeat(51);
+        let body: String = (0..90_000).map(|i| format!("{i:011} {pad}\n")).collect();
+        assert_eq!(body.len(), 90_000 * 64);
+        let mut net = net(body.as_bytes(), gate());
+        let mut win = net.window("big.log");
+        win.preview_index = Some(4 << 20);
+        Window::set_preview(&mut win, true);
+        let mut drv = Driver::new(800.0, 500.0);
+        run(&mut drv, &mut win, &mut net, "the preview", |w, _| {
+            w.ready() && w.doc.size() >= (4 << 20)
+        });
+        // (The next pass has its last row, `preview of the first 4 MiB`, and a bar a row shorter.)
+        drv.idle(&mut win, 2);
+        assert!(says(&drv, "preview of the first 4 MiB"));
+        let (_, n) = super::tests::on_bar(&drv, 0);
+        let end = super::tests::on_bar(&drv, n - 2).0;
+        drv.click(&mut win, end);
+        run(&mut drv, &mut win, &mut net, "its end", |w, _| {
+            w.ready()
+                && rows(w)
+                    .last()
+                    .is_some_and(|r| r.starts_with("00000065535 "))
+        });
+        Window::set_preview(&mut win, false);
+        run(&mut drv, &mut win, &mut net, "the rest", |w, _| {
+            w.doc.whole() && w.ready()
+        });
+        drv.idle(&mut win, 2);
+        let at = win.thumb().expect("a thumb");
+        assert!((0.7..0.75).contains(&at), "the thumb at {at}");
+    });
+}
+
 /// 06 §5 through the window (W8a): told it is held without being drawn
 /// (`Window::set_shown(false)`: a browser preview behind a viewer), the text viewer's stream
 /// does not poll — nothing is asked of the remote; shown again, it polls every 2 s.

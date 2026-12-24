@@ -2079,7 +2079,8 @@ fn button(word: &str) -> String {
 /// the column heads; the rows from the newest, each a cell tall, with the bar; then at the foot
 /// the checks that fail and the note (an op's refusal in the error colour, a key's hint dim), a
 /// row each, and `[ Run… ]`, `[ Close ]` and the keys' hint. A click on a row's cells puts the bar
-/// there, the wheel over the rows scrolls them by cells; what a button's click asked is returned.
+/// there, the wheel over the rows and their scroll bar scroll them; what a button's click asked is
+/// returned.
 fn paint(
     ui: &mut egui::Ui,
     grid: &Grid,
@@ -2163,6 +2164,8 @@ fn paint(
         view.scroll.visible = visible;
         view.scroll.wheel(lines, len);
     }
+    let bar = view.part_id("scroll-bar");
+    view.scroll.drag(ui, (grid, list), bar, visible, len);
     view.scroll.settle(visible, len);
     let range = view.scroll.range(len);
     let shown = range.start..range.end.min(range.start + usize::from(list.height));

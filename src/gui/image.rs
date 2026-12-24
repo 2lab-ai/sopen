@@ -2519,9 +2519,11 @@ impl Drop for ImageWindow {
             *self.leftover.lock().unwrap() = Some(job);
         }
         // Discard came while a generation was being written: the journal goes once it is in —
-        // waited for on a thread of its own, which the window's opener waits for.
+        // waited for on a thread of its own, which the window's opener waits for. (Edits made
+        // since are kept unless they were undone; a scripted run's go with it, below.)
         if self.keeper.removing() {
-            if let Some(end) = self.keeper.remove_when_written() {
+            let later = !self.scripted && self.doc.unsaved();
+            if let Some(end) = self.keeper.remove_when_written(later) {
                 self.journal_end.set(end);
             }
         }
@@ -2531,7 +2533,7 @@ impl Drop for ImageWindow {
             && self.at_revision.is_none()
             && self.keeper.settle_writer().pending_save() == Some(false)
         {
-            if let Err(e) = self.keeper.discard() {
+            if let Err(e) = self.keeper.remove() {
                 eprintln!("sopen: {e:#}");
             }
         }
@@ -4422,7 +4424,7 @@ impl ImageWindow {
     /// ([`file::Keeper::remove`]).
     fn discard_edits(&mut self) {
         self.prompt = false;
-        if let Err(e) = self.keeper.discard() {
+        if let Err(e) = self.keeper.remove() {
             eprintln!("sopen: {e:#}");
         }
         self.close_ok = true;
@@ -4436,6 +4438,15 @@ impl super::Window for ImageWindow {
         // picture a region; the toolbar is one row saying where its edits are.
         let terminal = super::in_terminal(&ctx);
         if self.preview {
+            // What was on its way as Esc made the window the browser's preview (M40-esc) comes in
+            // here too: the look for earlier sessions' journals, a Remove it, and the generation
+            // whose end takes the dropped edits' journal with it (07 §3) — the last not for a file
+            // at a revision ([`ImageWindow::keep`]).
+            self.poll_recovery();
+            self.poll_removal();
+            if self.at_revision.is_none() {
+                self.keeper.poll();
+            }
             // The picture alone, fitted (02 §4.2): no keys, clipboard, toolbars, rows or prompt.
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -4756,7 +4767,7 @@ impl super::Window for ImageWindow {
             // without the edits ([`file::Keeper::remove`]). Whatever holds it now: a generation
             // being written is let finish first, off the window, and the window's opener waits
             // for that end ([`file::Keeper::remove_when_written`]).
-            if let Err(e) = self.keeper.discard() {
+            if let Err(e) = self.keeper.remove() {
                 eprintln!("sopen: {e:#}");
             }
             return true;

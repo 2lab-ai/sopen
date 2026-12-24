@@ -410,6 +410,8 @@ pub fn draw(
         view.scroll.visible = visible;
         view.scroll.wheel(lines, len);
     }
+    let bar = view.panel.with("sopen-git-backups-scroll-bar");
+    view.scroll.drag(ui, (grid, list), bar, visible, len);
     view.scroll.settle(visible, len);
     let range = view.scroll.range(len);
     let shown = range.start..range.end.min(range.start + usize::from(list.height));

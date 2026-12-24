@@ -440,10 +440,10 @@ fn copied(bytes: usize) {
 /// field stands there), each row a cell tall — the lanes ([`lanes::rows`]), the labels in their
 /// colours (the label cursor's swapped, 03 §4.4) then `+N` where they stop, the subject, Date,
 /// Author and Commit, cut by cells — the bar, and the scroll bar on the border right of `area`.
-/// Only the rows on screen are drawn; the wheel scrolls them, the bar stays. Each row is an
-/// `interact` rect at its cells: a click puts the bar there, a double click on one row is Enter
-/// (the browser's `second_click`, as the list's and the tree's: egui alone misses a double click
-/// right after a click on another row).
+/// Only the rows on screen are drawn; the wheel and the scroll bar scroll them, the bar stays. Each
+/// row is an `interact` rect at its cells: a click puts the bar there, a double click on one row is
+/// Enter (the browser's `second_click`, as the list's and the tree's: egui alone misses a double
+/// click right after a click on another row).
 pub(super) fn draw(
     ui: &mut egui::Ui,
     grid: &Grid,
@@ -492,6 +492,7 @@ pub(super) fn draw(
         scroll.visible = visible;
         scroll.wheel(lines, len);
     }
+    scroll.drag(ui, (grid, area), list.ids.with("scroll-bar"), visible, len);
     scroll.settle(visible, len);
     let range = scroll.range(len);
     let shown = range.start..range.end.min(range.start + usize::from(area.height));

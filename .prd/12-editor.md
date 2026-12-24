@@ -207,7 +207,7 @@ encodings, and cites Turbo's and PC Tools' meaning of each. This table is the re
 | F10 | Menu |
 | F12 · Alt+G in a terminal | the switch (10 §7) |
 | Ctrl/⌘+Q · Ctrl/⌘+W | sopen's close (§5.3) |
-| a click · a drag · the wheel | the caret (a selection ends) · a selection · scrolling. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there, the line beside it dragged sets its width (§6.1); a tab's name switches to it; the F-key row's slots act |
+| a click · a drag · the wheel, the scroll bar (10 §6) | the caret (a selection ends) · a selection · scrolling, the caret and the selection staying. `[■]` = F3; `[↕]` = the column off or on; a click in the column moves the keyboard there, the line beside it dragged sets its width (§6.1); a tab's name switches to it; the F-key row's slots act |
 
 - **Replace all** (Find's N, with G or not) is one pass and one undo step (ED-ops). The caret goes
   after the last replacement, and a block marker inside the replaced text goes to its start. A

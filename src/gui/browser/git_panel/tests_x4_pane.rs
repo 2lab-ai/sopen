@@ -105,7 +105,7 @@ fn file(letter: char, path: &str, old: Option<&str>, lines: Option<(u64, u64)>) 
 
 /// The merge's details (the fixture's row 1): a Hangul author and message, a committer of its
 /// own, `In` answered, an added file, a renamed one with a Hangul name and a binary one.
-fn merge_details(message: &str) -> Details {
+pub(super) fn merge_details(message: &str) -> Details {
     Details {
         subject: Subject::Row(RowKey::Commit(oid(9))),
         summary: Some(Summary {
@@ -138,7 +138,7 @@ const MERGE_MESSAGE: &str = "Merge branch 'feature'\n\n기능 브랜치를 합�
 const RENAMED: &str = "docs/old.md → docs/새 이름.md";
 
 /// The fixture in a `w`×`h` window, the pane open on the merge with `details`.
-fn with_pane(w: f32, h: f32, details: Details) -> Fx {
+pub(super) fn with_pane(w: f32, h: f32, details: Details) -> Fx {
     let mut fx = Fx::new(w, h, fixture_view());
     fx.press(Key::ArrowDown);
     let asked = fx.press(Key::Enter);

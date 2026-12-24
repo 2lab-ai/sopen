@@ -4882,6 +4882,7 @@ fn a_click_in_the_terminal_lands_only_on_its_cells_control() {
     );
 }
 
+mod bars;
 pub(super) mod draw2;
 pub(super) mod kitty;
 mod questions;

@@ -733,7 +733,7 @@ type Wrote = (u64, Result<PathBuf>);
 
 /// The window's journal (07 §3): made at the first edit, a generation at most [`journal::DELAY`]
 /// after a change ([`Schedule`]) on a worker — pasted pictures are encoded there — or at once,
-/// waited for, at focus loss, at close and before a Save starts ([`Keeper::write_now`]); removed
+/// at focus loss, at close and before a Save starts ([`Keeper::flush`]); removed
 /// once nothing is unsaved, or by Discard. A window that goes without either leaves it for the
 /// next open.
 pub(super) struct Keeper {
@@ -741,13 +741,11 @@ pub(super) struct Keeper {
     slot: Slot,
     /// A generation being written on a worker.
     writing: Option<Receiver<Wrote>>,
-    /// A generation asked for at once while another was being written: written next.
+    /// A generation asked for at once while another was being written: written next (after the
+    /// journal's removal, if that waits too).
     again: Option<Take>,
     /// The journal goes once the generation being written is in (Discard, nothing unsaved).
     remove_after: bool,
-    /// Discard, or the window closing with nothing unsaved: the journal goes, and no later
-    /// generation is written. A removal for nothing unsaved alone is undone by a newer edit.
-    discarding: bool,
     /// Wakes the window when a generation is in.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     schedule: Schedule,
@@ -798,7 +796,6 @@ impl Keeper {
             writing: None,
             again: None,
             remove_after: false,
-            discarding: false,
             wake: None,
             schedule: Schedule::default(),
             dir: None,
@@ -867,32 +864,17 @@ impl Keeper {
         Some(slot.as_ref().is_some_and(|j| j.pending_save().is_some()))
     }
 
-    /// Takes in a worker's outcome, if one came back — then what waited on it: a generation
-    /// asked for meanwhile, or the journal's removal.
+    /// Takes in a worker's outcome, if one came back, and what waited on it ([`Keeper::landed`]).
     pub(super) fn poll(&mut self) {
         let Some(rx) = &self.writing else {
             return;
         };
-        match rx.try_recv() {
-            Ok(wrote) => {
-                self.writing = None;
-                self.landed(wrote);
-            }
+        let wrote = match rx.try_recv() {
+            Ok(wrote) => Some(wrote),
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.writing = None;
-                self.schedule
-                    .failed("the journal's writer stopped".to_string());
-            }
-        }
-        if std::mem::take(&mut self.remove_after) {
-            self.again = None;
-            if let Err(e) = self.remove() {
-                eprintln!("sopen: {e:#}");
-            }
-        } else if let Some(take) = self.again.take() {
-            self.spawn(take);
-        }
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.landed(wrote);
     }
 
     /// The journal goes once the generation being written is in (Discard came meanwhile).
@@ -902,19 +884,28 @@ impl Keeper {
 
     /// The window goes while the journal waits on a generation to be removed (Discard came
     /// during a write): a thread of its own waits for it and removes the journal — or ends its
-    /// edits, a Save's record kept ([`end_journal`]) — so the window's last pass does not. The
-    /// thread is returned for the window's opener to wait for ([`crate::gui::JournalEnd`]). One
-    /// that cannot be started is said: the journal then stays as the write leaves it, for the
-    /// next open.
-    pub(super) fn remove_when_written(&mut self) -> Option<std::thread::JoinHandle<()>> {
+    /// edits, a Save's record kept ([`end_journal`]) — so the window's last pass does not. Then,
+    /// with `later`, it writes the generation asked for since: of edits made after those, which
+    /// nobody discarded. The thread is returned for the window's opener to wait for
+    /// ([`crate::gui::JournalEnd`]). One that cannot be started is said: the journal then stays as
+    /// the write leaves it, for the next open.
+    pub(super) fn remove_when_written(
+        &mut self,
+        later: bool,
+    ) -> Option<std::thread::JoinHandle<()>> {
         let rx = self.writing.take()?;
         self.remove_after = false;
         let (slot, basis) = (self.slot.clone(), self.basis.clone());
+        let again = self.again.take().filter(|_| later);
+        let place = self.place.clone();
         let spawned = std::thread::Builder::new()
             .name("image-journal-discard".into())
             .spawn(move || {
                 let _ = rx.recv();
                 if let Err(e) = end_journal(&slot, basis.as_ref()) {
+                    eprintln!("sopen: {e:#}");
+                }
+                if let Some(Err(e)) = again.map(|take| place.write(&slot, &take)) {
                     eprintln!("sopen: {e:#}");
                 }
             });
@@ -938,45 +929,43 @@ impl Keeper {
     /// Waits for a generation still being written, and what waited on it: only as the window
     /// goes (its last pass is over).
     pub(super) fn settle_writer(&mut self) -> &mut Self {
-        while self.writing.is_some() {
-            self.wait();
-            if std::mem::take(&mut self.remove_after) {
-                self.again = None;
-                let _ = self.remove();
-            } else if let Some(take) = self.again.take() {
-                self.spawn(take);
-            }
+        while let Some(rx) = &self.writing {
+            let wrote = rx.recv().ok();
+            self.landed(wrote);
         }
         self
     }
 
-    /// Waits for a worker still writing.
-    fn wait(&mut self) {
-        if let Some(rx) = self.writing.take() {
-            match rx.recv() {
-                Ok(wrote) => self.landed(wrote),
-                Err(_) => self
-                    .schedule
-                    .failed("the journal's writer stopped".to_string()),
+    /// The generation being written is in (`None`: its worker stopped without an outcome) — then
+    /// what waited on it: the journal's removal, and after that the generation asked for
+    /// meanwhile. One the removal waited on says nothing of the edits made since, whose the
+    /// schedule is by then ([`Keeper::remove`]).
+    fn landed(&mut self, wrote: Option<Wrote>) {
+        self.writing = None;
+        if let Some((_, Ok(dir))) = &wrote {
+            self.dir = Some(dir.clone());
+        }
+        if std::mem::take(&mut self.remove_after) {
+            if let Err(e) = self.end() {
+                eprintln!("sopen: {e:#}");
+            }
+        } else {
+            match wrote {
+                Some((rev, Ok(_))) => self.schedule.kept(rev),
+                Some((_, Err(e))) => self.schedule.failed(format!("{e:#}")),
+                None => {
+                    let why = "the journal's writer stopped".to_string();
+                    self.schedule.failed(why);
+                }
             }
         }
-    }
-
-    fn landed(&mut self, (rev, result): Wrote) {
-        match result {
-            Ok(dir) => {
-                self.dir = Some(dir);
-                self.schedule.kept(rev);
-            }
-            Err(e) => self.schedule.failed(format!("{e:#}")),
+        if let Some(take) = self.again.take() {
+            self.spawn(take);
         }
     }
 
     /// Writes `take` on a worker, unless one is writing already (the next pass looks again).
     pub(super) fn write_later(&mut self, take: Take) {
-        if !self.wanted() {
-            return;
-        }
         if self.writing.is_some() {
             return;
         }
@@ -984,23 +973,10 @@ impl Keeper {
         self.spawn(take);
     }
 
-    /// A newer generation is asked for: none after Discard; a removal waiting only because
-    /// nothing was unsaved is undone (the generation being written stays, and this one follows).
-    fn wanted(&mut self) -> bool {
-        if self.discarding {
-            return false;
-        }
-        self.remove_after = false;
-        true
-    }
-
     /// A generation at once (07 §3: focus loss, close, the start of a Save), written on a
-    /// worker — after the one being written, if any; nothing waits for it on the window's
-    /// thread. [`Keeper::settled`] says when it is in.
+    /// worker — after the one being written, and the removal waiting on that, if any; nothing
+    /// waits for it on the window's thread. [`Keeper::settled`] says when it is in.
     pub(super) fn flush(&mut self, take: Take) {
-        if !self.wanted() {
-            return;
-        }
         self.schedule.taking();
         if self.writing.is_some() {
             self.again = Some(take);
@@ -1036,29 +1012,26 @@ impl Keeper {
         self.schedule.taking();
     }
 
-    /// Discard, or the window closing with nothing unsaved: as [`Keeper::remove`], and nothing
-    /// is written after it.
-    pub(super) fn discard(&mut self) -> Result<()> {
-        self.discarding = true;
-        self.remove()
-    }
-
-    /// Nothing is unsaved, or Discard: the journal goes, and the schedule starts over — once
-    /// the generation being written is in (it is not waited for here: [`Keeper::poll`] removes
-    /// it then, unless a newer generation was asked for meanwhile and this is not a Discard). A
+    /// Nothing is unsaved, or Discard: the journal goes, and the schedule starts over — the
+    /// journal once the generation being written is in (it is not waited for here:
+    /// [`Keeper::landed`] ends it then), the schedule at once: an edit made meanwhile, in a
+    /// window that lives on, is scheduled anew, and kept once the journal is gone. Nothing is
+    /// written for the edits that go: the window asks for none ([`super::ImageWindow::keep`]). A
     /// journal holding the record of a Save whose outcome is unknown keeps the record, without
     /// the edits ([`end_journal`]).
     pub(super) fn remove(&mut self) -> Result<()> {
-        if self.writing.is_some() {
-            self.remove_after = true;
-            self.again = None;
-            return Ok(());
-        }
         self.schedule = Schedule::default();
-        // Removed: a window that lives on keeps its later edits again.
-        self.discarding = false;
-        let stays = end_journal(&self.slot, self.basis.as_ref())?;
-        if !stays {
+        self.again = None;
+        self.remove_after = self.writing.is_some();
+        match self.remove_after {
+            true => Ok(()),
+            false => self.end(),
+        }
+    }
+
+    /// Ends the journal, nothing being written to it.
+    fn end(&mut self) -> Result<()> {
+        if !end_journal(&self.slot, self.basis.as_ref())? {
             self.dir = None;
         }
         Ok(())

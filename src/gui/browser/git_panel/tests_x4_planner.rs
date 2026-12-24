@@ -66,7 +66,7 @@ fn commit(k: u32, author: &str, subject: &str) -> Commit {
 
 /// A range of `n` commits above commit 1 as it is read (every row a pick), the newest first —
 /// commit `n + 1` down to 2: Hangul and Latin subjects and authors.
-fn plain(n: u32) -> Model {
+pub(super) fn plain(n: u32) -> Model {
     let rows = (2..n + 2)
         .rev()
         .map(|k| {
@@ -137,7 +137,7 @@ fn every_verb() -> Model {
 }
 
 /// The fixture's panel with the planner open on `model`, in a `w`×`h` window.
-fn with_planner(w: f32, h: f32, model: Model) -> Fx {
+pub(super) fn with_planner(w: f32, h: f32, model: Model) -> Fx {
     let mut fx = Fx::new(w, h, fixture_view());
     fx.view_mut().set_repo(super::tests_s4::repo());
     fx.view_mut().open_planner(model);

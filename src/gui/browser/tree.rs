@@ -15,7 +15,7 @@ use super::keys::{self, Command, Context, Mods, Step, Trigger};
 use crate::gui::cells::{self, Buffer, Cells, Grid, Pen};
 use crate::gui::chrome::tree::{self as look, LOOK};
 use crate::gui::chrome::{self, FKey};
-use crate::gui::{help, Status};
+use crate::gui::{help, scroll_bar, Status};
 use crate::tree as model;
 use eframe::egui::{self, Color32, Sense};
 use std::time::Duration;
@@ -549,8 +549,9 @@ fn glyph(c: char, wide: bool) -> String {
 /// line's columns right-aligned at the right, the scan's mark in the last cell — the bar, and the
 /// scroll bar on the right border. The cells `under` a dialog of the list's, and under the key
 /// help, are blanked first (cells.rs: one buffer over another). A click puts the bar on a row, a
-/// double click is Enter there and the wheel scrolls the rows, as in the list (`list_cells.rs`):
-/// each row an `interact` rect at its cells; what they ask of the model is returned.
+/// double click is Enter there, and the wheel and the scroll bar scroll the rows, as in the list
+/// (`list_cells.rs`): each row an `interact` rect at its cells; what they ask of the model is
+/// returned.
 pub fn draw(
     ui: &mut egui::Ui,
     grid: &Grid,
@@ -585,6 +586,11 @@ pub fn draw(
         let max_top = view.rows.len().saturating_sub(visible);
         view.top = (view.top as f32 + lines).round().clamp(0.0, max_top as f32) as usize;
     }
+    // And so does the pointer on their scroll bar, on the right border beside them.
+    let bar = Cells::new(inner.right(), inner.y, 1, inner.height);
+    let max_top = view.rows.len().saturating_sub(visible);
+    let id = ui.scope_id().with("sopen-tree-bar");
+    view.top = scroll_bar::rows(ui, grid, bar, id, visible, view.top, max_top);
     view.settle(visible);
     let chars = inner.width as isize;
     let counted = chars >= COUNTED as isize;
@@ -675,11 +681,9 @@ pub fn draw(
             clicked = Some((at, super::second_click(&resp, pair)));
         }
     }
-    // The scroll bar on the right border, beside the rows.
-    let max_top = view.rows.len().saturating_sub(visible);
     let at = (max_top > 0).then(|| view.top as f32 / max_top as f32);
     if inner.height > 0 {
-        cells::scroll_bar(&mut buf, inner.right(), inner.y, inner.height, at);
+        cells::scroll_bar(&mut buf, bar.x, bar.y, bar.height, at);
     }
     // A dialog or the key help over the tree: the cells under it blank first, so a wide glyph
     // half under its edge goes as a terminal erases it.

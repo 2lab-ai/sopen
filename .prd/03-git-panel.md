@@ -353,7 +353,9 @@ dropped unread, and its stream is stopped:
 
 The git panel is a window in the PC Shell look (01 §3a): its frame, its title in the top border,
 heads in the dim colour, rows a cell tall, the highlight bar, the ░ scroll bar on the right border,
-and a foot line. Columns, in character cells:
+and a foot line. The scroll bars — the graph's, a history search's, the details pane's, the command
+log's, the Backups list's, the planner's — take the mouse by 10 §6's rules: the rows move, the bar and
+the keyboard stay, as with the wheel. Columns, in character cells:
 
 | Column | Width | Content |
 |---|---|---|
@@ -480,9 +482,12 @@ above); the result does not depend on anything but the input (run twice, compare
   2.2 MB beyond what sopen had read; how that backlog splits between the ssh channel's window and
   the pipes is an *(estimate)*; G-P3 is the receipt) and waits. "More" reads the next 500 from the same stream, so pages are
   one walk of the history in one order, with no rows repeated or skipped.
-- More is read when the bar comes within one screen of the last loaded row, on ↓ on the last loaded
-  row, or on a click on the paging line (the bar never stands on the paging line itself). The stream
-  ends: `all loaded`.
+- More is read when the bar comes within one screen of the last loaded row, when the rows on screen
+  reach that row (scrolled there by the scroll bar or the wheel, the bar elsewhere), on ↓ on the last
+  loaded row, or on a click on the paging line (the bar never stands on the paging line itself). The
+  stream
+  ends: `all loaded`. The thumb held at the end asks for one page: when it lands the rows stay, the
+  thumb goes up the track, and the drag goes on from there.
 - A refresh that changes refs or HEAD (§5) ends the stream and starts a new one, reading as many
   pages as were loaded; the bar stays on the same commit when it is still there.
 - **Memory grows only with the pages read.** A row stores its hash, its parents (as row indices or

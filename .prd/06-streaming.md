@@ -517,7 +517,8 @@ The owner's 24 GB model file lands here: `.safetensors`, `.gguf` and `.bin` are 
     moves nothing, and one the owner scrolled away from is not pulled back.
 - **Prefetch.** One Interactive reader at the screen, with its margin (§4). Scrolling down grows the
   readahead to 1 MiB.
-- **Jumps.** Cmd/Ctrl+G, Cmd/Ctrl+Home and Cmd/Ctrl+End are jumps. So is a scroll-bar drag, which
+- **Jumps.** Cmd/Ctrl+G, Cmd/Ctrl+Home and Cmd/Ctrl+End are jumps. So is a scroll-bar drag (its track
+  pressed or its thumb dragged, never its ↑ and ↓, a row each: 10 §6), which
   fetches only where the thumb rests: no demand is sent for a position the thumb passes, only after
   it has rested 100 ms or is released. Demand queued for a position passed, and not yet sent, is
   dropped.
@@ -709,8 +710,13 @@ the page and drop the queued keys.
     262144–262169`), else by its bytes (`bytes 0x81FF920F–0x81FF9AF1`).
 - **The scroll bar** is by bytes while the line count is unknown, and by lines once the whole file
   is indexed (wrapped, it is by bytes always, as before: rows cannot be counted without reading
-  every line). A click on it is a jump. While the thumb is dragged only the thumb moves, and the
-  jump is made where it is let go: a place the thumb only passes is not fetched (§11).
+  every line). Its ↑ and ↓ are a row; a press on its track is a jump there, and the thumb is dragged
+  from where it was pressed (10 §6). Over a local file each place the thumb comes to is a jump at
+  once: the text follows it. Over a stream (M40-bars; before it, only where the thumb was let go) the
+  thumb moves alone, and the jump is made where it has rested 100 ms or is let go — §7.1's rule, one
+  code (`scroll_bar::Rest`): a place the thumb only passes is not fetched (§11), and the demand of one
+  it leaves before its rows came is withdrawn where it was not sent yet. A stream's preview has the bar
+  over the bytes its pass reads (02 §4.3).
 - **A jump** (the scroll bar, End, Go to, a place opened at) reads around the target and looks back
   for the line that holds it.
   - **A jump asks once.** It asks for the 64 KiB before the 16 KiB grid point and the 64 KiB after
