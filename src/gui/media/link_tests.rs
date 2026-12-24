@@ -260,6 +260,153 @@ fn nv_a_playback_cut_off_goes_on_from_its_place() {
     });
 }
 
+/// Whether the paused frame's decoder has nothing to do and nothing to say.
+fn idle(w: &MediaWindow) -> bool {
+    let scrub = w.scrub.as_ref().unwrap();
+    let asks = scrub.req.0.lock().unwrap();
+    let running = scrub.running.lock().unwrap().is_some();
+    asks.is_none() && !running && scrub.result.lock().unwrap().frame.is_none()
+}
+
+/// A playback of `path` that the loss of the host has stopped, `held` before the paused frame there
+/// has its answer.
+fn stopped(path: &Path, dir: &Path, held: bool) -> Far {
+    let mut f = far(path, dir);
+    f.until("the first frame", |w| {
+        w.frame_ready() && w.planning.is_none()
+    });
+    f.source.bound_cache(2);
+    f.drv
+        .key(&mut f.win, egui::Key::Space, egui::Modifiers::NONE);
+    f.until("a second of it", |w| w.marks.t > 1.0);
+    f.win.scrub.as_ref().unwrap().gate.on.store(held, SeqCst);
+    // What is cached is no way round the loss.
+    f.source.bound_cache(0);
+    f.cut();
+    f.until("it stopped", |w| w.player.is_none());
+    assert!(f.win.status.text.starts_with("playback stopped: "));
+    f
+}
+
+/// The host is back, and the frame asked for on the new session, before a decode that the loss cut
+/// off has said so — the one of the place the playhead `left`, or of the very place asked for
+/// again: that is the old session's failure still. The frame comes, and no reason stays.
+fn a_late_failure(left: bool) {
+    bounded(240, move |t| {
+        let Some(tools) = tools() else { return };
+        let dir = t.tmp();
+        let path = dir.path().join("v.mp4");
+        minute(&tools, &path);
+        let mut f = stopped(&path, dir.path(), left);
+        let gate = f.win.scrub.as_ref().unwrap().gate.clone();
+        if !left {
+            f.until("its decode's answer", idle);
+            gate.on.store(true, SeqCst);
+            f.click(0.9);
+        }
+        f.until("a decode held", |_| gate.at.load(SeqCst));
+        if left {
+            f.click(0.9);
+        }
+        f.back();
+        f.source.bound_cache(2);
+        f.until("asked again", |w| {
+            w.session().is_some() && w.began_on.frame == w.session()
+        });
+        gate.on.store(false, SeqCst);
+        f.until("the frame there", |w| w.frame_ready() && idle(w));
+        assert_eq!(f.win.status.text, "", "the reason went");
+        assert!(f.win.player.is_none());
+    });
+}
+
+#[test]
+fn nv_a_late_failure_of_the_place_left_is_the_old_sessions() {
+    a_late_failure(true);
+}
+
+#[test]
+fn nv_a_late_failure_of_the_place_asked_again_is_the_old_sessions() {
+    a_late_failure(false);
+}
+
+/// A silent link: a paused frame is not found in its time, on a session that seems live. Once the
+/// host is back it is asked for again, once.
+#[test]
+fn nv_a_frame_not_found_in_its_time_is_asked_again() {
+    bounded(240, |t| {
+        let Some(tools) = tools() else { return };
+        let dir = t.tmp();
+        let path = dir.path().join("v.mp4");
+        minute(&tools, &path);
+        let mut f = far(&path, dir.path());
+        f.until("the first frame", |w| {
+            w.frame_ready() && w.planning.is_none() && idle(w)
+        });
+        f.source.bound_cache(2);
+        let gate = f.win.scrub.as_ref().unwrap().gate.clone();
+        gate.on.store(true, SeqCst);
+        f.click(0.8);
+        f.until("its decode held", |_| gate.at.load(SeqCst));
+        // Its budget's words, in place of the answer it holds.
+        let scrub = f.win.scrub.as_ref().unwrap();
+        let why = "no frame here: finding it took longer than 5 s";
+        let n = scrub.asked.load(SeqCst);
+        assert!(scrub.result.lock().unwrap().give(n, Err(why.into())));
+        gate.on.store(false, SeqCst);
+        f.until("what it said", |w| w.status.text == why && idle(w));
+        // Its picture is not kept, as the decode's that ran out of time is not.
+        f.win.scrub.as_ref().unwrap().cache.lock().unwrap().clear();
+        f.cut();
+        assert_eq!(f.win.status.text, why);
+        f.back();
+        f.until("the frame there", |w| w.frame_ready());
+        assert_eq!(f.win.status.text, "", "what it said went");
+        let asked = f.win.scrub.as_ref().unwrap().asked.load(SeqCst);
+        assert_eq!(asked, n + 1, "once");
+    });
+}
+
+/// The frame where the playback stopped comes while the host is away — its bytes were cached: the
+/// playback is still owed, the row still says why, and it goes on once the host is back. Not from
+/// a place the owner went to meanwhile, whose frame ends it.
+#[test]
+fn nv_a_frame_before_the_return_leaves_the_playback_owed() {
+    bounded(240, |t| {
+        let Some(tools) = tools() else { return };
+        let dir = t.tmp();
+        let path = dir.path().join("v.mp4");
+        minute(&tools, &path);
+        for moved in [false, true] {
+            let mut f = stopped(&path, dir.path(), false);
+            f.until("its decode's answer", idle);
+            if moved {
+                f.click(0.9);
+                f.until("that place's answer", idle);
+            }
+            let (at, key) = f.win.want.unwrap();
+            let rgba = Arc::new(vec![9; f.win.shown_rgba.len()]);
+            let scrub = f.win.scrub.as_ref().unwrap();
+            let n = scrub.asked.fetch_add(1, SeqCst) + 1;
+            let frame = Scrubbed { t: at, key, rgba };
+            assert!(scrub.result.lock().unwrap().give(n, Ok(frame)));
+            f.until("the frame there", |w| w.frame_ready());
+            let said = f.win.status.text.clone();
+            f.back();
+            f.source.bound_cache(2);
+            if moved {
+                f.until("live", |w| w.session().is_some());
+                f.until("nothing", idle);
+                assert!(f.win.player.is_none() && f.win.marks.t == at);
+            } else {
+                f.until("it goes on", |w| w.player.is_some() && w.marks.t > at + 0.3);
+            }
+            assert_eq!(f.win.status.text, "", "moved {moved}: the reason went");
+            assert_eq!(said.is_empty(), moved, "meanwhile: {said}");
+        }
+    });
+}
+
 /// A sound whose waveform was being read: what was drawn stays with the reason over it, and the
 /// rest is read once the host is back, from there on.
 #[test]
@@ -287,5 +434,35 @@ fn nv_a_waveform_cut_off_is_read_on() {
         assert!(of(&f.win, |p| p.error.is_none()));
         let again = f.meter.stream_bytes.load(SeqCst) - received;
         assert!(again < size * 3 / 4, "{again} of {size} read again");
+    });
+}
+
+/// A waveform's decode of the old session that says so only once the host is back: its slot and its
+/// session are its own, so it is read on as one that said it before.
+#[test]
+fn nv_a_waveforms_late_failure_is_read_on() {
+    bounded(240, |t| {
+        let Some(tools) = tools() else { return };
+        let dir = t.tmp();
+        let path = dir.path().join("s.wav");
+        super::fixtures::tone(&tools, &path, 20);
+        let mut f = far(&path, dir.path());
+        let whole = |w: &MediaWindow| {
+            let peaks = w.wave.as_ref().map(|wave| wave.peaks.lock().unwrap());
+            peaks.is_some_and(|p| p.as_ref().is_some_and(|p| p.complete))
+        };
+        f.until("the waveform", whole);
+        f.cut();
+        f.back();
+        f.until("live", |w| w.session() == Some(2));
+        assert_eq!(f.win.began_on.wave, Some(1));
+        {
+            let mut peaks = f.win.wave.as_ref().unwrap().peaks.lock().unwrap();
+            let p = peaks.as_mut().unwrap();
+            (p.complete, p.read) = (false, 10.0);
+            p.error = Some("the session was lost".into());
+        }
+        f.until("read on", whole);
+        assert_eq!(f.win.began_on.wave, Some(2));
     });
 }

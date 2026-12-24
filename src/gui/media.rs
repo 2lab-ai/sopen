@@ -853,6 +853,28 @@ struct Scrubber {
     asked: AtomicU64,
     quit: Arc<AtomicBool>,
     cache: Kept,
+    #[cfg(test)]
+    gate: Arc<ScrubGate>,
+}
+
+/// Tests: while `on`, a decode that has ended waits before it answers, its request still the
+/// running one; `at`: one does.
+#[cfg(test)]
+#[derive(Default)]
+struct ScrubGate {
+    on: AtomicBool,
+    at: AtomicBool,
+}
+
+#[cfg(test)]
+impl ScrubGate {
+    fn pass(&self, quit: &AtomicBool) {
+        while self.on.load(SeqCst) && !quit.load(SeqCst) {
+            self.at.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.at.store(false, SeqCst);
+    }
 }
 
 /// A paused frame: timeline time `t`, source frame `key`.
@@ -872,6 +894,9 @@ struct Reply {
     /// The number of the latest request answered (0: none yet).
     of: u64,
     frame: Option<Result<Scrubbed, String>>,
+    /// The stream's connection ([`Source::session`]) when the last decode answered began: what a
+    /// failure is judged by. The request it answers may be a later one, made on another.
+    began: Option<u64>,
 }
 
 impl Reply {
@@ -883,6 +908,15 @@ impl Reply {
         self.of = n;
         self.frame = Some(frame);
         true
+    }
+
+    /// [`Reply::give`] of a decode that began on the stream's connection `began`.
+    fn give_from(&mut self, began: Option<u64>, n: u64, frame: Result<Scrubbed, String>) -> bool {
+        let given = self.give(n, frame);
+        if given {
+            self.began = began;
+        }
+        given
     }
 
     /// The answer not taken yet.
@@ -938,6 +972,10 @@ impl Scrubber {
         let cache: Kept = Arc::new(Mutex::new(seed.into_iter().collect()));
         let (rq, run, res, q) = (req.clone(), running.clone(), result.clone(), quit.clone());
         let store = cache.clone();
+        #[cfg(test)]
+        let gate = Arc::<ScrubGate>::default();
+        #[cfg(test)]
+        let held = gate.clone();
         let (tools, path, fps) = (media.tools.clone(), media.input.clone(), media.fps.max(1.0));
         let origin = media.origin();
         let last_frame = media.last_frame();
@@ -955,6 +993,7 @@ impl Scrubber {
                 *run.lock().unwrap() = Some(ask);
                 ask.2
             };
+            let began = path.served().and_then(|s| s.source().session());
             // Half a frame early, as Save renders a cut: the frame shown is frame `key` (keys
             // are clamped to the picture's last frame where they are made, [`MediaWindow::
             // frame_at`]). If nothing comes from there and the slot is past the picture's last
@@ -1047,6 +1086,8 @@ impl Scrubber {
                     let from = (at - 2.0).max(0.0);
                     grab(from, slot_end - from, false)
                 });
+                #[cfg(test)]
+                held.pass(&q);
                 // The request it answers: the latest one for this frame (one asked while it ran
                 // took it over). Its picture is kept in the same step, so a request sees this
                 // decode running or its frame kept, never neither.
@@ -1071,7 +1112,7 @@ impl Scrubber {
                     ),
                 })
             };
-            if res.lock().unwrap().give(n, frame) {
+            if res.lock().unwrap().give_from(began, n, frame) {
                 ctx.request_repaint();
             }
         });
@@ -1082,6 +1123,8 @@ impl Scrubber {
             asked: AtomicU64::new(0),
             quit,
             cache,
+            #[cfg(test)]
+            gate,
         })
     }
 
@@ -2185,7 +2228,8 @@ const BEING_KEPT: &str = "this window's edits are being kept: Restore once that 
 const KEEPS_A_SAVE: &str =
     "this window's journal keeps the record of a save whose outcome is unknown: not restored";
 
-/// The stream's connection ([`Source::session`]) each decode of the window last began on.
+/// The stream's connection ([`Source::session`]) each decode of the window last began on; the
+/// paused frame's, once it failed, is that of the decode that did ([`Reply::began`]).
 #[derive(Default)]
 struct BeganOn {
     frame: Option<u64>,
@@ -2219,9 +2263,10 @@ struct MediaWindow {
     linked: bool,
     began_on: BeganOn,
     /// What the status row says of a frame or a playback the loss of the host cut off: gone with
-    /// the next frame.
+    /// the frame, or once the playback goes on.
     lost: Option<String>,
-    /// Where it stopped the playback, which goes on from there.
+    /// Where it stopped the playback, which goes on from there: owed while the playhead stays,
+    /// whether or not the frame there came.
     replay: Option<f64>,
     /// Why the paused frame asked for last could not be had. A picture is shown only with the
     /// place it is of: while this is set none is, and this is said where it would be.
@@ -2808,7 +2853,10 @@ impl MediaWindow {
         self.frame_key = self.key_of_frame(t, key);
         self.term_frame = None;
         self.frame_failed = None;
-        self.unsay_lost();
+        // The frame where the playback stopped is not what the loss cut off: that is still owed.
+        if self.replay != Some(self.marks.t) {
+            self.unsay_lost();
+        }
         #[cfg(test)]
         {
             self.shown_rgba = rgba.to_vec();
@@ -2890,6 +2938,8 @@ impl MediaWindow {
         let Some(source) = self.stream().filter(|_| self.linked) else {
             return;
         };
+        // The playhead moved is the owner's place.
+        self.replay.take_if(|at| *at != self.marks.t);
         let Some(now) = source.session() else {
             // The host is back, and the file is not the one it was: the row says so now.
             let why = source.state().status().filter(|_| !source.lost());
@@ -2917,16 +2967,20 @@ impl MediaWindow {
             self.peaks = (!read.lanes.is_empty()).then_some((read, Some(upto)));
             self.start_wave(ctx);
         }
+        let old = self.began_on.frame != Some(now);
+        if let Some(why) = self.frame_failed.take_if(|_| old && self.player.is_none()) {
+            // Not found in its time on a session that was silent: the host's failure, too.
+            self.lost = Some(why);
+        }
         if self.lost.is_none() || self.player.is_some() {
             return;
         }
-        let at = self.replay.take();
-        if at == Some(self.marks.t) {
+        if self.replay.take().is_some() {
             self.unsay_lost();
             self.play(ctx);
         } else if self.scrub.is_none() {
             self.unsay_lost();
-        } else if self.began_on.frame != Some(now) {
+        } else if old {
             self.seek(ctx, self.marks.t);
         }
     }
@@ -3164,6 +3218,8 @@ impl MediaWindow {
             from = a.min(b);
         }
         let t0 = self.timeline.secs(from);
+        // A playback that was still owed is this one, or none once the owner pauses it.
+        self.replay = None;
         self.began_on.play = self.session();
         let media = &self.media;
         let src = self.play_source(from);
@@ -6910,10 +6966,12 @@ impl super::Window for MediaWindow {
             }
         }
         if self.player.is_none() {
-            let scrubbed = self
-                .scrub
-                .as_ref()
-                .and_then(|s| s.result.lock().unwrap().take());
+            let mut reply = self.scrub.as_ref().map(|s| s.result.lock().unwrap());
+            let scrubbed = reply.as_mut().and_then(|r| r.take());
+            if let (Some(Err(_)), Some(reply)) = (&scrubbed, &reply) {
+                self.began_on.frame = reply.began;
+            }
+            drop(reply);
             match scrubbed {
                 Some(Ok(frame)) => {
                     let rgba = frame.rgba.clone();

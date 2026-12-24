@@ -567,15 +567,13 @@ fn git_back(script: &Script, worker: &mut Worker<Script>) {
 /// A login shell in which a `git log` hangs for good while `hold` is there, and says so with
 /// `<hold>.held`.
 fn hanging_shell(dir: &std::path::Path, hold: &std::path::Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let shell = dir.join("shell");
     let hold = hold.display();
     let script = format!(
         "#!/bin/sh\nif [ -e '{hold}' ]; then case \"$2\" in *[\\ \\']log[\\ \\']*)\n\
          : > '{hold}.held'; exec sleep 600;; esac; fi\nexec /bin/sh \"$@\"\n"
     );
-    std::fs::write(&shell, script).unwrap();
-    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::write_stub(&shell, script);
     shell.to_str().unwrap().into()
 }
 
