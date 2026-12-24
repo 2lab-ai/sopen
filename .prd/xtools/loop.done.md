@@ -1179,3 +1179,22 @@ Shipped together as #257 (merge `1d63cbc`).
 |---|---|---|---|
 | M40-bars | ✅ done 2026-12-24 | Message 40 item 8, second half: every scroll bar moved with the mouse by one shared input (eight take none today: the list, the tree, the graph, details, the log, Backups, the planner, the editor); the text viewer's text follows the thumb; a preview's bar | coder |
 | F-discard-journal | ✅ done 2026-12-24 | A product defect, found from Preview's Ubuntu gate for `bd6787a` (`discard_at_escs_prompt_previews_the_file_as_read`, never ready in 60 s) and proven with a delay in the journal's writer: Esc on an edited image and Discard while its journal is still being written leave the discarded edits on disk while the preview is up, offered again after a crash; and an edit made after Enter on that preview while the old write is out is never kept. `ImageWindow`'s preview pass returns before the writer's answer is taken; `discarding` is never cleared. M40-esc's, in every preview since | coder |
+
+## R1 (part 31) — a lost connection comes back by itself: the link and the lists (NET-core), 2026-12-24
+
+The first of M40-net's three units (message 40 item 1), shipped as #258 (merge `3804e5a`). Contract: `../19-reconnect.md`, changed where the build showed it wrong or silent.
+
+- **Built**: a remote browser keeps a `Link` (`src/remote/link.rs`), a thread that every 2 s looks at this machine's side alone: the ssh master's socket, the addresses, whether it slept, whether a request got no answer. Only
+  when one of them says so it looks at the host, and where that fails starts a new master: at once, then after 1, 2, 4, 8 and every 15 s, every minute after five, none by itself after an hour; it never asks. The lists
+  (`src/gui/browser/link.rs`) come back with their bar, selection and top row. One start at a time for every sopen on a path, by a lock file that the start itself holds. `LinkLost` tells a lost link from a
+  server's refusal; the guesses (`stat /`) are gone. Red first, on scripted worlds and on a private sshd behind a proxy.
+- **Review.** gpt6 by reading, three parts: nothing accepted. opus on a private sshd for two hours, twice: a start that outlived its sopen left two masters and an ssh for good (quit and open again during a
+  try); a server that refuses one session more (`MaxSessions`) had two runs stop each other's masters without end; the retry of a first connect could ask a person twice. Each fixed, its test red first.
+  Nothing of a copy, move, delete, rename, Save or commit cut in the middle was sent twice; an idle link: 0 ssh runs in 6.5 minutes, CPU as main's.
+- **Gates**: CI on the PR 7 of 7 (its fourth attempt: the runners); locally at the hand-back `--test cli` 137/0, the whole macOS lib 4801 passed / 7 failed on time limits at a load of 200 and more, the seven alone 7/7
+  (F-timing); after the last fix the touched modules, 87 and 30 green.
+- **Deploy**: `preview` of `3804e5abc36c`, installed on the Mac; the laptop is offline.
+- **Receipt**, the installed build in a real terminal on a folder of a private sshd. Before (`bd6787abc74b`): cut for 33 s, 20 s after the return no master is there and a file made meanwhile is not listed, nothing is said.
+  After, cut for 33 s and for 68 s: `boxb: no connection, trying again` while down, one master and the new file listed after the return, no key pressed, two logins in all, no process left. In the review's
+  timings: 1.8 s after a cut of 8 s, 8.8 s after 40 s, 1.5 s after a minute of silence.
+- **Not in it**: the preview, an open viewer, the git panel (NET-view), the tree and a page (NET-tree). Known and left: a link with a round trip of 2 s and more may be called down; a first connect while others try waits its turn.
