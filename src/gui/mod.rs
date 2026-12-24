@@ -143,14 +143,19 @@ impl Origin {
     }
 
     /// The file layer, reconnected first when the session died while the window was open.
-    /// The liveness probe is a `stat` of the opened file; the caller's operation runs once.
+    /// The liveness probe is a `stat` of the opened file; the caller's operation runs once. Only a
+    /// request without an answer, or no connection yet, connects (19 §4): a server that refuses
+    /// the `stat` answered, and the operation says what it refuses.
     pub fn fs(&mut self) -> Result<&mut dyn RemoteFs> {
         if let Err(e) = self.fs.stat_opt(&self.abs) {
             let Some(reconnect) = self.reconnect.as_mut() else {
                 return Err(e);
             };
-            crate::debug!("session lost ({e:#}); reconnecting");
-            self.fs = reconnect().context("the connection was lost and could not be reopened")?;
+            if crate::remote::is_link_lost(&e) || crate::remote::is_not_connected(&e) {
+                crate::debug!("session lost ({e:#}); reconnecting");
+                self.fs =
+                    reconnect().context("the connection was lost and could not be reopened")?;
+            }
         }
         Ok(self.fs.as_mut())
     }
@@ -173,7 +178,7 @@ impl Placeholder {
 }
 
 fn not_connected() -> anyhow::Error {
-    anyhow!("not connected yet")
+    anyhow!(crate::remote::NotConnected("not connected yet".into()))
 }
 
 impl RemoteFs for Placeholder {

@@ -1146,3 +1146,36 @@ Two defects found on the way to M40-split's ship, shipped together as #256 (merg
 |---|---|---|---|
 | F-mac-close-race | ✅ done 2026-12-23 | A product race: on macOS one of a held page's requests could reach the tunnel's port after the window had closed and the port was free (#251's, in every preview from 97a44fb) | coder |
 | F-cut-ffmpeg7 | ✅ done 2026-12-23 | With ffmpeg 7.1.6 an edited video's export lost its last frame when played, and a render in passes one frame at a pass boundary | coder |
+
+## R1 (part 30) — every scroll bar moves with the mouse (M40-bars), and a discarded image edit leaves nothing behind (F-discard-journal), 2026-12-24
+
+Shipped together as #257 (merge `1d63cbc`).
+
+- **M40-bars built**: one input, `src/gui/scroll_bar.rs`, for every bar the kit draws but the key help's: the lists, the tree, the git panel's lists, the dialogs, the
+  editor, the text and hex viewers and their previews, in a window and in a terminal alike. It takes a bar's press and release before egui sees them, so only the rows move.
+  The thumb is dragged from where it was pressed; the arrows move a row; the track a page in lists, that place in viewers. A stream's place is fetched where the thumb rests
+  100 ms or is let go. A terminal's release that never comes is given before its next report, for every drag. Red first: 14 tests of the lists, 11 of the viewers and
+  the lost release.
+- **Review.** gpt6 by reading, twice: nothing accepted. opus by driving every bar in a real browser, twice, against main's cells: first three must-fix (a window grown and put back left the
+  list's bar row off screen, with no mouse; a remote text preview whose last line runs past 4 MiB showed blank rows, and its thumb moved nothing), then one that the fixes had
+  made (a thumb pulled past the end of a remote text over 16 MiB lost the end once the page was here). Each has a test, red first. At the end 304 screens
+  without the mouse equal main's in cells and rects, 0 requests and 0 repaints in 500 passes after a drag, one git page for a drag to the end.
+- **F-discard-journal.** Found from an intermittent red of Preview's Ubuntu gate, proven with a delay in the journal's writer: failed 5 of 5 with 2 s, 0 of 6 without. The preview's
+  pass now takes the writer's answer, and `Keeper::remove` starts the schedule over at once, the journal ending when the write is in: `discarding` is gone. An edit asked to be kept
+  while that write is out is kept when the window goes without a question. opus, 4,000 random orders on each commit: a discarded edit left on disk 0 times (main 194),
+  a kept edit lost in a living window 0 (main 370), a Save's record 0 lost.
+- **Gates**: CI on the PR 7 of 7 at its first attempt. The whole macOS lib locally at `52c0476`, one fix before the last: 4780 passed / 3 failed at a load of 100 and more
+  (`x7_video_back_in_the_window_its_own_decode_size_at_once`, `a_handed_over_preview_indexes_the_rest_without_reading_a_byte_twice`,
+  `the_forwards_owner_ends_it_on_an_early_return`), the three 3 of 3 alone (F-timing); cli 133/0; the last fix's modules alone, 45 and 12 tests green.
+- **Deploy**: `preview` of `1d63cbc2b353`, installed on the Mac; the laptop is offline.
+- **Receipt**, the installed build. In a real terminal (tmux, raw mouse reports), 301 files: before (`bd6787abc74b`) a drag of the left list's thumb changes nothing; after, the
+  list goes to note153 and to its end, the other list stays. In a window (`SOPEN_KEYS='Home,drag:8/0,drag:0/150'`, whose second drag starts on the left list's bar): note224 on top, the
+  other list where it was. The viewers' bars were not driven on the installed build: their receipt is the tests' and the review's.
+- **Correction to part 29**: of the seven local failures it calls "all green alone", the two `x7_video_*` were not run alone then.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| M40-bars | ✅ done 2026-12-24 | Message 40 item 8, second half: every scroll bar moved with the mouse by one shared input (eight take none today: the list, the tree, the graph, details, the log, Backups, the planner, the editor); the text viewer's text follows the thumb; a preview's bar | coder |
+| F-discard-journal | ✅ done 2026-12-24 | A product defect, found from Preview's Ubuntu gate for `bd6787a` (`discard_at_escs_prompt_previews_the_file_as_read`, never ready in 60 s) and proven with a delay in the journal's writer: Esc on an edited image and Discard while its journal is still being written leave the discarded edits on disk while the preview is up, offered again after a crash; and an edit made after Enter on that preview while the old write is out is never kept. `ImageWindow`'s preview pass returns before the writer's answer is taken; `discarding` is never cleared. M40-esc's, in every preview since | coder |

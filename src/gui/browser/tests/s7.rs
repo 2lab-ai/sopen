@@ -5270,6 +5270,9 @@ fn er1_an_edit_start_the_listing_lacks_opens_on_the_path() {
             dir: fx.root.clone(),
             select: None,
             keep: None,
+            by: By::Key,
+            top: None,
+            _gone: Closed::new(),
             rx: mpsc::channel().1,
         };
         let free = panel.free;

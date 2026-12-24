@@ -17,12 +17,12 @@ const TODO: &str = "box: ssh cannot ask here — open it with sopen in another s
 /// What every request on the dead session says.
 const DEAD: &str = "the session is closed";
 
-/// The browser's own session after it died: every request fails, as on an SFTP session whose
-/// channel closed.
-struct Dead;
+/// The browser's own session after it died: every request ends without an answer, as on an SFTP
+/// session whose channel closed.
+pub(super) struct Dead;
 
 fn dead<T>() -> Result<T> {
-    anyhow::bail!("{DEAD}")
+    Err(crate::remote::link_lost(DEAD))
 }
 
 impl RemoteFs for Dead {

@@ -93,6 +93,25 @@ SFTP's plain rename, which refuses a name that exists; where the server has no
 copies there only if it does. Delete removes a folder with everything inside it, and a link as a
 link (never what it points at); `Esc` stops it between entries.
 
+## When the connection is lost
+
+A folder of another machine finds its way back by itself: when the network changes, the machine
+sleeps and wakes, or the link is gone for a while, the rows, the bar and the selection stay where
+they are and the status row says `myserver: no connection, trying again`. sopen tries at once, then
+after 1, 2, 4, 8 and every 15 seconds, every minute after five, and stops after an hour; another
+network, a wake, the window coming to the front or a key that needs the host tries at once again.
+Once the host answers both lists are read again, no key pressed, with the bar, the selection and the
+first row where they were. Keys that need the host do nothing meanwhile, and wait for nothing.
+
+- Nothing is asked by itself. Where ssh would ask for a password, a passphrase or a new host key, or
+  the host's key has changed, the status row says so: open the host with `sopen` in another shell,
+  and the lists come back. `Enter`, `Backspace` or `Cmd/Ctrl+R` in a window tries as well, and may
+  ask in the terminal the window was started from.
+- Nothing is done twice: a copy, a move, a delete, a Save or a git action cut off by the loss says how
+  far it came, and is yours to run again.
+- A preview, an open viewer, the git panel, the directory tree and a page still come back with the
+  next key or click in them, or when they are opened again.
+
 ## Keys
 
 | Key | |

@@ -4,6 +4,7 @@
 //! on top of a few primitives, so the tests exercise exactly what runs against a remote.
 
 pub mod exec;
+pub(crate) mod link;
 mod local;
 pub mod ops;
 pub mod patch;
@@ -13,6 +14,7 @@ pub mod treefs;
 
 pub(crate) use local::stat_of;
 pub use local::LocalFs;
+pub(crate) use ranged::Lost;
 #[cfg(test)]
 pub(crate) use ranged::{
     fake, pattern, pattern_byte, read_to_over, Change, Clock, FakeControl, FakeFile, Fault, Link,
@@ -20,9 +22,9 @@ pub(crate) use ranged::{
 };
 pub use ranged::{Asked, Completion, Ranged, Refused, Reply, Ticket, Wake};
 use sftp::refusal_row;
-pub(crate) use sftp::terminal_latched;
 #[cfg(test)]
 pub(crate) use sftp::unasked_refusal;
+pub(crate) use sftp::{asking, terminal_latched};
 pub use sftp::{
     connection_args, latch_terminal, master_only, session_ended, take_refusals, SftpRemote,
     MASTER_ONLY_OPTIONS,
@@ -428,9 +430,57 @@ fn unknown_at(e: anyhow::Error, what: &str, path: &str) -> anyhow::Error {
     )))
 }
 
-/// An [`OutcomeUnknown`] error: a request that changes the remote got no reply in time.
+/// An [`OutcomeUnknown`] error: a request that changes the remote got no reply in time — counted
+/// as a lost read is ([`link_lost`]).
 pub fn unknown(what: impl Into<String>) -> anyhow::Error {
+    link::report();
     anyhow!(OutcomeUnknown(what.into()))
+}
+
+/// A request that got no answer from the server — its channel closed, or no reply in time — as
+/// changes say it with [`OutcomeUnknown`]: the link to the host may be gone, where a refusal (no
+/// such file, permission denied) shows that it is there (19 §4). Its text is the error's.
+#[derive(Debug)]
+pub struct LinkLost(pub String);
+
+impl std::fmt::Display for LinkLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LinkLost {}
+
+/// The [`LinkLost`] error that says `what`, counted ([`link::reports`]).
+pub(crate) fn link_lost(what: impl Into<String>) -> anyhow::Error {
+    link::report();
+    anyhow!(LinkLost(what.into()))
+}
+
+/// Whether `e` is, or came of, a request that got no answer: in its chain, or inside an
+/// `io::Error` there (a remote file read as a stream).
+pub fn is_link_lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let inside = c.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref());
+        c.is::<LinkLost>() || inside.is_some_and(|c| c.is::<LinkLost>())
+    })
+}
+
+/// A request with no connection to go over yet, or whose connect was refused: nothing was sent.
+#[derive(Debug)]
+pub struct NotConnected(pub String);
+
+impl std::fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotConnected {}
+
+/// Whether `e` is a request that had no connection ([`NotConnected`]).
+pub fn is_not_connected(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NotConnected>())
 }
 
 /// A fetch its caller stopped ([`RemoteFs::fetch_cancellable`]); nothing was kept of it.

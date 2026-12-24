@@ -2700,6 +2700,9 @@ fn held_listing(fx: &mut Fx, panel: usize, dir: &str) -> mpsc::Sender<Result<Lis
         dir: dir.to_string(),
         select: None,
         keep: None,
+        by: By::Key,
+        top: None,
+        _gone: Closed::new(),
         rx,
     });
     tx

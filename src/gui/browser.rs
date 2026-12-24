@@ -34,6 +34,7 @@ pub(crate) mod editing;
 mod git_host;
 mod git_panel;
 pub(crate) mod keys;
+mod link;
 mod list_cells;
 pub(crate) mod ops;
 #[cfg(test)]
@@ -578,7 +579,26 @@ struct Listing {
     /// The entry to put the bar on; when it is not there, the bar stays on its row (`keep`).
     select: Option<String>,
     keep: Option<usize>,
+    by: By,
+    /// Where the panel is scrolled to, kept when the link reads it again ([`By::Link`]).
+    top: Option<panel::Top>,
     rx: Receiver<Result<Listed>>,
+    /// Set when the listing goes, read or not: its worker connects for nobody then.
+    _gone: Closed,
+}
+
+/// Who asked for a listing, for what its worker may do when its session has died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The person in front of it, with a key or a click: a new session, which may ask on the
+    /// terminal as the first one could.
+    Key,
+    /// What happened: a file operation ended. Where a link is kept it is that one's to bring a
+    /// session (19 §2).
+    Itself,
+    /// The link, which brought one: when that gives no answer either it is not asked again — a
+    /// folder on a mount of the host's that hangs would have it bring sessions for ever.
+    Link,
 }
 
 /// A listing: the entries and the free space.
@@ -1079,6 +1099,8 @@ pub(crate) struct Browser {
     /// The switch goes with Discard's answer: the viewer's edits are dropped once HOST's state
     /// has come back and been given ([`Browser::take_discard`], [`Browser::discard_viewer`]).
     discarding: bool,
+    /// The host's link (19 §2): `None` for this machine's files and a `--from-origin` run.
+    link: Option<link::HostLink>,
     /// xtools's editor, while it is open (12 §6; [`editing`]).
     editing: Option<Box<editing::Editing>>,
     /// What the browser holds for the editor besides it ([`editing::Around`]).
@@ -1201,6 +1223,7 @@ impl Browser {
         preview.set_opened_on(start.abs.clone());
         let tree_connect = tree_connect(start.label.clone(), start.state_dir.clone());
         let tree_host = start.label.clone().unwrap_or_default();
+        let link = link::of(&start);
         let git = GitSide::new(start.git, start.label.as_deref());
         let mut browser = Self {
             title: show(start.label.as_deref(), &start.abs),
@@ -1260,6 +1283,7 @@ impl Browser {
             given: None,
             switching: None,
             discarding: false,
+            link,
             editing: None,
             ed: editing::Around::default(),
         };
@@ -1293,7 +1317,8 @@ impl Browser {
         self.tree_host = host.to_string();
     }
 
-    /// Lists `dir` on a worker for `panel` (`None`: both), the bar then on `select`.
+    /// Lists `dir`, asked for by the person ([`By::Key`]), on a worker for `panel` (`None`: both),
+    /// the bar then on `select`.
     fn list(
         &mut self,
         panel: Option<usize>,
@@ -1301,27 +1326,30 @@ impl Browser {
         select: Option<String>,
         ctx: Option<&egui::Context>,
     ) {
-        self.relist(panel, dir, select, None, ctx);
+        self.relist(panel, dir, select, None, By::Key, ctx);
     }
 
-    /// [`Browser::list`]; where `select` is not listed any more the bar stays on row `keep`.
+    /// [`Browser::list`], asked for by `by`; where `select` is not listed any more the bar stays on
+    /// row `keep`.
     fn relist(
         &mut self,
         panel: Option<usize>,
         dir: String,
         select: Option<String>,
         keep: Option<usize>,
+        by: By,
         ctx: Option<&egui::Context>,
     ) {
         // A listing a given switch state did not ask for: what it was still putting back goes.
         self.given_overtaken();
         let (tx, rx) = mpsc::channel();
-        let (conn, connect, remote) = (
+        let (conn, connect, connects) = (
             self.conn.clone(),
             self.connect.clone(),
-            self.label.is_some(),
+            self.label.is_some() && (by == By::Key || self.link.is_none()),
         );
-        let (path, waker) = (dir.clone(), ctx.cloned());
+        let (path, waker, listing) = (dir.clone(), ctx.cloned(), Closed::new());
+        let gone = listing.flag();
         std::thread::spawn(move || {
             let mut fs = conn.lock().unwrap_or_else(|p| p.into_inner());
             let once = |fs: &mut Box<dyn RemoteFs + Send>| -> Result<Listed> {
@@ -1329,13 +1357,13 @@ impl Browser {
                 Ok((entries, fs.free_space(&path)))
             };
             let mut result = once(&mut fs);
-            // The session may have died since the last listing. Only then — a request that names
-            // no folder fails too, and so does the folder's own stat — one more try on a new one;
-            // a path error (permission denied, a folder gone) is the folder's, and a live session
-            // is not doubled, even on a server that refuses `stat /`.
-            if result.is_err() && remote && fs.stat_opt("/").is_err() && fs.stat_opt(&path).is_err()
-            {
-                match connect() {
+            // The session may have died since the last listing. Only then — the request got no
+            // answer (19 §4) — one more try on a new one; a server's refusal (permission denied,
+            // a folder gone) is the folder's, and a live session is not doubled. Nor for a listing
+            // given up meanwhile: nobody would read it.
+            let lost = result.as_ref().is_err_and(crate::remote::is_link_lost);
+            if connects && lost && !gone.load(Ordering::Acquire) {
+                match crate::remote::asking(|| connect()) {
                     Ok(fresh) => {
                         *fs = fresh;
                         result = once(&mut fs);
@@ -1356,7 +1384,10 @@ impl Browser {
             dir,
             select,
             keep,
+            by,
+            top: None,
             rx,
+            _gone: listing,
         });
     }
 
@@ -1452,7 +1483,7 @@ impl Browser {
         if self.opening.is_some() || self.ed.reading.is_some() {
             return;
         }
-        if !self.listing.is_empty() {
+        if !self.listing.is_empty() || self.link_holds(&command) {
             return;
         }
         let page = self.visible.saturating_sub(1).max(1) as isize;
@@ -1571,7 +1602,7 @@ impl Browser {
                         *made = None;
                     }
                 }
-                self.relist(Some(active), dir, name, Some(at), Some(ctx));
+                self.relist(Some(active), dir, name, Some(at), By::Key, Some(ctx));
             }
             Command::SwapPanels => {
                 self.panels.swap(0, 1);
@@ -1711,7 +1742,7 @@ impl Browser {
                         .map(|(_, _, name)| name);
                     let name = renamed.or_else(|| panel.current().map(|e| e.name.clone()));
                     let (dir, at) = (panel.dir.clone(), panel.highlight);
-                    self.relist(Some(i), dir, name, Some(at), Some(ctx));
+                    self.relist(Some(i), dir, name, Some(at), By::Itself, Some(ctx));
                 }
                 // §9.4: the edited file is looked at itself, whether a panel lists it or not.
                 for dir in &dirs {
@@ -1797,6 +1828,8 @@ impl Browser {
             dir,
             select,
             keep,
+            by,
+            top,
             ..
         } = listing;
         let panels = panel.map_or(vec![0, 1], |p| vec![p]);
@@ -1805,6 +1838,9 @@ impl Browser {
             // A given state's folder that does not list here: its nearest parent that does.
             Err(e) if self.given_unlisted(ctx, panel, &dir, &e) => return,
             Err(e) => {
+                if by != By::Link {
+                    self.lists_lost(&e);
+                }
                 let active = panels.contains(&self.active);
                 for i in panels {
                     self.list_errors[i] = Some(format!("{e:#}"));
@@ -1847,6 +1883,9 @@ impl Browser {
             if let (false, Some(row)) = (found, keep) {
                 // The entry is gone (moved away, renamed elsewhere): the bar stays on its row.
                 panel.highlight = row.min(panel.entries.len().saturating_sub(1));
+            }
+            if let Some(top) = &top {
+                panel.keep_top(top);
             }
             self.given_listed(i, &dir);
         }
@@ -2893,6 +2932,8 @@ impl Browser {
             return;
         };
         match outcome {
+            // The host does not answer (19 §3): the tree stays.
+            tree::TreeOutcome::GoTo(_) if self.link_holds(&Command::Open) => {}
             tree::TreeOutcome::GoTo(path) => {
                 self.close_tree();
                 self.list(Some(side), path, None, Some(ctx));
@@ -3343,7 +3384,9 @@ impl Browser {
     /// (or a refused rename's reason), a listing that failed, else the F-key switch's line while
     /// it did not take effect (04 §6.3: said until it does, so no last result covers it), else
     /// the last result, else the keys. Over a viewer (over the tree too): an operation's
-    /// question, else the switch's line, else the viewer's result, else its keys.
+    /// question, else the switch's line, else the viewer's result, else its keys. While the host
+    /// does not answer, its line ([`Browser::link_row`], 19 §3) comes next after a running
+    /// operation's, and over a viewer before the last result.
     ///
     /// The tree open (F-tree-status): what the tree said (a link whose target does not resolve, a
     /// switch's bar not found here, what of a switch's part of the tree was not put back at 05
@@ -3403,7 +3446,9 @@ impl Browser {
                     Status::info(format!("{what} waiting for an answer — F3 back to {back}"))
                 }
                 (None, Some(line)) => Status::error(line.clone()),
-                (None, None) => match self.viewer.as_ref().and_then(|v| v.views.status()) {
+                (None, None) => match (self.viewer.as_ref().and_then(|v| v.views.status()))
+                    .or_else(|| self.link_row())
+                {
                     Some(said) => said,
                     None if !self.status.text.is_empty() => self.status.clone(),
                     None => Status::info(hint),
@@ -3418,7 +3463,7 @@ impl Browser {
             if let Some((shown, _, _)) = &t.target {
                 return Status::info(format!("resolving {shown}…"));
             }
-            if let Some(said) = self.ops.status() {
+            if let Some(said) = self.ops.status().or_else(|| self.link_row()) {
                 return said;
             }
             if let Some(said) = &t.view.status {
@@ -3438,7 +3483,7 @@ impl Browser {
         if let Some(listing) = self.listing.first() {
             return Status::info(format!("listing {}…", listing.dir));
         }
-        if let Some(said) = self.ops.status() {
+        if let Some(said) = self.ops.status().or_else(|| self.link_row()) {
             return said;
         }
         // The git panel has the keyboard: an action running (03 §3.4), a line of ours (an open
@@ -3740,7 +3785,7 @@ impl Browser {
             let p = &self.panels[i];
             let (dir, at) = (p.dir.clone(), p.highlight);
             let name = p.current().map(|e| e.name.clone());
-            self.relist(Some(i), dir, name, Some(at), Some(ctx));
+            self.relist(Some(i), dir, name, Some(at), By::Itself, Some(ctx));
         }
     }
 
@@ -4037,6 +4082,8 @@ impl Window for Browser {
             // No viewer, no view keys (08 §8).
             super::set_view_keys(&ctx, None);
         }
+        // The host's link (19 §3), before anything lists or reads a key.
+        self.link_pass(&ctx);
         // The switch's own pass, before anything of this one: a given state's next step, on
         // the display the last pass committed; the text view's wrap noted.
         self.switch_pass(&ctx);

@@ -156,7 +156,7 @@ impl Counting {
 
     fn alive(&self) -> Result<()> {
         if self.dead {
-            bail!("the session was lost");
+            return Err(crate::remote::link_lost("the session was lost"));
         }
         Ok(())
     }
@@ -309,7 +309,7 @@ impl RemoteFs for Counting {
         if self.dead {
             return Err(crate::remote::Refused {
                 conn: Box::new(Counting::carried(inner, &counts, alive).dead()),
-                error: anyhow!("the session was lost"),
+                error: crate::remote::link_lost("the session was lost"),
             });
         }
         drop(self);
@@ -1188,10 +1188,8 @@ fn twenty_quick_moves_use_one_connection_and_leave_nothing() {
 fn a_dead_preview_connection_is_opened_again() {
     let Some(mut fx) = remote() else { return };
     let abs = fx.file("a.txt", b"alive\n");
-    fx.conn = Some(Box::new(Placeholder {
-        can_replace: true,
-        can_link: true,
-    }));
+    let died = "the session was lost".to_string();
+    fx.conn = Some(Box::new(crate::remote::Lost(died)));
     let p = fx.preview(&abs);
     assert!(p.card().is_none(), "{}", card_why(&p));
     assert_eq!(fx.sessions.load(Ordering::SeqCst), 1);

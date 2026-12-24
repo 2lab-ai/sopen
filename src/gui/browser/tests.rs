@@ -18,6 +18,7 @@ mod f_tree_viewer_esc;
 mod f_window_refusal;
 mod m40_bars;
 mod m40_split;
+mod nc;
 mod page;
 mod pl_loop_list;
 mod pl_tracks;
@@ -1801,7 +1802,7 @@ impl Gate {
 }
 
 /// The local disk posing as a remote whose `read_to` (a fetch: after the first chunk),
-/// `create_from` (a save's upload) or `read_head` (a sniff) stops at a gate.
+/// `create_from` (a save's upload), `read_head` (a sniff) or `list_entries` stops at a gate.
 struct Gated {
     fs: LocalFs,
     gate: Gate,
@@ -1828,6 +1829,9 @@ impl RemoteFs for Gated {
         self.fs.list_dir(p)
     }
     fn list_entries(&mut self, p: &str) -> Result<Vec<crate::remote::Entry>> {
+        if self.at == "list_entries" {
+            self.gate.hold();
+        }
         self.fs.list_entries(p)
     }
     fn read_to(

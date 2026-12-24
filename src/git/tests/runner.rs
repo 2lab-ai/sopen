@@ -1098,6 +1098,29 @@ fn a_lost_read_is_run_again() {
     );
 }
 
+/// 19 §2, trigger 4: a command whose connection was lost, or whose host was silent past its limit,
+/// is told to the host's link; one git answered, or that was stopped, is not.
+#[test]
+fn nc_an_end_without_the_hosts_answer_is_the_links() {
+    use crate::git::runner::unanswered;
+    use std::os::unix::process::ExitStatusExt as _;
+    let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+    let limit = StopBy::Limit(Duration::from_secs(30));
+    assert!(unanswered(exit(255), None));
+    assert!(unanswered(std::process::ExitStatus::from_raw(9), None));
+    assert!(unanswered(exit(255), Some(&limit)) && unanswered(exit(0), Some(&limit)));
+    assert!(!unanswered(exit(0), None) && !unanswered(exit(128), None));
+    assert!(!unanswered(exit(255), Some(&StopBy::Asked)));
+    let Some(fx) = fixture() else { return };
+    let repo = fx.repo("told");
+    let (runner, faults) = fx.shell();
+    faults.lose.store(1, Ordering::SeqCst);
+    let before = crate::remote::link::reports();
+    let head = read(repo.as_os_str(), &["rev-parse", "HEAD"]);
+    ok("sh", &runner.run(&head, &Handle::new()));
+    assert!(crate::remote::link::reports() > before, "the first, lost");
+}
+
 /// G-R4: with the master missing before a write, the pre-flight check fails, `Connect` revives
 /// it, and the command runs once.
 #[test]

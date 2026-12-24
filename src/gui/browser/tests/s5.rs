@@ -1224,7 +1224,7 @@ fn panel_listing_held(fx: &mut Fx, hold: &Arc<Mutex<Option<Gate>>>) -> Gate {
     let gate = Gate::default();
     *hold.lock().unwrap() = Some(gate.clone());
     let root = fx.root.clone();
-    fx.b.relist(Some(1), root, None, None, None);
+    fx.b.relist(Some(1), root, None, None, By::Key, None);
     gate.reached();
     gate
 }
@@ -1245,7 +1245,7 @@ fn closing_during_a_links_resolution_calls_nothing_and_delays_no_listing() {
     assert!(fx.b.tree.is_none(), "Esc closed the tree");
     // The left panel's listing queues behind the held one; then the held one ends.
     let root = fx.root.clone();
-    fx.b.relist(Some(0), root, None, None, None);
+    fx.b.relist(Some(0), root, None, None, By::Key, None);
     gate.release();
     fx.drv.until(&mut fx.b, 10, |b| b.listing.is_empty());
     // Many tries past the connection coming free: the resolution would have taken it by now.

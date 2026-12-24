@@ -10,7 +10,7 @@
 //! follow short replies themselves.
 
 use super::{CreateError, Created, Entry, Like, RemoteFs, Stat, Uploaded};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -139,29 +139,36 @@ pub trait Ranged: Send {
     fn close(self: Box<Self>);
 }
 
-/// The connection a transport gives back when its thread stopped (a bug) and took the session
-/// with it: every call fails with the reason, and nothing is sent anywhere. The owner's
-/// reconnect makes a new one.
+/// A connection whose session is gone — what a transport gives back when its thread stopped (a
+/// bug) and took the session with it, and the lists' while their host's link is down (19 §3):
+/// every call fails at once with the reason, a lost link, and nothing is sent anywhere. The
+/// owner's reconnect makes a new one.
 pub(crate) struct Lost(pub(crate) String);
+
+impl Lost {
+    fn said(&self) -> anyhow::Error {
+        super::link_lost(self.0.clone())
+    }
+}
 
 impl RemoteFs for Lost {
     fn stat_opt(&mut self, _: &str) -> Result<Option<Stat>> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn lstat_opt(&mut self, _: &str) -> Result<Option<Stat>> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn realpath(&mut self, _: &str) -> Result<String> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn read_head(&mut self, _: &str, _: usize) -> Result<Vec<u8>> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn list_dir(&mut self, _: &str) -> Result<Vec<String>> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn list_entries(&mut self, _: &str) -> Result<Vec<Entry>> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn read_to(
         &mut self,
@@ -169,7 +176,7 @@ impl RemoteFs for Lost {
         _: &mut dyn std::io::Write,
         _: &mut dyn FnMut(u64),
     ) -> Result<u64> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn create_from(
         &mut self,
@@ -177,22 +184,22 @@ impl RemoteFs for Lost {
         _: &str,
         _: Option<Like>,
     ) -> std::result::Result<Uploaded, CreateError> {
-        Err(CreateError::new(Created::No, anyhow!("{}", self.0)))
+        Err(CreateError::new(Created::No, self.said()))
     }
     fn set_mode(&mut self, _: &str, _: u32) -> Result<()> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn rename_over(&mut self, _: &str, _: &str) -> Result<()> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn link_new(&mut self, _: &str, _: &str) -> Result<()> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn remove(&mut self, _: &str) -> Result<()> {
-        bail!("{}", self.0)
+        Err(self.said())
     }
     fn into_ranged(self: Box<Self>, _: &str) -> std::result::Result<Box<dyn Ranged>, Refused> {
-        let error = anyhow!("{}", self.0);
+        let error = self.said();
         Err(Refused { conn: self, error })
     }
 }
@@ -382,7 +389,7 @@ mod fake {
     use super::*;
     use crate::remote::local::stat_of;
     use crate::remote::LocalFs;
-    use anyhow::Context;
+    use anyhow::{anyhow, Context};
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
@@ -843,7 +850,9 @@ mod fake {
             let path = &self.path;
             if ch.lost || matches!(fault, Some(Fault::Lost)) {
                 ch.lost = true;
-                return Err(anyhow!("{path}: the connection closed"));
+                return Err(crate::remote::link_lost(format!(
+                    "{path}: the connection closed"
+                )));
             }
             if let Some(Fault::Status(msg)) = fault {
                 return Err(anyhow!("cannot read {path}: {msg}"));
