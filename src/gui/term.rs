@@ -12,7 +12,8 @@
 //!   terminal's unread input is dropped — keys typed while it was away were meant for the window.
 //! - **Leaving** (T19): every mode off, the flags popped only if pushed, the cursor shown, the
 //!   main screen back, raw mode off — once, whatever ends the run: a close, a panic in a pass
-//!   (the message printed after the terminal is back), SIGTERM, SIGHUP or SIGINT (exit 128 + n).
+//!   (the message printed after the terminal is back), SIGTERM, SIGHUP or SIGINT (exit 128 + n),
+//!   the terminal gone without a word ([`HangUp`]).
 //!   A write that fails (a terminal gone with SIGHUP) is ignored there.
 //! - **The grid** is the terminal's size in cells, each 8×16 points as in the window; a resize
 //!   lays the browser out again at the new size and prints the whole screen.
@@ -94,7 +95,7 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
@@ -190,6 +191,8 @@ fn joined(told: Option<String>, said: Option<String>) -> Option<String> {
 #[derive(Default)]
 struct Real {
     signals: Option<Signals>,
+    /// Watches the input while the terminal is held.
+    hang_up: Option<HangUp>,
     stderr: Option<Stderr>,
     /// The line [`Tty::told`] gives next.
     told: Option<String>,
@@ -217,7 +220,7 @@ impl Real {
     /// The input hung up (a terminal closed): the run ends as SIGHUP would end it.
     fn hung_up(e: io::Error) -> io::Error {
         if e.kind() == io::ErrorKind::BrokenPipe {
-            let _ = STOP.compare_exchange(0, libc::SIGHUP, Ordering::SeqCst, Ordering::SeqCst);
+            stop(libc::SIGHUP);
         }
         e
     }
@@ -226,7 +229,75 @@ impl Real {
     /// parsed from one read), else input waiting — never asked of crossterm on a hung-up input.
     fn ready(&mut self) -> io::Result<bool> {
         wait_input(libc::STDIN_FILENO, Duration::ZERO).map_err(Self::hung_up)?;
+        #[cfg(debug_assertions)]
+        held_before_poll();
         crossterm::event::poll(Duration::ZERO)
+    }
+}
+
+/// `SOPEN_TEST_HOLD_POLL=<file>`, read by a debug build only (the tests'): while `<file>` is there
+/// the loop waits here, between the look at the input and crossterm's read of it, and says so
+/// with `<file>.held`.
+#[cfg(debug_assertions)]
+fn held_before_poll() {
+    let Some(file) = std::env::var_os("SOPEN_TEST_HOLD_POLL").map(PathBuf::from) else {
+        return;
+    };
+    if file.exists() {
+        let _ = std::fs::write(file.with_extension("held"), "");
+    }
+    while file.exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The terminal's input watched for its hang-up, on a thread of its own, while the loop reads it.
+/// [`wait_input`] looks before each of crossterm's reads, but a terminal that goes between the two
+/// leaves crossterm reading a hung-up input's empty reads for ever, never back to look at the time
+/// or a signal (crossterm 0.29's `mio` source): sopen ran on for hours at a core's full speed, and
+/// only SIGKILL ended it. The run is told to end as SIGHUP would end it, and the input becomes one
+/// that is silent, whose read gives crossterm back — so the run ends as any does, and what it
+/// waits for then (a journal, a Save's outcome) is waited for.
+struct HangUp(Arc<AtomicBool>);
+
+/// How often [`HangUp`]'s thread looks whether the terminal is still held.
+const HUNG_UP_LOOK: Duration = Duration::from_millis(500);
+
+impl HangUp {
+    fn watch(input: libc::c_int) -> io::Result<HangUp> {
+        use std::os::fd::AsRawFd as _;
+        // Its other end is never written to nor closed, so a read of it would block.
+        let (silent, open) = std::os::unix::net::UnixStream::pair()?;
+        silent.set_nonblocking(true)?;
+        let let_go = Arc::new(AtomicBool::new(false));
+        let over = let_go.clone();
+        std::thread::Builder::new()
+            .name("sopen-tty".into())
+            .spawn(move || {
+                while !over.load(Ordering::SeqCst) {
+                    match wait_input(input, HUNG_UP_LOOK) {
+                        Ok(Input::Quiet) => {}
+                        // The loop's to read.
+                        Ok(Input::Ready) => std::thread::sleep(TICK),
+                        // The terminal was let go meanwhile: a window has the run now.
+                        Err(_) if over.load(Ordering::SeqCst) => return,
+                        Err(_) => {
+                            stop(libc::SIGHUP);
+                            // SAFETY: a silent, open socket over the input this run has held.
+                            unsafe { libc::dup2(silent.as_raw_fd(), input) };
+                            std::mem::forget(open);
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(HangUp(let_go))
+    }
+}
+
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -243,12 +314,14 @@ impl Tty for Real {
                 self.signals = None;
                 return Err(e);
             }
+            self.hang_up = HangUp::watch(libc::STDIN_FILENO).ok();
             let (held, said) = held_or_said(Stderr::hold(), &mut self.unheld_said);
             self.stderr = held;
             self.told = self.told.take().or(said);
         } else {
             // Raw mode off first: what was kept prints with its line ends as written.
             let off = crossterm::terminal::disable_raw_mode();
+            self.hang_up = None;
             if let Some(held) = self.stderr.take() {
                 held.release();
             }
