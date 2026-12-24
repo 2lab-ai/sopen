@@ -835,8 +835,9 @@ impl TextDoc {
         let Backing::Stream(stream) = &mut self.backing else {
             return None;
         };
-        if stream.source.is_none() || stream.scan.at < stream.total.min(stream.cap) {
-            // A worker's copy; or the pass is still on its way here.
+        if stream.source.is_none() || stream.held || stream.scan.at < stream.total.min(stream.cap) {
+            // A worker's copy; a preview, whose rows end where its pass stopped; or the pass is
+            // still on its way here.
             return None;
         }
         let from = stream.scan.at;
@@ -892,11 +893,17 @@ impl TextDoc {
     }
 
     /// A stream's preview whose pass has stopped short of the file (02 §4.3): its scroll bar goes
-    /// over the lines known, and no row past them is shown. (Not inside a line longer than all of
-    /// them: none is known whole.)
+    /// over the bytes the pass read, and its rows end there.
+    fn short(&self) -> bool {
+        self.stream().is_some_and(|s| s.held) && !self.whole() && !self.passing()
+    }
+
+    /// The rows of such a preview end with the last line known, the one the pass stopped in left
+    /// out — unless that is longer than a span: its rows are shown then, as far as the pass read
+    /// (a minified file is all that line, after a licence's few).
     fn held(&self) -> bool {
-        let short = self.stream().is_some_and(|s| s.held) && !self.whole() && !self.passing();
-        short && self.known().0 > 0
+        let (lines, end) = self.known();
+        self.short() && lines > 0 && self.size - end <= SPAN
     }
 
     /// The pass asks for nothing more (Go to was stopped, or found its line): what it had
@@ -4294,7 +4301,7 @@ impl TextWindow {
         }
         self.restoring = false;
         self.jump = Some(jump);
-        // Not the held thumb's own ([`TextWindow::scroll_bar_input`]): it goes on from there.
+        // Not the held thumb's own ([`TextWindow::scroll_bar_input`], which says so after).
         (self.drag, self.dragged_to) = (None, None);
         let place = match jump {
             Jump::FileStart | Jump::Home | Jump::End => return,
@@ -5290,10 +5297,13 @@ impl TextWindow {
         let whole = self.doc.whole();
         let (lines, known) = self.doc.known();
         let waits = || Err(anyhow::Error::new(Pending));
-        // A preview's rows end with the lines its pass read, wherever its scroll bar is taken.
-        if let (Some(Jump::Byte(at)), true) = (&mut self.jump, self.doc.held()) {
+        // A preview's rows end with the lines its pass read, wherever its scroll bar is taken —
+        // or, inside a long line, with the last byte it read (below).
+        let held = self.doc.held();
+        if let (Some(Jump::Byte(at)), true) = (&mut self.jump, held) {
             *at = (*at).min(known - 1);
         }
+        let stop = (self.wrap && self.doc.short() && !held).then(|| self.doc.size());
         if self.memo.rewidth(self.room) {
             self.resnap = true;
         }
@@ -5423,6 +5433,14 @@ impl TextWindow {
                 (-1, false) => w.lines_back(pos, n)?,
                 _ => pos,
             };
+            // (Looked for only where the page may come to it: it is looked for by reading there.)
+            if let Some(stop) = stop.filter(|stop| pos.at + pos.off + SPAN >= *stop) {
+                let last = w.at_byte(stop - 1)?;
+                let last = w.back(last, back)?;
+                if last.at + last.off < pos.at + pos.off {
+                    pos = last;
+                }
+            }
         }
         let read = |w: &mut Wrapper, pos: Pos| {
             if wrap {
@@ -5451,6 +5469,10 @@ impl TextWindow {
             true => Some(w.span(pos)?),
             false => None,
         };
+        if self.moved != 0 || matches!(self.jump, Some(Jump::FileStart | Jump::FileEnd)) {
+            // The wheel or a key moved the rows, under a held thumb maybe: it goes on from here.
+            (self.drag, self.dragged_to) = (None, None);
+        }
         (self.jump, self.moved, self.resnap) = (None, 0, false);
         self.restoring = false;
         (self.top, self.top_off, self.top_loose) = (pos.at, pos.off, pos.loose);
@@ -5939,9 +5961,15 @@ impl TextWindow {
     fn scroll_bar_input(&mut self, ui: &egui::Ui, grid: &Grid, bar: Cells) {
         let ctx = ui.ctx().clone();
         let id = ui.scope_id().with("sopen-text-scroll");
-        if self.moved != 0 {
-            // The wheel or a key moved the rows under the held thumb: it goes on from there.
-            (self.drag, self.dragged_to) = (None, None);
+        if self.drag.is_none() {
+            // A key's jump to the start or the end, its page still on its way: a held thumb is
+            // there already, and goes on from there — not from the page still on screen.
+            let to = match self.jump {
+                Some(Jump::FileStart) => Some(0.0),
+                Some(Jump::FileEnd) => Some(1.0),
+                _ => None,
+            };
+            (self.drag, self.dragged_to) = (to, to);
         }
         let (mut rows, mut to) = (0, None);
         let at = self.thumb();

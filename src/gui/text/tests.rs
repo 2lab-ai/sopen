@@ -3595,37 +3595,41 @@ fn m40_bars_a_local_files_text_follows_the_thumb() {
 }
 
 /// The wheel turned, or a key pressed, with the thumb held moves the text, and the drag goes on from
-/// there, not back to where the pointer had it (10 §6).
+/// there, not back to where the pointer had it (10 §6) — by lines, and wrapped by bytes.
 #[test]
 fn m40_bars_the_texts_thumb_goes_on_from_where_the_wheel_or_a_key_took_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let body: String = (0..5_000).map(|k| format!("line {k:05}.\n")).collect();
-    let mut win = viewer(tmp.path(), "rows.txt", &body);
-    win.wrap = false;
-    let mut drv = Driver::new(600.0, 400.0);
-    drv.until(&mut win, 5, |w| w.ready());
-    let first = |win: &TextWindow| {
-        let page = win.page.as_ref().expect("a page");
-        page.rows[0].line.expect("its number")
-    };
-    let (top, there) = (on_bar(&drv, 1).0, on_bar(&drv, 6).0);
-    drv.move_to(&mut win, top);
-    drv.press(&mut win, PointerButton::Primary);
-    drv.move_to(&mut win, there);
-    let held = first(&win);
-    drv.wheel(&mut win, there, -50.0);
-    assert_eq!(first(&win), held + 150, "the wheel");
-    drv.move_to(&mut win, there + Vec2::new(0.0, 1.0));
-    let on = first(&win);
-    assert!((held + 151..held + 200).contains(&on), "a point on: {on}");
-    drv.key(&mut win, Key::End, crate::gui::testkit::command(false));
-    let last = 5_000 - win.visible;
-    assert_eq!(first(&win), last, "the end, by its key");
-    drv.move_to(&mut win, there);
-    let back = first(&win);
-    assert!((last - 100..last).contains(&back), "a point back: {back}");
-    drv.release(&mut win, PointerButton::Primary);
-    assert_eq!(first(&win), back, "let go");
+    for wrap in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let body: String = (0..5_000).map(|k| format!("line {k:05}.\n")).collect();
+        let mut win = viewer(tmp.path(), "rows.txt", &body);
+        win.wrap = wrap;
+        let mut drv = Driver::new(600.0, 400.0);
+        drv.until(&mut win, 5, |w| w.ready());
+        let first = |win: &TextWindow| {
+            let page = win.page.as_ref().expect("a page");
+            page.rows[0].line.expect("its number")
+        };
+        let (top, there) = (on_bar(&drv, 1).0, on_bar(&drv, 6).0);
+        drv.move_to(&mut win, top);
+        drv.press(&mut win, PointerButton::Primary);
+        drv.move_to(&mut win, there);
+        let held = first(&win);
+        drv.wheel(&mut win, there, -50.0);
+        assert_eq!(first(&win), held + 150, "wrap {wrap}: the wheel");
+        drv.move_to(&mut win, there + Vec2::new(0.0, 1.0));
+        let on = first(&win);
+        let near = held + 151..held + 200;
+        assert!(near.contains(&on), "wrap {wrap}: a point on: {on}");
+        drv.key(&mut win, Key::End, crate::gui::testkit::command(false));
+        let last = 5_000 - win.visible;
+        assert_eq!(first(&win), last, "wrap {wrap}: the end, by its key");
+        drv.move_to(&mut win, there);
+        let back = first(&win);
+        let near = last - 100..last;
+        assert!(near.contains(&back), "wrap {wrap}: a point back: {back}");
+        drv.release(&mut win, PointerButton::Primary);
+        assert_eq!(first(&win), back, "wrap {wrap}: let go");
+    }
 }
 
 /// `SOPEN_STATE` `at=OFFSET` (a receipt): the viewer opens with the row that byte is in at the

@@ -236,7 +236,8 @@ As the list's dialogs were built (XW-dialogs, 2026-11-25):
     grabbing it moves none. Where the pointer is at an end of the track (past it, where the thumb was
     grabbed on that end's own cell) the rows are at that end. A track pressed and dragged brings the
     thumb under the pointer. Rows that move under the held thumb — the wheel, a key, a page that
-    landed — stay, and the drag goes on from there.
+    landed — stay, and the drag goes on from there; while a stream's page is on its way, from the place
+    it was asked for, not from the rows still on screen.
   - **Only the rows move**, as with the wheel: the list's bar, the selection, the editor's caret and the
     keyboard stay, a git panel is given no keyboard, and no row is clicked.
   - The press and its release are taken before the pass sees them, as the line's between the panels are

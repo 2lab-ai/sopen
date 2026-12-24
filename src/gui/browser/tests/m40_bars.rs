@@ -194,6 +194,45 @@ fn m40_bars_the_other_lists_bar_scrolls_it_and_does_not_make_it_active() {
     assert_eq!((fx.b.active, fx.b.panels[0].top), (0, 0));
 }
 
+/// The window made taller and put back, by no pointer: each list shows the rows it did, its bar's
+/// row among them — the last page's rows stay at the top of a taller window, and only the pointer on
+/// the scroll bar moves them, from the last place there.
+#[test]
+fn m40_bars_a_window_grown_and_back_leaves_the_lists_where_they_were() {
+    for dual in [false, true] {
+        let mut fx = many(120);
+        if dual {
+            fx.key(Key::F9);
+            fx.settle();
+            fx.key(Key::Tab);
+            fx.key(Key::End);
+            fx.key(Key::Tab);
+        }
+        fx.key(Key::End);
+        let lists = if dual { 2 } else { 1 };
+        let tops = |fx: &Fx| fx.b.panels.each_ref().map(|p| p.top);
+        let (was, page) = (tops(&fx), fx.b.visible);
+        assert!(was[..lists].iter().all(|&top| top > 60), "{was:?}");
+        fx.drv.resize(1000.0, 1100.0);
+        fx.drv.idle(&mut fx.b, 3);
+        assert!(fx.b.visible > page + 20, "taller");
+        assert_eq!(tops(&fx), was, "dual {dual}: taller");
+        fx.drv.resize(1000.0, 700.0);
+        fx.drv.idle(&mut fx.b, 3);
+        assert_eq!(tops(&fx), was, "dual {dual}: as it was again");
+        for p in &fx.b.panels[..lists] {
+            let shown = p.top..p.top + fx.b.visible;
+            assert!(shown.contains(&p.highlight), "dual {dual}: {shown:?}");
+        }
+        fx.drv.resize(1000.0, 1100.0);
+        fx.drv.idle(&mut fx.b, 3);
+        let (max, _) = of_list(&fx, 0);
+        let bar = Bar::of(&fx, 61);
+        fx.drv.click(&mut fx.b, at(bar.x, bar.up));
+        assert_eq!(fx.b.panels[0].top, max - 1, "dual {dual}: a row back");
+    }
+}
+
 /// The tree's bar scrolls its rows, and the tree's model hears of the rows on screen each time (it
 /// sizes those, 05 §5); the list beside the tree is scrolled by its own.
 #[test]

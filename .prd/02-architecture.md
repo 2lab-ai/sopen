@@ -427,9 +427,11 @@ bar does not have to move).
   state at the start of the frame, and the media window's Play button is clickable. The list keeps
   its bar and the keyboard while the preview is scrolled. A preview's bar goes over what the preview
   reads: of a text, the bytes its index pass read (§4.3), so a stream is asked for nothing past them
-  but the block after them (its reader's margin, 06 §4); of hex rows, the file, a stream's place
-  fetched where the thumb rests (06 §7.1). The hand-over keeps the rows where they were scrolled to,
-  the hex cursor on the first of them.
+  but the block after them (its reader's margin, 06 §4), by its ↓ either; of hex rows, the file, a
+  stream's place fetched where the thumb rests (06 §7.1). The rows of a stream's text end with the last
+  whole line the pass read; where the line it stopped in is longer than 64 KiB (a minified file), with
+  the last byte it read, that line's rows after the short ones before it. The hand-over keeps the rows
+  where they were scrolled to, the hex cursor on the first of them.
 - **A previewed medium never plays** and opens no audio output.
 - **F4** edits the file in xtools's editor, as from the list (12 §6.2); **Shift+F4** opens it in VS
   Code / Zed (01 A2).

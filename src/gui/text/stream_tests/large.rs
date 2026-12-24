@@ -1349,6 +1349,82 @@ fn a_dragged_thumb_jumps_only_where_it_rests_or_is_let_go() {
     });
 }
 
+/// The same over a stream, the thumb held and the page asked for still on its way (10 §6): the
+/// wheel turned, or Cmd/Ctrl+End pressed, and the pointer moved a point — before that page is here,
+/// or once it is; wrapped and not. The drag goes on from where the wheel or the key takes the rows:
+/// not from the page that was on screen, nor back to where the pointer had them.
+#[test]
+fn m40_bars_a_streams_thumb_goes_on_from_a_page_still_on_its_way() {
+    // (Only grabbed, the thumb has asked for no page: the key has.)
+    for (grabbed, end) in [(false, false), (false, true), (true, true)] {
+        for (wrap, landed) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("grabbed {grabbed}, End {end}, wrap {wrap}, landed {landed}");
+            bounded(&case.clone(), move || {
+                held_over_a_pending_page((grabbed, end), (wrap, landed), &case);
+            });
+        }
+    }
+}
+
+fn held_over_a_pending_page(
+    (grabbed, end): (bool, bool),
+    (wrap, landed): (bool, bool),
+    case: &str,
+) {
+    // The middle is past the 16 MiB indexed. A point of the bar is some 1,600 lines.
+    let size = 40u64 << 20;
+    let mut net = log_net(size);
+    let (mut win, mut drv) = opened(&mut net, "big.log");
+    win.wrap = wrap;
+    quiesce(&mut drv, &mut win, &mut net, 4000);
+    let place = |win: &TextWindow| win.top + win.top_off;
+    let (column, _) = bar_share(&drv, 0.0);
+    let x = column.center().x;
+    let mut y = column.top() + 24.0;
+    drv.move_to(&mut win, Pos2::new(x, y));
+    drv.press(&mut win, egui::PointerButton::Primary);
+    if !grabbed {
+        y = column.center().y;
+        drv.move_to(&mut win, Pos2::new(x, y));
+        drv.idle(&mut win, 7);
+        assert!(win.pending, "{case}: the thumb's page");
+    }
+    let rest = byte_at(size, bar_share(&drv, y).1);
+    if end {
+        drv.key(&mut win, Key::End, command(false));
+    } else {
+        drv.wheel(&mut win, Pos2::new(x, y), -2_000.0);
+    }
+    assert!(win.pending && place(&win) == 0, "{case}: on its way");
+    // Where the thumb was, and the wheel's 6,000 lines on; or the end's page.
+    let mut there = match end {
+        true => size - 64 * LINE,
+        false => rest + 5_998 * LINE,
+    };
+    if landed {
+        quiesce(&mut drv, &mut win, &mut net, 4000);
+        assert!(place(&win) >= there, "{case}: {:#x}", place(&win));
+        there = place(&win);
+    }
+    // A point up from the end; a point down from the wheel's place — or from the thumb's,
+    // where the wheel's rows were never on screen.
+    y += if end { -1.0 } else { 1.0 };
+    drv.move_to(&mut win, Pos2::new(x, y));
+    drv.idle(&mut win, 7);
+    quiesce(&mut drv, &mut win, &mut net, 4000);
+    let on = place(&win);
+    let least = match (end, landed) {
+        (true, _) => size - size / 20,
+        (false, true) => there,
+        (false, false) => rest,
+    };
+    assert!(on >= least, "{case}: {on:#x} of {size:#x}, not {least:#x}");
+    assert!(on - least < size / 20, "{case}: {on:#x} from {least:#x}");
+    drv.release(&mut win, egui::PointerButton::Primary);
+    quiesce(&mut drv, &mut win, &mut net, 4000);
+    assert_eq!(place(&win), on, "{case}: let go");
+}
+
 /// A stream over 16 MiB is highlighted over its first 16 MiB and plain past them (06 §7.2),
 /// as a local file is: the highlighter's state runs from the top of the file. A page past
 /// 4 MiB and one just below 16 MiB are coloured; the first lines past 16 MiB are plain.

@@ -1457,6 +1457,11 @@ fn m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib() {
             );
             assert_eq!(rows(&win).len() as u64, win.visible, "a whole page");
             assert!(says(&drv, "preview of the first 4 MiB"));
+            for _ in 0..3 {
+                drv.click(&mut win, down);
+                calm(&mut drv, &mut win, &mut net);
+                assert_eq!(ends(&win), foot, "↓ at the end");
+            }
             let past: Vec<_> = (net.reads().into_iter())
                 .filter(|r| r.0 >= 4 << 20)
                 .collect();
@@ -1477,6 +1482,91 @@ fn m40_bars_a_streamed_previews_bar_stays_in_its_first_4_mib() {
             });
         },
     );
+}
+
+/// A streamed preview whose pass stops inside a line longer than a span — a minified file — after
+/// `head` short lines (a licence, a preamble): its page is full of rows, the long line's after the
+/// short ones; its scroll bar goes over all of the 4 MiB, the rows following it to the last of them;
+/// and past the block after them nothing is asked for, by ↓ either (02 §4.4).
+fn inside_a_long_line(head: usize) {
+    const CAP: u64 = 4 << 20;
+    let mut body: String = (0..head)
+        .map(|k| format!("/* header {k:02} */\n"))
+        .collect();
+    body.extend((0..600_000u32).map(|k| format!("w{k:07}, ")));
+    let mut net = net(body.as_bytes(), gate());
+    let mut win = net.window("bundle.min.txt");
+    win.preview_index = Some(CAP);
+    Window::set_preview(&mut win, true);
+    let mut drv = Driver::new(800.0, 900.0);
+    run(&mut drv, &mut win, &mut net, "the pass", |w, _| {
+        w.doc.size() >= CAP
+    });
+    let calm = |drv: &mut Driver, win: &mut TextWindow, net: &mut Net| {
+        for _ in 0..12 {
+            net.settle();
+            drv.idle(win, 1);
+        }
+        assert!(win.ready());
+        assert_eq!(rows(win).len() as u64, win.visible, "{head}: a full page");
+    };
+    calm(&mut drv, &mut win, &mut net);
+    // Read again after the pass: narrower.
+    drv.resize(720.0, 900.0);
+    calm(&mut drv, &mut win, &mut net);
+    let foot = |win: &TextWindow| {
+        let page = win.page.as_ref().expect("a page");
+        let last = page.rows.last().expect("a row");
+        last.at + last.start
+    };
+    let (first, n) = super::tests::on_bar(&drv, 1);
+    let place = |k: f64| {
+        let track = f64::from(n - 3) * k * f64::from(chrome::CELL.y);
+        first + egui::Vec2::new(0.0, track as f32)
+    };
+    drv.move_to(&mut win, place(0.0));
+    drv.press(&mut win, egui::PointerButton::Primary);
+    for k in [0.25, 0.5, 0.75] {
+        drv.move_to(&mut win, place(k));
+        calm(&mut drv, &mut win, &mut net);
+        let (top, want) = (win.top + win.top_off, (CAP as f64 * k) as u64);
+        assert!(
+            top.abs_diff(want) < SPAN,
+            "{head}, {k}: {top:#x}, {want:#x}"
+        );
+    }
+    drv.move_to(&mut win, place(1.0));
+    calm(&mut drv, &mut win, &mut net);
+    let last = foot(&win);
+    assert!((CAP - 400..CAP).contains(&last), "{head}: {last:#x}");
+    drv.release(&mut win, egui::PointerButton::Primary);
+    calm(&mut drv, &mut win, &mut net);
+    let end = (win.top, win.top_off);
+    let down = super::tests::on_bar(&drv, n - 1).0;
+    for _ in 0..3 {
+        drv.click(&mut win, down);
+        calm(&mut drv, &mut win, &mut net);
+    }
+    assert_eq!((win.top, win.top_off), end, "{head}: ↓ at the end");
+    let past: Vec<_> = (net.reads().into_iter()).filter(|r| r.0 >= CAP).collect();
+    let margin = (CAP, BLOCK as u32);
+    assert!(past.iter().all(|r| *r == margin), "{head}: {past:?}");
+}
+
+/// The short lines fewer than the rows: no row is left blank under them.
+#[test]
+fn m40_bars_a_preview_of_short_lines_and_a_long_one_is_full_of_rows() {
+    bounded("a preview, 34 short lines", || inside_a_long_line(34));
+}
+
+/// One short line, more of them than a page, none: the bar and the rows go together to the end.
+#[test]
+fn m40_bars_a_preview_that_stops_inside_a_long_line_scrolls_to_its_end() {
+    bounded("a preview inside a long line", || {
+        for head in [1, 80, 0] {
+            inside_a_long_line(head);
+        }
+    });
 }
 
 /// A preview scrolled to its end and handed over is no longer at the end once the rest of the file is

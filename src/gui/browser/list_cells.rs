@@ -112,11 +112,16 @@ impl Browser {
                 .clamp(0.0, max_top as f32) as usize;
         }
         // And so does the pointer on their scroll bar, on the right border beside the head and the
-        // rows; the list it is in is not made active.
+        // rows; the list it is in is not made active. (Only the pointer: a window made taller and
+        // put back shows the rows it did, the bar's among them.)
         let bar = Cells::new(inner.right(), inner.y, 1, rule - inner.y);
         let max_top = panel.entries.len().saturating_sub(visible);
         let id = list_id().with(("bar", i));
-        panel.top = scroll_bar::rows(ui, grid, bar, id, visible, panel.top, max_top);
+        let was = panel.top.min(max_top);
+        let now = scroll_bar::rows(ui, grid, bar, id, visible, was, max_top);
+        if now != was {
+            panel.top = now;
+        }
         if i == self.active {
             panel.follow(visible);
         }
