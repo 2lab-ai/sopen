@@ -528,6 +528,16 @@ fn the_cache_and_the_version_floor() {
         detector.version("h").unwrap().text,
         "2.39.5 (Apple Git-154)"
     );
+    // The host is back after a loss (19 §3): such a folder is asked again, the version is not; what
+    // the old one still hears is not the new one's.
+    let new = detector.renewed();
+    detector.detect("h", "/late", &git);
+    git.calls();
+    for folder in ["/a", "/late"] {
+        assert_eq!(new.cached("h", folder), None);
+        new.detect("h", folder, &git);
+        assert_eq!(git.calls(), [format!("{folder} rev-parse")]);
+    }
 
     // A failure is asked again next time.
     let git = Fake::new(|_, args| match args[0].as_str() {

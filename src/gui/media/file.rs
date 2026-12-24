@@ -71,7 +71,8 @@ fn ends_by(
 /// The baseline of the file as opened, made on a worker ([`MediaFile::start_pass`]): the window
 /// reads its progress (`checking the file for Save — 37 %`), and a Save waits for it on its own
 /// worker. A failure stays: every later Save is refused the same way until the file is opened
-/// again — none falls back to comparing size and time alone.
+/// again — none falls back to comparing size and time alone. Only one for want of the host says
+/// nothing of the file, and is made again once the host is back (19 §3).
 #[derive(Default)]
 pub struct Pass {
     result: Mutex<Option<std::result::Result<Evidence, String>>>,
@@ -81,6 +82,8 @@ pub struct Pass {
     pub total: AtomicU64,
     /// The window went: a pass still reading stops between its reads.
     stop: AtomicBool,
+    /// It failed for want of the host.
+    lost: AtomicBool,
 }
 
 impl Pass {
@@ -93,6 +96,11 @@ impl Pass {
     fn end(&self, result: std::result::Result<Evidence, String>) {
         *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
         self.ready.notify_all();
+    }
+
+    /// It ended without a word about the file: its host was lost.
+    pub fn cut_off(&self) -> bool {
+        self.lost.load(SeqCst)
     }
 
     /// How it ended, if it has.
@@ -205,7 +213,11 @@ fn stream_evidence(source: &Source, pass: &Pass) -> std::result::Result<Evidence
                 Err(ReadError::Cancelled) => {
                     return Err("the window closed during the check".to_string())
                 }
-                Err(e) => return Err(format!("the file could not be read for the check ({e})")),
+                Err(e) => {
+                    let lost = matches!(e, ReadError::Failed(_)) && source.was_lost();
+                    pass.lost.store(lost, SeqCst);
+                    return Err(format!("the file could not be read for the check ({e})"));
+                }
             }
         }
         buf.truncate(got);
@@ -747,6 +759,13 @@ impl MediaFile {
         self.pass = Some(pass);
     }
 
+    /// The pass once more, where the loss of the host cut it off.
+    pub fn pass_again(&mut self, input: &crate::ffmpeg::Input) {
+        if self.pass.take_if(|pass| pass.cut_off()).is_some() {
+            self.start_pass(input);
+        }
+    }
+
     /// The pass, for the window's status row.
     pub fn pass(&self) -> Option<Arc<Pass>> {
         self.pass.clone()
@@ -1045,6 +1064,7 @@ impl MediaFile {
         let evidence = match ended {
             None => return Ok(nothing_sent()),
             Some(Ok(evidence)) => evidence,
+            Some(Err(why)) if pass.cut_off() => bail!("{shown} was not touched: {why}"),
             Some(Err(why)) => {
                 return Ok(Saved::Refused {
                     message: format!(

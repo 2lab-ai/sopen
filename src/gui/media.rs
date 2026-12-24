@@ -853,6 +853,28 @@ struct Scrubber {
     asked: AtomicU64,
     quit: Arc<AtomicBool>,
     cache: Kept,
+    #[cfg(test)]
+    gate: Arc<ScrubGate>,
+}
+
+/// Tests: while `on`, a decode that has ended waits before it answers, its request still the
+/// running one; `at`: one does.
+#[cfg(test)]
+#[derive(Default)]
+struct ScrubGate {
+    on: AtomicBool,
+    at: AtomicBool,
+}
+
+#[cfg(test)]
+impl ScrubGate {
+    fn pass(&self, quit: &AtomicBool) {
+        while self.on.load(SeqCst) && !quit.load(SeqCst) {
+            self.at.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.at.store(false, SeqCst);
+    }
 }
 
 /// A paused frame: timeline time `t`, source frame `key`.
@@ -872,6 +894,9 @@ struct Reply {
     /// The number of the latest request answered (0: none yet).
     of: u64,
     frame: Option<Result<Scrubbed, String>>,
+    /// The stream's connection ([`Source::session`]) when the last decode answered began: what a
+    /// failure is judged by. The request it answers may be a later one, made on another.
+    began: Option<u64>,
 }
 
 impl Reply {
@@ -883,6 +908,15 @@ impl Reply {
         self.of = n;
         self.frame = Some(frame);
         true
+    }
+
+    /// [`Reply::give`] of a decode that began on the stream's connection `began`.
+    fn give_from(&mut self, began: Option<u64>, n: u64, frame: Result<Scrubbed, String>) -> bool {
+        let given = self.give(n, frame);
+        if given {
+            self.began = began;
+        }
+        given
     }
 
     /// The answer not taken yet.
@@ -938,6 +972,10 @@ impl Scrubber {
         let cache: Kept = Arc::new(Mutex::new(seed.into_iter().collect()));
         let (rq, run, res, q) = (req.clone(), running.clone(), result.clone(), quit.clone());
         let store = cache.clone();
+        #[cfg(test)]
+        let gate = Arc::<ScrubGate>::default();
+        #[cfg(test)]
+        let held = gate.clone();
         let (tools, path, fps) = (media.tools.clone(), media.input.clone(), media.fps.max(1.0));
         let origin = media.origin();
         let last_frame = media.last_frame();
@@ -955,6 +993,7 @@ impl Scrubber {
                 *run.lock().unwrap() = Some(ask);
                 ask.2
             };
+            let began = path.served().and_then(|s| s.source().session());
             // Half a frame early, as Save renders a cut: the frame shown is frame `key` (keys
             // are clamped to the picture's last frame where they are made, [`MediaWindow::
             // frame_at`]). If nothing comes from there and the slot is past the picture's last
@@ -1047,6 +1086,8 @@ impl Scrubber {
                     let from = (at - 2.0).max(0.0);
                     grab(from, slot_end - from, false)
                 });
+                #[cfg(test)]
+                held.pass(&q);
                 // The request it answers: the latest one for this frame (one asked while it ran
                 // took it over). Its picture is kept in the same step, so a request sees this
                 // decode running or its frame kept, never neither.
@@ -1071,7 +1112,7 @@ impl Scrubber {
                     ),
                 })
             };
-            if res.lock().unwrap().give(n, frame) {
+            if res.lock().unwrap().give_from(began, n, frame) {
                 ctx.request_repaint();
             }
         });
@@ -1082,6 +1123,8 @@ impl Scrubber {
             asked: AtomicU64::new(0),
             quit,
             cache,
+            #[cfg(test)]
+            gate,
         })
     }
 
@@ -2185,6 +2228,15 @@ const BEING_KEPT: &str = "this window's edits are being kept: Restore once that 
 const KEEPS_A_SAVE: &str =
     "this window's journal keeps the record of a save whose outcome is unknown: not restored";
 
+/// The stream's connection ([`Source::session`]) each decode of the window last began on; the
+/// paused frame's, once it failed, is that of the decode that did ([`Reply::began`]).
+#[derive(Default)]
+struct BeganOn {
+    frame: Option<u64>,
+    wave: Option<u64>,
+    play: Option<u64>,
+}
+
 struct MediaWindow {
     media: Arc<Media>,
     file: Arc<Mutex<MediaFile>>,
@@ -2206,6 +2258,16 @@ struct MediaWindow {
     /// Tests: the pixels of the frame on screen, as they were put up.
     #[cfg(test)]
     shown_rgba: Vec<u8>,
+    /// The browser keeps the host's link (19 §3): what a loss of it cut off is done again once the
+    /// stream is back ([`MediaWindow::go_on`]).
+    linked: bool,
+    began_on: BeganOn,
+    /// What the status row says of a frame or a playback the loss of the host cut off: gone with
+    /// the frame, or once the playback goes on.
+    lost: Option<String>,
+    /// Where it stopped the playback, which goes on from there: owed while the playhead stays,
+    /// whether or not the frame there came.
+    replay: Option<f64>,
     /// Why the paused frame asked for last could not be had. A picture is shown only with the
     /// place it is of: while this is set none is, and this is said where it would be.
     frame_failed: Option<String>,
@@ -2591,6 +2653,10 @@ impl MediaWindow {
             tex_at: None,
             #[cfg(test)]
             shown_rgba: Vec::new(),
+            linked: false,
+            began_on: BeganOn::default(),
+            lost: None,
+            replay: None,
             frame_failed: None,
             want: None,
             scrub: None,
@@ -2787,6 +2853,10 @@ impl MediaWindow {
         self.frame_key = self.key_of_frame(t, key);
         self.term_frame = None;
         self.frame_failed = None;
+        // The frame where the playback stopped is not what the loss cut off: that is still owed.
+        if self.replay != Some(self.marks.t) {
+            self.unsay_lost();
+        }
         #[cfg(test)]
         {
             self.shown_rgba = rgba.to_vec();
@@ -2839,6 +2909,80 @@ impl MediaWindow {
     /// local file.
     fn stream(&self) -> Option<Source> {
         self.media.input.served().map(|s| s.source().clone())
+    }
+
+    /// The stream's connection now ([`BeganOn`]).
+    fn session(&self) -> Option<u64> {
+        self.stream().and_then(|s| s.session())
+    }
+
+    /// Whether what began on the stream's connection `began` ended with it: lost with the host,
+    /// or another one by now. Never for a window whose browser keeps no link.
+    fn cut_off(&self, began: Option<u64>) -> bool {
+        let stream = self.stream().filter(|_| self.linked);
+        stream.is_some_and(|s| s.lost() || s.session().is_some_and(|now| Some(now) != began))
+    }
+
+    /// The status row no longer says what the loss of the host cut off.
+    fn unsay_lost(&mut self) {
+        if (self.lost.take()).is_some_and(|said| said == self.status.text) {
+            self.status = Status::default();
+        }
+    }
+
+    /// What the loss of the host cut off goes on once the stream is live again (19 §3): the
+    /// waveform and the playback from where they stopped — unless the playhead was moved since —
+    /// and a paused frame is asked for again, as is the check of the file. The picture on screen
+    /// stayed.
+    fn go_on(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.stream().filter(|_| self.linked) else {
+            return;
+        };
+        // The playhead moved is the owner's place.
+        self.replay.take_if(|at| *at != self.marks.t);
+        let Some(now) = source.session() else {
+            // The host is back, and the file is not the one it was: the row says so now.
+            let why = source.state().status().filter(|_| !source.lost());
+            if let Some(why) = why.filter(|_| self.lost.take().is_some()) {
+                self.replay = None;
+                self.status = Status::error(why);
+            }
+            return;
+        };
+        if self.save.is_none() && self.pass.as_ref().is_some_and(|p| p.cut_off()) {
+            // The check of the file for a Save, too, from its start.
+            if let Ok(mut file) = self.file.try_lock() {
+                file.pass_again(&self.media.input);
+                self.pass = file.pass();
+            }
+        }
+        let cut = (self.wave.as_ref()).filter(|_| self.began_on.wave != Some(now));
+        let read = cut.and_then(|wave| {
+            let peaks = wave.peaks.lock().unwrap_or_else(|p| p.into_inner());
+            peaks.clone().filter(|p| p.error.is_some())
+        });
+        if let Some(mut read) = read {
+            read.error = None;
+            let upto = read.read;
+            self.peaks = (!read.lanes.is_empty()).then_some((read, Some(upto)));
+            self.start_wave(ctx);
+        }
+        let old = self.began_on.frame != Some(now);
+        if let Some(why) = self.frame_failed.take_if(|_| old && self.player.is_none()) {
+            // Not found in its time on a session that was silent: the host's failure, too.
+            self.lost = Some(why);
+        }
+        if self.lost.is_none() || self.player.is_some() {
+            return;
+        }
+        if self.replay.take().is_some() {
+            self.unsay_lost();
+            self.play(ctx);
+        } else if self.scrub.is_none() {
+            self.unsay_lost();
+        } else if old {
+            self.seek(ctx, self.marks.t);
+        }
     }
 
     /// Content from the stream is on screen: `first`, once. A sound's first peaks are this
@@ -2930,6 +3074,7 @@ impl MediaWindow {
         } else if self.scrub.is_some() {
             let key = self.frame_at(t);
             self.want = Some((t, key));
+            self.began_on.frame = self.session();
             if let Some(scrub) = &self.scrub {
                 scrub.request(t, key);
             }
@@ -3073,6 +3218,9 @@ impl MediaWindow {
             from = a.min(b);
         }
         let t0 = self.timeline.secs(from);
+        // A playback that was still owed is this one, or none once the owner pauses it.
+        self.replay = None;
+        self.began_on.play = self.session();
         let media = &self.media;
         let src = self.play_source(from);
         let waker = ctx.clone();
@@ -3139,8 +3287,11 @@ impl MediaWindow {
             }
             self.status = Status::error(format!("{note} — playing without sound"));
         }
+        let mut cut = false;
         if let Some(error) = &pump.error {
             self.status = Status::error(format!("playback stopped: {error}"));
+            cut = self.cut_off(self.began_on.play);
+            self.lost = cut.then(|| self.status.text.clone());
         }
         if pump.ended {
             // Playback is over: nothing more is read for what was asked for.
@@ -3165,6 +3316,7 @@ impl MediaWindow {
             }
             // The frame at the end on screen, asked for as a pause asks.
             self.seek(ctx, self.marks.t);
+            self.replay = cut.then_some(self.marks.t);
         } else {
             ctx.request_repaint_after(pump.wake_in);
         }
@@ -6570,6 +6722,9 @@ impl MediaWindow {
     /// preview (or the window, hidden) left, on from where they end, else from the start.
     fn start_wave(&mut self, ctx: &egui::Context) {
         if self.audio_only() {
+            if !matches!(self.peaks, Some((_, None))) {
+                self.began_on.wave = self.session();
+            }
             let waker = ctx.clone();
             let wake = move || waker.request_repaint();
             let m = &self.media;
@@ -6811,14 +6966,23 @@ impl super::Window for MediaWindow {
             }
         }
         if self.player.is_none() {
-            let scrubbed = self
-                .scrub
-                .as_ref()
-                .and_then(|s| s.result.lock().unwrap().take());
+            let mut reply = self.scrub.as_ref().map(|s| s.result.lock().unwrap());
+            let scrubbed = reply.as_mut().and_then(|r| r.take());
+            if let (Some(Err(_)), Some(reply)) = (&scrubbed, &reply) {
+                self.began_on.frame = reply.began;
+            }
+            drop(reply);
             match scrubbed {
                 Some(Ok(frame)) => {
                     let rgba = frame.rgba.clone();
                     self.show_frame(&ctx, &rgba, frame.t, Some(frame.key));
+                }
+                // The host is gone, not the frame: what is on screen stays, the row says why, and
+                // it is asked for again once the stream is back ([`MediaWindow::go_on`]).
+                Some(Err(e)) if self.cut_off(self.began_on.frame) => {
+                    self.asked = None;
+                    self.lost = Some(e.clone());
+                    self.status = Status::error(e);
                 }
                 // No frame, and none was ever on screen: the file cannot be shown after all.
                 // The window does not sit there for ever: the open has failed — it says why
@@ -6847,6 +7011,7 @@ impl super::Window for MediaWindow {
                 None => {}
             }
         }
+        self.go_on(&ctx);
         // A report that lands while the button is down (a drag, or a press that may become one)
         // waits until it is let go: its row would move the frame under the pointer.
         let held = self.sel.dragging() || ctx.input(|i| i.pointer.primary_down());
@@ -7036,7 +7201,7 @@ impl super::Window for MediaWindow {
         if self.failed.is_some() {
             return true;
         }
-        let frame_ok = self.audio_only() || self.frame_ready();
+        let frame_ok = self.audio_only() || self.frame_ready() || self.lost.is_some();
         // With the export hook, the shot is taken while the export is held mid-way.
         let export_ok = self.export_hold.is_none()
             || self
@@ -7065,6 +7230,13 @@ impl super::Window for MediaWindow {
         super::chrome::MEDIA_KEYS
     }
 
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        if let Some(stream) = self.stream() {
+            self.linked = true;
+            stream.follow(link);
+        }
+    }
+
     /// Hidden as a view of the browser's viewer, nothing plays (08 §5, D1): playback stops at
     /// its place, which is kept, as In/Out and the selection are.
     ///
@@ -7079,6 +7251,7 @@ impl super::Window for MediaWindow {
         if shown {
             return;
         }
+        self.replay = None;
         if self.audio_only() {
             // As a pause (`pause`): a stopped sound waits for nothing new at its place.
             self.unasked();
@@ -7509,6 +7682,9 @@ mod preview_tests;
 
 #[cfg(test)]
 mod stream_tests;
+
+#[cfg(test)]
+mod link_tests;
 
 #[cfg(test)]
 mod turn_tests;

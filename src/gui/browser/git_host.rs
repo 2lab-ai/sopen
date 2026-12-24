@@ -141,6 +141,8 @@ pub(super) struct RepoPanel {
     pub(super) generation: Generation,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) read: Option<SnapshotRead>,
+    /// What the status row says of the last read, which failed: gone with the next that does not.
+    pub(super) unread: Option<String>,
     pub(super) stream: Option<StreamLink>,
     /// The stream was ended while the panel was hidden (03 §4.5: after 30 s, or for a newer
     /// panel's): shown again, a new one reads as many pages as were loaded.
@@ -310,7 +312,8 @@ impl GitScript {
 pub(super) struct GitSide {
     pub(super) connect: Option<GitConnect>,
     /// The host's runner, made by the first detection's worker; why there is none, until the
-    /// list's Cmd/Ctrl+R asks again (03 §2.2: a host without git is detected again then).
+    /// list's Cmd/Ctrl+R asks again (03 §2.2: a host without git is detected again then) — or the
+    /// next detection does, where the connect only failed.
     pub(super) runner: Arc<Mutex<Option<std::result::Result<GitRunner, Unavailable>>>>,
     pub(super) detector: Arc<Detector>,
     /// The host as detection's cache names it: empty on this machine, else the label.
@@ -318,8 +321,10 @@ pub(super) struct GitSide {
     /// Each folder's detection this window had (03 §2.2), and those still asked.
     pub(super) detections: HashMap<String, Detection>,
     pub(super) asking: HashMap<String, Receiver<Detection>>,
-    /// Folders whose reason the status row has said (once per folder, 03 §2.3).
+    /// Folders whose reason the status row has said (once per folder, 03 §2.3), and the last of
+    /// them with its line.
     pub(super) said: std::collections::HashSet<String>,
+    pub(super) said_last: Option<(String, String)>,
     pub(super) panels: Vec<RepoPanel>,
     pub(super) shown_counter: u64,
     pub(super) pin: Option<view::Pin>,
@@ -364,6 +369,7 @@ impl GitSide {
             detections: HashMap::new(),
             asking: HashMap::new(),
             said: Default::default(),
+            said_last: None,
             panels: Vec::new(),
             shown_counter: 0,
             pin: None,
@@ -417,6 +423,14 @@ impl GitSide {
 }
 
 impl RepoPanel {
+    /// The stream of the history search `query` is gone: its results stay, `why` under them, and ↓
+    /// on the last of them reads them again and one page more.
+    fn park_search(&mut self, query: git_panel::SearchQuery, why: &str) {
+        let paging = Paging::Error(why.into());
+        self.view.append_search_results(&query, Vec::new(), paging);
+        self.search_dropped = Some(query);
+    }
+
     /// What `poll_actions` and `poll_panel` leave where it is now (X4-menu rule 2,
     /// F-git-own-two). `waits` — another dialog has the keyboard (`Browser::git_waits`) — holds
     /// all. The panel's own dialog up holds what would open a dialog over it or in its place: a
@@ -1471,9 +1485,12 @@ impl Browser {
                 self.moved_at = None;
             }
             // 03 §2.3: why there is no panel, once per folder.
-            if detection.on_status_row() && self.git.said.insert(folder.clone()) {
+            if !detection.on_status_row() {
+                self.unsay_detection(Some(&folder));
+            } else if self.git.said.insert(folder.clone()) {
                 let host = self.label.clone().unwrap_or_else(|| "this machine".into());
                 if let Some(why) = detection.reason(&host) {
+                    self.git.said_last = Some((folder.clone(), why.clone()));
                     self.status = Status::error(why);
                 }
             }
@@ -1484,6 +1501,7 @@ impl Browser {
         let folder = self.panels[self.active].dir.clone();
         let listing = self.listing.iter().any(|l| l.dir == folder);
         if self.git.connect.is_some()
+            && !self.host_away()
             && !listing
             && !self.git.detections.contains_key(&folder)
             && !self.git.asking.contains_key(&folder)
@@ -1498,14 +1516,73 @@ impl Browser {
         let focused = ctx.input(|i| i.viewport().focused);
         if let Some(now) = focused {
             if self.git.window_focused == Some(false) && now {
-                for i in 0..self.git.panels.len() {
-                    if self.git.panels[i].hidden_since.is_none() {
-                        self.start_read(ctx, i, true, 0);
-                    }
-                }
+                self.refresh_shown(ctx);
             }
             self.git.window_focused = Some(now);
         }
+    }
+
+    /// The soft refresh of every panel on screen (03 §5).
+    fn refresh_shown(&mut self, ctx: &egui::Context) {
+        for i in 0..self.git.panels.len() {
+            if self.git.panels[i].hidden_since.is_none() {
+                self.start_read(ctx, i, true, 0);
+            }
+        }
+    }
+
+    /// The line that said why `folder` has no panel is over (`None`: whichever's): another answer
+    /// came for it, or the host is back.
+    fn unsay_detection(&mut self, folder: Option<&str>) {
+        let of = |(of, _): &mut (String, String)| folder.is_none_or(|folder| folder == of);
+        let said = self.git.said_last.take_if(of);
+        if said.is_some_and(|(_, said)| said == self.status.text) {
+            self.status = Status::default();
+        }
+    }
+
+    /// The host is back (19 §3): the panels on screen get the refresh a window that gains the
+    /// focus gives them, their rows kept — one whose paging the loss ended reads its pages again —
+    /// and those hidden once they show. What the loss answered in git's place is asked again.
+    pub(super) fn git_back(&mut self, ctx: &egui::Context) {
+        self.unsay_detection(None);
+        let said = &mut self.git.said;
+        self.git.detections.retain(|folder, d| {
+            let lost = matches!(
+                d,
+                Detection::Unavailable(Unavailable::Failed(_) | Unavailable::TimedOut)
+            );
+            if lost {
+                said.remove(folder);
+            }
+            !lost
+        });
+        // Those still asked answer nobody, and tell the old detector.
+        self.git.asking.clear();
+        self.git.detector = Arc::new(self.git.detector.renewed());
+        let mut searches = Vec::new();
+        for (i, p) in self.git.panels.iter_mut().enumerate() {
+            p.refreshed = None;
+            // A stream that waits for the next page to be asked, or for its first, went with the
+            // session too, and does not say so.
+            let open = p.stream.as_ref().is_some_and(|s| !s.ended);
+            if open || matches!(p.view.paging(), Paging::Error(_)) {
+                p.stream = None;
+                p.stream_dropped = true;
+            }
+            let failed = matches!(p.view.search_paging(), Some(Paging::Error(_)));
+            let Some(search) = p.search.take_if(|s| failed || !s.link.ended) else {
+                continue;
+            };
+            match p.view.search_rows() {
+                0 => searches.push((i, search.query)),
+                _ => p.park_search(search.query, "the connection was lost; ↓ reads on"),
+            }
+        }
+        for (i, query) in searches {
+            self.start_search(ctx, i, query);
+        }
+        self.refresh_shown(ctx);
     }
 
     /// Detection of `folder` on a worker (03 §2): the runner is made there the first time.
@@ -1522,13 +1599,16 @@ impl Browser {
         let (waker, path) = (ctx.clone(), folder.clone());
         std::thread::spawn(move || {
             // The connect (`ssh -G`, finding git) runs outside the lock; the first result stored
-            // wins, a second worker's is dropped.
+            // wins, a second worker's is dropped. One that failed is no result (as detection's own
+            // is not cached, 03 §2.2): the next is stored over it, and whoever finds it asks again.
+            let failed = |made: &_| matches!(made, Err(Unavailable::Failed(_)));
             let known = cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let made = match known {
+            let made = match known.filter(|made| !failed(made)) {
                 Some(made) => made,
                 None => {
                     let fresh = connect();
                     let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
+                    cell.take_if(|made| failed(made));
                     cell.get_or_insert(fresh).clone()
                 }
             };
@@ -1590,10 +1670,7 @@ impl Browser {
             // A history search's stream has the same deadline, whatever the graph's did: its
             // results stay, and ↓ on their last row (or the foot) reads them again.
             if let Some(search) = p.search.take_if(|s| !s.link.ended) {
-                let paging = Paging::Error("stopped while hidden; ↓ reads it again".into());
-                p.view
-                    .append_search_results(&search.query, Vec::new(), paging);
-                p.search_dropped = Some(search.query);
+                p.park_search(search.query, "stopped while hidden; ↓ reads it again");
             }
         }
         // The least recently shown panel goes when a fourth is kept (its running reads stop).
@@ -1647,6 +1724,7 @@ impl Browser {
             generation: Generation::new(),
             snapshot: None,
             read: None,
+            unread: None,
             stream: None,
             stream_dropped: false,
             search: None,
@@ -1683,7 +1761,11 @@ impl Browser {
 
     /// The reads of a load (03 §4.1) on a worker: `soft` keeps the rows when the refs, HEAD and
     /// stashes did not move (03 §5); otherwise a new stream reads `pages` pages (at least one).
+    /// None while the host is away: they are made once it is back ([`Browser::git_back`]).
     pub(super) fn start_read(&mut self, ctx: &egui::Context, i: usize, soft: bool, pages: usize) {
+        if self.host_away() {
+            return;
+        }
         let Some(runner) = self.git_runner() else {
             return;
         };
@@ -1753,9 +1835,15 @@ impl Browser {
                 return;
             };
             match result {
-                Ok(snapshot) => self.snapshot_read(ctx, i, snapshot, read.soft, read.pages),
+                Ok(snapshot) => {
+                    let p = &mut self.git.panels[i];
+                    let said = p.unread.take();
+                    (p.view.status).take_if(|now| said.as_ref() == Some(&now.text));
+                    self.snapshot_read(ctx, i, snapshot, read.soft, read.pages)
+                }
                 Err(why) => {
                     let p = &mut self.git.panels[i];
+                    p.unread = Some(why.clone());
                     p.view.status = Some(Status::error(why.clone()));
                     if p.view.rows().is_empty() {
                         p.view.set_paging(Paging::Error(why));
@@ -2357,8 +2445,12 @@ impl Browser {
         }
     }
 
-    /// Cmd/Ctrl+R in the git panel (03 §5): detection, git version and every read again.
+    /// Cmd/Ctrl+R in the git panel (03 §5): detection, git version and every read again. While the
+    /// host is away the panel stays as it is, and a link that is down is tried.
     pub(super) fn hard_refresh(&mut self, ctx: &egui::Context, i: usize) {
+        if self.link_holds(&Command::Reread) || self.host_away() {
+            return;
+        }
         let top = self.git.panels[i].top.clone();
         let host = self.git.host.clone();
         let folders: Vec<String> = self

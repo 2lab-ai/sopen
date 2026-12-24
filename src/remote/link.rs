@@ -97,6 +97,8 @@ struct Now {
     state: State,
     /// Raised each time the host is reached over another master, or again after a loss.
     generation: u64,
+    /// How many looks found the host there.
+    looks: u64,
     /// The session that raised it, until the browser takes it for its lists.
     session: Option<Session>,
     /// Try now ([`Link::kick`]); the lists' own session was lost ([`Link::lost`]).
@@ -111,6 +113,7 @@ impl Default for Now {
         Now {
             state: State::Up,
             generation: 0,
+            looks: 0,
             session: None,
             kicked: false,
             lost: false,
@@ -210,6 +213,29 @@ impl Link {
     /// What gives the browser's window a pass from now on.
     pub(crate) fn wake_with(&self, wake: crate::stream::Waker) {
         self.0.lock().wake = Some(wake);
+    }
+
+    /// What the streams of the host's files ask of the link.
+    pub(crate) fn watch(&self) -> Watch {
+        Watch(self.0.clone())
+    }
+}
+
+/// The link as a stream of a file on its host sees it (19 §3), from any thread; each look at it
+/// takes its lock for a moment.
+#[derive(Clone)]
+pub struct Watch(Arc<Shared>);
+
+impl Watch {
+    /// The generation, and how many looks found the host there.
+    pub(crate) fn seen(&self) -> (u64, u64) {
+        let now = self.0.lock();
+        (now.generation, now.looks)
+    }
+
+    /// The host does not answer, or wants the person: the link tries it, nobody else by itself.
+    pub(crate) fn away(&self) -> bool {
+        self.0.lock().state != State::Up
     }
 }
 
@@ -327,6 +353,7 @@ impl<W: World> Worker<W> {
         let mut now = self.shared.lock();
         let raise = raise || now.state != State::Up;
         now.state = State::Up;
+        now.looks += 1;
         let spare = match raise {
             true => {
                 now.generation += 1;
@@ -337,9 +364,9 @@ impl<W: World> Worker<W> {
         drop(now);
         // Closing one waits for the server: not under the lock.
         drop(spare);
-        if raise {
-            self.shared.wake();
-        }
+        // One that raised nothing too: a viewer's stream may have lost its own session, which is
+        // what the look was for.
+        self.shared.wake();
     }
 
     /// A new master and a session over it — over the one another start put there meanwhile, where

@@ -302,7 +302,9 @@ bar does not have to move).
   preparation starts only after the previous one's worker has ended (it sent its result or its thread
   finished; a cancel is acknowledged by the worker's end, not by setting the flag). Meanwhile the side
   shows `…`. `prepare`'s steps that cannot be stopped (opening, `realpath`, the stat) only delay the
-  next preview; they never add a session.
+  next preview; they never add a session. The one exception is a lost host (19 §3): once it is back the
+  next preparation has a new session at once, and one still waiting on the lost session is left to its
+  request's limit. While it is away nothing is prepared, and the side says so.
 - **Sessions per window** (an ssh server allows about 10 per connection: OpenSSH's default
   `MaxSessions`): the listing 1, a viewer 1, the preview 1, the tree 1, a file operation 1, git ≤ 3
   (03 §3.2) — 8, and 9 for the moment a git stop runs (03 §3.5). A cancelled preview never holds a

@@ -839,7 +839,7 @@ WV-D still ships without waiting (09 §12).
 | T16 | A window opened by a switch has the terminal's grid size | 1:1 is defined at one grid size |
 | T17 | Contents not in cells yet are hand-off boxes in the TUI; under legacy encoding Shift+F3 and the Ctrl+Shift git actions are reached through the F10 menu of what is under the bar | each step ships alone (*tui* §12); the menu already holds every action (03 §7) |
 | T18 | The pixel check reads foregrounds on glyph cells with ≥ 2 ink pixels, never colour glyphs; an ambiguous-width probe at start | the U+1F3B5 miss (*tui* §2); "ambiguous = wide" would break every frame |
-| T19 | The terminal is left as found when xtools ends: exit, panic, SIGTERM, SIGHUP | a TUI dead in raw mode leaves the shell unusable |
+| T19 | The terminal is left as found when xtools ends: exit, panic, SIGTERM, SIGHUP; and xtools always ends when its terminal is gone, with a signal or without | a TUI dead in raw mode leaves the shell unusable |
 | T20 | `HC_TERMINAL_ID` set → half blocks until the probe answers; `SOPEN_PICTURES` / `pictures` overrides the pick | herdr parses kitty frames but may not draw them; its `TERM_PROGRAM` says ghostty |
 | T21 | 08's slots in both backends: an image and a video open on 1; HTML and styled XML on 3 with view 1 a hand-off row; plain XML and RSS on 1; no page snapshot | the state's `view` must mean the same in both backends; the engine runs inside a window (09 §2) |
 | T22 | No sound on a remote screen (T12); the waveform and F12 | sound comes out of the machine sopen runs on |

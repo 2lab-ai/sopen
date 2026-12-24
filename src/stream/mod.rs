@@ -227,6 +227,16 @@ pub fn session_refused(error: &str) -> bool {
         || error.contains("open failed: administratively prohibited")
 }
 
+/// Why no connection could be made: for want of the host (19 §4) — but where its server refused one
+/// session more, which is an answer.
+pub(crate) fn not_connected(error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}");
+    match session_refused(&text) {
+        true => error,
+        false => anyhow::anyhow!(crate::remote::LinkLost(text)),
+    }
+}
+
 /// A connection error in the words a window shows: [`SESSION_REFUSED`] for a refused session,
 /// the error itself otherwise.
 pub fn explain(error: &anyhow::Error) -> String {

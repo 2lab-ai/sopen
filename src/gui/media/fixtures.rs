@@ -147,6 +147,12 @@ pub(crate) fn chaptered_mp3(dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A minute of stereo at 48 kHz, 11.5 MB of PCM: more than a probe reads ahead of itself.
+pub(crate) fn long_sound(tools: &Tools, dst: &Path) {
+    let source = "sine=frequency=440:sample_rate=48000:duration=60";
+    make(tools, &["-f", "lavfi", "-i", source, "-ac", "2"], dst);
+}
+
 /// `secs` of a 440 Hz tone, mono, 8 kHz (a WAV: its samples are where its time says).
 pub(crate) fn tone(tools: &Tools, dst: &Path, secs: u32) {
     let source = format!("sine=frequency=440:sample_rate=8000:duration={secs}");

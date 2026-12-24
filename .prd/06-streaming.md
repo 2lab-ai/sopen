@@ -333,7 +333,7 @@ replaced it.
 | `Live` | unchanged | normal |
 | `Replaced` | the path names another file; the handle's file is unchanged | keeps showing the version opened, consistently; status row: `the remote file was replaced; showing the version opened — Cmd/Ctrl+R reloads` |
 | `Changed` | the handle's size or mtime moved | **drops the whole cache** (blocks from before and after must not mix), keeps the screen it has and reads no more; `the file changed on the remote — Cmd/Ctrl+R reloads` |
-| `Failed(reason)` | a read got an SFTP status error, or the channel closed | the screen stays; the reason is on the status row; the next key, click or scroll retries, at most once per second. The viewer holds its own reads back until then: `Reader::try_read` asks for a retry on every read of something not cached, so a frame the stream itself woke reads nothing that is missing |
+| `Failed(reason)` | a read got an SFTP status error, or the channel closed | the screen stays; the reason is on the status row; the next key, click or scroll retries, at most once per second. The viewer holds its own reads back until then: `Reader::try_read` asks for a retry on every read of something not cached, so a frame the stream itself woke reads nothing that is missing. Where a browser keeps the host's link (19) the stream follows it: see "A lost host", below |
 | `Closed` | the viewer is gone | — |
 
 - **Reload** (Cmd/Ctrl+R in every viewer) re-opens the path, takes a new fingerprint and drops the
@@ -348,6 +348,19 @@ replaced it.
 - **Retry** reconnects through the viewer's existing `Reconnect` (`src/gui/mod.rs:34`), re-opens and
   `fstat`s. The same `(size, mtime)` gives `Live` and the cache is kept; anything else is `Changed`.
   SFTP v3 attributes carry no inode, so after a reconnect only `(size, mtime)` can be compared.
+- **A lost host** (19 §3, `Source::follow`): the browser tells its viewer's and its preview's stream of the
+  host's link on each pass.
+  - While the host is away nothing connects to it from a stream, whoever asks: no key, and no reader that
+    asks by itself (an image still loading).
+  - Back, a stream that a lost link had failed retries once, at once, whatever the second's limit says. One
+    that is `Live` may still read on the session of the old master, which can stay silent for half a minute:
+    it is asked something, and has failed when nothing it asked was answered for 5 s. One that is `Changed`
+    drops its transport, so that a reload goes over a new one. What the server refused (no such file) is not
+    asked again.
+  - A stream that lost its session alone, on a link that is up, retries once a look of the link has found the
+    host there since; after a retry that brought no answer, not by itself again.
+  - A reload whose connection is gone goes over a new one. The reload after a save that the loss cut off
+    leaves the save's baseline as what the next retry compares with: the saved file is no change.
 - **A close during a retry or a reload.** One not yet at the network opens nothing. One already
   there is an operation under way: the close does not wait for it, and when it returns, what it
   opened is closed at once, unused. So nothing is requested after the close, except the open of a
@@ -590,7 +603,7 @@ cuts, restarts and jumps follow 08 §7.3 (08 VM-2).
       name. One pass is scheduled for the 10 s mark; no other pass runs while the viewer waits.
     - **`ready()` is true when the first block failed** and no page was ever shown, matching §11
       ("arrived or failed"): the status row has the reason and no bare `loading…`. The next key,
-      click or scroll retries (§5); no pass retries by itself.
+      click or scroll retries (§5); no pass retries by itself, but for a lost host that is back (§5).
   - **Before the first block,** the body shows one dim row, `loading…`, and the status row says
     `loading…`. The viewer never says `empty` or `0 lines` for a file whose size is not 0. The top
     bar shows the file's size from the Source, and `lines known to 65.5 KB of 7.8 MB` until the
@@ -1496,7 +1509,8 @@ streams since M40 (02 §4.3); these do not, each for its reason:
 - An SFTP status error marks the block failed. The viewer's status row names it, the screen stays,
   and the next interaction retries.
 - A lost channel shows at once when the connection closes. A silent link shows when the master's
-  keepalive (~30 s) or the request timeout fires. It is retried through `Reconnect`.
+  keepalive (~30 s) or the request timeout fires. It is retried through `Reconnect`; in the file browser
+  by itself, once the host is back (§5, 19).
 - A failed prefetch is never shown.
 
 **Closing.**

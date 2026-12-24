@@ -16,6 +16,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Mutex};
 use std::time::UNIX_EPOCH;
 
+mod link;
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -82,7 +84,8 @@ fn rig_with(file: FakeFile, link: Link, poll_every: Duration, throttle: Option<T
         Box::new(move || {
             opens.fetch_add(1, Ordering::SeqCst);
             match refused.lock().unwrap().clone() {
-                Some(why) => Err(anyhow::anyhow!(why)),
+                // As a route's refused connection is ([`crate::gui::streamed::open`]).
+                Some(why) => Err(anyhow::anyhow!(crate::remote::LinkLost(why))),
                 None => again.open(),
             }
         }),

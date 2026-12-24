@@ -451,70 +451,6 @@ fn count(kind: Work, n: usize) {
     work::add(kind, n);
 }
 
-/// The work the message field, the list, the rows that scroll and [`super::wrap`] do, counted by
-/// kind for the tests' bounds on a pass; past the budget a test sets it panics before the work,
-/// so a pass that would take minutes fails at once.
-#[cfg(test)]
-pub(crate) mod work {
-    use std::cell::Cell;
-
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Done {
-        pub cut: usize,
-        pub glyphs: usize,
-        pub checked: usize,
-        pub measured: usize,
-        pub drawn: usize,
-        pub wrapped: usize,
-        pub copied: usize,
-        pub laid: usize,
-        pub controls: usize,
-        pub looked: usize,
-    }
-
-    thread_local! {
-        static DONE: Cell<Done> = Cell::new(Done::default());
-        static BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    /// The work counted since the last call.
-    pub fn take() -> Done {
-        DONE.with(|d| d.replace(Done::default()))
-    }
-
-    /// The most of any one kind but the bytes compared and the boxes laid out until the next
-    /// [`take`] (`None`: no bound).
-    pub fn budget(most: Option<usize>) {
-        BUDGET.with(|b| b.set(most));
-    }
-
-    pub(super) fn add(kind: super::Work, n: usize) {
-        let mut done = DONE.with(Cell::get);
-        let c = match kind {
-            super::Work::Cut => &mut done.cut,
-            super::Work::Glyphs => &mut done.glyphs,
-            super::Work::Checked => &mut done.checked,
-            super::Work::Measured => &mut done.measured,
-            super::Work::Drawn => &mut done.drawn,
-            super::Work::Wrapped => &mut done.wrapped,
-            super::Work::Copied => &mut done.copied,
-            super::Work::Laid => &mut done.laid,
-            super::Work::Controls => &mut done.controls,
-            super::Work::Looked => &mut done.looked,
-        };
-        *c += n;
-        let now = *c;
-        DONE.with(|d| d.set(done));
-        let bounded = !matches!(
-            kind,
-            super::Work::Checked | super::Work::Laid | super::Work::Looked
-        );
-        if let (Some(most), true) = (BUDGET.with(Cell::get), bounded) {
-            assert!(now <= most, "over the work budget of {most}: {done:?}");
-        }
-    }
-}
-
 /// A part at its cells.
 #[derive(Debug, Clone)]
 enum Placed {
@@ -3121,4 +3057,68 @@ pub fn field_cells(
     let caret = range.map_or(0, |(primary, _)| cells_before(text, primary, wide));
     let caret = caret.saturating_sub(start).min(room.saturating_sub(1));
     focused.then(|| Position::new(at.x + caret as u16, at.y))
+}
+
+/// The work the message field, the list, the rows that scroll and [`super::wrap`] do, counted by
+/// kind for the tests' bounds on a pass; past the budget a test sets it panics before the work,
+/// so a pass that would take minutes fails at once.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Done {
+        pub cut: usize,
+        pub glyphs: usize,
+        pub checked: usize,
+        pub measured: usize,
+        pub drawn: usize,
+        pub wrapped: usize,
+        pub copied: usize,
+        pub laid: usize,
+        pub controls: usize,
+        pub looked: usize,
+    }
+
+    thread_local! {
+        static DONE: Cell<Done> = Cell::new(Done::default());
+        static BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// The work counted since the last call.
+    pub fn take() -> Done {
+        DONE.with(|d| d.replace(Done::default()))
+    }
+
+    /// The most of any one kind but the bytes compared and the boxes laid out until the next
+    /// [`take`] (`None`: no bound).
+    pub fn budget(most: Option<usize>) {
+        BUDGET.with(|b| b.set(most));
+    }
+
+    pub(super) fn add(kind: super::Work, n: usize) {
+        let mut done = DONE.with(Cell::get);
+        let c = match kind {
+            super::Work::Cut => &mut done.cut,
+            super::Work::Glyphs => &mut done.glyphs,
+            super::Work::Checked => &mut done.checked,
+            super::Work::Measured => &mut done.measured,
+            super::Work::Drawn => &mut done.drawn,
+            super::Work::Wrapped => &mut done.wrapped,
+            super::Work::Copied => &mut done.copied,
+            super::Work::Laid => &mut done.laid,
+            super::Work::Controls => &mut done.controls,
+            super::Work::Looked => &mut done.looked,
+        };
+        *c += n;
+        let now = *c;
+        DONE.with(|d| d.set(done));
+        let bounded = !matches!(
+            kind,
+            super::Work::Checked | super::Work::Laid | super::Work::Looked
+        );
+        if let (Some(most), true) = (BUDGET.with(Cell::get), bounded) {
+            assert!(now <= most, "over the work budget of {most}: {done:?}");
+        }
+    }
 }

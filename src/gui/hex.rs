@@ -1974,6 +1974,8 @@ pub(super) struct HexWindow {
     /// Cmd/Ctrl+R was pressed and the reload has not landed: nothing is edited or saved. Its
     /// worker waits for the stream (an open and an `fstat` on its connection), not a frame.
     reloading: Option<Receiver<std::result::Result<(), String>>>,
+    /// The status row's line of a reload that failed for want of the host (19 §3).
+    unreloaded: Option<String>,
     /// How long the scroll bar's thumb, held, has rested on the first row it put on top: a place
     /// is fetched once it has rested there (06 §7.1).
     thumb: scroll_bar::Rest,
@@ -2498,6 +2500,7 @@ impl HexWindow {
             state_patches: VecDeque::new(),
             blocked: None,
             reloading: None,
+            unreloaded: None,
             thumb: scroll_bar::Rest::default(),
             marked_first: false,
             awaiting: None,
@@ -2600,7 +2603,11 @@ impl HexWindow {
                 self.cursor.low = false;
                 self.status = Status::info("reloaded");
             }
-            Err(e) => self.status = Status::error(format!("not reloaded: {e}")),
+            Err(e) => {
+                self.status = Status::error(format!("not reloaded: {e}"));
+                let lost = self.stream.as_ref().is_some_and(|s| s.was_lost());
+                self.unreloaded = lost.then(|| self.status.text.clone());
+            }
         }
     }
 
@@ -2616,6 +2623,12 @@ impl HexWindow {
         self.poll_reload();
         let state = source.state();
         let failed = matches!(state, crate::stream::State::Failed(_));
+        if let Some(said) = self.unreloaded.take_if(|_| !failed) {
+            // The host is back: the stream reads on, or says itself that the file changed.
+            if self.status.text == said {
+                self.status = Status::default();
+            }
+        }
         let ask = if on_bar {
             // A place the thumb passes is not fetched: only where it has rested 100 ms, or
             // where it is let go.
@@ -5356,7 +5369,7 @@ impl HexWindow {
             }
         }
         self.rows_painted = rows;
-        let at = (max_top > 0).then(|| (self.top_row as f64 / max_top as f64) as f32);
+        let at = (max_top > 0).then_some((self.top_row as f64 / max_top as f64) as f32);
         cells::scroll_bar(&mut buf, bar_cells.x, bar_cells.y, bar_cells.height, at);
         self.blank_under(&ctx, &grid, &mut buf);
         cells::paint(&ui.painter_at(outer), grid.origin, &buf, caret);
@@ -5942,6 +5955,12 @@ impl super::Window for HexWindow {
     fn set_shown(&mut self, shown: bool) {
         if let Some(stream) = &self.stream {
             stream.set_visible(shown);
+        }
+    }
+
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        if let Some(stream) = &self.stream {
+            stream.follow(link);
         }
     }
 

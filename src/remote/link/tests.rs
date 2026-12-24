@@ -243,7 +243,12 @@ fn nc_each_trigger_looks_once() {
         assert_eq!(link.now(), (State::Up, generation), "{what}");
         assert_eq!(link.session().is_some(), generation > 0, "{what}");
         assert!(link.session().is_none(), "{what}: once");
-        assert_eq!(woken.load(Ordering::SeqCst) > 0, generation > 0, "{what}");
+        // A look that raised nothing gives a pass too: a viewer's stream may have lost its own
+        // session, and the host is known to be there since (NET-view).
+        let looks = u64::from(!runs.is_empty());
+        assert_eq!(woken.load(Ordering::SeqCst) > 0, looks > 0, "{what}");
+        assert_eq!(link.watch().seen(), (generation, looks), "{what}");
+        assert!(!link.watch().away(), "{what}");
     }
 }
 

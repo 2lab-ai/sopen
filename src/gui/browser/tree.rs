@@ -681,7 +681,7 @@ pub fn draw(
             clicked = Some((at, super::second_click(&resp, pair)));
         }
     }
-    let at = (max_top > 0).then(|| view.top as f32 / max_top as f32);
+    let at = (max_top > 0).then_some(view.top as f32 / max_top as f32);
     if inner.height > 0 {
         cells::scroll_bar(&mut buf, bar.x, bar.y, bar.height, at);
     }

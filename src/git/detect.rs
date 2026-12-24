@@ -68,7 +68,7 @@ fn ask_version(git: &dyn Git, folder: &str) -> Result<HostGit, Detection> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct State {
     folders: HashMap<(String, String), Detection>,
     hosts: HashMap<String, HostGit>,
@@ -170,6 +170,16 @@ impl Detector {
         if blocked {
             state.hosts.remove(host);
         }
+    }
+
+    /// Another one that knows what this does, but for the folders git ran out of time in: for a host
+    /// that is back after its link was lost (03 §5). What is still asked through this one is this
+    /// one's alone.
+    pub fn renewed(&self) -> Detector {
+        let mut state = self.state.lock().unwrap().clone();
+        (state.folders).retain(|_, d| *d != Detection::Unavailable(Unavailable::TimedOut));
+        let state = Mutex::new(state);
+        Detector { state }
     }
 
     /// Drops what is known of the host's git (the git panel's hard refresh, 03 §5: detection

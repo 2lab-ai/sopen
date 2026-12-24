@@ -57,9 +57,14 @@ fn isolated(mut cmd: Command, home: &Path) -> Command {
 #[path = "cli/ss_real.rs"]
 mod ss_real;
 
-/// NET-core (19 §6): the lists of a lost link, over a real sshd behind a proxy.
+/// NET-core and NET-view (19 §6): the lists, a viewer and the preview of a lost link, over a real
+/// sshd behind a proxy.
 #[path = "cli/net.rs"]
 mod net;
+
+/// F-hangup-spin: a terminal that is gone always ends the TUI.
+#[path = "cli/hang_up.rs"]
+mod hang_up;
 
 /// The signals a test sends sopen to stop it. A test runner started in the background of a
 /// non-interactive shell ignores SIGINT and hands that on, and sopen keeps it ignored
@@ -7660,6 +7665,14 @@ impl PrivateSshd {
     fn control(&self) -> PathBuf {
         self.dir.path().join("ctl")
     }
+
+    /// The processes whose command line names this fixture's folder: its ssh, its sshd.
+    fn left(&self) -> Vec<libc::pid_t> {
+        let folder = format!("{}/", self.dir.path().display());
+        let found = Command::new("pgrep").args(["-f", &folder]).output();
+        let found = found.map(|out| text(&out.stdout)).unwrap_or_default();
+        found.lines().filter_map(|pid| pid.parse().ok()).collect()
+    }
 }
 
 impl Drop for PrivateSshd {
@@ -7674,6 +7687,13 @@ impl Drop for PrivateSshd {
         if let Some(pid) = self.pid.take() {
             // SAFETY: a plain kill(2) on the sshd this test started.
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        // Every ssh that names this folder's config, as each of the test's does: one that found
+        // another master at its path keeps a connection of its own, and the sshd's child at its
+        // other end lives on as well (F-cli-ssh-leak).
+        for pid in self.left() {
+            // SAFETY: a plain kill(2) on an ssh of this test's own folder.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
 }
@@ -8630,6 +8650,22 @@ fn ss4_a_save_after_logout_lands_and_without_the_master_fails() {
     );
     assert_eq!(sshd.seen(), before, "through the master, nothing new");
 
+    // The first one is held by the session's command, which runs on at B: a start while it is
+    // there would have no socket, and stay for good.
+    let gone = sshd
+        .ssh()
+        .arg("-S")
+        .arg(sshd.control())
+        .args(["-O", "exit", "b"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(gone.success());
+    let until = std::time::Instant::now() + HANG_GUARD;
+    while sshd.control().exists() {
+        assert!(std::time::Instant::now() < until, "the first master stays");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // The master gone before the Save: the Save fails as the session's end, nothing written.
     assert!(master("120"));
     small_png(&png);

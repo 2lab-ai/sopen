@@ -9,6 +9,9 @@
 //! was sent in; a change, a failure or a reload starts a new one, and a completion of an older
 //! one is dropped unread. Each fetch of a block carries an attempt id besides, which does the
 //! same for a fetch given up within a generation (its fence failed).
+//!
+//! Where a browser keeps the host's link (19), the Source follows it ([`Source::follow`]): it
+//! connects by itself, once, when the host is back, and not at all while it is away.
 
 use super::cache::{BlockCache, BLOCK};
 use super::prefetch::{Access, Cand, Class, Item, Prefetcher, Rest, STATUS_BYTES};
@@ -16,7 +19,8 @@ use super::{
     explain, Fetched, ReadError, ReaderKind, Reopen, Result, State, Throttle, Throttled, Waker,
     MAX_READ, POLL_EVERY, RETRY_EVERY,
 };
-use crate::remote::{Completion, Fingerprint, Ranged, Reply, Stat, Wake};
+use crate::remote::link::Watch;
+use crate::remote::{is_link_lost, Completion, Fingerprint, LinkLost, Ranged, Reply, Stat, Wake};
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +32,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
 /// `idle` (06 §11): this long after `first` with no input in between.
 const IDLE_AFTER: Duration = Duration::from_secs(2);
+/// The host is back (19 §3) and this long nothing a stream asked was answered: its session went
+/// with the old master, though nothing says so yet. As long as the link gives its own.
+const NO_ANSWER: Duration = Duration::from_secs(5);
 /// One `read_at` asks at most this much at a time, so a long read is a sequential run.
 const READ_CHUNK: usize = 1 << 20;
 
@@ -263,6 +270,14 @@ pub(crate) fn refetches(trace: &[Traced]) -> Refetches {
     out
 }
 
+/// The host is back, and the stream has not settled it yet ([`Source::follow`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    Told,
+    /// Its session was asked something, and is gone unless an answer comes by then.
+    Until(Instant),
+}
+
 pub(crate) struct Core {
     pub(crate) state: State,
     pub(crate) gen: u64,
@@ -305,6 +320,17 @@ pub(crate) struct Core {
     epoch: u64,
     retry: bool,
     last_retry: Option<Instant>,
+    /// The host's link, where a browser keeps one, and its generation as last seen.
+    link: Option<Watch>,
+    generation: u64,
+    /// What failed the stream was a request without its answer (19 §4), or a connection that
+    /// could not be made: how many looks had found the host by then. `None`: anything else.
+    lost: Option<u64>,
+    /// The session, or one after it, answered since the last retry that nobody asked for.
+    answered: bool,
+    back: Option<Back>,
+    /// Since when something is asked and nothing answered.
+    quiet: Option<Instant>,
     drop_transport: bool,
     closed: bool,
     kicked: bool,
@@ -313,7 +339,7 @@ pub(crate) struct Core {
     wake: Option<Wake>,
     /// Something a viewer shows changed: the waker is called once the lock is released.
     notify: bool,
-    #[cfg(test)]
+    /// Which connection it reads on: 1 at open, +1 at each reload or retry that made one.
     pub(crate) channel: u64,
     #[cfg(test)]
     pub(crate) trace: Vec<Traced>,
@@ -522,6 +548,9 @@ impl Core {
             let ticket = r.fstat();
             self.record(ticket.0, STATUS_BYTES, OutKind::Fence { batch });
         }
+        if self.quiet.is_none() && !self.out.is_empty() {
+            self.quiet = Some(r.now());
+        }
     }
 
     /// Every fetch out is given up: its reply, when it comes, finds nothing to add to.
@@ -553,10 +582,60 @@ impl Core {
             return;
         }
         self.state = State::Failed(reason);
+        self.lost = None;
         self.drop_everything_out();
         self.pf.clear(false);
         self.drop_transport = true;
         self.notify = true;
+    }
+
+    /// [`Core::fail`] with a request's error, which says whether the server gave it.
+    fn failed(&mut self, e: &anyhow::Error) {
+        if self.live() {
+            self.fail(format!("{e:#}"));
+            self.lost = self.lost_by(e);
+        }
+    }
+
+    /// [`Core::lost`] for a failure of `e`.
+    fn lost_by(&self, e: &anyhow::Error) -> Option<u64> {
+        is_link_lost(e).then(|| self.link.as_ref().map_or(0, |link| link.seen().1))
+    }
+
+    /// The host is away: its link tries it, and brings the stream back ([`Source::follow`]).
+    fn away(&self) -> bool {
+        self.link.as_ref().is_some_and(Watch::away)
+    }
+
+    /// What the engine does now that the host is back; `None`: it goes on as it was.
+    fn settle_back(&mut self, now: Instant) -> Option<Settle> {
+        let back = self.back?;
+        match (&self.state, back) {
+            (State::Failed(_), _) => {
+                // The one retry for this loss, whoever else asked for one.
+                (self.back, self.retry) = (None, false);
+                if self.away() {
+                    return None;
+                }
+                (self.answered, self.last_retry) = (false, Some(now));
+                return Some(Settle::Reconnect);
+            }
+            (State::Live | State::Replaced, Back::Told) => {
+                let until = self.quiet.unwrap_or(now) + NO_ANSWER;
+                self.back = Some(Back::Until(until));
+                self.pf.poll_due |= !self.poll_out;
+            }
+            (State::Live | State::Replaced, Back::Until(until)) if now >= until => {
+                let secs = NO_ANSWER.as_secs();
+                let why = format!("{}: no reply from the server in {secs}s", self.path);
+                self.failed(&anyhow::anyhow!(LinkLost(why)));
+            }
+            (State::Live | State::Replaced, Back::Until(_)) => return None,
+            // Its transport is kept for a reload, which goes over a new one instead.
+            (State::Changed, _) => (self.back, self.drop_transport) = (None, true),
+            (State::Closed, _) => self.back = None,
+        }
+        Some(Settle::Again)
     }
 
     fn protect_and_insert(&mut self, block: u64, part: Partial) {
@@ -590,6 +669,19 @@ impl Core {
         let Some(out) = self.out.remove(&c.ticket.0) else {
             return;
         };
+        self.quiet = (!self.out.is_empty()).then_some(c.at);
+        match &c.reply {
+            Err(e) if is_link_lost(e) => {
+                if self.back.is_some() {
+                    // Nobody may wait for what it was, but the session is gone.
+                    self.failed(e);
+                }
+            }
+            _ => {
+                self.answered = true;
+                self.back = self.back.filter(|back| *back == Back::Told);
+            }
+        }
         self.pf.adm.answered(out.bytes);
         // The link is measured whatever the reply is for.
         match (&out.kind, c.data()) {
@@ -643,7 +735,7 @@ impl Core {
                         self.give_up(block, attempt);
                         // A failed prefetch is never shown; it is only retried as demand.
                         if self.pf.waits(block) {
-                            self.fail(format!("{e:#}"));
+                            self.failed(&e);
                         }
                         return;
                     }
@@ -725,7 +817,7 @@ impl Core {
                             self.give_up(*block, *attempt);
                         }
                         if waited {
-                            self.fail(format!("{e:#}"));
+                            self.failed(&e);
                         }
                     }
                 }
@@ -734,7 +826,7 @@ impl Core {
                 Ok(Reply::Stat(Some(stat))) if self.same(&stat) => {}
                 Ok(Reply::Stat(Some(_))) => self.changed(),
                 Ok(_) => self.fail(format!("{}: a poll was not answered", self.path)),
-                Err(e) => self.fail(format!("{e:#}")),
+                Err(e) => self.failed(&e),
             },
             OutKind::PollPath => {
                 self.poll_out = false;
@@ -752,7 +844,7 @@ impl Core {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) => self.fail(format!("{e:#}")),
+                    Err(e) => self.failed(&e),
                 }
             }
         }
@@ -763,13 +855,11 @@ impl Core {
     fn install(&mut self, r: &dyn Ranged, reload: Option<Option<Fingerprint>>, now: Instant) {
         // `reload`: `Some` for a reload, with the fingerprint a save expects, if any.
         self.out.clear();
+        (self.lost, self.back, self.quiet) = (None, None, None);
         self.drop_everything_out();
         self.pf.adm.idle();
         self.wake = Some(r.waker());
-        #[cfg(test)]
-        {
-            self.channel += 1;
-        }
+        self.channel += 1;
         let new = r.opened();
         match reload {
             Some(expect) => {
@@ -919,6 +1009,14 @@ impl Shared {
     }
 }
 
+/// What the host's coming back asks of the engine ([`Core::settle_back`]).
+enum Settle {
+    /// One retry, now.
+    Reconnect,
+    /// The rest of a turn from its start.
+    Again,
+}
+
 /// What the engine does next.
 pub(crate) enum Flow {
     /// Wait for a completion this long (`None`: until one comes, or a wake).
@@ -963,24 +1061,28 @@ impl Engine {
         if core.closed {
             return;
         }
-        let path = core.path.clone();
+        let (path, linked) = (core.path.clone(), core.link.is_some());
         drop(core);
         #[cfg(test)]
         if let Some(hook) = self.at_reopen.as_mut() {
             hook();
         }
         let got = match (reload.is_some(), self.ranged.take()) {
-            // A reload re-opens the path on the connection it has.
-            (true, Some(r)) => r.reopen(&path).map_err(|refused| refused.error),
+            // A reload re-opens the path on the connection it has — on a new one where that is
+            // gone and the host is not (19 §3).
+            (true, Some(r)) => match r.reopen(&path) {
+                Ok(r) => Ok(r),
+                Err(refused) if linked && is_link_lost(&refused.error) => {
+                    drop(refused.conn);
+                    self.dial()
+                }
+                Err(refused) => Err(refused.error),
+            },
             (_, old) => {
                 if let Some(old) = old {
                     old.close();
                 }
-                let throttle = self.throttle;
-                (self.reopen)().map(|r| match throttle {
-                    Some(t) => Throttled::wrap(r, t),
-                    None => r,
-                })
+                self.dial()
             }
         };
         let mut core = self.shared.lock();
@@ -996,10 +1098,15 @@ impl Engine {
             }
             Err(e) => {
                 let reason = explain(&e);
-                if reload.is_some() {
+                let lost = core.lost_by(&e);
+                if let Some(expect) = reload {
                     // The version that was open is given up; a retry opens whatever is there.
                     core.epoch += 1;
                     core.cache.clear();
+                    // A save's own file is no change, also once the host is back.
+                    if let Some(saved) = expect.filter(|_| linked && lost.is_some()) {
+                        (core.opened.size, core.opened.mtime) = (saved.size, saved.mtime);
+                    }
                 }
                 if !core.closed {
                     core.out.clear();
@@ -1008,6 +1115,7 @@ impl Engine {
                     core.pf.clear(false);
                     core.wake = None;
                     core.state = State::Failed(reason.clone());
+                    (core.lost, core.quiet) = (lost, None);
                     core.notify = true;
                 }
                 Err(reason)
@@ -1020,6 +1128,18 @@ impl Engine {
             core.notify = true;
         }
         self.shared.release(core, false);
+    }
+
+    /// A new connection, and the file open on it; none while the host is away.
+    fn dial(&mut self) -> anyhow::Result<Box<dyn Ranged>> {
+        if self.shared.lock().away() {
+            return Err(anyhow::anyhow!(LinkLost("no connection".into())));
+        }
+        let throttle = self.throttle;
+        (self.reopen)().map(|r| match throttle {
+            Some(t) => Throttled::wrap(r, t),
+            None => r,
+        })
     }
 
     /// Everything that needs no completion: commands, timers, and what may be sent now.
@@ -1037,6 +1157,7 @@ impl Engine {
             }
             if std::mem::take(&mut core.drop_transport) {
                 core.out.clear();
+                core.quiet = None;
                 core.pf.adm.idle();
                 core.wake = None;
                 drop(core);
@@ -1050,7 +1171,20 @@ impl Engine {
                 self.reconnect(Some(request));
                 continue;
             }
-            if std::mem::take(&mut core.retry) && matches!(core.state, State::Failed(_)) {
+            match core.settle_back(now) {
+                Some(Settle::Reconnect) => {
+                    drop(core);
+                    self.reconnect(None);
+                    continue;
+                }
+                Some(Settle::Again) => {
+                    self.shared.release(core, false);
+                    continue;
+                }
+                None => {}
+            }
+            let retry = std::mem::take(&mut core.retry) && !core.away();
+            if retry && matches!(core.state, State::Failed(_)) {
                 let due = core
                     .last_retry
                     .is_none_or(|last| now.saturating_duration_since(last) >= RETRY_EVERY);
@@ -1072,9 +1206,12 @@ impl Engine {
             if let Some(r) = self.ranged.as_mut() {
                 core.plan(r.as_mut());
                 let polls = core.live() && core.visible && !core.poll_out && core.poll_at > now;
+                let mut by = |until: Duration| wait = Some(wait.map_or(until, |w| w.min(until)));
                 if polls {
-                    let until = core.poll_at - now;
-                    wait = Some(wait.map_or(until, |w| w.min(until)));
+                    by(core.poll_at - now);
+                }
+                if let Some(Back::Until(until)) = core.back {
+                    by(until.saturating_duration_since(now));
                 }
             }
             self.shared.release(core, false);
@@ -1274,13 +1411,18 @@ impl Source {
             epoch: 0,
             retry: false,
             last_retry: None,
+            link: None,
+            generation: 0,
+            lost: None,
+            answered: true,
+            back: None,
+            quiet: None,
             drop_transport: false,
             closed: false,
             kicked: false,
             woke: false,
             wake: Some(transport.waker()),
             notify: false,
-            #[cfg(test)]
             channel: 1,
             #[cfg(test)]
             trace: Vec::new(),
@@ -1405,6 +1547,50 @@ impl Source {
         let mut core = self.shared.lock();
         core.retry = true;
         self.shared.release(core, true);
+    }
+
+    /// The host's link as the browser that shows the file sees it, on each of its passes (19
+    /// §3). While the host is away nothing connects to it from here. Back, over another master or
+    /// after a loss, a stream that failed for want of it retries, once, and one whose session gives
+    /// no answer has failed. One that lost its session alone retries once a look has found the
+    /// host there since — and by itself never again until it had an answer: a file on a mount of
+    /// the host's that hangs would take one session after another. The first time only says where
+    /// the link is: the session was made just now, whatever losses came before it.
+    pub(crate) fn follow(&self, link: &Watch) {
+        let (generation, looks) = link.seen();
+        let mut core = self.shared.lock();
+        let first = core.link.is_none();
+        core.link.get_or_insert_with(|| link.clone());
+        let before = std::mem::replace(&mut core.generation, generation);
+        let raised = !first && before != generation;
+        let back = match (&core.state, core.lost) {
+            (State::Failed(_), None) => false,
+            (State::Failed(_), Some(then)) => raised || (core.answered && looks > then),
+            _ => raised,
+        };
+        if back {
+            core.back = Some(Back::Told);
+            self.shared.release(core, true);
+        }
+    }
+
+    /// The connection it reads on now, counted from 1 at the open; `None`: it is not live. What a
+    /// reader began on an earlier one may have been cut off with it.
+    pub(crate) fn session(&self) -> Option<u64> {
+        let core = self.shared.lock();
+        core.live().then_some(core.channel)
+    }
+
+    /// Whether the read that failed just now did for want of the host, which may be back already —
+    /// where a browser keeps its link ([`Source::follow`]).
+    pub(crate) fn was_lost(&self) -> bool {
+        let core = self.shared.lock();
+        core.link.is_some() && (core.lost.is_some() || core.live())
+    }
+
+    /// The stream failed for want of its host (19 §4), not of its file.
+    pub(crate) fn lost(&self) -> bool {
+        self.shared.lock().lost.is_some()
     }
 
     /// Whether the viewer is on screen: a hidden one does not poll (06 §5). On by default.

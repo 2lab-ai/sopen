@@ -23,6 +23,10 @@
 //!   hands the side to xtools's editor once it opens, which drops the preview until it closes;
 //!   Enter or F3 takes the preview away as a viewer ([`Host::take`]); the window closing cancels
 //!   and does not wait ([`Host::cancel`]).
+//! - **The host away** (19 §3, [`Host::follow`]): nothing is prepared, and a file the bar comes to
+//!   says so. Once it is back what could not be shown for want of it is prepared again, on a new
+//!   preview session: a preparation still waiting on the old one is left to its request's limit,
+//!   the only worker beside the next.
 //! - **Held, not drawn** (a viewer covers the panels): the preview is told
 //!   (`Window::set_shown(false)`), so a streamed one does not poll its file (06 §5).
 //! - **The side in cells** ([`Host::ui`], 10 §17's X3-preview): its frame titled with the file,
@@ -39,6 +43,7 @@ use crate::gui::cells::{self, Buffer, Cells, Grid, Pen};
 use crate::gui::Window;
 use crate::gui::{chrome, help};
 use crate::kind::Kind;
+use crate::remote::link::Watch;
 use crate::remote::RemoteFs;
 use anyhow::Result;
 use eframe::egui::{self, Vec2};
@@ -113,7 +118,7 @@ impl Prep {
 enum Shown {
     /// The viewer, told it is a preview, or the info card.
     Ready(Box<Preview>),
-    /// Why there is none (a worker that died).
+    /// Why there is none (a worker that died, the host away).
     Failed(String),
 }
 
@@ -149,6 +154,8 @@ pub(super) struct Host {
     conn: Arc<Mutex<Option<Box<dyn RemoteFs + Send>>>>,
     /// Where that connection comes back from while a preview's stream reads on it (06 §13).
     back: Arc<prepare::Back>,
+    /// The host does not answer now ([`Host::follow`]).
+    away: bool,
     /// The preview was drawn this pass ([`Host::ui`]); looked at by the next [`Host::sync`].
     drawn: bool,
     /// The file the committed display shows a preview of.
@@ -189,6 +196,7 @@ impl Host {
             cache,
             conn: Arc::default(),
             back: Arc::default(),
+            away: false,
             drawn: false,
             display: None,
             shown: None,
@@ -259,6 +267,15 @@ impl Host {
         }
     }
 
+    /// Tests: the state of the stream the preview shown reads through.
+    #[cfg(test)]
+    pub fn shown_state(&self) -> Option<crate::stream::State> {
+        match &self.shown {
+            Some(Shown::Ready(preview)) => preview.state(),
+            _ => None,
+        }
+    }
+
     /// Tests: the side shows an info card.
     #[cfg(test)]
     pub fn shown_card(&self) -> bool {
@@ -303,6 +320,34 @@ impl Host {
         }
         if let Some(prep) = self.prep.as_ref().filter(|p| p.want.path == path) {
             prep.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Each pass of a browser that keeps its host's link (19 §3): whether the host is `away`, and
+    /// whether it is `back` since the last one. What the side shows stays, its stream following
+    /// the link by itself; what is there for want of the host is prepared again.
+    pub fn follow(&mut self, link: &Watch, away: bool, back: bool) {
+        self.away = away;
+        if back {
+            // Never waited for here: a session's close, and what a preparation still asks of it.
+            let old = (
+                std::mem::take(&mut self.conn),
+                std::mem::take(&mut self.back),
+                self.prep.take().map(Prep::into_worker),
+            );
+            std::thread::spawn(move || drop(old));
+            let lost = match &self.shown {
+                Some(Shown::Ready(preview)) => preview.card().is_some_and(|c| c.lost),
+                Some(Shown::Failed(_)) => true,
+                None => false,
+            };
+            if lost {
+                self.shown = None;
+                self.last_progress.clear();
+            }
+        }
+        if let Some(Shown::Ready(preview)) = &mut self.shown {
+            preview.embedded.window.follow(link);
         }
     }
 
@@ -399,7 +444,13 @@ impl Host {
             .clone()
             .filter(|w| bar == Some(w.path.as_str()));
         if let (Some(want), None, None) = (wanted, &self.shown, &self.prep) {
-            self.start(ctx, want);
+            match self.away {
+                true => {
+                    let why = format!("{}: no connection; shown once there is one", want.name);
+                    self.shown = Some(Shown::Failed(why));
+                }
+                false => self.start(ctx, want),
+            }
         }
     }
 

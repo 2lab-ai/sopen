@@ -70,7 +70,7 @@ Lines are positional *(verified, git 2.56.1)*:
 ### 2.2 Cache
 
 - Results are cached per `(host, folder)` for the window's lifetime; an `Unavailable` for a missing
-  git is cached per host.
+  git is cached per host. One that only failed — `ssh -G` before detection, too — is not.
 - Cmd/Ctrl+R in the list (04's re-read) drops the cached result for that panel's folder; the panel's
   re-read then detects again. Nothing else expires it (a `git init` in a terminal shows after a
   re-read).
@@ -549,12 +549,19 @@ A label's menu has "Show only this branch" and "Show all branches" (§7.2). The 
 | the panel is shown again (pinned, Tab, the bar back on a folder) | soft, unless the last refresh is younger than 10 s |
 | Cmd/Ctrl+R in the git panel | hard: detection, git version and every read again |
 | `BrowserEvent::FilesChanged` inside the top level (02 §7) | soft |
+| the host is back after its link was lost (19 §3) | soft, for the panels on screen, the others when they show; one whose log stream the loss ended reads as many pages as were loaded |
 
 - **Soft**: refs, HEAD, status, stashes and the probe. When refs, HEAD and stashes are unchanged, the
   graph's rows stay and only the uncommitted row, the foot and the banner change; otherwise the log
   stream restarts (§4.5). When the uncommitted row appears or disappears, the lane layout (§4.3) runs
   again over the rows already loaded — no history is read again; the row takes slot 0 and continues
   down HEAD's lane, so HEAD's lane can move.
+- While the host is away (19 §2) no refresh runs and no folder is detected: the rows stay, and both are made
+  up for once it is back. A detection that failed or ran out of time, or is still under way, is asked again
+  then, and what the old session still answers is heard by nobody. The status row's line of a refresh that
+  failed goes with the next one that works, that of a detection with the next answer. A log stream that was
+  open — one waiting for the next page to be asked says nothing of its end — counts as ended by the loss; a
+  history search's too: its results stay, and ↓ on the last of them reads on.
 - The bar sweeping over files and folders therefore costs nothing in git: the side follows O6 only
   after 150 ms of rest (02 §3.1), a stream survives 30 s hidden (§4.5), and a refresh younger than 10 s
   is not repeated.
