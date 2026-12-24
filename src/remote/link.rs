@@ -9,7 +9,9 @@
 //! again at growing waits. Nothing here asks for a password or a key: that is `NeedsLogin`, and
 //! the person's to mend.
 
-use super::sftp::{needs_login, quiet, renew, running, ssh_config_within, SshConfig, LINK_LIMIT};
+use super::sftp::{
+    needs_login, quiet, renew, running, ssh_config_within, SshConfig, LINK_LIMIT, LOCAL_LIMIT,
+};
 use super::{RemoteFs, SftpRemote};
 use crate::target::RemoteSpec;
 use anyhow::Result;
@@ -419,7 +421,9 @@ impl Ssh {
     /// The host's config read again: another network may give it another way, and the control path
     /// (`%C`) another name. Where ssh does not say, the one before.
     fn read_again(&mut self) -> Result<SshConfig> {
-        match ssh_config_within(&self.spec.destination(), &self.state_dir, LINK_LIMIT) {
+        // The first time as long as the first connect's own: an idle link does not ask again.
+        let limit = self.config.as_ref().map_or(LOCAL_LIMIT, |_| LINK_LIMIT);
+        match ssh_config_within(&self.spec.destination(), &self.state_dir, limit) {
             Ok(config) => self.config = Some(config),
             Err(e) if self.config.is_none() => return Err(e),
             Err(_) => {}

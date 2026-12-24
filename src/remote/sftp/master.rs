@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 /// How long `ssh -G` and `ssh -O`, which ask this machine alone, may take the link (19 §2), and
 /// how long a connect somebody waits for: a machine under load may be slow to start either.
 pub(crate) const LINK_LIMIT: Duration = Duration::from_secs(5);
-pub(super) const LOCAL_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const LOCAL_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long a start that never asks may take: `ConnectTimeout=15` covers the way to the banner,
 /// and silence after it took 30 s (19 §2).

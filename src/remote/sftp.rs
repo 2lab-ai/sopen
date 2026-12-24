@@ -21,6 +21,7 @@ use master::ensure_master;
 pub(crate) use master::unasked_refusal;
 pub(crate) use master::{
     asking, needs_login, quiet, refusal_row, renew, running, terminal_latched, Renewed, LINK_LIMIT,
+    LOCAL_LIMIT,
 };
 pub use master::{latch_terminal, take_refusals};
 #[cfg(test)]
@@ -377,10 +378,13 @@ impl SftpRemote {
     /// the crate's `Session::resume` passes `-S <ctl> -o BatchMode=yes` and a destination of
     /// `none`, so with the master gone its ssh would connect afresh (16 §6).
     pub(crate) fn connect_on(spec: &RemoteSpec, config: &SshConfig) -> Result<Self> {
+        let there = config.control_path.exists();
         ensure_master(&spec.destination(), config)?;
         let started = Self::attach(spec, config);
         // Another sopen's link may have told that master to let go of the path just then (19 §2).
-        if started.is_err() && !config.master_only && !config.control_path.exists() {
+        // (Not one this run started: whoever answered its question would be asked again.)
+        let gone = there && !config.control_path.exists();
+        if started.is_err() && gone && !config.master_only {
             ensure_master(&spec.destination(), config)?;
             return Self::attach(spec, config);
         }
@@ -761,7 +765,7 @@ pub fn session_ended(dest: &str) -> anyhow::Error {
 /// `ControlPath=<state>/cm-%C` expanded by ssh itself (`ssh -G` prints the expanded value).
 /// `pub(crate)` for `remote::exec`, which builds a git command's arguments from it (03 §3.2).
 pub(crate) fn ssh_config(dest: &str, state_dir: &Path) -> Result<SshConfig> {
-    ssh_config_within(dest, state_dir, master::LOCAL_LIMIT)
+    ssh_config_within(dest, state_dir, LOCAL_LIMIT)
 }
 
 /// [`ssh_config`], ssh given `limit` for it.

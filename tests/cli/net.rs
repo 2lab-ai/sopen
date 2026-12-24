@@ -402,32 +402,39 @@ fn nc_cut_links_come_back_by_themselves_over_one_master() {
 }
 
 /// A first connect that saw a master there just before another sopen's link told it to let go of
-/// the path makes a new one, and lists.
+/// the path makes a new one, and lists. One it started itself is not made again: a person asked
+/// for it would be asked twice.
 #[test]
 fn nc_a_master_stopped_under_a_first_connect_is_made_again() {
-    let Some(net) = Net::start() else { return };
-    let (dir, st) = (net.home.path().join("bin"), net.sshd.dir.path().join("st"));
-    std::fs::create_dir_all(dir.join("once")).unwrap();
-    // Just before the session's own ssh, which names no host (`none`), the master lets go.
-    let real = net.sshd.dir.path().join("ssh");
-    let (real, d, st) = (real.display(), dir.display(), st.display());
-    write_stub(
-        dir.join("ssh"),
-        format!(
-            "#!/bin/sh\ncase \" $* \" in *' none '*) if rmdir '{d}/once' 2>/dev/null; then \
-             for ctl in '{st}'/cm-*; do '{real}' -S \"$ctl\" -O stop box 2>/dev/null; done; fi;; \
-             esac\nexec '{real}' \"$@\"\n"
-        ),
-    );
-    let mut cmd = net.sopen();
-    cmd.args(["--here", &net.source("box")])
-        .env("PATH", format!("{d}:{}", net.sshd.path))
-        .env("SOPEN_LIST", "1");
-    let out = finished(cmd, "sopen on a master that lets go");
-    assert!(!dir.join("once").exists(), "the master let go of the path");
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains("f00"));
-    assert_eq!(net.logins(), 2, "a new master");
+    for there in [true, false] {
+        let Some(net) = Net::start() else { return };
+        let (dir, st) = (net.home.path().join("bin"), net.sshd.dir.path().join("st"));
+        std::fs::create_dir_all(dir.join("once")).unwrap();
+        assert_eq!(net.logins(), 1, "the fixture's own master");
+        if !there {
+            net.stop_master();
+        }
+        // Just before the session's own ssh, which names no host (`none`), the master lets go.
+        let real = net.sshd.dir.path().join("ssh");
+        let (real, d, st) = (real.display(), dir.display(), st.display());
+        write_stub(
+            dir.join("ssh"),
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' none '*) if rmdir '{d}/once' 2>/dev/null; then \
+                 for ctl in '{st}'/cm-*; do '{real}' -S \"$ctl\" -O stop box 2>/dev/null; done; \
+                 fi;; esac\nexec '{real}' \"$@\"\n"
+            ),
+        );
+        let mut cmd = net.sopen();
+        cmd.args(["--here", &net.source("box")])
+            .env("PATH", format!("{d}:{}", net.sshd.path))
+            .env("SOPEN_LIST", "1");
+        let out = finished(cmd, "sopen on a master that lets go");
+        assert!(!dir.join("once").exists(), "the master let go of the path");
+        assert_eq!(out.status.success(), there, "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).contains("f00"), there);
+        assert_eq!(net.logins(), 2, "there: {there}: one start of its own");
+    }
 }
 
 /// A listing under way on a link gone silent is given up once the link is lost, and the keys are
