@@ -172,7 +172,7 @@ impl Browser {
             }
         }
         // The scroll bar; the rule across the frame.
-        let at = (max_top > 0).then(|| panel.top as f32 / max_top as f32);
+        let at = (max_top > 0).then_some(panel.top as f32 / max_top as f32);
         cells::scroll_bar(&mut buf, bar.x, bar.y, bar.height, at);
         cells::rule(&mut buf, side, rule, active);
         // The foot, centred when it fits inside the frame; else without the free space; else

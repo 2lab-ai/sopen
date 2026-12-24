@@ -851,7 +851,7 @@ fn a_pending_or_a_failed_read_puts_no_byte_on_screen_that_the_file_does_not_hold
                     let now = rows(&win);
                     for row in &now {
                         assert!(
-                            row.chars().all(|c| matches!(c, 'x' | 'y' | 'z')),
+                            row.chars().all(|c| matches!(c, 'x'..='z')),
                             "{at}: a row of bytes the file does not hold: {row:?}"
                         );
                     }

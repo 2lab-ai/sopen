@@ -234,7 +234,7 @@ pub fn progress_line(done: u64, size: Size, elapsed: Duration, rate: Option<f64>
         return line;
     }
     let measured = (elapsed >= Duration::from_secs(1) && done > 0)
-        .then(|| done as f64 / elapsed.as_secs_f64());
+        .then_some(done as f64 / elapsed.as_secs_f64());
     match usable(measured.or(rate)) {
         Some(rate) => format!("{line} — {} left", about((total - done) as f64 / rate)),
         None => line,

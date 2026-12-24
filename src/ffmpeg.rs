@@ -806,7 +806,7 @@ pub fn parse_probe(json: &str) -> Result<Probe> {
     let rate = |x: &serde_json::Value| -> Option<f64> {
         let (a, b) = x.as_str()?.split_once('/')?;
         let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-        (a > 0.0 && b > 0.0).then(|| a / b)
+        (a > 0.0 && b > 0.0).then_some(a / b)
     };
     let mut video = None;
     let mut rotation = 0;

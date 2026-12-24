@@ -500,7 +500,7 @@ impl Body {
         }
         if !bytes.is_empty() {
             let bytes = if bytes.capacity() > bytes.len() {
-                bytes.as_slice().to_vec()
+                bytes.to_vec()
             } else {
                 bytes
             };

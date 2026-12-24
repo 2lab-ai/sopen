@@ -5356,7 +5356,7 @@ impl HexWindow {
             }
         }
         self.rows_painted = rows;
-        let at = (max_top > 0).then(|| (self.top_row as f64 / max_top as f64) as f32);
+        let at = (max_top > 0).then_some((self.top_row as f64 / max_top as f64) as f32);
         cells::scroll_bar(&mut buf, bar_cells.x, bar_cells.y, bar_cells.height, at);
         self.blank_under(&ctx, &grid, &mut buf);
         cells::paint(&ui.painter_at(outer), grid.origin, &buf, caret);

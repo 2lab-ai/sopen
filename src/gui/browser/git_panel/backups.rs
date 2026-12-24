@@ -486,7 +486,7 @@ pub fn draw(
     // The scroll bar on the border, beside the lines.
     if list.height > 0 {
         let max_top = len.saturating_sub(visible);
-        let at = (max_top > 0).then(|| view.scroll.top as f32 / max_top as f32);
+        let at = (max_top > 0).then_some(view.scroll.top as f32 / max_top as f32);
         cells::scroll_bar(buf, area.right(), list.y, list.height, at);
     }
     // The foot: the buttons that fit whole, then the keys' hint where all three do.

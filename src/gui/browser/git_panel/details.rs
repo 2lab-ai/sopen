@@ -596,7 +596,7 @@ pub(super) fn draw(
     }
     // The scroll bar on the border, beside the pane's rows.
     let max_top = len.saturating_sub(visible);
-    let at = (max_top > 0).then(|| pane.scroll.top as f32 / max_top as f32);
+    let at = (max_top > 0).then_some(pane.scroll.top as f32 / max_top as f32);
     if area.height > 0 {
         cells::scroll_bar(buf, area.right(), area.y, area.height, at);
     }
