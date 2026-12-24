@@ -5945,6 +5945,12 @@ impl super::Window for HexWindow {
         }
     }
 
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        if let Some(stream) = &self.stream {
+            stream.follow(link);
+        }
+    }
+
     /// The Hex view of the browser's viewer (D35): viewing from now on, also each time it is
     /// shown again; its typing column kept.
     fn set_in_viewer(&mut self, in_viewer: bool) {

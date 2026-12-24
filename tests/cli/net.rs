@@ -1,6 +1,7 @@
-//! The lists of a host whose link is lost come back by themselves (`.prd/19-reconnect.md` §6,
-//! NET-core): `sopen --tui` on a pty on a folder of the private sshd, behind a TCP proxy that goes
-//! silent, is cut and comes back. The tests wait for what they assert, up to a hang's ceiling.
+//! The lists of a host whose link is lost, an open viewer and the preview come back by themselves
+//! (`.prd/19-reconnect.md` §6, NET-core, NET-view): `sopen --tui` on a pty on a folder of the
+//! private sshd, behind a TCP proxy that goes silent, is cut and comes back. The tests wait for
+//! what they assert, up to a hang's ceiling.
 
 use super::*;
 use std::io::{Read as _, Write as _};
@@ -485,4 +486,49 @@ fn nc_a_host_that_wants_a_password_waits_for_the_person() {
         tui.shows(&new);
         tui.quit();
     }
+}
+
+/// A text viewer and the preview over the real thing. The viewer keeps its page and says why the
+/// file's end does not come; once the host is back it comes with no key pressed. The bar moved
+/// while the host is away: the preview says so, and is there once it is back.
+#[test]
+fn nv_a_viewer_and_the_preview_come_back() {
+    let Some(net) = Net::start() else { return };
+    let long: String = (0..1u32 << 17)
+        .map(|n| format!("line {n:09} of a long file....\n"))
+        .collect();
+    std::fs::write(net.folder.join("z-long"), long).unwrap();
+    std::fs::write(net.folder.join("z-next"), "the next one\n").unwrap();
+    let mut tui = Tui::open(&net, &net.source("box"));
+    tui.shows("f00");
+    // The last entry but one, opened.
+    tui.press("\x1b[F\x1b[A");
+    tui.shows("line 000000000");
+    tui.press("\r");
+    tui.shows("back to the list");
+    net.proxy.set(CUT);
+    tui.shows(NO_CONNECTION);
+    // Ctrl+End: read by nobody yet.
+    tui.press("\x1b[1;5F");
+    // Whichever: of the read that was cut off, or of the stream's own try to connect, refused
+    // before the link knew.
+    let rows = tui.until("the reason", |rows| {
+        (rows.iter()).any(|row| row.starts_with(" lines 1–") && row.contains(" │ "))
+    });
+    assert!(rows.iter().any(|row| row.contains("line 000000000")));
+    let logins = net.logins();
+    net.proxy.set(UP);
+    let rows = tui.shows("line 000131071");
+    assert!(!rows.iter().any(|row| row.contains("no connection")));
+    assert_eq!(net.logins(), logins + 1, "the link's master, none beside");
+
+    tui.press("\x1b");
+    tui.shows("line 000000000");
+    net.proxy.set(CUT);
+    tui.shows(NO_CONNECTION);
+    tui.press("\x1b[B");
+    tui.shows("z-next: no connection");
+    net.proxy.set(UP);
+    tui.shows("the next one");
+    tui.quit();
 }

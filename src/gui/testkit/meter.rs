@@ -41,6 +41,11 @@ pub struct Meter {
     pub return_delay: Mutex<Duration>,
     tripped: AtomicBool,
     next: AtomicUsize,
+    /// Sessions made so far, and how many of them, from the first, are lost ([`Meter::lose`]).
+    made: AtomicUsize,
+    lost: AtomicUsize,
+    /// What streams have received by when every session is lost by itself.
+    lose_at: AtomicU64,
 }
 
 impl Meter {
@@ -65,7 +70,34 @@ impl Meter {
             return_delay: Mutex::new(Duration::ZERO),
             tripped: AtomicBool::new(false),
             next: AtomicUsize::new(0),
+            made: AtomicUsize::new(0),
+            lost: AtomicUsize::new(0),
+            lose_at: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Every session made so far is lost with its host: no request on it is answered from now on.
+    /// One made later lives.
+    pub fn lose(&self) {
+        let made = self.made.load(Ordering::SeqCst);
+        self.lost.store(made, Ordering::SeqCst);
+    }
+
+    /// [`Meter::lose`] by itself once streams have received `bytes` in all.
+    pub fn lose_at(&self, bytes: u64) {
+        self.lose_at.store(bytes, Ordering::SeqCst);
+    }
+
+    /// Whether session `n` lives.
+    fn answers(&self, n: usize) -> anyhow::Result<()> {
+        if self.stream_bytes.load(Ordering::SeqCst) >= self.lose_at.load(Ordering::SeqCst) {
+            self.lose_at.store(u64::MAX, Ordering::SeqCst);
+            self.lose();
+        }
+        match n < self.lost.load(Ordering::SeqCst) {
+            true => Err(crate::remote::link_lost("the session was lost")),
+            false => Ok(()),
+        }
     }
 
     /// A budget was passed: something read more than the test allows.
@@ -115,6 +147,7 @@ impl Meter {
         Box::new(MeteredFs {
             inner: Some(inner),
             meter: self.clone(),
+            session: self.made.fetch_add(1, Ordering::SeqCst),
         })
     }
 
@@ -122,7 +155,8 @@ impl Meter {
     pub fn transport(self: &Arc<Self>, inner: Box<dyn Ranged>) -> Box<dyn Ranged> {
         self.alive();
         let path = inner.path().to_string();
-        MeteredRanged::wrap(inner, self, &path)
+        let session = self.made.fetch_add(1, Ordering::SeqCst);
+        MeteredRanged::wrap(inner, self, &path, session)
     }
 
     /// A `connect` over `dial`: every connection it opens is metered and counted.
@@ -144,11 +178,14 @@ struct MeteredFs {
     /// `None` only once the session went to a stream ([`MeteredRanged`] is the session then).
     inner: Option<Box<dyn RemoteFs + Send>>,
     meter: Arc<Meter>,
+    session: usize,
 }
 
 impl MeteredFs {
-    fn fs(&mut self) -> &mut (dyn RemoteFs + Send) {
-        self.inner.as_mut().expect("a live session").as_mut()
+    /// The session, unless it is lost.
+    fn fs(&mut self) -> anyhow::Result<&mut (dyn RemoteFs + Send)> {
+        self.meter.answers(self.session)?;
+        Ok(self.inner.as_mut().expect("a live session").as_mut())
     }
 }
 
@@ -193,26 +230,26 @@ impl std::io::Write for MeteredWriter<'_> {
 
 impl RemoteFs for MeteredFs {
     fn stat_opt(&mut self, p: &str) -> anyhow::Result<Option<Stat>> {
-        self.fs().stat_opt(p)
+        self.fs()?.stat_opt(p)
     }
     fn lstat_opt(&mut self, p: &str) -> anyhow::Result<Option<Stat>> {
-        self.fs().lstat_opt(p)
+        self.fs()?.lstat_opt(p)
     }
     fn realpath(&mut self, p: &str) -> anyhow::Result<String> {
-        self.fs().realpath(p)
+        self.fs()?.realpath(p)
     }
     fn read_head(&mut self, p: &str, max: usize) -> anyhow::Result<Vec<u8>> {
-        let head = self.fs().read_head(p, max)?;
+        let head = self.fs()?.read_head(p, max)?;
         self.meter
             .heads
             .fetch_add(head.len() as u64, Ordering::SeqCst);
         Ok(head)
     }
     fn list_dir(&mut self, p: &str) -> anyhow::Result<Vec<String>> {
-        self.fs().list_dir(p)
+        self.fs()?.list_dir(p)
     }
     fn list_entries(&mut self, p: &str) -> anyhow::Result<Vec<crate::remote::Entry>> {
-        self.fs().list_entries(p)
+        self.fs()?.list_entries(p)
     }
     fn read_to(
         &mut self,
@@ -223,7 +260,7 @@ impl RemoteFs for MeteredFs {
         let meter = self.meter.clone();
         meter.whole_reads.fetch_add(1, Ordering::SeqCst);
         let mut counted = MeteredWriter { out, meter: &meter };
-        self.fs().read_to(p, &mut counted, progress)
+        self.fs()?.read_to(p, &mut counted, progress)
     }
     fn create_from(
         &mut self,
@@ -231,16 +268,18 @@ impl RemoteFs for MeteredFs {
         p: &str,
         like: Option<crate::remote::Like>,
     ) -> Result<crate::remote::Uploaded, crate::remote::CreateError> {
-        self.fs().create_from(local, p, like)
+        self.fs()
+            .map_err(|e| crate::remote::CreateError::new(crate::remote::Created::No, e))?
+            .create_from(local, p, like)
     }
     fn set_mode(&mut self, p: &str, mode: u32) -> anyhow::Result<()> {
-        self.fs().set_mode(p, mode)
+        self.fs()?.set_mode(p, mode)
     }
     fn rename_over(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
-        self.fs().rename_over(from, to)
+        self.fs()?.rename_over(from, to)
     }
     fn link_new(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
-        self.fs().link_new(from, to)
+        self.fs()?.link_new(from, to)
     }
     fn can_link(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.can_link())
@@ -249,24 +288,28 @@ impl RemoteFs for MeteredFs {
         self.inner.as_ref().is_some_and(|i| i.can_replace())
     }
     fn remove(&mut self, p: &str) -> anyhow::Result<()> {
-        self.fs().remove(p)
+        self.fs()?.remove(p)
     }
     /// A hex Save's requests by handle (07 §4) go to the session itself: none is a whole read.
     fn patcher(&mut self) -> Option<&mut dyn crate::remote::patch::PatchFs> {
-        self.fs().patcher()
+        self.fs().ok()?.patcher()
     }
     /// The session becomes a stream's transport (06 §2), metered below the `Source`.
     fn into_ranged(mut self: Box<Self>, path: &str) -> Result<Box<dyn Ranged>, Refused> {
-        let meter = self.meter.clone();
+        let (meter, session) = (self.meter.clone(), self.session);
+        if let Err(error) = meter.answers(session) {
+            return Err(Refused { conn: self, error });
+        }
         // The session lives on, as the transport or as the connection given back.
         let inner = self.inner.take().expect("a live session");
         drop(self);
         match inner.into_ranged(path) {
-            Ok(ranged) => Ok(MeteredRanged::wrap(ranged, &meter, path)),
+            Ok(ranged) => Ok(MeteredRanged::wrap(ranged, &meter, path, session)),
             Err(refused) => Err(Refused {
                 conn: Box::new(MeteredFs {
                     inner: Some(refused.conn),
                     meter,
+                    session,
                 }),
                 error: refused.error,
             }),
@@ -279,17 +322,24 @@ struct MeteredRanged {
     inner: Option<Box<dyn Ranged>>,
     meter: Arc<Meter>,
     id: usize,
+    session: usize,
 }
 
 impl MeteredRanged {
     /// The session was alive already (as the connection): it is not counted again.
-    fn wrap(inner: Box<dyn Ranged>, meter: &Arc<Meter>, path: &str) -> Box<dyn Ranged> {
+    fn wrap(
+        inner: Box<dyn Ranged>,
+        meter: &Arc<Meter>,
+        path: &str,
+        session: usize,
+    ) -> Box<dyn Ranged> {
         let id = meter.next.fetch_add(1, Ordering::SeqCst);
         meter.opened.lock().unwrap().push((id, path.to_string()));
         Box::new(Self {
             inner: Some(inner),
             meter: meter.clone(),
             id,
+            session,
         })
     }
 
@@ -311,6 +361,7 @@ impl MeteredRanged {
         Box::new(MeteredFs {
             inner: Some(inner.into_connection()),
             meter: self.meter.clone(),
+            session: self.session,
         })
     }
 }
@@ -355,7 +406,10 @@ impl Ranged for MeteredRanged {
         self.inner().pending()
     }
     fn next(&mut self, timeout: Option<Duration>) -> Option<Completion> {
-        let c = self.inner_mut().next(timeout)?;
+        let mut c = self.inner_mut().next(timeout)?;
+        if let Err(e) = self.meter.answers(self.session) {
+            c.reply = Err(e);
+        }
         if let Some(data) = c.data() {
             self.meter
                 .stream_bytes

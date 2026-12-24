@@ -40,6 +40,13 @@ impl Gx {
 
     /// The browser opened on `sub` of the repository (its top level with `None`).
     pub(super) fn at(repo: Repo, sub: Option<&str>) -> Gx {
+        let local = repo.local();
+        let git: GitConnect = Arc::new(move || Ok(GitRunner::local(local.clone())));
+        Self::over(repo, sub, None, git)
+    }
+
+    /// [`Gx::at`] on `label`'s files (`None`: this machine's), its git as `git` runs it.
+    pub(super) fn over(repo: Repo, sub: Option<&str>, label: Option<&str>, git: GitConnect) -> Gx {
         let tmp = tempfile::tempdir().unwrap();
         let root = match sub {
             Some(sub) => format!("{}/{sub}", repo.top()),
@@ -48,13 +55,11 @@ impl Gx {
         let cache = tmp.path().join("cache");
         let launched: Launched = Arc::default();
         let record = launched.clone();
-        let local = repo.local();
-        let git: GitConnect = Arc::new(move || Ok(GitRunner::local(local.clone())));
         let b = Browser::new(Start {
             fs: Box::new(LocalFs::new()),
             connect: local_connect(),
-            label: None,
-            destination: None,
+            label: label.map(str::to_string),
+            destination: label.map(str::to_string),
             abs: root.clone(),
             cache: cache.clone(),
             state_dir: tmp.path().join("state"),

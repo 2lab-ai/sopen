@@ -1,6 +1,6 @@
 # 19 — A lost connection comes back by itself (M40-net)
 
-Status: §2, §4 and the lists of §3 built (2026-12-24); the rest of §3 planned (settled 2026-12-23, after two reviews and a run of its premises on a private sshd). Owner, message 40 item 1 (`xtools/ssot.md`): xtools opened on a remote folder should make its connection
+Status: §2, §4 and, of §3, the lists, the preview, an open viewer and the git panel built (2026-12-24); the tree and the page planned (settled 2026-12-23, after two reviews and a run of its premises on a private sshd). Owner, message 40 item 1 (`xtools/ssot.md`): xtools opened on a remote folder should make its connection
 again by itself when the network changes; today it stays disconnected until it is opened again.
 
 **Done when**: xtools is open on `host:/dir`; the network changes, or the machine sleeps and wakes, or the link is gone for a minute and
@@ -62,12 +62,16 @@ that session becomes the lists' (§3) and the generation goes up. A server that 
 | Who | While down | Once up |
 |---|---|---|
 | Lists | rows, bar, selection stay. A listing under way is given up when the link is `Down`: the panel drops its receiver, so a late answer is never read, and the keys are free at once; the worker ends by its own request's limit, holding the old connection and its lock, which nobody else waits for any more | a new connection in the old one's place (the `Arc`, not the lock's inside); both sides list their folder again with the bar and the selection by name and **the top row** kept; a name that is gone leaves the bar at its row's number. A folder that gives no answer over that session either (a mount of the host's that hangs) says so and is left: no session after another |
-| Preview | what it shows stays; a card made of a lost link says so | a failed one is prepared again; a stream in `Failed` is asked once |
-| An open viewer (text, hex, image, video, sound) | the screen stays; the reason on its row | its Source is asked to retry once (06 §5): the same file is `Live` with its cache, another is `Changed` as today; a video's reason goes when its frame comes |
+| Preview | what it shows stays; a card made of a lost link says so, and so does the side for a file the bar comes to: nothing is prepared | on a new session, whatever the old one still waits for: a failed one, and one that ran out of its time, is prepared again; a stream in `Failed` is asked once |
+| An open viewer (text, hex, image, video, sound) | the screen stays; the reason on its row | its Source is asked to retry once (06 §5): the same file is `Live` with its cache, another is `Changed` as today; one that seems live is given up when it gets no answer for 5 s. A video's reason goes when its frame comes; its playback, a sound's too, and a waveform go on from where the loss stopped them, unless the playhead was moved since |
 | Git panel | rows stay | the soft refresh the focus gives (03 §5) |
 | Tree | rows stay; its rows are not marked unreadable while the link is `Down` | a new session in its worker; the open folders and the unreadable rows are listed again; the bar and the top row stay. A size scan cut by the loss is not stored as whole |
 | Page | the drawn page stays | loaded again when a request of it failed since, at its scroll place where the engine gives it; Cmd/Ctrl+R makes a new server at any time |
 | A file operation, a Save, a git action | ends as today, its outcome said | **never repeated** |
+
+A viewer's stream that lost its own session, the link up, is mended by trigger 4: the look finds the host, and the stream connects once
+(06 §5). While `Down` or in `NeedsLogin` no stream, preview or git read connects: only the link does. While `Down` a key in a viewer, or Cmd/Ctrl+R in the
+git panel, has it try at once; in `NeedsLogin` neither does anything, since only a key that lists may ask (§2), and both go on over the login that brings.
 
 While `Down` the status row says `<host>: no connection, trying again` — once the hour is over `<host>: no connection; the next key that needs it tries again` —
 in the row's plain colour, no dialog; a key that needs the host says the same line at once and waits for nothing. In `NeedsLogin` it says what `Unasked`'s row says today.
@@ -90,8 +94,8 @@ its worker reports the loss to the link where it makes them.
 
 | Unit | Owns | Accept |
 |---|---|---|
-| NET-core | §2, §4, the lists (built); the preview, an open viewer, the git panel (to come) | the lists and a text viewer over a real `sshd` behind a proxy that goes silent, is cut, and comes back: no key pressed, the same bar, selection and top row; two browsers on one path start one master and leave no process without a socket, and the one whose master was replaced lists again; a password host, and one behind a jump host that wants a password, end in `NeedsLogin` without a prompt; an idle hour starts no process and no session, counted; every process over its limit is gone |
-| NET-rest | the tree, the page, the video's and the sound's reasons | each over the same proxy |
+| NET-core, NET-view | §2, §4, the lists; the preview, an open viewer with the video's and the sound's reasons, the git panel (built) | the lists and a text viewer over a real `sshd` behind a proxy that goes silent, is cut, and comes back: no key pressed, the same bar, selection and top row; two browsers on one path start one master and leave no process without a socket, and the one whose master was replaced lists again; a password host, and one behind a jump host that wants a password, end in `NeedsLogin` without a prompt; an idle hour starts no process and no session, counted; every process over its limit is gone |
+| NET-tree | the tree, the page | each over the same proxy |
 
 **Tests.** The clock, the addresses and the socket's `stat` are given to the `Link` by a trait, so a wake and a change are said, not waited for (`Instant` is `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` on Linux, which stand still in sleep; std does not promise it, a comment names them);
 a TCP proxy for `PrivateSshd` (`tests/cli.rs`) that can go silent, be cut and come back, on both systems. **Receipt**: the installed build on a

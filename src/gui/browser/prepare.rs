@@ -939,10 +939,10 @@ impl Budget {
         let ended = *self.read_ended.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(at) = ended.filter(|_| !self.lifted()) {
             if (self.clock)().saturating_duration_since(at) >= self.limits.time {
-                return Err(anyhow!(OverBudget(format!(
+                return Err(late(format!(
                     "the preview took over {} s: Enter opens it",
                     self.limits.time.as_secs()
-                ))));
+                )));
             }
         }
         Ok(())
@@ -999,7 +999,7 @@ impl media::preview::Watch for MediaWatch<'_> {
             Step::Encoder => ("the encoder check", limits.probe),
         };
         if now.saturating_duration_since(since) >= time {
-            return Err(over(format!(
+            return Err(late(format!(
                 "{what} took over {}: Enter opens it",
                 secs_text(time)
             )));
@@ -1012,9 +1012,10 @@ impl media::preview::Watch for MediaWatch<'_> {
     }
 }
 
-/// A preview stopped at its budget, or at what it does not show: the info card's last line.
+/// A preview stopped at its budget, or at what it does not show: the info card's last line, and
+/// whether it was the budget's time.
 #[derive(Debug)]
-struct OverBudget(String);
+struct OverBudget(String, bool);
 
 impl std::fmt::Display for OverBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1027,12 +1028,21 @@ impl std::error::Error for OverBudget {}
 const OVER_LIMIT: &str = image::OVER_PREVIEW;
 
 fn over(why: impl Into<String>) -> anyhow::Error {
-    anyhow!(OverBudget(why.into()))
+    anyhow!(OverBudget(why.into(), false))
+}
+
+/// [`over`], out of time.
+fn late(why: String) -> anyhow::Error {
+    anyhow!(OverBudget(why, true))
+}
+
+fn over_budget(e: &anyhow::Error) -> Option<&OverBudget> {
+    e.chain().find_map(|c| c.downcast_ref())
 }
 
 /// The card's line for why the preparation stopped: the reason itself, first.
 fn why(e: &anyhow::Error) -> String {
-    if let Some(OverBudget(why)) = e.chain().find_map(|c| c.downcast_ref::<OverBudget>()) {
+    if let Some(OverBudget(why, _)) = over_budget(e) {
         return why.clone();
     }
     if let Some(unreadable) = unreadable(e) {
@@ -1139,6 +1149,9 @@ pub struct Card {
     /// Under it, what could not be done to which file (`ffprobe cannot read host:/abs`): the
     /// part that gives way when the side is small — the reason above it is never cut.
     pub what: Option<String>,
+    /// It is there for want of the host's answer — none came, or none in time — and is prepared
+    /// again once the host is back (19 §3).
+    pub lost: bool,
 }
 
 /// What a preview's viewer is made of, on the worker that prepared it.
@@ -1412,6 +1425,7 @@ impl Preview {
             link: None,
             why: String::new(),
             what: None,
+            lost: false,
         };
         Self {
             embedded,
@@ -1501,7 +1515,6 @@ impl Preview {
     }
 
     /// The info card, when the file is not previewed.
-    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it.
     pub fn card(&self) -> Option<&Card> {
         self.card.as_ref()
     }
@@ -1573,6 +1586,8 @@ struct Known {
     page: PageSeen,
     /// What the views of the viewer it may become share ([`HandedOver::shared`]).
     shared: Shared,
+    /// The stream it is prepared through, whose failure is only words in the error.
+    source: Option<Source>,
 }
 
 /// Prepares the preview of the file at `req.abs` (02 §4.2–§4.4), on the window's preview
@@ -1615,6 +1630,7 @@ pub fn preview_paged(
         lease: None,
         page: PageSeen::default(),
         shared: Shared::default(),
+        source: None,
     };
     let host = req.label.unwrap_or(cache::LOCAL_HOST).to_string();
     let cache = req.cache.to_path_buf();
@@ -1631,14 +1647,21 @@ pub fn preview_paged(
         }),
         Err(e) if crate::remote::is_cancelled(&e) => Err(e),
         Err(e) => {
+            let remote = host != cache::LOCAL_HOST;
+            let gone = crate::remote::is_link_lost(&e) || known.source.is_some_and(|s| s.lost());
+            let late = over_budget(&e).is_some_and(|OverBudget(_, late)| *late);
             let card = Card {
                 name: known.name,
                 kind: known.kind,
                 size: known.stat.map(|s| s.size),
                 mtime: known.stat.map(|s| s.mtime),
                 link: known.link,
-                why: why(&e),
+                why: match gone {
+                    true => format!("no connection: {}", why(&e)),
+                    false => why(&e),
+                },
                 what: what(&e, &host, &known.abs),
+                lost: remote && (gone || late),
             };
             Ok(Previewed {
                 parts: Parts::Card(card),
@@ -1679,9 +1702,16 @@ fn preview_parts(
     if conn.is_none() {
         *conn = returned(back, cancel)?;
     }
+    // A connection refused is the host's failure, not the file's.
+    let connect_now = || {
+        connect().map_err(|e| match label {
+            Some(_) => anyhow!(crate::remote::LinkLost(format!("{e:#}"))),
+            None => e,
+        })
+    };
     let opened_now = conn.is_none();
     if opened_now {
-        *conn = Some(connect()?);
+        *conn = Some(connect_now()?);
         budget.check(cancel)?;
     }
     let lstat = match conn.as_mut().expect("opened above").lstat_opt(abs) {
@@ -1696,7 +1726,7 @@ fn preview_parts(
             }
             budget.check(cancel)?;
             drop(conn.take());
-            *conn = Some(connect()?);
+            *conn = Some(connect_now()?);
             budget.check(cancel)?;
             conn.as_mut().expect("opened above").lstat_opt(abs)?
         }
@@ -1823,6 +1853,7 @@ fn preview_parts(
     };
     known.lease = Some(lease);
     let source = opened.source;
+    known.source = Some(source.clone());
     // A streamed viewer's `Origin` connects on its first use (06 §2), through the save session
     // the views of the viewer it may become share (D14); until then it answers what it has to:
     // what the preview connection's server can do where that was asked of it.
@@ -1875,6 +1906,7 @@ fn preview_parts(
                 link: known.link.clone(),
                 why: String::new(),
                 what: None,
+                lost: false,
             };
             Parts::ImageStream {
                 origin,
@@ -1889,7 +1921,7 @@ fn preview_parts(
             let (bytes, sha256) = read_streamed_image(&source, budget, cancel, progress)?;
             // In memory: the stream is done, and it gives the session back to the window now
             // (the viewer's `Origin` connects on its first use, a Save).
-            drop(source);
+            drop((source, known.source.take()));
             known.lease = None;
             *conn = returned(back, cancel)?;
             budget.read_done();

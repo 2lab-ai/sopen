@@ -799,6 +799,13 @@ pub trait Window {
         let _ = shown;
     }
 
+    /// The link the browser keeps to the file's host (19 §3), told on each pass of a viewer or a
+    /// preview on screen: a window that reads through a stream passes it on
+    /// ([`crate::stream::Source::follow`]). The default does nothing.
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        let _ = link;
+    }
+
     /// Why the window cannot show its file after all (it found out once it was on screen — a
     /// video none of whose frames decode): it has asked to be closed, and whoever opened it
     /// says this. `None`: nothing failed.

@@ -103,14 +103,19 @@ network, a wake, the window coming to the front or a key that needs the host tri
 Once the host answers both lists are read again, no key pressed, with the bar, the selection and the
 first row where they were. Keys that need the host do nothing meanwhile, and wait for nothing.
 
+An open viewer keeps what it shows and says why more does not come; so does a preview, and the side of a
+file you move the bar to meanwhile says that there is no connection. Once the host answers the viewer
+reads on where it was, a video or a sound plays on from where it stopped (a paused one stays paused), the
+file under the bar is previewed, and the git panel is refreshed. A file that changed meanwhile says so, as
+it always does: `Cmd/Ctrl+R` reloads it. Edits you have not saved are never touched.
+
 - Nothing is asked by itself. Where ssh would ask for a password, a passphrase or a new host key, or
   the host's key has changed, the status row says so: open the host with `sopen` in another shell,
   and the lists come back. `Enter`, `Backspace` or `Cmd/Ctrl+R` in a window tries as well, and may
   ask in the terminal the window was started from.
 - Nothing is done twice: a copy, a move, a delete, a Save or a git action cut off by the loss says how
   far it came, and is yours to run again.
-- A preview, an open viewer, the git panel, the directory tree and a page still come back with the
-  next key or click in them, or when they are opened again.
+- The directory tree and a page still come back when they are opened again.
 
 ## Keys
 

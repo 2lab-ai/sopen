@@ -6624,6 +6624,12 @@ impl super::Window for Streaming {
         }
     }
 
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        if let Some(source) = &self.source {
+            source.follow(link);
+        }
+    }
+
     fn set_in_viewer(&mut self, in_viewer: bool) {
         self.in_viewer = in_viewer;
     }

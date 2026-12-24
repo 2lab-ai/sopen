@@ -549,12 +549,16 @@ A label's menu has "Show only this branch" and "Show all branches" (§7.2). The 
 | the panel is shown again (pinned, Tab, the bar back on a folder) | soft, unless the last refresh is younger than 10 s |
 | Cmd/Ctrl+R in the git panel | hard: detection, git version and every read again |
 | `BrowserEvent::FilesChanged` inside the top level (02 §7) | soft |
+| the host is back after its link was lost (19 §3) | soft, for the panels on screen, the others when they show; one whose log stream the loss ended reads as many pages as were loaded |
 
 - **Soft**: refs, HEAD, status, stashes and the probe. When refs, HEAD and stashes are unchanged, the
   graph's rows stay and only the uncommitted row, the foot and the banner change; otherwise the log
   stream restarts (§4.5). When the uncommitted row appears or disappears, the lane layout (§4.3) runs
   again over the rows already loaded — no history is read again; the row takes slot 0 and continues
   down HEAD's lane, so HEAD's lane can move.
+- While the host is away (19 §2) no refresh runs and no folder is detected: the rows stay, and both are made
+  up for once it is back. A detection that failed or ran out of time is asked again then. The status row's
+  line of a refresh that failed goes with the next one that works, that of a detection with the next answer.
 - The bar sweeping over files and folders therefore costs nothing in git: the side follows O6 only
   after 150 ms of rest (02 §3.1), a stream survives 30 s hidden (§4.5), and a refresh younger than 10 s
   is not repeated.
