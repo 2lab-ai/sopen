@@ -2241,7 +2241,7 @@ fn a_save_never_waits_on_a_generation_due_for_an_earlier_picture() {
 
 /// Q2: a removal asked for while a generation is being written (nothing unsaved at that moment)
 /// does not take a newer generation with it. A held, the removal asked for, a newer edit flushed
-/// (B); A released: the journal is on disk holding B.
+/// (B); A released: A's journal goes, and B is on disk in one of its own.
 #[test]
 fn a_removal_waiting_on_a_write_does_not_drop_a_newer_generation() {
     let mut rig = rig(Side::Local).unwrap();
@@ -2270,12 +2270,273 @@ fn a_removal_waiting_on_a_write_does_not_drop_a_newer_generation() {
     gates.write_held.store(false, Ordering::SeqCst);
     rig.drv.until(&mut rig.win, 10, |w| w.quiet());
     let dirs = rig.journals();
-    assert_eq!(dirs.len(), 1, "the journal stays");
+    assert_eq!(dirs.len(), 1, "one journal");
     assert_eq!(
         words(&current(&dirs[0])),
         ["crop", "pixelize", "pixelize"],
         "B"
     );
+}
+
+/// A picture whose edits are being written to the journal: a crop kept there, then a pixelize
+/// whose generation is held on its disk. The flag is set once that generation is in, off the
+/// window (its writer wakes the window after it handed the outcome over).
+fn edits_being_written() -> (Rig, Arc<GatedDisk>, Arc<AtomicBool>) {
+    let mut rig = rig(Side::Local).unwrap();
+    let gates = Arc::new(GatedDisk::default());
+    rig.win.keeper = file::Keeper::at(gates.clone(), &rig.win.file.lock().unwrap());
+    rig.crop();
+    let written = Arc::new(AtomicBool::new(false));
+    let wake = written.clone();
+    rig.win
+        .keeper
+        .set_wake(move || wake.store(true, Ordering::SeqCst));
+    gates.write_held.store(true, Ordering::SeqCst);
+    gates.write_reached.store(false, Ordering::SeqCst);
+    pixelize(&mut rig, [0, 0, 10, 10]);
+    let g = gates.clone();
+    rig.drv
+        .until(&mut rig.win, 5, |_| g.write_reached.load(Ordering::SeqCst));
+    (rig, gates, written)
+}
+
+fn pixelize(rig: &mut Rig, rect: [u32; 4]) {
+    rig.win.sel.set(rect);
+    rig.drv.idle(&mut rig.win, 1);
+    rig.key(Key::P, Modifiers::NONE);
+}
+
+/// How a window whose edits are dropped becomes the browser's preview of its file (M40-esc).
+#[derive(Debug, Clone, Copy)]
+enum Dropped {
+    /// Esc's close prompt, answered Discard.
+    Discard,
+    /// Undo back to the file's picture: Esc asks nothing.
+    Undo,
+}
+
+/// The edits dropped and the window made the preview, as the walk does both ([`walk`]).
+fn drop_and_preview(rig: &mut Rig, how: Dropped) {
+    match how {
+        Dropped::Discard => {
+            assert!(crate::gui::Window::become_preview(&mut rig.win).is_none());
+            assert!(!crate::gui::Window::close_requested(&mut rig.win), "asked");
+            rig.drv.idle(&mut rig.win, 2);
+            rig.drv.click_text(&mut rig.win, "Discard");
+            assert!(crate::gui::Window::close_requested(&mut rig.win));
+        }
+        Dropped::Undo => {
+            while rig.win.doc.can_undo() {
+                rig.key(Key::Z, command(false));
+            }
+        }
+    }
+    let previews = crate::gui::Window::become_preview(&mut rig.win);
+    assert_eq!(
+        previews,
+        Some(false),
+        "{how:?}: the preview, no read stopped"
+    );
+}
+
+/// F-discard-journal, 07 §3: a window whose edits were dropped while a generation of them was
+/// being written, and which lives on as the browser's preview of its file, still ends its
+/// journal once that generation is in: nothing of the dropped edits is on disk while the
+/// preview is up — a crash then would have the next open offer them — and the preview settles.
+#[test]
+fn a_preview_made_during_a_write_leaves_no_journal() {
+    for how in [Dropped::Discard, Dropped::Undo] {
+        let (mut rig, gates, _) = edits_being_written();
+        drop_and_preview(&mut rig, how);
+        rig.drv.idle(&mut rig.win, 3);
+        assert!(!rig.win.keeper.settled(), "{how:?}: the write is held");
+        assert_eq!(rig.journals().len(), 1, "{how:?}: on disk until then");
+        gates.write_held.store(false, Ordering::SeqCst);
+        rig.drv.until(&mut rig.win, 10, crate::gui::Window::ready);
+        assert!(rig.win.preview, "{how:?}");
+        assert!(rig.journals().is_empty(), "{how:?}: {:?}", rig.journals());
+    }
+}
+
+/// 07 §3: Discard while a generation is being written, the window on its way out: a focus loss
+/// before it goes writes nothing back — once the write is in, no journal is left, though the
+/// window still has the edits. (The journal's keeper would write it after the removal: only the
+/// window's own `close_ok` holds it back.)
+#[test]
+fn a_discarded_window_on_its_way_out_writes_nothing_back() {
+    let (mut rig, gates, _) = edits_being_written();
+    assert!(!crate::gui::Window::close_requested(&mut rig.win), "asked");
+    rig.drv.idle(&mut rig.win, 2);
+    rig.drv.click_text(&mut rig.win, "Discard");
+    assert!(rig.win.close_ok && rig.win.doc.unsaved());
+    let lost = vec![Event::WindowFocused(false)];
+    rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+    gates.write_held.store(false, Ordering::SeqCst);
+    rig.drv.until(&mut rig.win, 10, |w| w.quiet());
+    rig.drv.idle(&mut rig.win, 2);
+    assert!(rig.win.keeper.settled(), "nothing due");
+    assert!(rig.journals().is_empty(), "{:?}", rig.journals());
+}
+
+/// When the generation of the dropped edits comes in, to an edit made since.
+#[derive(Debug, Clone, Copy)]
+enum Lands {
+    /// Before the new edit's own is asked for: at once after the edit, no pass between.
+    First,
+    /// After it was asked for (focus loss).
+    AfterAFlush,
+    /// After a Save of the new edit was asked for: the Save waits for both.
+    AfterASave,
+}
+
+/// F-discard-journal, 07 §3: Enter on that preview, and a new edit while the write of the
+/// dropped ones is still out. The late end of their journal does not take the new edit with it:
+/// the edit is kept — alone, the dropped ones nowhere on disk — whether the write comes in
+/// before the edit's generation is asked for or after, and a Save of it does not wait for ever.
+#[test]
+fn an_edit_made_after_dropped_ones_is_kept() {
+    for how in [Dropped::Discard, Dropped::Undo] {
+        for lands in [Lands::First, Lands::AfterAFlush, Lands::AfterASave] {
+            let case = format!("{how:?}, {lands:?}");
+            let (mut rig, gates, written) = edits_being_written();
+            let dropped = rig.journals();
+            drop_and_preview(&mut rig, how);
+            rig.drv.idle(&mut rig.win, 2);
+            crate::gui::Window::set_preview(&mut rig.win, false);
+            rig.drv.idle(&mut rig.win, 1);
+            pixelize(&mut rig, [20, 20, 30, 30]);
+            let want = rig.win.doc.encode().unwrap().bytes;
+            assert!(!written.load(Ordering::SeqCst), "{case}: still held");
+            match lands {
+                Lands::First => {
+                    gates.write_held.store(false, Ordering::SeqCst);
+                    let began = std::time::Instant::now();
+                    while !written.load(Ordering::SeqCst) {
+                        assert!(began.elapsed() < crate::gui::testkit::HANG, "{case}");
+                        std::thread::yield_now();
+                    }
+                }
+                Lands::AfterAFlush => {
+                    let lost = vec![Event::WindowFocused(false)];
+                    rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+                }
+                Lands::AfterASave => {
+                    rig.key(Key::S, command(false));
+                    assert!(rig.win.queued.is_some(), "{case}: queued");
+                }
+            }
+            gates.write_held.store(false, Ordering::SeqCst);
+            rig.drv.until(&mut rig.win, 10, |w| w.quiet());
+            if let Lands::AfterASave = lands {
+                assert_eq!(std::fs::read(&rig.path).unwrap(), want, "{case}: saved");
+                rig.drv.idle(&mut rig.win, 2);
+                assert!(rig.journals().is_empty(), "{case}: nothing unsaved");
+                continue;
+            }
+            assert_eq!(rig.win.keeper.status(), journal::Keep::Kept, "{case}");
+            let kept = rig.journals();
+            assert_eq!(kept.len(), 1, "{case}: {kept:?}");
+            assert_eq!(words(&current(&kept[0])), ["pixelize"], "{case}");
+            assert_ne!(kept, dropped, "{case}: in a journal of its own");
+        }
+    }
+}
+
+/// F-discard-journal, 07 §3: an edit made after discarded ones and asked to be kept (a focus loss)
+/// while their write is still out, and the window gone then without a question — a signal in a
+/// terminal, a panic in a pass. The window waits for nothing; off it, the discarded edits' journal
+/// ends and the new edit is kept, for the next open to offer. A scripted run keeps nothing of it.
+#[test]
+fn an_edit_asked_to_be_kept_outlives_a_window_gone_during_the_write() {
+    for scripted in [false, true] {
+        let (mut rig, gates, _) = edits_being_written();
+        drop_and_preview(&mut rig, Dropped::Discard);
+        crate::gui::Window::set_preview(&mut rig.win, false);
+        rig.drv.idle(&mut rig.win, 1);
+        pixelize(&mut rig, [20, 20, 30, 30]);
+        let lost = vec![Event::WindowFocused(false)];
+        rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+        rig.win.scripted = scripted;
+        let (leftover, outcome) = (rig.win.leftover.clone(), rig.win.outcome.clone());
+        let journal_end = rig.win.journal_end.clone();
+        let supervisor = Supervisor::over(&gates);
+        close_window(&mut rig);
+        assert!(!supervisor.ended(), "the window waited for the write");
+        gates.write_held.store(false, Ordering::SeqCst);
+        assert!(settle(&leftover, &journal_end, &outcome, true).is_some());
+        let kept: Vec<_> = (rig.journals().iter())
+            .map(|dir| words(&current(dir)))
+            .collect();
+        let want: &[&[&str]] = if scripted { &[] } else { &[&["pixelize"]] };
+        assert_eq!(kept, want, "scripted {scripted}");
+        rig.reopen();
+        assert_eq!(rig.win.rows.len(), want.len(), "offered: {:?}", rig.texts());
+    }
+}
+
+/// F-discard-journal: Esc before the look for earlier sessions' journals is back — nothing
+/// edited, or an edit answered Discard. The look is taken in by the preview, which settles, and
+/// no journal is made.
+#[test]
+fn a_preview_made_during_the_look_for_journals_settles() {
+    for edited in [false, true] {
+        let mut rig = rig(Side::Local).unwrap();
+        journal_home(&rig.cache, "host", &rig.path);
+        let gates = Arc::new(GatedDisk::default());
+        gates.list_held.store(true, Ordering::SeqCst);
+        let fs = Box::new(Cutting {
+            inner: Box::new(LocalFs::new()),
+            control: rig.control.clone(),
+        });
+        let mut win = window_through(&rig.path, &rig.cache, fs);
+        win.keeper = file::Keeper::at(gates.clone(), &win.file.lock().unwrap());
+        drop(std::mem::replace(&mut rig.win, win));
+        rig.drv = Driver::new(1000.0, 700.0);
+        rig.drv.idle(&mut rig.win, 2);
+        if edited {
+            pixelize(&mut rig, [0, 0, 10, 10]);
+            drop_and_preview(&mut rig, Dropped::Discard);
+        } else {
+            drop_and_preview(&mut rig, Dropped::Undo);
+        }
+        rig.drv.idle(&mut rig.win, 2);
+        assert!(rig.win.recovering.is_some(), "edited {edited}: held");
+        gates.list_held.store(false, Ordering::SeqCst);
+        rig.drv.until(&mut rig.win, 10, crate::gui::Window::ready);
+        assert!(rig.win.preview && rig.win.rows.is_empty());
+        assert!(rig.journals().is_empty(), "edited {edited}");
+    }
+}
+
+/// F-discard-journal: Esc while a recovery row's Remove it still runs. The removal is taken in
+/// by the preview, which settles: the file is gone, and its record with it.
+#[test]
+fn a_preview_made_during_a_removal_settles() {
+    let mut rig = rig(Side::Local).unwrap();
+    rig.crop();
+    rig.cut(Cut::CreatedNoReply);
+    rig.save();
+    let temp = left_by(&rig).temp.unwrap();
+    let control = Arc::new(Control::default());
+    *control.cut.lock().unwrap() = Cut::HoldRemove;
+    let fs = Box::new(Cutting {
+        inner: Box::new(LocalFs::new()),
+        control: control.clone(),
+    });
+    let next = window_through(&rig.path, &rig.cache, fs);
+    drop(std::mem::replace(&mut rig.win, next));
+    rig.drv = Driver::new(1000.0, 700.0);
+    rig.settle();
+    rig.drv.click_text(&mut rig.win, "Remove it");
+    rig.drv
+        .until(&mut rig.win, 5, |_| control.holding.load(Ordering::SeqCst));
+    drop_and_preview(&mut rig, Dropped::Undo);
+    rig.drv.idle(&mut rig.win, 2);
+    assert!(rig.win.removing.is_some(), "held");
+    control.release.store(true, Ordering::SeqCst);
+    rig.drv.until(&mut rig.win, 10, crate::gui::Window::ready);
+    assert!(!temp.exists(), "removed");
+    assert_eq!(rig.phase(), None, "its record ended");
 }
 
 /// P4: a Save of a picture Undo took back past an earlier Save is the file's fresh start: the
@@ -2375,11 +2636,11 @@ fn the_lock_retry_counts_only_this_files_journals() {
 /// journals) waits while `list_held`, `write_new` (a generation's files) while `write_held`;
 /// every listing and every directory made is traced, in order.
 #[derive(Default)]
-struct GatedDisk {
+pub(super) struct GatedDisk {
     list_held: AtomicBool,
-    write_held: AtomicBool,
+    pub(super) write_held: AtomicBool,
     /// A generation's write got to its gate.
-    write_reached: AtomicBool,
+    pub(super) write_reached: AtomicBool,
     trace: std::sync::Mutex<Vec<String>>,
 }
 
