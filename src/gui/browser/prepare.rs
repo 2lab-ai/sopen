@@ -1688,11 +1688,10 @@ fn preview_parts(
         Ok(lstat) => lstat,
         Err(e) => {
             budget.check(cancel)?;
-            // Its session may have died since the last preview. Only then — a path-free request
-            // fails too — once more, on a new one, the old one closed first: never two at once.
-            // A path error (permission denied) is the file's.
-            let fs = conn.as_mut().expect("opened above");
-            if opened_now || fs.stat_opt("/").is_ok() {
+            // Its session may have died since the last preview. Only then — the request got no
+            // answer (19 §4) — once more, on a new one, the old one closed first: never two at
+            // once. A server's refusal (permission denied) is the file's.
+            if opened_now || !crate::remote::is_link_lost(&e) {
                 return Err(e);
             }
             budget.check(cancel)?;

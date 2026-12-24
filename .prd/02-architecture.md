@@ -556,7 +556,8 @@ slice named here (§8); a file that exists today changes owner only from one sli
 - **One job state per feature.** Today the browser has one task slot and its list ignores keys while
   any task runs. The integration of S1 replaces it with a state per feature — listing, opening a
   viewer, preview, file operation, tree, git — each with its own rule for which keys it holds back
-  (a running listing still holds the list's keys; a preview or a git read holds none).
+  (a running listing still holds the list's keys — until the host's link is lost: it is given up
+  then, 19 §3; a preview or a git read holds none).
 - **Stale results are dropped**: each job carries the generation of what asked for it (a git panel's
   load generation, a preview's bar position, a tree row's visibility); a result for an older
   generation is discarded unread.

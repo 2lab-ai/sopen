@@ -9,13 +9,13 @@
 //! `limits@openssh.com`'s `max-open-handles` would lower the 16: `openssh-sftp-client` 0.15.12
 //! reads the limits at its start but keeps them private, so the 16 stand.
 
-use super::{read_at, SftpRemote, META_TIMEOUT};
+use super::{failed, read_at, SftpErr, SftpRemote, META_TIMEOUT};
 use crate::remote::treefs::{
     files_used, guarded, is_cachedir_tag, scan_step, Ask, Budget, Child, FsStat, Got, Kind,
     Listing, Mounts, Reply, Resolved, ScanAsk, ScanBudget, ScanEnd, Scanned, Target, Totals,
     TreeFs, IN_FLIGHT, NOT_ANSWERING,
 };
-use crate::remote::Wake;
+use crate::remote::{link_lost, Wake};
 use openssh_sftp_client::fs::{Fs, Statvfs};
 use openssh_sftp_client::Sftp;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -735,16 +735,25 @@ enum Done {
     Scan(Result<Option<Listing>, String>),
 }
 
-async fn within<T, E: std::fmt::Display>(
+async fn within<T>(
     limit: Duration,
     what: &str,
-    fut: impl Future<Output = Result<T, E>>,
+    fut: impl Future<Output = Result<T, SftpErr>>,
 ) -> Result<T, String> {
     match tokio::time::timeout(limit, fut).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(format!("cannot {what}: {e}")),
-        Err(_) => Err(format!("{what}: no reply in {}s", limit.as_secs())),
+        Ok(Err(e)) => Err(failed(what, e).to_string()),
+        Err(_) => Err(unanswered(format!(
+            "{what}: no reply in {}s",
+            limit.as_secs()
+        ))),
     }
+}
+
+/// `what`, of a request that got no answer: counted for the host's link (19 §4) — the tree's
+/// errors are words, without a chain.
+fn unanswered(what: String) -> String {
+    link_lost(what).to_string()
 }
 
 fn text(p: std::path::PathBuf, of: &str) -> Result<String, String> {
@@ -833,10 +842,11 @@ async fn read_all(
     let mut opts = opts;
     let file = match tokio::time::timeout(request, opts.read(true).open(path)).await {
         Ok(Ok(file)) => file,
-        Ok(Err(e)) => return Err(format!("cannot open {path}: {e}")),
+        Ok(Err(e)) => return Err(failed(&format!("open {path}"), e).to_string()),
         Err(_) => {
             leaks.set(leaks.get() + 1);
-            return Err(format!("open {path}: no reply in {}s", request.as_secs()));
+            let what = format!("open {path}: no reply in {}s", request.as_secs());
+            return Err(unanswered(what));
         }
     };
     let mut out = Vec::new();
@@ -920,11 +930,12 @@ async fn list(
     }
     let dir = match tokio::time::timeout(request, fs.open_dir(path)).await {
         Ok(Ok(dir)) => dir,
-        Ok(Err(e)) => return Err(format!("cannot list {path}: {e}")),
+        Ok(Err(e)) => return Err(failed(&format!("list {path}"), e).to_string()),
         Err(_) => {
             // Its HANDLE, if it comes, will never be closed by the client.
             leaks.set(leaks.get() + 1);
-            return Err(format!("list {path}: no reply in {}s", request.as_secs()));
+            let what = format!("list {path}: no reply in {}s", request.as_secs());
+            return Err(unanswered(what));
         }
     };
     if stop.get() {
@@ -959,9 +970,12 @@ async fn list(
                     listing.complete = false;
                     break;
                 }
-                Err(_) => return Err(format!("list {path}: no reply in {}s", request.as_secs())),
+                Err(_) => {
+                    let what = format!("list {path}: no reply in {}s", request.as_secs());
+                    return Err(unanswered(what));
+                }
                 Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(format!("cannot list {path}: {e}")),
+                Ok(Some(Err(e))) => return Err(failed(&format!("list {path}"), e).to_string()),
                 Ok(Some(Ok(entry))) => {
                     let name = entry.filename().as_os_str();
                     if name == "." || name == ".." {

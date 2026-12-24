@@ -140,9 +140,9 @@ Lines are positional *(verified, git 2.56.1)*:
   - **Before dispatching** a network or write command, the runner checks the master
     (`ssh -S <ControlPath> -O check <dest>`: exit 255 and `Control socket connect(…): No such file or
     directory` when there is none, at once and without the network, *verified*). A failed check means
-    the command was never sent: the panel revives the master through the browser's `Connect` — the one
-    place where a prompt may appear (ssh's own, on the terminal, exactly as the browser's reconnect),
-    never git's — and then dispatches.
+    the command was never sent: the panel revives the master through the browser's `Connect`, which
+    asks nothing once the browser keeps the host's link (19 §2: only a key that lists may) — nor
+    does git's — and then dispatches.
   - **After dispatch**, any transport failure (ssh exit 255, the channel lost, no exit status) is
     `outcome unknown` for a write or network command: the log says so, the panel refreshes (§5) and
     shows what the repository now holds, and the action is not repeated; the owner may run it again.

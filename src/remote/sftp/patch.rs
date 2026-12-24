@@ -11,8 +11,8 @@
 
 use super::ops::{copy_data, create_temp};
 use super::{
-    answered, failed_change, perms, poll_replies, read_at, stat_of, timed_out, within, SftpRemote,
-    META_TIMEOUT, STALL_TIMEOUT,
+    answered, failed, failed_change, perms, poll_replies, read_at, stat_of, timed_out, within,
+    SftpRemote, META_TIMEOUT, STALL_TIMEOUT,
 };
 use crate::remote::patch::{CopyCtl, Each, Handle, NoFsync, OpenFor, PatchFs};
 use crate::remote::ranged::Pipeline;
@@ -67,7 +67,7 @@ impl PatchFs for SftpRemote {
         let file = rt
             .block_on(within(META_TIMEOUT, options.open(path)))
             .map_err(|()| timed_out(&format!("open {path}"), META_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot open {path}: {e}"))?;
+            .map_err(|e| failed(&format!("open {path}"), e))?;
         Ok(Handle::new(path, file))
     }
 
@@ -84,7 +84,7 @@ impl PatchFs for SftpRemote {
         let meta = rt
             .block_on(within(META_TIMEOUT, file.metadata()))
             .map_err(|()| timed_out(&format!("stat {path}"), META_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot stat {path}: {e}"))?;
+            .map_err(|e| failed(&format!("stat {path}"), e))?;
         Ok(stat_of(&meta))
     }
 
@@ -100,7 +100,7 @@ impl PatchFs for SftpRemote {
             let got = rt
                 .block_on(within(STALL_TIMEOUT, reply))
                 .map_err(|()| timed_out(&format!("read {path}"), STALL_TIMEOUT))?
-                .map_err(|e| anyhow!("cannot read {path}: {e}"))?;
+                .map_err(|e| failed(&format!("read {path}"), e))?;
             match got {
                 Some(bytes) if !bytes.is_empty() => out.extend_from_slice(&bytes),
                 _ => break,
@@ -143,7 +143,7 @@ impl PatchFs for SftpRemote {
                 .await
                 .map_err(|()| timed_out(&format!("read {path}"), STALL_TIMEOUT))?;
                 for (off, reply) in replies {
-                    let got = reply.map_err(|e| anyhow!("cannot read {path}: {e}"))?;
+                    let got = reply.map_err(|e| failed(&format!("read {path}"), e))?;
                     plan.reply(off, got.map(BytesMut::freeze))
                         .with_context(|| format!("cannot read {path}"))?;
                 }

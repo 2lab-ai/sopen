@@ -103,6 +103,8 @@ source, experiments), `research/origin-wrapper-spike.md` (measured, A = macOS โ
    and a dead socket that the next session or B's client removes. Its messages there ignore write
    errors (after SIGHUP the terminal is gone; `main.rs` `exit` does the same for the TUI's).
 
+A browser of a `--from-origin` run keeps no link to B (19 ยง2): the session's end is final.
+
 ## 4. B's side: `sopen` inside the session
 
 - **Inside the session the client answers every plain open itself**, whatever sopen B has (none, an old

@@ -223,7 +223,7 @@ impl Browser {
                 // In the editor's column a double click is its Enter (12 §6.3: asks first).
                 match (open, self.editing.is_some()) {
                     (true, true) => self.column_command(&ctx, keys::Command::Open),
-                    (true, false) => self.enter(&ctx, false),
+                    (true, false) => self.run(&ctx, Command::Open),
                     _ => {}
                 }
             }

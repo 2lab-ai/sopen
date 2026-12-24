@@ -3450,7 +3450,7 @@ impl Browser {
                     }
                     let name = panel.current().map(|e| e.name.clone());
                     let (dir, at) = (panel.dir.clone(), panel.highlight);
-                    self.relist(Some(i), dir, name, Some(at), Some(ctx));
+                    self.relist(Some(i), dir, name, Some(at), By::Itself, Some(ctx));
                 }
                 // 12 §9.4: an edited file in the work tree is looked at itself.
                 self.editor_looks(ctx, &top, true);

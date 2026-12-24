@@ -34,8 +34,8 @@ use super::super::Connect;
 use crate::gui::{Placeholder, Reconnect};
 use crate::remote::patch::{CopyCtl, Each, Handle, OpenFor, PatchFs};
 use crate::remote::{
-    CreateError, Created, Entry, FileId, Fingerprint, Guard, Like, Ranged, Refused, RemoteFs,
-    Replaced, Stat, Step, Uploaded, WriteOutcome,
+    CreateError, Created, Entry, FileId, Fingerprint, Guard, Like, NotConnected, Ranged, Refused,
+    RemoteFs, Replaced, Stat, Step, Uploaded, WriteOutcome,
 };
 use crate::stream::Source;
 use anyhow::{anyhow, Result};
@@ -176,7 +176,7 @@ impl Slot {
             match connect() {
                 Ok(conn) => self.put(conn, answers),
                 Err(e) => {
-                    let said = anyhow!("{e:#}");
+                    let said = anyhow!(NotConnected(format!("{e:#}")));
                     self.refused = Some(e);
                     return Err(said);
                 }
@@ -341,7 +341,7 @@ impl SaveSlot {
 }
 
 fn not_connected() -> anyhow::Error {
-    anyhow!("not connected yet")
+    anyhow!(NotConnected("not connected yet".into()))
 }
 
 fn no_patcher() -> anyhow::Error {

@@ -19,15 +19,18 @@ mod writes;
 use master::ensure_master;
 #[cfg(test)]
 pub(crate) use master::unasked_refusal;
+pub(crate) use master::{
+    asking, needs_login, quiet, refusal_row, renew, running, terminal_latched, Renewed, LINK_LIMIT,
+};
 pub use master::{latch_terminal, take_refusals};
-pub(crate) use master::{refusal_row, terminal_latched};
 #[cfg(test)]
 pub(crate) use ranged::{SftpRanged, Timing};
 pub(crate) use writes::{Counted, Writes};
 
 use super::ranged::Pipeline;
 use super::{
-    unknown, CreateError, Created, Entry, Hashing, Like, Ranged, Refused, RemoteFs, Stat, Uploaded,
+    link_lost, unknown, CreateError, Created, Entry, Hashing, Like, Ranged, Refused, RemoteFs,
+    Stat, Uploaded,
 };
 use crate::target::RemoteSpec;
 use anyhow::{anyhow, bail, Context, Result};
@@ -224,13 +227,16 @@ async fn start_sftp(session: Arc<openssh::Session>, writes: Arc<Writes>) -> Resu
 
 /// The SFTP subsystem through the master only (16 §6): `ssh <master-only options> -T -s <dest>
 /// -- sftp`, run here ([`own_subsystem_args`]) — never the crate's ssh — then the client on its
-/// pipes as [`start_sftp`] does.
-async fn start_sftp_own(args: Vec<OsString>, writes: Arc<Writes>) -> Result<Sftp> {
-    crate::debug!(
-        "{}",
-        crate::render_command(std::ffi::OsStr::new("ssh"), &args)
-    );
-    let mut child = tokio::process::Command::new("ssh")
+/// pipes as [`start_sftp`] does. `ssh`: the program to run; `kept`: where it is, for a caller that
+/// gives the start up.
+async fn start_sftp_own(
+    ssh: &std::ffi::OsStr,
+    args: Vec<OsString>,
+    writes: Arc<Writes>,
+    kept: Arc<std::sync::Mutex<Option<tokio::process::Child>>>,
+) -> Result<Sftp> {
+    crate::debug!("{}", crate::render_command(ssh, &args));
+    let mut child = tokio::process::Command::new(ssh)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -247,10 +253,10 @@ async fn start_sftp_own(args: Vec<OsString>, writes: Arc<Writes>) -> Result<Sftp
         .stdout
         .take()
         .context("the sftp subsystem has no stdout")?;
-    let child = Arc::new(std::sync::Mutex::new(Some(child)));
-    let keep = openssh_sftp_client::SftpAuxiliaryData::Arced(child.clone());
+    *kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
+    let keep = openssh_sftp_client::SftpAuxiliaryData::Arced(kept.clone());
     let exited = move || {
-        let taken = child.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let taken = kept.lock().unwrap_or_else(|p| p.into_inner()).take();
         taken.map(|mut c| async move { c.wait().await.map_err(openssh::Error::ChildIo) })
     };
     start_on(stdin, stdout, listening, keep, exited, writes).await
@@ -343,8 +349,19 @@ async fn each_within<S: futures_core::Stream>(
     Ok(out)
 }
 
+/// The runtime a session is driven by.
+fn runtime() -> Result<Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")
+}
+
 fn timed_out(what: &str, limit: Duration) -> anyhow::Error {
-    anyhow!("{what}: no reply from the server in {}s", limit.as_secs())
+    link_lost(format!(
+        "{what}: no reply from the server in {}s",
+        limit.as_secs()
+    ))
 }
 
 impl SftpRemote {
@@ -360,18 +377,26 @@ impl SftpRemote {
     /// the crate's `Session::resume` passes `-S <ctl> -o BatchMode=yes` and a destination of
     /// `none`, so with the master gone its ssh would connect afresh (16 §6).
     pub(crate) fn connect_on(spec: &RemoteSpec, config: &SshConfig) -> Result<Self> {
+        ensure_master(&spec.destination(), config)?;
+        let started = Self::attach(spec, config);
+        // Another sopen's link may have told that master to let go of the path just then (19 §2).
+        if started.is_err() && !config.master_only && !config.control_path.exists() {
+            ensure_master(&spec.destination(), config)?;
+            return Self::attach(spec, config);
+        }
+        started
+    }
+
+    /// A session over the master at `config`'s control path ([`SftpRemote::connect_on`]).
+    fn attach(spec: &RemoteSpec, config: &SshConfig) -> Result<Self> {
         let dest = spec.destination();
-        ensure_master(&dest, config)?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("cannot start the async runtime")?;
+        let rt = runtime()?;
         let writes = Arc::new(Writes::default());
         let (started, plain) = if config.master_only {
             let args = own_subsystem_args(config, &dest);
             let started = rt.block_on(within(
                 META_TIMEOUT,
-                start_sftp_own(args.clone(), writes.clone()),
+                start_sftp_own("ssh".as_ref(), args.clone(), writes.clone(), Arc::default()),
             ));
             (started, rename::Slot::own(args))
         } else {
@@ -412,18 +437,52 @@ impl SftpRemote {
             sftp.support_hardlink(),
             sftp.support_expand_path()
         );
-        let fs = sftp.fs();
-        Ok(Self {
+        Ok(Self::made(rt, sftp, writes, plain))
+    }
+
+    /// A session over the master that is there and over nothing else (19 §2's look), as a
+    /// master-only run's ([`own_subsystem_args`]): with no master its ssh fails, never connects.
+    /// That `ssh` (tests: a stand-in) is killed, and reaped, when there is no session within
+    /// `limit`.
+    pub(crate) fn over_master(
+        ssh: &std::ffi::OsStr,
+        spec: &RemoteSpec,
+        config: &SshConfig,
+        limit: Duration,
+    ) -> Result<Self> {
+        let only = SshConfig {
+            master_only: true,
+            ..config.clone()
+        };
+        let args = own_subsystem_args(&only, &spec.destination());
+        let (rt, writes) = (runtime()?, Arc::new(Writes::default()));
+        let child = Arc::default();
+        let start = start_sftp_own(ssh, args.clone(), writes.clone(), Arc::clone(&child));
+        let sftp = match rt.block_on(within(limit, start)) {
+            Ok(started) => started?,
+            Err(()) => {
+                let child = child.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(mut child) = child {
+                    let _ = rt.block_on(child.kill());
+                }
+                return Err(timed_out(&format!("a look at {}", spec.label()), limit));
+            }
+        };
+        Ok(Self::made(rt, sftp, writes, rename::Slot::own(args)))
+    }
+
+    fn made(rt: Runtime, sftp: Sftp, writes: Arc<Writes>, plain: rename::Slot) -> Self {
+        Self {
             rt: Some(rt),
+            fs: Some(sftp.fs()),
             sftp: Some(sftp),
-            fs: Some(fs),
             writes,
             plain,
             #[cfg(test)]
             stats: 0,
             #[cfg(test)]
             fail_chunk: None,
-        })
+        }
     }
 
     fn parts(&mut self) -> (&Runtime, &Sftp, &mut Fs) {
@@ -456,7 +515,7 @@ impl SftpRemote {
         match got.map_err(|()| timed_out(&format!("stat {shown}"), META_TIMEOUT))? {
             Ok(meta) => Ok(Some(stat_of(&meta))),
             Err(e) if is_not_found(&e) => Ok(None),
-            Err(e) => Err(anyhow!("cannot stat {shown}: {e}")),
+            Err(e) => Err(failed(&format!("stat {shown}"), e)),
         }
     }
 }
@@ -467,6 +526,16 @@ impl SftpRemote {
 /// garbled or unexpected reply — came after the request may have reached the server.
 fn answered(e: &SftpErr) -> bool {
     matches!(e, SftpErr::SftpError(..) | SftpErr::UnsupportedExtension(_))
+}
+
+/// A failed request that reads (or writes a file sopen made and removes): refused by the server,
+/// or [`LinkLost`](super::LinkLost) without its answer (19 §4). The words are the same.
+fn failed(what: &str, e: SftpErr) -> anyhow::Error {
+    let said = format!("cannot {what}: {e}");
+    match answered(&e) {
+        true => anyhow!(said),
+        false => link_lost(said),
+    }
 }
 
 /// A failed request that changes the remote: refused by the server, or outcome unknown.
@@ -548,7 +617,7 @@ impl SftpRemote {
                     within(META_TIMEOUT, file.set_permissions(perms(like.mode & 0o777)))
                         .await
                         .map_err(|()| timed_out(&format!("set mode on {path}"), META_TIMEOUT))?
-                        .map_err(|e| anyhow!("cannot set mode on {path}: {e}"))?;
+                        .map_err(|e| failed(&format!("set mode on {path}"), e))?;
                 }
                 // write_all splits at the server's write limit.
                 let mut buf = vec![0u8; CHUNK];
@@ -574,20 +643,20 @@ impl SftpRemote {
                     within(STALL_TIMEOUT, file.write_all(&buf[..n]))
                         .await
                         .map_err(|()| timed_out(&format!("write {path}"), STALL_TIMEOUT))?
-                        .map_err(|e| anyhow!("cannot write {path}: {e}"))?;
+                        .map_err(|e| failed(&format!("write {path}"), e))?;
                     out.write_all(&buf[..n])?;
                 }
                 if let Some(like) = like {
                     within(META_TIMEOUT, file.set_permissions(perms(like.mode)))
                         .await
                         .map_err(|()| timed_out(&format!("set mode on {path}"), META_TIMEOUT))?
-                        .map_err(|e| anyhow!("cannot set mode on {path}: {e}"))?;
+                        .map_err(|e| failed(&format!("set mode on {path}"), e))?;
                 }
                 if sftp.support_fsync() {
                     within(STALL_TIMEOUT, file.sync_all())
                         .await
                         .map_err(|()| timed_out(&format!("fsync {path}"), STALL_TIMEOUT))?
-                        .map_err(|e| anyhow!("cannot fsync {path}: {e}"))?;
+                        .map_err(|e| failed(&format!("fsync {path}"), e))?;
                 }
                 Ok(Some(out))
             };
@@ -599,7 +668,7 @@ impl SftpRemote {
             let closed = within(META_TIMEOUT, file.close())
                 .await
                 .map_err(|()| timed_out(&format!("close {path}"), META_TIMEOUT))
-                .and_then(|got| got.map_err(|e| anyhow!("cannot close {path}: {e}")));
+                .and_then(|got| got.map_err(|e| failed(&format!("close {path}"), e)));
             let ours = |e| CreateError::new(Created::Yes, e);
             match filled.map_err(ours)? {
                 None => Err(ours(anyhow!(super::Cancelled))),
@@ -692,6 +761,15 @@ pub fn session_ended(dest: &str) -> anyhow::Error {
 /// `ControlPath=<state>/cm-%C` expanded by ssh itself (`ssh -G` prints the expanded value).
 /// `pub(crate)` for `remote::exec`, which builds a git command's arguments from it (03 §3.2).
 pub(crate) fn ssh_config(dest: &str, state_dir: &Path) -> Result<SshConfig> {
+    ssh_config_within(dest, state_dir, master::LOCAL_LIMIT)
+}
+
+/// [`ssh_config`], ssh given `limit` for it.
+pub(crate) fn ssh_config_within(
+    dest: &str,
+    state_dir: &Path,
+    limit: Duration,
+) -> Result<SshConfig> {
     if let Some(only) = MASTER_ONLY.get().filter(|only| only.dest == dest) {
         // Nothing of the owner's config is read for it: the session's master is the way.
         return Ok(SshConfig {
@@ -704,22 +782,20 @@ pub(crate) fn ssh_config(dest: &str, state_dir: &Path) -> Result<SshConfig> {
     }
     create_private_dir(state_dir)?;
     let pattern = state_dir.join("cm-%C");
-    let out = Command::new("ssh")
-        .arg("-G")
-        .arg("-S")
-        .arg(&pattern)
-        .arg(dest)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-G").arg("-S").arg(&pattern).arg(dest);
+    let ran = master::bounded(cmd, limit, crate::spawn::Stream::Piped)
         .context("cannot run ssh (is OpenSSH installed?)")?;
-    if !out.status.success() {
+    let Some(ran) = ran else {
+        bail!("ssh did not read the config for {dest} in time (ssh -G)");
+    };
+    if !ran.status.success() {
         bail!(
             "ssh cannot read the config for {dest}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&ran.said).trim()
         );
     }
-    let config = parse_ssh_g(&String::from_utf8_lossy(&out.stdout))?;
+    let config = parse_ssh_g(&String::from_utf8_lossy(&ran.out))?;
     if config.control_path.as_os_str().len() > MAX_SOCKET_PATH {
         bail!(
             "ssh control socket path is too long ({} bytes): set SOPEN_STATE_DIR to a shorter directory",
@@ -842,6 +918,9 @@ pub(crate) fn connection_args_for(config: &SshConfig) -> Vec<OsString> {
     args
 }
 
+/// The connect's bound where the owner's config sets none.
+const CONNECT_TIMEOUT: [&str; 2] = ["-o", "ConnectTimeout=15"];
+
 /// Options for a new master: multiplexing, keepalives (a dead link drops the master after
 /// ~30 s instead of hanging every request), and a connect bound unless the config has one.
 /// Command-line `-o` wins over `~/.ssh/config`.
@@ -857,7 +936,7 @@ fn master_options(config: &SshConfig) -> Vec<&'static str> {
         "ServerAliveCountMax=3",
     ];
     if !config.connect_timeout_set {
-        opts.extend(["-o", "ConnectTimeout=15"]);
+        opts.extend(CONNECT_TIMEOUT);
     }
     opts
 }
@@ -929,7 +1008,7 @@ impl RemoteFs for SftpRemote {
             .map_err(|()| timed_out(&format!("resolve {path}"), META_TIMEOUT))?
             .map_err(|e| match is_not_found(&e) {
                 true => anyhow!("{path}: no such file or directory"),
-                false => anyhow!("cannot resolve {path}: {e}"),
+                false => failed(&format!("resolve {path}"), e),
             })?;
         resolved
             .into_os_string()
@@ -1096,14 +1175,14 @@ impl SftpRemote {
             let dir = within(META_TIMEOUT, fs.open_dir(path))
                 .await
                 .map_err(|()| timed_out(&format!("list {path}"), META_TIMEOUT))?
-                .map_err(|e| anyhow!("cannot list {path}: {e}"))?;
+                .map_err(|e| failed(&format!("list {path}"), e))?;
             // Each reply within the request timeout, not the whole listing.
             let entries = each_within(dir.read_dir(), META_TIMEOUT)
                 .await
                 .map_err(|()| timed_out(&format!("list {path}"), META_TIMEOUT))?;
             let mut out = Vec::with_capacity(entries.len());
             for entry in entries {
-                let entry = entry.map_err(|e| anyhow!("cannot list {path}: {e}"))?;
+                let entry = entry.map_err(|e| failed(&format!("list {path}"), e))?;
                 let name = entry.filename().as_os_str().to_os_string();
                 if name != "." && name != ".." {
                     out.push((name, stat_of(&entry.metadata())));
@@ -1131,7 +1210,7 @@ impl SftpRemote {
             let file = within(META_TIMEOUT, sftp.open(path))
                 .await
                 .map_err(|()| timed_out(&format!("open {path}"), META_TIMEOUT))?
-                .map_err(|e| anyhow!("cannot open {path}: {e}"))?;
+                .map_err(|e| failed(&format!("open {path}"), e))?;
             let mut flight = Vec::new();
             let read = async {
                 let mut plan = Pipeline::new(max.map(|m| m as u64));
@@ -1150,7 +1229,7 @@ impl SftpRemote {
                     .await
                     .map_err(|()| timed_out(&format!("read {path}"), STALL_TIMEOUT))?;
                     for (off, reply) in replies {
-                        let got = reply.map_err(|e| anyhow!("cannot read {path}: {e}"))?;
+                        let got = reply.map_err(|e| failed(&format!("read {path}"), e))?;
                         plan.reply(off, got.map(BytesMut::freeze))
                             .with_context(|| format!("cannot read {path}"))?;
                     }

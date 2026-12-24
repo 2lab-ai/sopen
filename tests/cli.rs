@@ -57,6 +57,10 @@ fn isolated(mut cmd: Command, home: &Path) -> Command {
 #[path = "cli/ss_real.rs"]
 mod ss_real;
 
+/// NET-core (19 §6): the lists of a lost link, over a real sshd behind a proxy.
+#[path = "cli/net.rs"]
+mod net;
+
 /// The signals a test sends sopen to stop it. A test runner started in the background of a
 /// non-interactive shell ignores SIGINT and hands that on, and sopen keeps it ignored
 /// (`gui::binary::interrupt`, `forward::signals`): the five tests that send sopen a Ctrl-C each
@@ -5409,11 +5413,38 @@ fn on_a_terminal(cmd: Command, input: bool, what: &str) -> (std::process::ExitSt
 
 /// [`on_a_terminal`] on a pty of `cols` × `rows`.
 fn on_a_terminal_of(
-    (cols, rows): (u16, u16),
-    mut cmd: Command,
+    size: (u16, u16),
+    cmd: Command,
     input: bool,
     what: &str,
 ) -> (std::process::ExitStatus, String) {
+    let (mut guard, master) = started_on_a_terminal(size, cmd, input);
+    let shown = collected(Some(std::fs::File::from(master)));
+    let deadline = std::time::Instant::now() + RUN_LIMIT;
+    let status = loop {
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not end within {RUN_LIMIT:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    guard.0 = None;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let shown = shown
+        .recv_timeout(left)
+        .unwrap_or_else(|_| panic!("{what} exited, but its terminal did not hang up"));
+    (status, String::from_utf8_lossy(&shown).into_owned())
+}
+
+/// `cmd` started on a pty of its own of `cols` × `rows` ([`on_a_terminal`]), and that pty's master.
+fn started_on_a_terminal(
+    (cols, rows): (u16, u16),
+    mut cmd: Command,
+    input: bool,
+) -> (Reaped, std::os::fd::OwnedFd) {
     use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::process::CommandExt as _;
     let (mut master, mut slave) = (-1, -1);
@@ -5463,25 +5494,7 @@ fn on_a_terminal_of(
     // The child holds the slave now: once it is gone, the master's reads end.
     drop(cmd);
     drop(slave);
-    let mut guard = Reaped(Some(child));
-    let shown = collected(Some(std::fs::File::from(master)));
-    let deadline = std::time::Instant::now() + RUN_LIMIT;
-    let status = loop {
-        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what} did not end within {RUN_LIMIT:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    guard.0 = None;
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    let shown = shown
-        .recv_timeout(left)
-        .unwrap_or_else(|_| panic!("{what} exited, but its terminal did not hang up"));
-    (status, String::from_utf8_lossy(&shown).into_owned())
+    (Reaped(Some(child)), master)
 }
 
 /// A folder `project` in `home` holding `notes.txt` (`plain notes`): the file.

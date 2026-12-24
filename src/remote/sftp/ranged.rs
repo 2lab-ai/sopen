@@ -5,13 +5,13 @@
 //! could overtake each other — and hands the completions back in that order.
 
 use super::{
-    is_not_found, read_at, stat_of, timed_out, within, SftpRemote, Writes, META_TIMEOUT,
+    failed, is_not_found, read_at, stat_of, timed_out, within, SftpRemote, Writes, META_TIMEOUT,
     STALL_TIMEOUT,
 };
 use crate::remote::ranged::{
     clipped, Asked, Completion, Lost, Ranged, Refused, Reply, Ticket, Wake,
 };
-use crate::remote::{RemoteFs, Stat};
+use crate::remote::{link_lost, RemoteFs, Stat};
 use anyhow::{anyhow, bail, Result};
 use bytes::{Bytes, BytesMut};
 use openssh_sftp_client::file::File;
@@ -165,12 +165,12 @@ impl SftpRemote {
             let mut file = within(META_TIMEOUT, sftp.open(path))
                 .await
                 .map_err(|()| timed_out(&format!("open {path}"), META_TIMEOUT))?
-                .map_err(|e| anyhow!("cannot open {path}: {e}"))?;
+                .map_err(|e| failed(&format!("open {path}"), e))?;
             let checked = async {
                 let meta = within(META_TIMEOUT, file.metadata())
                     .await
                     .map_err(|()| timed_out(&format!("stat {path}"), META_TIMEOUT))?
-                    .map_err(|e| anyhow!("cannot stat {path}: {e}"))?;
+                    .map_err(|e| failed(&format!("stat {path}"), e))?;
                 if meta.len().is_none() {
                     bail!("the server does not report the size of {path}, so it cannot stream");
                 }
@@ -288,7 +288,10 @@ impl SftpRanged {
         Some(Completion {
             ticket,
             asked,
-            reply: Err(anyhow!("{}: the stream's transport stopped", self.path)),
+            reply: Err(link_lost(format!(
+                "{}: the stream's transport stopped",
+                self.path
+            ))),
             took: Duration::ZERO,
             at: Instant::now(),
         })
@@ -606,7 +609,7 @@ impl Driver {
                 Box::pin(async move {
                     match read.await {
                         Ok(got) => Ok(Reply::Data(got.map_or_else(Bytes::new, BytesMut::freeze))),
-                        Err(e) => Err(anyhow!("cannot read {path}: {e}")),
+                        Err(e) => Err(failed(&format!("read {path}"), e)),
                     }
                 })
             }
@@ -615,7 +618,7 @@ impl Driver {
                 Box::pin(async move {
                     match file.metadata().await {
                         Ok(meta) => Ok(Reply::Stat(Some(stat_of(&meta)))),
-                        Err(e) => Err(anyhow!("cannot stat {path}: {e}")),
+                        Err(e) => Err(failed(&format!("stat {path}"), e)),
                     }
                 })
             }
@@ -625,7 +628,7 @@ impl Driver {
                     match fs.metadata(&path).await {
                         Ok(meta) => Ok(Reply::Stat(Some(stat_of(&meta)))),
                         Err(e) if is_not_found(&e) => Ok(Reply::Stat(None)),
-                        Err(e) => Err(anyhow!("cannot stat {path}: {e}")),
+                        Err(e) => Err(failed(&format!("stat {path}"), e)),
                     }
                 })
             }

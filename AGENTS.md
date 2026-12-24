@@ -201,6 +201,7 @@ summary. Viewing a remote file as a stream and editing it (06, 07) live in:
 | `remote::ranged` (`src/remote/ranged.rs`, SFTP half `src/remote/sftp/ranged.rs`) | `Ranged`: one open handle on one connection, reads at explicit offsets sent in queue order; the pipelined whole-file read; the tests' in-order `Fake` |
 | `stream` (`src/stream/`) | `Source`, one remote file open for viewing: the 64 KiB block cache (`cache.rs`), what is sent next (`prefetch.rs`), validation by `fstat` fences, change detection and the viewers' `Reader` (`source.rs`), the `Bytes` every viewer reads through, a local `File` too (`mod.rs`), the loopback byte server ffmpeg reads through (`http.rs`) |
 | `gui::streamed` (`src/gui/streamed.rs`) | how a route turns the open's connection into a `Source`, the placeholder `Origin`, `bytes_fetched`, a preview's connection given back |
+| `remote::link` (`src/remote/link.rs`), `gui::browser::link` | a remote browser's link to its host (`.prd/19-reconnect.md`): the thread that notices a loss and brings a new ssh master, what the lists do meanwhile and after |
 | `remote::patch` (`src/remote/patch.rs`, `sftp/patch.rs`, `local/patch.rs`) | a hex Save without moving the file: server copy, patch, rename; the streamed rewrite; Write in place; the undo file |
 | `journal` (`src/journal.rs`) | the edit journal of the hex, image and media windows, the save intent and its reconciliation |
 | `gui::save_as` (`src/gui/save_as.rs`) | the Save As modal and writer the three windows share |

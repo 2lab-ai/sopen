@@ -10,14 +10,14 @@
 //! another session reads its source (that session's `block_on`) between this one's writes.
 
 use super::{
-    answered, changed, failed_change, failed_create, perms, timed_out, unknown, within, SftpRemote,
-    CHUNK, META_TIMEOUT, STALL_TIMEOUT,
+    answered, changed, failed, failed_change, failed_create, perms, timed_out, unknown, within,
+    SftpRemote, CHUNK, META_TIMEOUT, STALL_TIMEOUT,
 };
 use crate::remote::ops::{
     taken, FileMeta, FileOps, NoRename, Opened, Renamed, StageFailure, Staged, COPY_STEP,
 };
 use crate::remote::patch::{CopyCtl, CopyEvent, Pace};
-use crate::remote::{split_parent, Cancelled, CreateError, Created, Hashing, RemoteFs};
+use crate::remote::{split_parent, Cancelled, CreateError, Created, Hashing, LinkLost, RemoteFs};
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use openssh_sftp_client::error::{Error as SftpErr, SftpErrorKind};
@@ -44,11 +44,11 @@ async fn open_source(sftp: &Sftp, path: &str) -> Result<(File, FileMeta)> {
     let mut file = within(META_TIMEOUT, sftp.open(path))
         .await
         .map_err(|()| timed_out(&format!("open {path}"), META_TIMEOUT))?
-        .map_err(|e| anyhow!("cannot open {path}: {e}"))?;
+        .map_err(|e| failed(&format!("open {path}"), e))?;
     let meta = within(META_TIMEOUT, file.metadata())
         .await
         .map_err(|()| timed_out(&format!("stat {path}"), META_TIMEOUT))?
-        .map_err(|e| anyhow!("cannot stat {path}: {e}"))?;
+        .map_err(|e| failed(&format!("stat {path}"), e))?;
     if meta.file_type().is_some_and(|t| !t.is_file()) {
         return Err(anyhow!("{path} is no longer a regular file"));
     }
@@ -137,18 +137,18 @@ async fn finish(
         within(STALL_TIMEOUT, file.sync_all())
             .await
             .map_err(|()| timed_out(&format!("fsync {path}"), STALL_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot fsync {path}: {e}"))?;
+            .map_err(|e| failed(&format!("fsync {path}"), e))?;
     }
     let size = within(META_TIMEOUT, file.metadata())
         .await
         .map_err(|()| timed_out(&format!("stat {path}"), META_TIMEOUT))?
-        .map_err(|e| anyhow!("cannot stat {path}: {e}"))?
+        .map_err(|e| failed(&format!("stat {path}"), e))?
         .len()
         .unwrap_or(0);
     within(META_TIMEOUT, file.close())
         .await
         .map_err(|()| timed_out(&format!("close {path}"), META_TIMEOUT))?
-        .map_err(|e| anyhow!("cannot close {path}: {e}"))?;
+        .map_err(|e| failed(&format!("close {path}"), e))?;
     Ok((size, notes))
 }
 
@@ -173,12 +173,12 @@ async fn pump(
         )
         .await
         .map_err(|()| timed_out("read the source", STALL_TIMEOUT))?
-        .map_err(|e| anyhow!("cannot read the source: {e}"))?;
+        .map_err(|e| failed("read the source", e))?;
         let Some(bytes) = chunk else { break };
         within(STALL_TIMEOUT, dst.write_all(&bytes))
             .await
             .map_err(|()| timed_out(&format!("write {path}"), STALL_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot write {path}: {e}"))?;
+            .map_err(|e| failed(&format!("write {path}"), e))?;
         out.write_all(&bytes)?;
         done += bytes.len() as u64;
         progress(done);
@@ -216,7 +216,7 @@ pub(super) async fn copy_data(
                 crate::debug!("the server refused copy-data into {path} ({e})");
                 return Ok(false);
             }
-            Ok(Err(e)) => return Err(anyhow!("cannot copy into {path}: {e}")),
+            Ok(Err(e)) => return Err(failed(&format!("copy into {path}"), e)),
             Err(()) => return Err(timed_out(&format!("copy into {path}"), limit)),
         }
         ctl.pace.copied(n, (ctl.clock)().saturating_sub(began));
@@ -227,12 +227,20 @@ pub(super) async fn copy_data(
             within(STALL_TIMEOUT, dst.sync_all())
                 .await
                 .map_err(|()| timed_out(&format!("fsync {path}"), STALL_TIMEOUT))?
-                .map_err(|e| anyhow!("cannot fsync {path}: {e}"))?;
+                .map_err(|e| failed(&format!("fsync {path}"), e))?;
             ctl.pace.synced((ctl.clock)().saturating_sub(began));
             (ctl.progress)(CopyEvent::Synced(done));
         }
     }
     Ok(true)
+}
+
+/// `e` inside an `io::Error`, still a lost link when it was one ([`crate::remote::is_link_lost`]).
+fn as_io(e: anyhow::Error) -> std::io::Error {
+    match e.downcast::<LinkLost>() {
+        Ok(lost) => std::io::Error::other(lost),
+        Err(e) => std::io::Error::other(e.to_string()),
+    }
 }
 
 /// A remote file read by a copy to another host, one request at a time, each a `block_on` of its
@@ -258,14 +266,12 @@ impl Read for Reader<'_> {
                 Ok(Ok(Some(bytes))) => self.buf = bytes,
                 Ok(Ok(None)) => return Ok(0),
                 Ok(Err(e)) => {
-                    return Err(std::io::Error::other(format!(
-                        "cannot read {}: {e}",
-                        self.path
-                    )))
+                    let e = failed(&format!("read {}", self.path), e);
+                    return Err(as_io(e));
                 }
                 Err(()) => {
                     let e = timed_out(&format!("read {}", self.path), STALL_TIMEOUT);
-                    return Err(std::io::Error::other(e.to_string()));
+                    return Err(as_io(e));
                 }
             }
         }
@@ -370,7 +376,7 @@ impl FileOps for SftpRemote {
         let got = rt
             .block_on(within(META_TIMEOUT, fs.symlink_metadata(path)))
             .map_err(|()| timed_out(&format!("stat {path}"), META_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot stat {path}: {e}"))?;
+            .map_err(|e| failed(&format!("stat {path}"), e))?;
         Ok(file_meta(&got))
     }
 
@@ -524,7 +530,7 @@ impl FileOps for SftpRemote {
         let (rt, _, fs) = self.parts();
         rt.block_on(within(META_TIMEOUT, fs.read_link(path)))
             .map_err(|()| timed_out(&format!("read the link {path}"), META_TIMEOUT))?
-            .map_err(|e| anyhow!("cannot read the link {path}: {e}"))?
+            .map_err(|e| failed(&format!("read the link {path}"), e))?
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow!("the link {path} points at a name that is not UTF-8"))
@@ -675,7 +681,7 @@ impl FileOps for SftpRemote {
                 };
                 rt.block_on(within(STALL_TIMEOUT, file.write_all(&buf[..n])))
                     .map_err(|()| timed_out(&format!("write {temp}"), STALL_TIMEOUT))?
-                    .map_err(|e| anyhow!("cannot write {temp}: {e}"))?;
+                    .map_err(|e| failed(&format!("write {temp}"), e))?;
                 out.write_all(&buf[..n])?;
                 done += n as u64;
                 progress(done);

@@ -109,7 +109,8 @@ impl Cutting {
 
     fn alive(&self) -> Result<()> {
         if self.control.dead.load(Ordering::SeqCst) {
-            bail!("simulated: the connection is gone");
+            let gone = "simulated: the connection is gone";
+            return Err(crate::remote::link_lost(gone));
         }
         Ok(())
     }

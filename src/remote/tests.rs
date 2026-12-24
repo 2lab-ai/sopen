@@ -3779,3 +3779,108 @@ fn the_exchange_moves_the_inodes_with_their_content() {
     assert_eq!(std::fs::read(&a).unwrap(), b"BB");
     assert_eq!(std::fs::read(&b).unwrap(), b"AAAA");
 }
+
+/// A session through a proxy whose channel closes at the next reply once [`cut`] is told.
+fn cuttable() -> Option<(SftpRemote, super::sftp::Proxy)> {
+    let proxy = super::sftp::Proxy::default();
+    let fs = SftpRemote::local_server_with(Some(proxy.clone()))?;
+    Some((fs, proxy))
+}
+
+fn cut(proxy: &super::sftp::Proxy) {
+    proxy.ended.store(true, Ordering::SeqCst);
+    proxy.hold.store(true, Ordering::SeqCst);
+}
+
+/// 19 §4: every read of a session whose channel closed says that the link is lost, in its chain,
+/// and is counted; its words are what they were.
+#[test]
+fn nc_a_read_without_an_answer_is_a_lost_link() {
+    use super::ops::FileOps as _;
+    use super::patch::{OpenFor, PatchFs as _};
+    use std::io::Read as _;
+    type Read = fn(&mut SftpRemote, &str) -> Result<()>;
+    let reads: [(&str, Read); 9] = [
+        ("cannot stat", |s, p| s.stat_opt(p).map(drop)),
+        ("cannot stat", |s, p| s.lstat_opt(p).map(drop)),
+        ("cannot resolve", |s, p| s.realpath(p).map(drop)),
+        ("cannot open", |s, p| s.read_head(p, 10).map(drop)),
+        ("cannot list", |s, p| s.list_entries(p).map(drop)),
+        ("cannot stat", |s, p| s.meta(p).map(drop)),
+        ("cannot read the link", |s, p| s.read_link(p).map(drop)),
+        ("cannot open", |s, p| s.open(p, OpenFor::Read).map(drop)),
+        ("cannot open", |s, p| s.open_read(p).map(drop)),
+    ];
+    let (_tmp, path, _) = four_mib();
+    for (i, (says, read)) in reads.into_iter().enumerate() {
+        let Some((mut fs, proxy)) = cuttable() else {
+            return;
+        };
+        fs.stat_opt(p(&path)).unwrap();
+        cut(&proxy);
+        let before = link::reports();
+        let e = read(&mut fs, p(&path)).expect_err("no answer");
+        assert!(is_link_lost(&e), "{i}: {e:#}");
+        assert!(format!("{e:#}").starts_with(says), "{i}: {e:#}");
+        assert!(link::reports() > before, "{i}: not counted");
+    }
+    // A copy's source, read as a stream: inside its `io::Error`.
+    let (mut fs, proxy) = cuttable().unwrap();
+    let mut src = fs.open_read(p(&path)).unwrap();
+    cut(&proxy);
+    let mut buf = vec![0; 8 << 20];
+    let e = loop {
+        match src.read.read(&mut buf) {
+            Ok(n) => assert_ne!(n, 0, "the file ended"),
+            Err(e) => break anyhow!(e).context("cannot read the source"),
+        }
+    };
+    assert!(is_link_lost(&e), "{e:#}");
+    drop(src);
+    // A stream's requests, and the transport that opens one.
+    let (fs, proxy) = cuttable().unwrap();
+    let mut r = Box::new(fs).into_ranged(p(&path)).unwrap();
+    cut(&proxy);
+    r.read(0, 10);
+    r.fstat();
+    r.stat_path();
+    for _ in 0..3 {
+        let e = r.next(None).expect("a completion").reply.unwrap_err();
+        assert!(is_link_lost(&e), "{e:#}");
+    }
+    let (fs, proxy) = cuttable().unwrap();
+    cut(&proxy);
+    let refused = Box::new(fs).into_ranged(p(&path)).unwrap_err();
+    assert!(is_link_lost(&refused.error), "{:#}", refused.error);
+}
+
+/// …and a server's refusal is an answer, never a lost link: permission denied, a generic failure
+/// of `stat`, a folder or a file that is gone.
+#[test]
+fn nc_a_refusal_is_no_lost_link() {
+    use super::sftp::Wired;
+    let Some((mut fs, proxy)) = cuttable() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let closed = tmp.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let gone = tmp.path().join("gone");
+    let inside = closed.join("inside");
+    proxy.rules.lock().unwrap().fail = Some(Wired::STAT);
+    let refused = [
+        fs.stat_opt(p(tmp.path())).map(drop),
+        fs.list_entries(p(&closed)).map(drop),
+        fs.stat_opt(p(&inside)).map(drop),
+        fs.list_entries(p(&gone)).map(drop),
+        fs.read_head(p(&gone), 10).map(drop),
+        fs.realpath(p(&gone.join("deeper"))).map(drop),
+    ];
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (i, got) in refused.into_iter().enumerate() {
+        let e = got.expect_err("refused");
+        assert!(!is_link_lost(&e), "{i}: {e:#}");
+    }
+    fs.stat_opt(p(tmp.path())).expect("the session lives");
+}

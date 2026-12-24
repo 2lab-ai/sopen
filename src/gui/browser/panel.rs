@@ -27,6 +27,14 @@ pub struct Panel {
     selected: HashSet<String>,
 }
 
+/// Where a panel is scrolled to ([`Panel::top`]): the entry on its first row, that row, and
+/// whether the bar is on screen.
+pub struct Top {
+    name: String,
+    row: usize,
+    bar: bool,
+}
+
 impl Panel {
     pub fn new(dir: &str) -> Self {
         Self {
@@ -83,6 +91,25 @@ impl Panel {
         self.dir = dir;
         self.entries = entries;
         self.free = free;
+    }
+
+    /// Where the panel, `visible` rows of it shown, is scrolled to.
+    pub fn top(&self, visible: usize) -> Option<Top> {
+        Some(Top {
+            name: self.entries.get(self.top)?.name.clone(),
+            row: self.top,
+            bar: (self.top..self.top + visible).contains(&self.highlight),
+        })
+    }
+
+    /// Scrolled back to `top` once its folder was read again; only a bar that was on screen, and
+    /// would no longer be, moves it.
+    pub fn keep_top(&mut self, top: &Top) {
+        let at = self.entries.iter().position(|e| e.name == top.name);
+        self.top = at
+            .unwrap_or(top.row)
+            .min(self.entries.len().saturating_sub(1));
+        self.moved = top.bar;
     }
 
     /// The entry under the bar.

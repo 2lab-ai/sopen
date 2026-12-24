@@ -2829,6 +2829,9 @@ impl Reading {
         let shared = &self.shared;
         let via = &shared.runner.via;
         let host = via.host().to_string();
+        if via.remote() && unanswered(status, stop.as_ref().map(|(by, _)| by)) {
+            crate::remote::link::report();
+        }
         match stop {
             Some((by, StopOutcome::Stopped { killed })) => {
                 let locks = if killed && !via.remote() {
@@ -2866,6 +2869,16 @@ impl Reading {
             (None, Some(signal)) => Ending::Signal(signal),
             (None, None) => Ending::Exit(-1),
         }
+    }
+}
+
+/// Whether a remote command ended without its host's answer, which the host's link is told (19
+/// §2): ssh's own failure, or a limit of silence — not a stop somebody asked for.
+pub(super) fn unanswered(status: ExitStatus, stop: Option<&StopBy>) -> bool {
+    match stop {
+        Some(StopBy::Limit(_)) => true,
+        Some(_) => false,
+        None => matches!(status.code(), Some(255) | None),
     }
 }
 
