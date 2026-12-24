@@ -5457,11 +5457,13 @@ impl TextWindow {
         };
         if got.len() < rows && pos != Pos::default() && pos != start {
             // Short of the window: the last page instead, no blank rows under the end — the
-            // end of the lines known, while the pass is on its way.
+            // end of the lines known, while the pass is on its way, but for a place past them (a
+            // jump to the file's end, and a key down before it was there).
+            let within = pos.at < known;
             pos = if wrap {
-                w.end(rows, true)?
+                w.end(rows, within)?
             } else {
-                w.end_lines(rows, true)?
+                w.end_lines(rows, within)?
             };
             (got, at_end) = read(&mut w, pos)?;
         }
@@ -6712,6 +6714,12 @@ impl Window for TextWindow {
     fn set_shown(&mut self, shown: bool) {
         if let Some(source) = self.doc.source() {
             source.set_visible(shown);
+        }
+    }
+
+    fn follow(&mut self, link: &crate::remote::link::Watch) {
+        if let Some(source) = self.doc.source() {
+            source.follow(link);
         }
     }
 
