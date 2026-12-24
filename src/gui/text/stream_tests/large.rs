@@ -1425,6 +1425,35 @@ fn held_over_a_pending_page(
     assert_eq!(place(&win), on, "{case}: let go");
 }
 
+/// The thumb pulled past the track's end stays at the stream's end (10 §6), however the pointer moves
+/// beyond it once the end's page is here, and let go there.
+#[test]
+fn m40_bars_a_streams_thumb_pulled_past_the_end_stays_there() {
+    bounded("pulled past the end", || {
+        let mut net = log_net(40 << 20);
+        let (mut win, mut drv) = opened(&mut net, "big.log");
+        quiesce(&mut drv, &mut win, &mut net, 4000);
+        let (column, _) = bar_share(&drv, 0.0);
+        let x = column.center().x;
+        drv.move_to(&mut win, Pos2::new(x, column.top() + 24.0));
+        drv.press(&mut win, egui::PointerButton::Primary);
+        drv.move_to(&mut win, Pos2::new(x, column.bottom() + 40.0));
+        drv.idle(&mut win, 7);
+        quiesce(&mut drv, &mut win, &mut net, 4000);
+        let end = win.top + win.top_off;
+        assert!(end > (40 << 20) - 64 * LINE, "{end:#x}");
+        for past in [39.0, 60.0, 5.0] {
+            drv.move_to(&mut win, Pos2::new(x, column.bottom() + past));
+            drv.idle(&mut win, 7);
+            quiesce(&mut drv, &mut win, &mut net, 4000);
+            assert_eq!(win.top + win.top_off, end, "{past} points past it");
+        }
+        drv.release(&mut win, egui::PointerButton::Primary);
+        quiesce(&mut drv, &mut win, &mut net, 4000);
+        assert_eq!(win.top + win.top_off, end, "let go");
+    });
+}
+
 /// A stream over 16 MiB is highlighted over its first 16 MiB and plain past them (06 §7.2),
 /// as a local file is: the highlighter's state runs from the top of the file. A page past
 /// 4 MiB and one just below 16 MiB are coloured; the first lines past 16 MiB are plain.

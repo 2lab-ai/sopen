@@ -2519,10 +2519,11 @@ impl Drop for ImageWindow {
             *self.leftover.lock().unwrap() = Some(job);
         }
         // Discard came while a generation was being written: the journal goes once it is in —
-        // waited for on a thread of its own, which the window's opener waits for. (A scripted
-        // run's later edits go with it, below.)
+        // waited for on a thread of its own, which the window's opener waits for. (Edits made
+        // since are kept unless they were undone; a scripted run's go with it, below.)
         if self.keeper.removing() {
-            if let Some(end) = self.keeper.remove_when_written(!self.scripted) {
+            let later = !self.scripted && self.doc.unsaved();
+            if let Some(end) = self.keeper.remove_when_written(later) {
                 self.journal_end.set(end);
             }
         }

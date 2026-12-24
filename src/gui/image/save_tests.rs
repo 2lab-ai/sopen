@@ -2445,10 +2445,11 @@ fn an_edit_made_after_dropped_ones_is_kept() {
 /// F-discard-journal, 07 §3: an edit made after discarded ones and asked to be kept (a focus loss)
 /// while their write is still out, and the window gone then without a question — a signal in a
 /// terminal, a panic in a pass. The window waits for nothing; off it, the discarded edits' journal
-/// ends and the new edit is kept, for the next open to offer. A scripted run keeps nothing of it.
+/// ends and the new edit is kept, for the next open to offer. Undone before that it is not, nor
+/// anything of a scripted run.
 #[test]
 fn an_edit_asked_to_be_kept_outlives_a_window_gone_during_the_write() {
-    for scripted in [false, true] {
+    for (scripted, undone) in [(false, false), (false, true), (true, false)] {
         let (mut rig, gates, _) = edits_being_written();
         drop_and_preview(&mut rig, Dropped::Discard);
         crate::gui::Window::set_preview(&mut rig.win, false);
@@ -2456,6 +2457,10 @@ fn an_edit_asked_to_be_kept_outlives_a_window_gone_during_the_write() {
         pixelize(&mut rig, [20, 20, 30, 30]);
         let lost = vec![Event::WindowFocused(false)];
         rig.drv.frame(&mut rig.win, lost, Modifiers::NONE);
+        if undone {
+            rig.key(Key::Z, command(false));
+            assert!(!rig.win.doc.unsaved());
+        }
         rig.win.scripted = scripted;
         let (leftover, outcome) = (rig.win.leftover.clone(), rig.win.outcome.clone());
         let journal_end = rig.win.journal_end.clone();
@@ -2467,8 +2472,9 @@ fn an_edit_asked_to_be_kept_outlives_a_window_gone_during_the_write() {
         let kept: Vec<_> = (rig.journals().iter())
             .map(|dir| words(&current(dir)))
             .collect();
-        let want: &[&[&str]] = if scripted { &[] } else { &[&["pixelize"]] };
-        assert_eq!(kept, want, "scripted {scripted}");
+        let none = scripted || undone;
+        let want: &[&[&str]] = if none { &[] } else { &[&["pixelize"]] };
+        assert_eq!(kept, want, "scripted {scripted}, undone {undone}");
         rig.reopen();
         assert_eq!(rig.win.rows.len(), want.len(), "offered: {:?}", rig.texts());
     }

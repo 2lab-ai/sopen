@@ -5469,8 +5469,9 @@ impl TextWindow {
             true => Some(w.span(pos)?),
             false => None,
         };
-        if self.moved != 0 || matches!(self.jump, Some(Jump::FileStart | Jump::FileEnd)) {
+        if self.moved != 0 {
             // The wheel or a key moved the rows, under a held thumb maybe: it goes on from here.
+            // (Not so a jump to the start or the end: the thumb is there, its own or a key's.)
             (self.drag, self.dragged_to) = (None, None);
         }
         (self.jump, self.moved, self.resnap) = (None, 0, false);

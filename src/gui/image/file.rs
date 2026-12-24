@@ -733,7 +733,7 @@ type Wrote = (u64, Result<PathBuf>);
 
 /// The window's journal (07 §3): made at the first edit, a generation at most [`journal::DELAY`]
 /// after a change ([`Schedule`]) on a worker — pasted pictures are encoded there — or at once,
-/// waited for, at focus loss, at close and before a Save starts ([`Keeper::write_now`]); removed
+/// at focus loss, at close and before a Save starts ([`Keeper::flush`]); removed
 /// once nothing is unsaved, or by Discard. A window that goes without either leaves it for the
 /// next open.
 pub(super) struct Keeper {
