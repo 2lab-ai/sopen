@@ -5,7 +5,7 @@
 
 use super::fixtures::{bounded, make, tools};
 use super::*;
-use crate::gui::testkit::{Driver, Meter, HANG};
+use crate::gui::testkit::{command, Driver, Meter, HANG};
 use crate::gui::Window as _;
 use crate::remote::link::tests::{run, Host, Script};
 use crate::remote::link::{Link, Worker};
@@ -45,7 +45,7 @@ fn far(path: &Path, dir: &Path) -> Far {
     let media = Media::stream(source.clone(), name, name).unwrap();
     let mut fs = LocalFs::new();
     let at = fs.stat(&abs).unwrap();
-    let origin = Origin::new(Box::new(fs), None, None, abs, at);
+    let origin = Origin::new(Box::new(fs), None, Some("box".into()), abs, at);
     let mut win = MediaWindow::new(
         media,
         MediaFile::new(origin, &dir.join("cache")),
@@ -74,8 +74,15 @@ impl Far {
     fn until(&mut self, what: &str, done: impl Fn(&MediaWindow) -> bool) {
         let began = Instant::now();
         while !done(&self.win) {
-            let said = &self.win.status.text;
-            assert!(began.elapsed() < HANG, "{what}: {said:?}");
+            if began.elapsed() > HANG {
+                let check = self
+                    .win
+                    .pass
+                    .as_ref()
+                    .map(|p| (p.ended(), p.done.load(SeqCst)));
+                let (said, stream) = (&self.win.status.text, self.source.state());
+                panic!("{what}: {said:?}; {stream:?}; the check: {check:?}");
+            }
             self.win.follow(&self.link.watch());
             self.drv.idle(&mut self.win, 1);
             std::thread::sleep(Duration::from_millis(5));
@@ -166,6 +173,50 @@ fn nv_a_file_changed_meanwhile_is_what_the_row_says() {
         f.until("what became of it", |w| w.lost.is_none());
         let said = &f.win.status.text;
         assert!(said.contains("changed on the remote"), "{said}");
+    });
+}
+
+/// The check of the file for a Save (07 §4.5), cut off by the loss: a Save meanwhile is refused for
+/// that, not as if the file had changed, and the check is made again once the host is back.
+#[test]
+fn nv_a_check_cut_off_is_made_again() {
+    bounded(240, |t| {
+        let Some(tools) = tools() else { return };
+        let dir = t.tmp();
+        let path = dir.path().join("v.mp4");
+        minute(&tools, &path);
+        let mut f = far(&path, dir.path());
+        f.until("the first frame", |w| {
+            w.frame_ready() && w.planning.is_none()
+        });
+        f.until("the plan", |w| !w.unplanned && w.planning.is_none());
+        f.source.bound_cache(2);
+        let r = f.win.timeline_rect.expect("the timeline is drawn");
+        let at = |x: f32| egui::pos2(r.left() + x * r.width(), r.center().y);
+        let (from, to) = (at(0.25), at(0.5));
+        f.drv
+            .drag(&mut f.win, egui::PointerButton::Primary, from, to);
+        f.until("the frame there", |w| w.frame_ready());
+        // A megabyte into the check, which the first edit starts.
+        f.refused.store(true, SeqCst);
+        let had = f.meter.stream_bytes.load(SeqCst);
+        f.meter.lose_at(had + (1 << 20));
+        f.drv
+            .key(&mut f.win, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(f.win.unsaved());
+        let ended = |w: &MediaWindow| w.pass.as_ref().and_then(|p| p.ended());
+        f.until("the check cut off", |w| matches!(ended(w), Some(Err(_))));
+        f.cut();
+        f.drv.key(&mut f.win, egui::Key::S, command(false));
+        f.until("the Save refused", |w| w.save.is_none());
+        let said = f.win.status.text.clone();
+        assert!(!said.contains("changed"), "{said}");
+        f.back();
+        f.until("the check", |w| w.evidence_known());
+        let whole = journal::sha256(&std::fs::read(&path).unwrap());
+        assert_eq!(ended(&f.win), Some(Ok(file::Evidence::Whole(whole))));
+        assert!(f.win.unsaved(), "the edit is kept, nothing sent");
+        assert_eq!(f.win.saves_landed, 0);
     });
 }
 

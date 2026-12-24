@@ -113,8 +113,8 @@ pub fn open(
             return Err(anyhow!("there is no way to connect again"));
         };
         // A connection of the stream's own from here on: never the window's preview session. One
-        // that is refused is the host's failure, not the file's (19 §4).
-        let conn = dial().map_err(|e| anyhow!(crate::remote::LinkLost(format!("{e:#}"))))?;
+        // that cannot be made is the host's failure, not the file's (19 §4).
+        let conn = dial().map_err(crate::stream::not_connected)?;
         match conn.into_ranged(&path) {
             Ok(transport) => Ok(Routed::wrap(transport, None)),
             Err(refused) => Err(refused.error),

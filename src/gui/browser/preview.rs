@@ -267,6 +267,15 @@ impl Host {
         }
     }
 
+    /// Tests: the state of the stream the preview shown reads through.
+    #[cfg(test)]
+    pub fn shown_state(&self) -> Option<crate::stream::State> {
+        match &self.shown {
+            Some(Shown::Ready(preview)) => preview.state(),
+            _ => None,
+        }
+    }
+
     /// Tests: the side shows an info card.
     #[cfg(test)]
     pub fn shown_card(&self) -> bool {

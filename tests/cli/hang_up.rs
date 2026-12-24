@@ -47,7 +47,10 @@ fn a_terminal_gone_under_crossterms_read_ends_the_run() {
         let until = std::time::Instant::now() + HANG_GUARD;
         while !hold.with_extension("held").exists() {
             let said = text(&shown);
-            assert!(std::time::Instant::now() < until, "never held: {said}");
+            if std::time::Instant::now() > until {
+                let now = child.0.as_mut().unwrap().try_wait().unwrap();
+                panic!("never held; ended: {now:?} (`None`: it still runs); printed: {said:?}");
+            }
             match terminal.read(&mut some) {
                 Ok(n) => shown.extend_from_slice(&some[..n]),
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),

@@ -1581,6 +1581,13 @@ impl Source {
         core.live().then_some(core.channel)
     }
 
+    /// Whether the read that failed just now did for want of the host, which may be back already —
+    /// where a browser keeps its link ([`Source::follow`]).
+    pub(crate) fn was_lost(&self) -> bool {
+        let core = self.shared.lock();
+        core.link.is_some() && (core.lost.is_some() || core.live())
+    }
+
     /// The stream failed for want of its host (19 §4), not of its file.
     pub(crate) fn lost(&self) -> bool {
         self.shared.lock().lost.is_some()

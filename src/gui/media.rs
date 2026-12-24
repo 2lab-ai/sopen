@@ -2884,7 +2884,8 @@ impl MediaWindow {
 
     /// What the loss of the host cut off goes on once the stream is live again (19 §3): the
     /// waveform and the playback from where they stopped — unless the playhead was moved since —
-    /// and a paused frame is asked for again. The picture on screen stayed.
+    /// and a paused frame is asked for again, as is the check of the file. The picture on screen
+    /// stayed.
     fn go_on(&mut self, ctx: &egui::Context) {
         let Some(source) = self.stream().filter(|_| self.linked) else {
             return;
@@ -2898,6 +2899,13 @@ impl MediaWindow {
             }
             return;
         };
+        if self.save.is_none() && self.pass.as_ref().is_some_and(|p| p.cut_off()) {
+            // The check of the file for a Save, too, from its start.
+            if let Ok(mut file) = self.file.try_lock() {
+                file.pass_again(&self.media.input);
+                self.pass = file.pass();
+            }
+        }
         let cut = (self.wave.as_ref()).filter(|_| self.began_on.wave != Some(now));
         let read = cut.and_then(|wave| {
             let peaks = wave.peaks.lock().unwrap_or_else(|p| p.into_inner());

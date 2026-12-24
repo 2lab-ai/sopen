@@ -63,7 +63,7 @@ that session becomes the lists' (§3) and the generation goes up. A server that 
 |---|---|---|
 | Lists | rows, bar, selection stay. A listing under way is given up when the link is `Down`: the panel drops its receiver, so a late answer is never read, and the keys are free at once; the worker ends by its own request's limit, holding the old connection and its lock, which nobody else waits for any more | a new connection in the old one's place (the `Arc`, not the lock's inside); both sides list their folder again with the bar and the selection by name and **the top row** kept; a name that is gone leaves the bar at its row's number. A folder that gives no answer over that session either (a mount of the host's that hangs) says so and is left: no session after another |
 | Preview | what it shows stays; a card made of a lost link says so, and so does the side for a file the bar comes to: nothing is prepared | on a new session, whatever the old one still waits for: a failed one, and one that ran out of its time, is prepared again; a stream in `Failed` is asked once |
-| An open viewer (text, hex, image, video, sound) | the screen stays; the reason on its row | its Source is asked to retry once (06 §5): the same file is `Live` with its cache, another is `Changed` as today; one that seems live is given up when it gets no answer for 5 s. A video's reason goes when its frame comes; its playback, a sound's too, and a waveform go on from where the loss stopped them, unless the playhead was moved since |
+| An open viewer (text, hex, image, video, sound) | the screen stays; the reason on its row | its Source is asked to retry once (06 §5): the same file is `Live` with its cache, another is `Changed` as today; one that seems live is given up when it gets no answer for 5 s. A video's reason goes when its frame comes; its playback, a sound's too, and a waveform go on from where the loss stopped them, unless the playhead was moved since; the check of the file for a Save (07 §4.5) that it cut off is made again |
 | Git panel | rows stay | the soft refresh the focus gives (03 §5) |
 | Tree | rows stay; its rows are not marked unreadable while the link is `Down` | a new session in its worker; the open folders and the unreadable rows are listed again; the bar and the top row stay. A size scan cut by the loss is not stored as whole |
 | Page | the drawn page stays | loaded again when a request of it failed since, at its scroll place where the engine gives it; Cmd/Ctrl+R makes a new server at any time |
@@ -81,7 +81,8 @@ in the row's plain colour, no dialog; a key that needs the host says the same li
 Every read of `SftpRemote`, its ranged and tree halves and `sftp/ops.rs` puts `remote::LinkLost` into its error's chain when the request got no answer
 (`!answered`: a closed channel, a time-out), as changes already tell theirs. The guesses of today (`stat /`, `lstat`) go where this says it. `Origin::fs`
 connects again on `LinkLost` alone (or where it has no session yet, `remote::NotConnected`), not on a server's refusal. The tree's errors are words, without a chain:
-its worker reports the loss to the link where it makes them.
+its worker reports the loss to the link where it makes them. A connection that cannot be made is a `LinkLost` as well, but not one whose session the
+server refused (`MaxSessions`): it answered.
 
 ## 5. What does not change
 

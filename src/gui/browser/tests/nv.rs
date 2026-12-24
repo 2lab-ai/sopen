@@ -10,6 +10,7 @@ use crate::git::runner::{GitRunner, ShellGit};
 use crate::gui::testkit::{command, HANG};
 use crate::remote::link::tests::{run, Host, Script};
 use crate::remote::link::{Link, Worker};
+use crate::stream::State;
 
 /// The browser on host `box`, its connections metered, lost and refused as the test says.
 struct Net {
@@ -18,6 +19,8 @@ struct Net {
     /// Connections asked for, refused ones too, and whether they are refused.
     asked: Arc<AtomicU64>,
     refused: Arc<AtomicBool>,
+    /// In whose words.
+    words: Arc<Mutex<&'static str>>,
     /// They are refused by themselves from the one so numbered on.
     refused_from: Arc<AtomicU64>,
     /// A connection made while this is set stops there ([`Gated`]).
@@ -35,10 +38,12 @@ fn net(mode: view::Mode, files: &[(&str, &[u8])]) -> Net {
     let refused_from = Arc::new(AtomicU64::new(u64::MAX));
     let (count, no, at) = (asked.clone(), refused.clone(), gate.clone());
     let from = refused_from.clone();
+    let words = Arc::new(Mutex::new("ssh: connect to host box port 22: no route"));
+    let said = words.clone();
     let connect = meter.connect(move || {
         let n = count.fetch_add(1, Ordering::SeqCst);
         if no.load(Ordering::SeqCst) || n >= from.load(Ordering::SeqCst) {
-            anyhow::bail!("ssh: connect to host box port 22: no route");
+            anyhow::bail!("{}", said.lock().unwrap());
         }
         let at = at.lock().unwrap().clone();
         Ok(match at {
@@ -67,6 +72,7 @@ fn net(mode: view::Mode, files: &[(&str, &[u8])]) -> Net {
         meter,
         asked,
         refused,
+        words,
         refused_from,
         gate,
         script,
@@ -216,6 +222,38 @@ fn nv_a_text_and_a_hex_viewer_come_back_where_they_were() {
     assert_eq!(std::fs::read(&file).unwrap()[0], b'l', "written by nobody");
     n.fx.key(Key::F5);
     n.until("a Save", |_| std::fs::read(&file).unwrap()[0] == 1);
+    // To its end: it reloads the stream last, which a loss would cut off.
+    n.until("its end", |fx| fx.b.ready() && shows(fx, "saved "));
+
+    // The line of a reload asked for while the host is away goes with the loss.
+    for then in ["01 69 6E 65", "the file changed on the remote"] {
+        n.cut();
+        n.fx.drv.key(&mut n.fx.b, Key::R, command(false));
+        n.until_shown("not reloaded: no connection");
+        if then.starts_with("the file") {
+            std::fs::write(&file, b"another file\n").unwrap();
+        }
+        n.back();
+        n.until(then, |fx| shows(fx, then) && !shows(fx, "not reloaded"));
+    }
+}
+
+/// While the link waits before its next try a key in a viewer has it try at once.
+#[test]
+fn nv_a_key_in_a_viewer_tries_the_link_at_once() {
+    let mut n = net(view::Mode::Dual, &[]);
+    n.fx.open("notes.txt");
+    n.cut();
+    let tried = |n: &mut Net| {
+        let before = n.script.told().runs.len();
+        n.worker.turn();
+        n.script.told().runs.len() > before
+    };
+    while tried(&mut n) {}
+    n.fx.drv.idle(&mut n.fx.b, 3);
+    assert!(!tried(&mut n), "no pass of the window tries it");
+    n.fx.key(Key::ArrowDown);
+    assert!(tried(&mut n), "a key does");
 }
 
 /// A host that wants the person (19 §2): only a key that lists may ask it, so one in a viewer
@@ -395,7 +433,7 @@ fn nv_the_preview_comes_back_for_the_file_under_the_bar() {
 }
 
 /// A preview that failed for want of the host — the card says so — is prepared again once it is
-/// back, no key pressed; a stream shown is asked, and one whose file changed is made again.
+/// back, no key pressed; so is a shown one whose file changed meanwhile.
 #[test]
 fn nv_a_failed_preview_is_prepared_again() {
     let mut n = net(view::Mode::Preview, &[]);
@@ -414,6 +452,59 @@ fn nv_a_failed_preview_is_prepared_again() {
     std::fs::write(format!("{}/main.rs", n.fx.root), "// another one\n").unwrap();
     n.back();
     n.until_shown("// another one");
+}
+
+/// A stream that a preview shows, its file unchanged: it goes on over one new connection, not made
+/// again from its start.
+#[test]
+fn nv_a_preview_that_streams_goes_on() {
+    let mut n = net(view::Mode::Preview, &[]);
+    n.fx.select("notes.txt");
+    n.until_shown("plain notes");
+    let window = n.fx.b.preview.shown_window();
+    let failed = |fx: &Fx| matches!(fx.b.preview.shown_state(), Some(State::Failed(_)));
+    n.lose();
+    n.until("its poll fails", failed);
+    n.cut();
+    n.fx.drv.idle(&mut n.fx.b, 5);
+    assert!(failed(&n.fx) && shows(&n.fx, "plain notes"));
+    n.back();
+    n.until("live again", |fx| {
+        fx.b.preview.shown_state() == Some(State::Live)
+    });
+    assert_eq!(n.asked(), 1, "one connection");
+    assert_eq!(n.fx.b.preview.shown_window(), window, "the same window");
+}
+
+/// A server that refuses one session more answered (19 §4): neither the preview's card nor a
+/// viewer's stream takes it for a host that is gone.
+#[test]
+fn nv_a_refused_session_is_no_lost_host() {
+    let bytes = lines();
+    let mut n = net(view::Mode::Preview, &[("long.txt", &bytes)]);
+    n.fx.select("notes.txt");
+    n.until_shown("plain notes");
+    let refusal =
+        "mux_client_request_session: session request failed: Session open refused by peer";
+    *n.words.lock().unwrap() = refusal;
+    n.lose();
+    n.fx.select("main.rs");
+    n.until("the card", |fx| fx.b.preview.shown_card());
+    assert!(shows(&n.fx, "Session open refused"));
+    assert!(!shows(&n.fx, "no connection"));
+
+    n.refused.store(false, Ordering::SeqCst);
+    n.fx.open("long.txt");
+    n.lose();
+    n.end();
+    let source = n.fx.b.viewer.as_ref().unwrap().views.kept_source().unwrap();
+    let refused =
+        |s: &State| matches!(s, State::Failed(why) if crate::stream::session_refused(why));
+    n.until("the refusal", |_| {
+        source.retry();
+        refused(&source.state())
+    });
+    assert!(!source.lost());
 }
 
 /// A preparation under way over the session that went: the next one does not wait for it once the
@@ -441,6 +532,215 @@ fn nv_a_preparation_on_the_lost_session_is_left() {
     assert!(shows(&n.fx, "words of no kind"));
 }
 
+/// `repo`'s git run as a remote's, by `shell` in the host's login shell's place.
+fn shell_git(repo: &fixture::Repo, shell: &str) -> ShellGit {
+    (fixture::env(&repo.home()).into_iter())
+        .fold(ShellGit::new(shell, "box"), |g, (k, v)| g.with_env(k, v))
+        .with_env("PATH", std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// The browser on `repo` as a folder of `box`, whose link's turns are the test's.
+fn git_on_box(repo: fixture::Repo, git: GitConnect) -> (Gx, Script, Worker<Script>) {
+    let mut g = Gx::over(repo, None, Some("box"), git);
+    let script = Script::new();
+    let (link, worker) = Link::stepped(script.clone());
+    g.fx.b.set_link(link);
+    g.idle(1);
+    (g, script, worker)
+}
+
+/// The host is gone, and the window knows.
+fn git_cut(g: &mut Gx, script: &Script, worker: &mut Worker<Script>) {
+    script.cut();
+    script.told().master = None;
+    worker.turn();
+    g.idle(1);
+    assert_eq!(g.status(), NO_CONNECTION);
+}
+
+/// The link is up again; the window has not seen it.
+fn git_back(script: &Script, worker: &mut Worker<Script>) {
+    script.told().host = Host::Answers;
+    run(script, worker, 60);
+}
+
+/// A login shell in which a `git log` hangs for good while `hold` is there, and says so with
+/// `<hold>.held`.
+fn hanging_shell(dir: &std::path::Path, hold: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = dir.join("shell");
+    let hold = hold.display();
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{hold}' ]; then case \"$2\" in *[\\ \\']log[\\ \\']*)\n\
+         : > '{hold}.held'; exec sleep 600;; esac; fi\nexec /bin/sh \"$@\"\n"
+    );
+    std::fs::write(&shell, script).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell.to_str().unwrap().into()
+}
+
+/// The log's stream goes with the session, and says nothing where it waited for the next page to
+/// be asked: once the host is back as many pages as were loaded are read by another one, the bar
+/// on its commit, and the rest comes as it is asked for. A history search's stream goes the same
+/// way: its results stay, and the next page is read by another too.
+#[test]
+fn nv_a_log_stream_that_waited_is_read_again() {
+    let Some(git) = fixture::git() else { return };
+    // More than a pipe holds of the rest: its git waits.
+    let repo = fixture::big(&git, 4000);
+    let runner = GitRunner::shell(shell_git(&repo, "/bin/sh"));
+    let (mut g, script, mut worker) = git_on_box(repo, Arc::new(move || Ok(runner.clone())));
+    g.ready_in_git();
+    let rows = |b: &Browser| b.git.panels[0].view.rows().len();
+    let still = |b: &Browser| {
+        let p = &b.git.panels[0];
+        p.read.is_none() && p.stream.as_ref().is_some_and(|s| s.asked == 0)
+    };
+    g.key(Key::End);
+    g.until("two pages", |b| rows(b) == 1000 && still(b));
+    g.key(Key::ArrowUp);
+    g.idle(2);
+    let bar = |g: &Gx| git_panel::RowKey::of(g.panel().view.bar_row().unwrap());
+    let on = bar(&g);
+    let lose = |g: &Gx| {
+        // Its git, as the end of an ssh session ends it.
+        let of = format!("{}.* log |{0}.*'log'", g.top());
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &of])
+            .output();
+        let pids = String::from_utf8(found.unwrap().stdout).unwrap();
+        assert!(!pids.is_empty(), "a git log waits");
+        for pid in pids.lines() {
+            // SAFETY: a plain kill(2) on a git of this test's own repository.
+            unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        }
+    };
+    lose(&g);
+    git_cut(&mut g, &script, &mut worker);
+    git_back(&script, &mut worker);
+    g.idle(2);
+    g.until("as many pages", |b| rows(b) >= 1000 && still(b));
+    assert_eq!(bar(&g), on, "the bar on its commit");
+    while matches!(g.panel().view.paging(), git_panel::Paging::More(_)) {
+        g.key(Key::End);
+        g.idle(2);
+        g.until("a page", still);
+    }
+    let paging = g.panel().view.paging().clone();
+    assert_eq!((rows(g.b()), paging), (4000, git_panel::Paging::AllLoaded));
+
+    g.with(Key::F, Modifiers::COMMAND | Modifiers::SHIFT);
+    g.idle(3);
+    g.fx.typed("^commit");
+    g.key(Key::Enter);
+    let found = |n: usize| {
+        move |b: &Browser| {
+            let p = &b.git.panels[0];
+            p.view.search_rows() == n && p.search.as_ref().is_none_or(|s| s.link.asked == 0)
+        }
+    };
+    g.until("results", found(500));
+    lose(&g);
+    git_cut(&mut g, &script, &mut worker);
+    git_back(&script, &mut worker);
+    g.idle(2);
+    assert_eq!(g.panel().view.search_rows(), 500, "they stay");
+    let of = |b: &Browser| b.git.panels[0].view.search_paging().cloned();
+    for n in 1.. {
+        g.key(Key::End);
+        g.key(Key::ArrowDown);
+        if of(g.b()) == Some(git_panel::Paging::AllLoaded) {
+            break;
+        }
+        g.until("more of them", |b| {
+            b.git.panels[0].view.search_rows() > 500 * n
+        });
+    }
+    let all: std::collections::HashSet<_> = g.panel().view.search_commits().into_iter().collect();
+    assert_eq!(all.len(), 4000, "each once");
+}
+
+/// The first page of a load still on its way over a session that hangs: it is not waited for, up to
+/// git's limit, once the host is back.
+#[test]
+fn nv_a_first_log_page_that_hangs_is_asked_again() {
+    let Some(git) = fixture::git() else { return };
+    let repo = small(&git);
+    let tmp = tempfile::tempdir().unwrap();
+    let hold = tmp.path().join("hold");
+    let runner = GitRunner::shell(shell_git(&repo, &hanging_shell(tmp.path(), &hold)));
+    let (mut g, script, mut worker) = git_on_box(repo, Arc::new(move || Ok(runner.clone())));
+    g.ready_in_git();
+    let rows = g.subjects();
+    std::fs::write(&hold, "").unwrap();
+    g.cmd(Key::R);
+    let asked = |b: &Browser| b.git.panels[0].stream.as_ref().map(|s| (s.first, s.asked));
+    let held = tmp.path().join("hold.held");
+    g.until("its git hangs", |_| held.exists());
+    assert_eq!(asked(g.b()), Some((true, 1)), "the first page asked");
+    git_cut(&mut g, &script, &mut worker);
+    std::fs::remove_file(&hold).unwrap();
+    git_back(&script, &mut worker);
+    g.idle(1);
+    g.until("the page", |b| {
+        let all = *b.git.panels[0].view.paging() == git_panel::Paging::AllLoaded;
+        all && asked(b) == Some((false, 0))
+    });
+    assert_eq!(g.subjects(), rows);
+}
+
+/// Why a folder has no panel, when it was for want of the host — said before the loss, or by the
+/// old session once the host is back, which answers nobody then — is asked again.
+#[test]
+fn nv_a_folder_is_detected_again() {
+    let Some(git) = fixture::git() else { return };
+    for late in [false, true] {
+        let repo = small(&git);
+        let good = GitRunner::shell(shell_git(&repo, "/bin/sh"));
+        // The first connect fails at once; each other waits for its word, `true`: it fails.
+        let (first, first_said) = std::sync::mpsc::channel::<bool>();
+        let (next, next_said) = std::sync::mpsc::channel::<bool>();
+        let said = Mutex::new(match late {
+            true => vec![next_said, first_said],
+            false => vec![next_said],
+        });
+        let asked = Arc::<AtomicU64>::default();
+        let count = asked.clone();
+        let connect: GitConnect = Arc::new(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let fails = n == 0 || {
+                let said = said.lock().unwrap().pop().expect("no other connect");
+                said.recv_timeout(2 * HANG).expect("its word")
+            };
+            match fails {
+                true => Err(crate::git::model::Unavailable::Failed("stop sent".into())),
+                false => Ok(good.clone()),
+            }
+        });
+        let (mut g, script, mut worker) = git_on_box(repo, connect);
+        let why = "git panel: stop sent";
+        g.until("its reason", |b| b.status_line().text == why);
+        let before = u64::from(late) + 1;
+        if late {
+            g.cmd(Key::R);
+            g.until("asked once more", |_| asked.load(Ordering::SeqCst) == 2);
+        }
+        git_cut(&mut g, &script, &mut worker);
+        git_back(&script, &mut worker);
+        g.until("asked again", |_| asked.load(Ordering::SeqCst) > before);
+        if late {
+            let old = g.b().git.runner.clone();
+            first.send(true).unwrap();
+            g.until("it failed", |_| old.lock().unwrap().is_some());
+        }
+        g.idle(3);
+        assert_ne!(g.status(), why);
+        next.send(false).unwrap();
+        g.wait_for_the_panel();
+        assert_ne!(g.status(), why);
+    }
+}
+
 /// The git panel on `box`, its `git` run as a remote's: the rows stay while the host is away, with
 /// the bar on its commit, and nothing of git is started, by the focus neither. Once it is back
 /// they are read as for a window that gains the focus, and the red line of the read that failed
@@ -449,24 +749,11 @@ fn nv_a_preparation_on_the_lost_session_is_left() {
 fn nv_the_git_panel_comes_back_and_its_red_line_goes() {
     let Some(git) = fixture::git() else { return };
     let repo = small(&git);
-    let sh = (fixture::env(&repo.home()).into_iter())
-        .fold(ShellGit::new("/bin/sh", "box"), |g, (k, v)| {
-            g.with_env(k, v)
-        })
-        .with_env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    let sh = shell_git(&repo, "/bin/sh");
     let faults = sh.faults();
     let runner = GitRunner::shell(sh);
-    let mut g = Gx::over(
-        repo,
-        None,
-        Some("box"),
-        Arc::new(move || Ok(runner.clone())),
-    );
+    let (mut g, script, mut worker) = git_on_box(repo, Arc::new(move || Ok(runner.clone())));
     g.ready_in_git();
-    let script = Script::new();
-    let (link, mut worker) = Link::stepped(script.clone());
-    g.fx.b.set_link(link);
-    g.idle(1);
     g.bar_to("first");
     let rows = g.subjects();
     let bar = |g: &Gx| git_panel::RowKey::of(g.fx.b.git.panels[0].view.bar_row().unwrap());
@@ -482,10 +769,7 @@ fn nv_the_git_panel_comes_back_and_its_red_line_goes() {
     g.until("the reads fail", |b| {
         b.git.panels[0].view.status_line().error
     });
-    script.cut();
-    script.told().master = None;
-    worker.turn();
-    g.idle(1);
+    git_cut(&mut g, &script, &mut worker);
     let dispatched = faults.dispatched.load(Ordering::SeqCst);
     refresh(&mut g);
     g.cmd(Key::R);
@@ -499,8 +783,7 @@ fn nv_the_git_panel_comes_back_and_its_red_line_goes() {
     g.repo.write("c.txt", "three\n");
     g.repo.commit("while it was away");
     faults.lose.store(0, Ordering::SeqCst);
-    script.told().host = Host::Answers;
-    run(&script, &mut worker, 60);
+    git_back(&script, &mut worker);
     g.until("the new commit", |b| {
         let view = &b.git.panels[0].view;
         (0..view.rows().len()).any(|i| {

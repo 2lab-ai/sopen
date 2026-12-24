@@ -1406,6 +1406,12 @@ impl Preview {
         &self.made_under
     }
 
+    /// Tests: the state of the stream it reads through.
+    #[cfg(test)]
+    pub fn state(&self) -> Option<crate::stream::State> {
+        self.shared.stream.as_ref().map(|s| s.source.state())
+    }
+
     /// It was prepared for a terminal ([`Previewed::made_in_terminal`]).
     pub fn made_in_terminal(&self) -> bool {
         self.terminal
@@ -1702,10 +1708,10 @@ fn preview_parts(
     if conn.is_none() {
         *conn = returned(back, cancel)?;
     }
-    // A connection refused is the host's failure, not the file's.
+    // A connection that cannot be made is the host's failure, not the file's.
     let connect_now = || {
         connect().map_err(|e| match label {
-            Some(_) => anyhow!(crate::remote::LinkLost(format!("{e:#}"))),
+            Some(_) => crate::stream::not_connected(e),
             None => e,
         })
     };

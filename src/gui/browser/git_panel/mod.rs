@@ -975,6 +975,11 @@ impl GitView {
         self.search.as_ref().map_or(0, |s| s.rows.len())
     }
 
+    /// Where the search shown stands, as [`GitView::paging`] says it of the graph.
+    pub fn search_paging(&self) -> Option<&Paging> {
+        self.search.as_ref().map(|s| &s.paging)
+    }
+
     /// The commits of the history search's results, in order (tests).
     #[cfg(test)]
     pub fn search_commits(&self) -> Vec<Oid> {

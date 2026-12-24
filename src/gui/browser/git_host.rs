@@ -312,7 +312,8 @@ impl GitScript {
 pub(super) struct GitSide {
     pub(super) connect: Option<GitConnect>,
     /// The host's runner, made by the first detection's worker; why there is none, until the
-    /// list's Cmd/Ctrl+R asks again (03 §2.2: a host without git is detected again then).
+    /// list's Cmd/Ctrl+R asks again (03 §2.2: a host without git is detected again then) — or the
+    /// next detection does, where the connect only failed.
     pub(super) runner: Arc<Mutex<Option<std::result::Result<GitRunner, Unavailable>>>>,
     pub(super) detector: Arc<Detector>,
     /// The host as detection's cache names it: empty on this machine, else the label.
@@ -422,6 +423,14 @@ impl GitSide {
 }
 
 impl RepoPanel {
+    /// The stream of the history search `query` is gone: its results stay, `why` under them, and ↓
+    /// on the last of them reads them again and one page more.
+    fn park_search(&mut self, query: git_panel::SearchQuery, why: &str) {
+        let paging = Paging::Error(why.into());
+        self.view.append_search_results(&query, Vec::new(), paging);
+        self.search_dropped = Some(query);
+    }
+
     /// What `poll_actions` and `poll_panel` leave where it is now (X4-menu rule 2,
     /// F-git-own-two). `waits` — another dialog has the keyboard (`Browser::git_waits`) — holds
     /// all. The panel's own dialog up holds what would open a dialog over it or in its place: a
@@ -1537,28 +1546,41 @@ impl Browser {
     /// and those hidden once they show. What the loss answered in git's place is asked again.
     pub(super) fn git_back(&mut self, ctx: &egui::Context) {
         self.unsay_detection(None);
-        let (detector, host) = (self.git.detector.clone(), self.git.host.clone());
-        let (detections, said) = (&mut self.git.detections, &mut self.git.said);
-        detections.retain(|folder, d| {
+        let said = &mut self.git.said;
+        self.git.detections.retain(|folder, d| {
             let lost = matches!(
                 d,
                 Detection::Unavailable(Unavailable::Failed(_) | Unavailable::TimedOut)
             );
             if lost {
-                detector.forget(&host, folder);
                 said.remove(folder);
             }
             !lost
         });
-        // On the frame: only if the lock is free at once (it is held for a store only).
-        if let Ok(mut runner) = self.git.runner.try_lock() {
-            runner.take_if(|made| matches!(made, Err(Unavailable::Failed(_))));
-        }
-        for p in &mut self.git.panels {
+        // Those still asked answer nobody, and tell the old detector.
+        self.git.asking.clear();
+        self.git.detector = Arc::new(self.git.detector.renewed());
+        let mut searches = Vec::new();
+        for (i, p) in self.git.panels.iter_mut().enumerate() {
             p.refreshed = None;
-            if matches!(p.view.paging(), Paging::Error(_)) {
+            // A stream that waits for the next page to be asked, or for its first, went with the
+            // session too, and does not say so.
+            let open = p.stream.as_ref().is_some_and(|s| !s.ended);
+            if open || matches!(p.view.paging(), Paging::Error(_)) {
                 p.stream = None;
+                p.stream_dropped = true;
             }
+            let failed = matches!(p.view.search_paging(), Some(Paging::Error(_)));
+            let Some(search) = p.search.take_if(|s| failed || !s.link.ended) else {
+                continue;
+            };
+            match p.view.search_rows() {
+                0 => searches.push((i, search.query)),
+                _ => p.park_search(search.query, "the connection was lost; ↓ reads on"),
+            }
+        }
+        for (i, query) in searches {
+            self.start_search(ctx, i, query);
         }
         self.refresh_shown(ctx);
     }
@@ -1577,13 +1599,16 @@ impl Browser {
         let (waker, path) = (ctx.clone(), folder.clone());
         std::thread::spawn(move || {
             // The connect (`ssh -G`, finding git) runs outside the lock; the first result stored
-            // wins, a second worker's is dropped.
+            // wins, a second worker's is dropped. One that failed is no result (as detection's own
+            // is not cached, 03 §2.2): the next is stored over it, and whoever finds it asks again.
+            let failed = |made: &_| matches!(made, Err(Unavailable::Failed(_)));
             let known = cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let made = match known {
+            let made = match known.filter(|made| !failed(made)) {
                 Some(made) => made,
                 None => {
                     let fresh = connect();
                     let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
+                    cell.take_if(|made| failed(made));
                     cell.get_or_insert(fresh).clone()
                 }
             };
@@ -1645,10 +1670,7 @@ impl Browser {
             // A history search's stream has the same deadline, whatever the graph's did: its
             // results stay, and ↓ on their last row (or the foot) reads them again.
             if let Some(search) = p.search.take_if(|s| !s.link.ended) {
-                let paging = Paging::Error("stopped while hidden; ↓ reads it again".into());
-                p.view
-                    .append_search_results(&search.query, Vec::new(), paging);
-                p.search_dropped = Some(search.query);
+                p.park_search(search.query, "stopped while hidden; ↓ reads it again");
             }
         }
         // The least recently shown panel goes when a fourth is kept (its running reads stop).
