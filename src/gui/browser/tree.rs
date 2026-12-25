@@ -222,6 +222,19 @@ impl TreeView {
         }
     }
 
+    /// [`TreeView::set_rows`] while the tree is listed again, its host back after a loss (19 §3):
+    /// the first row on screen stays too, by id — what came or went between it and the bar moves
+    /// the bar on the screen, and only one that was on screen and would leave it scrolls them.
+    pub fn set_rows_again(&mut self, rows: Vec<TreeRow>) {
+        let first = self.rows.get(self.top).map(|r| r.id);
+        let seen = self.on_screen().contains(&self.bar);
+        self.set_rows(rows);
+        if let Some(at) = first.and_then(|id| self.rows.iter().position(|r| r.id == id)) {
+            self.top = at;
+            self.moved |= seen;
+        }
+    }
+
     /// The row under the bar.
     pub fn bar_row(&self) -> Option<&TreeRow> {
         self.rows.get(self.bar)
@@ -229,7 +242,6 @@ impl TreeView {
 
     /// The rows the last pass drew (empty before the first): what 05 §6.3's phases 2 and 3
     /// read around (the browser tells the model `top` and [`TreeView::height`]).
-    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it.
     pub fn on_screen(&self) -> std::ops::Range<usize> {
         let end = self.top.saturating_add(self.visible).min(self.rows.len());
         self.top.min(end)..end

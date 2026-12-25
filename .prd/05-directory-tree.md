@@ -230,7 +230,8 @@ Each folder row ends with three right-aligned columns, from the folder's own lis
   one to return`); listings already shown stay.
 - **Remote** requests are futures on the tree's connection: they never block a thread and are
   dropped when not needed. A row whose listing has not answered in 2 s shows `not answering` too,
-  and keeps waiting up to the 30 s request timeout (01 §5), then shows `?`.
+  and keeps waiting up to the 30 s request timeout (01 §5), then shows `?` — or, where the browser keeps
+  a link to the host, waits for that: no answer is not a refusal (§6.4).
 - `T-watchdog`: a fake filesystem whose listing of one folder never returns → that row shows
   `not answering` after 2 s; the frame keeps painting; Esc closes the tree at once; the fake's thread
   is left blocked and the test ends without joining it. Then open and close the tree ten times on
@@ -245,7 +246,7 @@ Each folder row ends with three right-aligned columns, from the folder's own lis
 - **Phase 2** (streamed, viewport first): each drawn row **on screen or within one screen above or
   below** is listed once for its info line and subfolder count; §5 runs on those listings, so it
   opens nothing it has not read. Rows further away are listed when they come near. No row is listed
-  twice in one tree session.
+  twice in one tree session, but after the host was lost (§6.4).
 - **Every automatic listing is bounded** — phases 1 and 2 as well as phase 3: it stops at **10 000
   entries or 2 s**, whichever comes first (locally inside the watchdog's call; remotely between
   READDIR replies, the futures dropped). A listing stopped early:
@@ -290,6 +291,20 @@ Each folder row ends with three right-aligned columns, from the folder's own lis
 - **One connection of its own** for the tree (`Connect`, 02 §6), so a deep scan never queues behind
   the panel's listing or a viewer's fetch; at most **16** requests in flight, fewer when
   `limits@openssh.com` reports fewer `max-open-handles`.
+- **The host lost and back** (19 §3): a request that got no answer — late, its channel gone, or half way,
+  a link's target or the mount table not read — is said by nobody and kept, and nothing is asked while the
+  host is away. Once it is back the worker connects again and asks all of it over the new session, a scan
+  the folders it had left. Then the folders drawn open, the unreadable rows and those listed only in part
+  are listed again, each whole if it was listed whole; an incomplete listing takes no row away. The bar and
+  the first row on screen stay, by id. A connection lost alone is made again once a look of the link's has
+  found the host, once between two losses; what gets no answer over that one either shows `?`, as before,
+  until a key asks. A server that has no room for another session leaves the one there: it is asked once more
+  what it gave no answer to, and only while it says nothing does a key try again.
+  - A silent host cannot be told at once from a folder that hangs, so a scan's budget waits for the link: its
+    time over with nothing answered for 2 s, the link looks. The host there, the scan ends as above; gone, the
+    time since the scan's last answer is given back, and it goes on once the host is. A scan's folder whose
+    names stop coming is not listed in part for it: it waits for the answer on its way, up to the request
+    timeout, and is asked again as the rest.
 - A Linux remote gets the same R3–R7 answers as local Linux from its `/proc/self/mountinfo` (the
   sftp-server's mount namespace is the login's); other remotes use §4.1.
 - Over SFTP there is no inode or link count, so a remote size counts a hard-linked file once per name.

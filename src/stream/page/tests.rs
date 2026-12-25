@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
+mod link;
+
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
 /// Only catches a hang.
@@ -35,6 +37,10 @@ struct Spied {
     held: Vec<String>,
     /// A read whose line starts with one of these gets an error for its reply (once).
     faults: Vec<String>,
+    /// A read whose line starts with one of these gets no answer (once), though those after it do.
+    lapses: Vec<String>,
+    /// The connection is lost with its host: no call gets an answer.
+    lost: bool,
 }
 
 impl Ops {
@@ -65,14 +71,35 @@ impl Ops {
         self.0 .0.lock().unwrap().faults.push(prefix.to_string());
     }
 
-    fn faulted(&self, line: &str) -> bool {
+    fn lapse(&self, prefix: &str) {
+        self.0 .0.lock().unwrap().lapses.push(prefix.to_string());
+    }
+
+    /// Whether the read `line` gets an error for its reply, and whether it gets none.
+    fn faulted(&self, line: &str) -> (bool, bool) {
         let mut s = self.0 .0.lock().unwrap();
-        match s.faults.iter().position(|f| line.starts_with(f.as_str())) {
-            Some(i) => {
-                s.faults.remove(i);
-                true
-            }
-            None => false,
+        let s = &mut *s;
+        let [fault, lapse] = [&mut s.faults, &mut s.lapses].map(|named| {
+            let at = named.iter().position(|f| line.starts_with(f.as_str()));
+            at.map(|i| named.remove(i)).is_some()
+        });
+        (fault, lapse)
+    }
+
+    /// The connection is lost: what is held is let go, to end without an answer.
+    fn lose(&self) {
+        let (lock, cv) = &*self.0;
+        let mut s = lock.lock().unwrap();
+        (s.lost, s.held) = (true, Vec::new());
+        cv.notify_all();
+    }
+
+    /// [`Ops::note`], and whether the call gets an answer.
+    fn ask(&self, line: String) -> anyhow::Result<()> {
+        self.note(line);
+        match self.0 .0.lock().unwrap().lost {
+            true => Err(crate::remote::link_lost("the connection was lost")),
+            false => Ok(()),
         }
     }
 
@@ -133,7 +160,7 @@ impl Spy {
 
 impl RemoteFs for Spy {
     fn stat_opt(&mut self, path: &str) -> anyhow::Result<Option<Stat>> {
-        self.ops.note(format!("stat {path}"));
+        self.ops.ask(format!("stat {path}"))?;
         self.inner.stat_opt(path)
     }
     fn lstat_opt(&mut self, path: &str) -> anyhow::Result<Option<Stat>> {
@@ -141,7 +168,7 @@ impl RemoteFs for Spy {
         self.inner.lstat_opt(path)
     }
     fn realpath(&mut self, path: &str) -> anyhow::Result<String> {
-        self.ops.note(format!("realpath {path}"));
+        self.ops.ask(format!("realpath {path}"))?;
         self.inner.realpath(path)
     }
     fn read_head(&mut self, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
@@ -191,7 +218,10 @@ impl RemoteFs for Spy {
         self.inner.remove(path)
     }
     fn into_ranged(self: Box<Self>, path: &str) -> std::result::Result<Box<dyn Ranged>, Refused> {
-        self.ops.note(format!("open {path}"));
+        let asked = self.ops.ask(format!("open {path}"));
+        if let Err(error) = asked {
+            return Err(Refused { conn: self, error });
+        }
         let Spy { inner, ops } = *self;
         match inner.into_ranged(path) {
             Ok(file) => Ok(SpyFile::boxed(file, ops)),
@@ -208,6 +238,7 @@ struct SpyFile {
     inner: Box<dyn Ranged>,
     ops: Ops,
     bad: HashSet<Ticket>,
+    lapsed: HashSet<Ticket>,
 }
 
 impl SpyFile {
@@ -216,6 +247,7 @@ impl SpyFile {
             inner,
             ops,
             bad: HashSet::new(),
+            lapsed: HashSet::new(),
         })
     }
 }
@@ -229,11 +261,14 @@ impl Ranged for SpyFile {
     }
     fn read(&mut self, off: u64, len: u32) -> Ticket {
         let line = format!("read {} {off} {len}", self.inner.path());
-        let bad = self.ops.faulted(&line);
+        let (bad, lapsed) = self.ops.faulted(&line);
         self.ops.note(line);
         let ticket = self.inner.read(off, len);
         if bad {
             self.bad.insert(ticket);
+        }
+        if lapsed {
+            self.lapsed.insert(ticket);
         }
         ticket
     }
@@ -250,6 +285,13 @@ impl Ranged for SpyFile {
     }
     fn next(&mut self, timeout: Option<Duration>) -> Option<Completion> {
         let c = self.inner.next(timeout)?;
+        let lapsed = self.lapsed.remove(&c.ticket);
+        if lapsed || self.ops.0 .0.lock().unwrap().lost {
+            return Some(Completion {
+                reply: Err(crate::remote::link_lost("the connection was lost")),
+                ..c
+            });
+        }
         if self.bad.remove(&c.ticket) {
             return Some(Completion {
                 reply: Err(anyhow::anyhow!("an injected read error")),
@@ -265,8 +307,12 @@ impl Ranged for SpyFile {
         self.inner.now()
     }
     fn reopen(self: Box<Self>, path: &str) -> std::result::Result<Box<dyn Ranged>, Refused> {
-        self.ops.note(format!("reopen {path}"));
+        let asked = self.ops.ask(format!("reopen {path}"));
         let SpyFile { inner, ops, .. } = *self;
+        if let Err(error) = asked {
+            let conn = Spy::boxed(inner.into_connection(), &ops);
+            return Err(Refused { conn, error });
+        }
         match inner.reopen(path) {
             Ok(file) => Ok(SpyFile::boxed(file, ops)),
             Err(Refused { conn, error }) => Err(Refused {

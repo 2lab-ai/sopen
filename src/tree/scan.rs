@@ -192,7 +192,7 @@ impl Tree {
     }
 
     /// The bar's row: the one the view names, else the current folder's.
-    fn bar(&self, drawn: &[Drawn]) -> usize {
+    pub(super) fn bar(&self, drawn: &[Drawn]) -> usize {
         self.bar
             .and_then(|id| drawn.iter().position(|d| self.id_of(d) == id))
             .or_else(|| self.row_index(drawn, self.current))
@@ -249,6 +249,16 @@ impl Tree {
 
     /// Requests a listing of `i`: bounded unless it is the owner's.
     pub(super) fn list_with(&mut self, i: usize, prio: u64, owner: bool) {
+        self.list_as(i, prio, owner, false);
+    }
+
+    /// A folder that was listed before, or refused, once the host is back: whole if it was listed
+    /// whole, so that no row of it goes for want of time.
+    pub(super) fn list_again(&mut self, i: usize, prio: u64) {
+        self.list_as(i, prio, false, true);
+    }
+
+    fn list_as(&mut self, i: usize, prio: u64, owner: bool, again: bool) {
         if let Some(old) = self.nodes[i].asked {
             if !owner || old.owner {
                 return;
@@ -256,7 +266,8 @@ impl Tree {
             self.nodes[i].asked = None;
             self.cancel(old.id);
         }
-        let budget = (!owner).then_some(LIST_BUDGET);
+        let whole = self.nodes[i].digest.as_ref().is_some_and(|d| d.complete);
+        let budget = (!owner && !(again && whole)).then_some(LIST_BUDGET);
         let path = self.nodes[i].path.clone();
         let id = self.ask(
             For::List(i),
@@ -272,7 +283,7 @@ impl Tree {
             },
         );
         let n = &mut self.nodes[i];
-        n.asked = Some(super::Asked { id, owner });
+        n.asked = Some(super::Asked { id, owner, again });
         n.listed_once = true;
         n.not_answering = false;
     }

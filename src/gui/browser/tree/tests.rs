@@ -888,6 +888,48 @@ fn rows_given_anew_keep_the_bar_on_its_row() {
     assert_eq!(fx.press(Key::ArrowDown), []);
 }
 
+/// 19 §3: rows given again after a loss keep the first row on screen, whatever came between it and
+/// the bar — but where that puts a bar that was on screen below it, they scroll as far as the bar;
+/// one that was off it scrolls nothing.
+#[test]
+fn nt_rows_given_again_keep_the_first_row() {
+    let with = |new: usize| {
+        let mut rows = long(200);
+        let new = (0..new).map(|k| {
+            row(
+                1000 + k,
+                1,
+                &format!("g{k}"),
+                RowKind::Folder,
+                Fold::Leaf,
+                Info::default(),
+            )
+        });
+        rows.splice(105..105, new);
+        rows
+    };
+    let mut fx = Fx::new(1000.0, TreeView::new("box:/", long(200), 110));
+    fx.host.view.top = 100;
+    fx.idle();
+    let (f099, f109) = (fx.find("f099").unwrap(), fx.find("f109").unwrap());
+    fx.host.view.set_rows_again(with(2));
+    fx.idle();
+    assert_eq!(fx.find("f099"), Some(f099), "the first row");
+    assert_eq!(fx.find("f109"), Some((f109.0, f109.1 + 2)), "the bar's");
+    assert_eq!(fx.bar_name(), "f109");
+    fx.host.view.set_rows_again(with(100));
+    fx.idle();
+    assert_eq!(fx.bar_name(), "f109");
+    assert!(fx.find("f109").is_some(), "the bar stays on screen");
+    fx.host.view.set_rows_again(long(200));
+    fx.host.view.top = 0;
+    fx.idle();
+    assert_eq!(fx.find("f109"), None, "scrolled away from the bar");
+    fx.host.view.set_rows_again(with(100));
+    fx.idle();
+    assert_eq!((fx.host.view.top, fx.bar_name().as_str()), (0, "f109"));
+}
+
 /// As in the list (01 §3a, `list_cells.rs`), by cells: a click on a row's cells puts the bar
 /// there, a double click is Enter there — also a press and its release in one pass; the wheel
 /// scrolls the rows and leaves the bar.

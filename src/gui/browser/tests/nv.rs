@@ -13,11 +13,11 @@ use crate::remote::link::{Link, Worker};
 use crate::stream::State;
 
 /// The browser on host `box`, its connections metered, lost and refused as the test says.
-struct Net {
-    fx: Fx,
-    meter: Arc<Meter>,
+pub(super) struct Net {
+    pub fx: Fx,
+    pub meter: Arc<Meter>,
     /// Connections asked for, refused ones too, and whether they are refused.
-    asked: Arc<AtomicU64>,
+    pub asked: Arc<AtomicU64>,
     refused: Arc<AtomicBool>,
     /// In whose words.
     words: Arc<Mutex<&'static str>>,
@@ -25,13 +25,13 @@ struct Net {
     refused_from: Arc<AtomicU64>,
     /// A connection made while this is set stops there ([`Gated`]).
     gate: Arc<Mutex<Option<(Gate, &'static str)>>>,
-    script: Script,
-    worker: Worker<Script>,
+    pub script: Script,
+    pub worker: Worker<Script>,
 }
 
-const NO_CONNECTION: &str = "box: no connection, trying again";
+pub(super) const NO_CONNECTION: &str = "box: no connection, trying again";
 
-fn net(mode: view::Mode, files: &[(&str, &[u8])]) -> Net {
+pub(super) fn net(mode: view::Mode, files: &[(&str, &[u8])]) -> Net {
     let meter = Meter::new(u64::MAX, u64::MAX);
     let (asked, refused) = (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
     let gate = Arc::<Mutex<Option<(Gate, &'static str)>>>::default();
@@ -82,13 +82,13 @@ fn net(mode: view::Mode, files: &[(&str, &[u8])]) -> Net {
 
 impl Net {
     /// The host is gone: nothing on it answers, and nothing connects.
-    fn lose(&mut self) {
+    pub fn lose(&mut self) {
         self.refused.store(true, Ordering::SeqCst);
         self.meter.lose();
     }
 
     /// [`Net::lose`], and the link knows; the window has seen it.
-    fn cut(&mut self) {
+    pub fn cut(&mut self) {
         self.lose();
         self.script.cut();
         self.script.told().master = None;
@@ -99,7 +99,7 @@ impl Net {
     }
 
     /// The host answers again, and the link is up; the window has not seen it.
-    fn back(&mut self) {
+    pub fn back(&mut self) {
         assert_eq!(self.asked(), 0, "nothing asks a host that is away");
         self.refused.store(false, Ordering::SeqCst);
         self.refused_from.store(u64::MAX, Ordering::SeqCst);
@@ -116,16 +116,16 @@ impl Net {
         self.fx.key(Key::Enter);
     }
 
-    fn asked(&self) -> u64 {
+    pub fn asked(&self) -> u64 {
         self.asked.load(Ordering::SeqCst)
     }
 
-    fn status(&self) -> String {
+    pub fn status(&self) -> String {
         self.fx.b.status_line().text
     }
 
     #[track_caller]
-    fn until(&mut self, what: &str, done: impl Fn(&Fx) -> bool) {
+    pub fn until(&mut self, what: &str, done: impl Fn(&Fx) -> bool) {
         let began = std::time::Instant::now();
         while !done(&self.fx) {
             if began.elapsed() > HANG {
@@ -147,11 +147,11 @@ impl Net {
     }
 
     #[track_caller]
-    fn until_shown(&mut self, text: &str) {
+    pub fn until_shown(&mut self, text: &str) {
         self.until(text, |fx| shows(fx, text));
     }
 
-    fn digit(&mut self, n: u8) {
+    pub fn digit(&mut self, n: u8) {
         let key = [Key::Num0, Key::Num1, Key::Num2, Key::Num3][usize::from(n)];
         self.fx.drv.press_typed(&mut self.fx.b, key, &n.to_string());
         self.fx.drv.idle(&mut self.fx.b, 2);

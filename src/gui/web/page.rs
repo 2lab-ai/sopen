@@ -25,6 +25,11 @@
 //!   connection lost with its server's link, or the preview session's now — connected again on
 //!   a worker, a preview's becoming the preview session, a viewer's its own. Only a connection
 //!   that cannot be made again leaves the closed line.
+//! - **The host lost and back** (19 §3, [`PageWindow::follow`]): the page drawn stays. A page a
+//!   request of which failed for want of its host is loaded again once it is there, over a
+//!   connection of its own, as the engine reloads it — at its scroll place — and one that had all
+//!   it asked for is not: only what it asks next goes over another connection. Cmd/Ctrl+R takes
+//!   another connection at any time; pressed while the host is away, once it is back.
 //! - **A view that cannot be made** (§4: the engine refused it) says why on its row and to its
 //!   host — the browser for the viewer ([`take_failure`]), the preview host for a preview
 //!   ([`take_preview_failure`]) — which shows the file's source instead.
@@ -34,8 +39,10 @@ use crate::gui::browser::keys::{self, Mods};
 use crate::gui::browser::Connect;
 use crate::gui::cells::{self, Cells, Grid, Pen};
 use crate::gui::{chrome, Embedded, Outcome, Window};
+use crate::remote::link::Watch;
 use crate::remote::RemoteFs;
 use crate::stream::page::{self as server, Control, Options, Root};
+use crate::stream::NO_ANSWER;
 use eframe::egui::{self, Key};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -349,6 +356,24 @@ pub struct PageWindow {
     document: Option<String>,
     blocked: u32,
     line: Option<Line>,
+    /// The browser's link to the host, once it told of one ([`Window::follow`]).
+    link: Option<Followed>,
+}
+
+/// The host's link as a page follows it.
+struct Followed {
+    watch: Watch,
+    /// Its generation, and its looks while no request had failed, as last seen.
+    generation: u64,
+    looks: u64,
+    /// The host is back while a request waits for the old connection: how many answers that had
+    /// given by then.
+    unsure: Option<u64>,
+    /// The page was loaded again because a look had found the host: by itself not once more, but
+    /// after another loss.
+    looked: bool,
+    /// Cmd/Ctrl+R while the host was away.
+    asked: bool,
 }
 
 impl PageWindow {
@@ -373,6 +398,69 @@ impl PageWindow {
             document: None,
             blocked: 0,
             line: None,
+            link: None,
+        }
+    }
+
+    /// The host does not answer now, or wants the person: only its link connects to it.
+    fn away(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.watch.away())
+    }
+
+    /// The server goes on over another connection, made at the next request; what still waits for
+    /// the old one ends there. `false`: a request waits for it now, and `now` is not given.
+    fn renew(&mut self, now: bool) -> bool {
+        let (Some(link), Some(connect)) = (&self.link, self.connect.clone()) else {
+            return false;
+        };
+        // A place of its own for the new connection: the old one's end is not said there.
+        let session = Arc::new(Mutex::new(Held::Serving(None)));
+        let give_back = options(self.preview, Some(&session)).give_back;
+        let give_back = give_back.expect("a remote page's");
+        let dial = Box::new(move || connect());
+        let watch = link.watch.clone();
+        if !self.control.renew(dial, watch, give_back, now) {
+            return false;
+        }
+        if let (Some(lent), true) = (&self.preview_session, self.preview) {
+            *held(&session) = Held::Serving(Some(lent.lend()));
+        }
+        self.session = session;
+        true
+    }
+
+    /// The page from its start again, over another connection.
+    fn load_again(&mut self) {
+        if !self.renew(true) {
+            return;
+        }
+        self.control.anew();
+        // Where nothing of it came yet there is nothing to reload.
+        let first = self.document.is_none().then(|| self.root.path.clone());
+        if let Some(web) = self.web() {
+            match first {
+                Some(path) => web.load(&path),
+                None => web.reload(),
+            }
+            self.loaded = false;
+        }
+    }
+
+    /// Cmd/Ctrl+R: over another connection where the host's link says that there may be one — the
+    /// one there may hang — and once the host is back while it is away.
+    fn reload(&mut self) {
+        match self.link.as_mut() {
+            Some(link) if link.watch.away() => link.asked = true,
+            Some(link) => {
+                link.looked = false;
+                self.load_again();
+            }
+            None => {
+                if let Some(web) = self.web() {
+                    web.reload();
+                    self.loaded = false;
+                }
+            }
         }
     }
 
@@ -482,6 +570,9 @@ impl PageWindow {
             self.line = Some(Line::Closed("no way to connect".to_string()));
             return None;
         };
+        if self.away() {
+            return None;
+        }
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("sopen-page-connect".into())
@@ -573,11 +664,8 @@ impl PageWindow {
                 self.line = Some(Line::Copied);
             }
         }
-        if reload {
-            if let Some(web) = self.web() {
-                web.reload();
-                self.loaded = false;
-            }
+        if reload && self.web.is_some() {
+            self.reload();
         }
     }
 
@@ -697,7 +785,8 @@ impl Window for PageWindow {
             self.told = true;
         }
         let waiting = self.web.is_none() && self.failed.is_none() && !self.terminal;
-        if self.loading || (waiting && !self.closed()) {
+        let unsure = self.link.as_ref().is_some_and(|link| link.unsure.is_some());
+        if self.loading || unsure || (waiting && !self.closed() && !self.away()) {
             // Its rows follow the load; a view waiting for its connection looks again.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -712,6 +801,75 @@ impl Window for PageWindow {
                 Some(_) => self.loaded,
                 None => self.terminal || self.failed.is_some() || self.closed(),
             }
+    }
+
+    /// Each pass of a browser that keeps its host's link (19 §3). A page whose request got no
+    /// answer is loaded again once, when the host is back after a loss, or when a look found it
+    /// there though this connection failed. Back after a loss nothing says what the old
+    /// connection is worth: where nothing waits for it another is made at the next request, and
+    /// where something does it has [`NO_ANSWER`] to answer. The first time only says where the
+    /// link is — but for a page whose request has failed by then.
+    fn follow(&mut self, watch: &Watch) {
+        if self.label.is_none() {
+            return;
+        }
+        let (generation, looks) = watch.seen();
+        let pulse = self.control.pulse();
+        let first = self.link.is_none();
+        let link = self.link.get_or_insert_with(|| Followed {
+            watch: watch.clone(),
+            generation,
+            looks,
+            unsure: None,
+            looked: false,
+            asked: false,
+        });
+        if watch.away() {
+            return;
+        }
+        let raised = std::mem::replace(&mut link.generation, generation) != generation;
+        let looked = first || link.looks != looks;
+        if !pulse.failed {
+            link.looks = looks;
+        }
+        let asked = std::mem::take(&mut link.asked);
+        let served = self.control.serves();
+        if raised {
+            (link.unsure, link.looked) = (None, false);
+            // The browser's preview session is another by now.
+            self.preview_session = None;
+        }
+        if !served {
+            // Its window went. What the server there had is of the old connection, and may hang on
+            // it still; so is what was being made, and the reason it was not.
+            if raised {
+                self.dialing = None;
+                self.session = Arc::new(Mutex::new(Held::Gone));
+                self.line = self.line.take().filter(|l| !matches!(l, Line::Closed(_)));
+            }
+            return;
+        }
+        if pulse.failed || asked {
+            if raised || asked || (looked && !link.looked) {
+                (link.unsure, link.looked) = (None, !raised && !asked);
+                self.load_again();
+            }
+            return;
+        }
+        if raised {
+            link.unsure = Some(pulse.answers);
+        }
+        let Some(before) = self.link.as_ref().and_then(|link| link.unsure) else {
+            return;
+        };
+        let settled = pulse.answers != before || self.renew(false);
+        let quiet = pulse.turn.is_some_and(|since| since.elapsed() >= NO_ANSWER);
+        if let Some(link) = self.link.as_mut().filter(|_| settled || quiet) {
+            link.unsure = None;
+        }
+        if quiet && !settled {
+            self.load_again();
+        }
     }
 
     fn keys(&self) -> &'static [chrome::FKey] {

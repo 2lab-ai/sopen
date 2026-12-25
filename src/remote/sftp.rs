@@ -14,6 +14,8 @@ mod patch;
 mod ranged;
 mod rename;
 mod treefs;
+#[cfg(test)]
+pub(crate) use treefs::hosted::Hosted;
 mod writes;
 
 use master::ensure_master;
@@ -1296,6 +1298,8 @@ pub(crate) struct Proxy {
     pub wire: Arc<std::sync::Mutex<Vec<Wired>>>,
     /// Request id → what happens to its reply, marked as the request passes (the proxy's own).
     pub marked: Arc<std::sync::Mutex<std::collections::HashMap<u32, Rule>>>,
+    /// The connection is cut: both its ends, and the server.
+    pub cut: Arc<tokio::sync::Notify>,
     /// The session closed its end (the proxy's own).
     pub ended: Arc<std::sync::atomic::AtomicBool>,
     /// File bytes that crossed the wire: the payloads of the `SSH_FXP_DATA` replies passed to
@@ -1325,6 +1329,8 @@ pub(crate) struct Rules {
     pub empty: Vec<u64>,
     /// The next request of this packet type is answered `SSH_FX_FAILURE`.
     pub fail: Option<u8>,
+    /// The replies to requests of this packet type never pass, but the first few.
+    pub mute: Option<(u8, usize)>,
 }
 
 #[cfg(test)]
@@ -1419,7 +1425,14 @@ impl Proxy {
                     Some((off, _)) if rules.withhold.contains(&off) => Some(Rule::Withhold),
                     Some((off, _)) if rules.empty.contains(&off) => Some(Rule::Empty),
                     _ if rules.fail == Some(body[0]) => rules.fail.take().map(|_| Rule::Fail),
-                    _ => None,
+                    _ => match &mut rules.mute {
+                        Some((kind, 0)) if *kind == body[0] => Some(Rule::Withhold),
+                        Some((kind, passing)) if *kind == body[0] => {
+                            *passing -= 1;
+                            None
+                        }
+                        _ => None,
+                    },
                 }
             };
             if let Some(rule) = rule {
@@ -1588,7 +1601,13 @@ impl SftpRemote {
                         let (stdin, stdout) =
                             (child.stdin.take().unwrap(), child.stdout.take().unwrap());
                         let requests = tokio::spawn(proxy.clone().requests(from_sopen, stdin));
-                        proxy.replies(stdout, to_sopen).await;
+                        let replies = tokio::spawn(proxy.clone().replies(stdout, to_sopen));
+                        let ends = [requests.abort_handle(), replies.abort_handle()];
+                        tokio::spawn(async move {
+                            proxy.cut.notified().await;
+                            ends.iter().for_each(|end| end.abort());
+                        });
+                        let _ = replies.await;
                         let _ = requests.await;
                         drop(child);
                     })

@@ -26,6 +26,7 @@ pub use cache::{
     shares, BlockCache, Protect, BLOCK, CACHE_BYTES, FLOOR_AHEAD, FLOOR_BEHIND, PROTECTED_BYTES,
 };
 pub use prefetch::{limits, Class, Prefetcher, CAP_MAX, CAP_MIN};
+pub(crate) use source::NO_ANSWER;
 pub use source::{Mark, Opening, Reader, Source, Stats, Waiting};
 
 use crate::remote::{Completion, Ranged, Refused, RemoteFs, Stat, Ticket, Wake};

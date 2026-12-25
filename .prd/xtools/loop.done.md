@@ -1198,3 +1198,28 @@ The first of M40-net's three units (message 40 item 1), shipped as #258 (merge `
   After, cut for 33 s and for 68 s: `boxb: no connection, trying again` while down, one master and the new file listed after the return, no key pressed, two logins in all, no process left. In the review's
   timings: 1.8 s after a cut of 8 s, 8.8 s after 40 s, 1.5 s after a minute of silence.
 - **Not in it**: the preview, an open viewer, the git panel (NET-view), the tree and a page (NET-tree). Known and left: a link with a round trip of 2 s and more may be called down; a first connect while others try waits its turn.
+
+## R1 (part 32) — the preview, an open viewer and the git panel come back after a lost connection (NET-view), a terminal run whose terminal is gone ends (F-hangup-spin), the cli tests leave no ssh (F-cli-ssh-leak), 2026-12-25
+
+The second of M40-net's three units, shipped as #259 (merge `486e4d4`). Contract: `../19-reconnect.md` §3.
+
+- **Built**: a stream follows its host's link (`Source::follow`, `src/stream/source.rs`): it connects to nothing while the host is away, and once, by itself, when it is back; a session that seems to live and gives no answer in 5 s
+  is given up. The same file goes on where it was, another is said to have changed. A preview made of a lost link is made again; a video or a sound goes on from its place, a paused frame and the waveform are asked for
+  again; the git panel drops what the old session still owed (a log stream between two pages, a detection, a search) and reads once. A server that refuses one session more is no lost link.
+- **F-hangup-spin**: crossterm 0.29 reads a hung-up input for ever where the terminal goes between sopen's look at it and the read; a thread watches the held input and puts a silent one in its place, so the run ends its
+  normal way and a Save under way is waited for. 400 closes in the review, none stuck; the build before was stuck once in 100.
+- **Beside it**: Down after End in a text whose end is not here yet stays at the file's end; what clippy 1.101 asks for (it came out while the PR was in CI).
+- **Review.** gpt6 by reading: one of five accepted, late (the first `follow` dropped a healthy new session on a slow link; found by the coder as well, and first ruled harmless by the dispatcher). opus for hours on a private sshd: the viewers,
+  previews, Saves and exports held (back in 1.6–9.4 s after cuts of 8 s and 60 s and a silent minute; one login and two sessions a loss; nothing sent twice; 0 requests in 5 idle minutes); four must-fix, all in the git panel, a test and a
+  wording, each with a test red first. CI then found a race of the media window: a late failure of the old session's frame took the playback's reason, and the video stayed stopped; its order is forced in a test now.
+- **Gates**: CI on the PR 7 of 7 on its third head (the first met clippy 1.101, the second the race); locally `--test cli` 139/0, the touched modules 1316 passed with one on a 20 s limit at a load of 300, green alone (F-timing), the media window's tests of the link 20 runs of 20 green.
+- **Deploy**: `preview` of `486e4d48a3c9`, installed on the Mac; the laptop is offline.
+- **Receipt**, the installed build in a real terminal over a private sshd that is cut. A text viewer whose end was asked for while down: before (`3804e5abc36c`) its row still says `ssh could not connect …` 20 s after the return, until a key;
+  after, the row is clean by itself. A history of 6,000 commits, cut and back, then 150 × PageDown: before `1469 commits · record 1470: cut short, the stream ended inside it`; after `2500 commits · 500 more`. No process left.
+
+### Closed rows
+
+| ID | Status | What | Who |
+|---|---|---|---|
+| F-hangup-spin | ✅ done 2026-12-25 | A TUI whose terminal goes away in the moment between its look at the input and crossterm's `poll` never ends: crossterm 0.29's reader takes a hung-up tty's empty reads for ever, at a whole core, and SIGTERM is not heard. Seen once (4 h 40 min), 85 closes of a pty did not hit it again. An end that a clock enforces once the stop is asked for | coder, with NET-view |
+| F-cli-ssh-leak | ✅ done 2026-12-25 | Tests only: each whole run of `--test cli` left a pair of ssh processes (a second master started on a control path the first still held) | coder |

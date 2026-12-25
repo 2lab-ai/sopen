@@ -2,7 +2,7 @@
 
 use crate::remote::{Completion, Ranged, Refused, RemoteFs, Stat, Ticket, Wake};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// What crossed the connections of one test, counted by the fixture itself — below the
@@ -46,6 +46,10 @@ pub struct Meter {
     lost: AtomicUsize,
     /// What streams have received by when every session is lost by itself.
     lose_at: AtomicU64,
+    /// How many sessions, from the first, hang ([`Meter::silence`]).
+    silent: (Mutex<usize>, Condvar),
+    /// Requests that hang now.
+    hanging: AtomicUsize,
 }
 
 impl Meter {
@@ -73,6 +77,8 @@ impl Meter {
             made: AtomicUsize::new(0),
             lost: AtomicUsize::new(0),
             lose_at: AtomicU64::new(u64::MAX),
+            silent: Default::default(),
+            hanging: AtomicUsize::new(0),
         })
     }
 
@@ -81,6 +87,19 @@ impl Meter {
     pub fn lose(&self) {
         let made = self.made.load(Ordering::SeqCst);
         self.lost.store(made, Ordering::SeqCst);
+        *self.silent.0.lock().unwrap() = 0;
+        self.silent.1.notify_all();
+    }
+
+    /// Every session made so far hangs: a request on it waits until [`Meter::lose`]. One made
+    /// later answers.
+    pub fn silence(&self) {
+        *self.silent.0.lock().unwrap() = self.made.load(Ordering::SeqCst);
+    }
+
+    /// Requests that hang now.
+    pub fn hanging(&self) -> usize {
+        self.hanging.load(Ordering::SeqCst)
     }
 
     /// [`Meter::lose`] by itself once streams have received `bytes` in all.
@@ -90,6 +109,12 @@ impl Meter {
 
     /// Whether session `n` lives.
     fn answers(&self, n: usize) -> anyhow::Result<()> {
+        let hangs = |silent: &mut usize| n < *silent;
+        let silent = self.silent.0.lock().unwrap();
+        let one = usize::from(n < *silent);
+        self.hanging.fetch_add(one, Ordering::SeqCst);
+        drop(self.silent.1.wait_while(silent, hangs).unwrap());
+        self.hanging.fetch_sub(one, Ordering::SeqCst);
         if self.stream_bytes.load(Ordering::SeqCst) >= self.lose_at.load(Ordering::SeqCst) {
             self.lose_at.store(u64::MAX, Ordering::SeqCst);
             self.lose();

@@ -301,7 +301,10 @@ fn t_open_over_sftp() {
     let connect: TreeConnect = Arc::new(move |_: &AtomicBool| {
         let conn = SftpRemote::local_server_args(&["-d", &home], None)
             .ok_or_else(|| anyhow::anyhow!("no sftp-server"))?;
-        Ok((Box::new(conn).into_tree_renewing(Box::new(|| None)), None))
+        Ok((
+            Box::new(conn).into_tree_renewing(Box::new(|| anyhow::bail!("none"))),
+            None,
+        ))
     });
     fx.b.set_tree_connect(connect, host);
     open_tree(&mut fx, Modifiers::NONE);

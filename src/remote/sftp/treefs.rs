@@ -6,12 +6,17 @@
 //! still closed, by the client's own drop. `expand-path@openssh.com`, `statvfs@openssh.com` and
 //! `/proc/self/mountinfo` are read over SFTP; nothing is run on the remote.
 //!
+//! Where the browser keeps a link to the host (19 §3), a request that got no answer is kept
+//! ([`Worker::hold`]) and asked again over another connection once the host is there
+//! ([`Worker::back`]); while it is away nothing is asked.
+//!
 //! `limits@openssh.com`'s `max-open-handles` would lower the 16: `openssh-sftp-client` 0.15.12
 //! reads the limits at its start but keeps them private, so the 16 stand.
 
-use super::{failed, read_at, SftpErr, SftpRemote, META_TIMEOUT};
+use super::{answered, failed, read_at, SftpErr, SftpRemote, META_TIMEOUT};
+use crate::remote::link::Watch;
 use crate::remote::treefs::{
-    files_used, guarded, is_cachedir_tag, scan_step, Ask, Budget, Child, FsStat, Got, Kind,
+    files_used, guarded, is_cachedir_tag, scan_step, Ask, Back, Budget, Child, FsStat, Got, Kind,
     Listing, Mounts, Reply, Resolved, ScanAsk, ScanBudget, ScanEnd, Scanned, Target, Totals,
     TreeFs, IN_FLIGHT, NOT_ANSWERING,
 };
@@ -63,8 +68,9 @@ impl SftpRemote {
     }
 
     /// [`SftpRemote::into_tree`], with a way to open a fresh connection (`Connect` again, 02 §6):
-    /// once 32 handles may have been left open on the server, the worker opens a new session
-    /// through `renew` and lets the old one close (the server frees what it held).
+    /// once 32 handles may have been left open on the server, and once the host is back after a
+    /// loss, the worker opens a new session through `renew` and lets the old one close (the server
+    /// frees what it held).
     pub fn into_tree_renewing(self: Box<Self>, renew: Renew) -> Box<dyn TreeFs> {
         self.into_tree_full(Timing::default(), Some(renew))
     }
@@ -103,13 +109,24 @@ impl SftpRemote {
                     if end == End::Closed {
                         break;
                     }
-                    // Too many handles may be left open on the server: a fresh session, opened
-                    // here (outside the runtime: connecting runs one of its own), takes over;
-                    // what was in flight is asked again on it, and the old one closes — the
-                    // server frees whatever it held.
+                    // Too many handles may be left open on the server, or the host is back: a
+                    // fresh session, opened here (outside the runtime: connecting runs one of its
+                    // own), takes over; what was in flight is asked again on it, and the old one
+                    // closes — the server frees whatever it held. None while the host is away:
+                    // only its link connects then.
                     worker.leaks.set(0);
-                    let Some(mut fresh) = renew.as_mut().and_then(|r| r()) else {
+                    let Some(renew) = renew.as_mut().filter(|_| !worker.away()) else {
                         continue;
+                    };
+                    let mut fresh = match renew() {
+                        Ok(fresh) => fresh,
+                        Err(e) => {
+                            crate::debug!("the tree's connection: {e:#}");
+                            if end == End::Back {
+                                worker.not_made(&e);
+                            }
+                            continue;
+                        }
                     };
                     let (Some(new_rt), Some(new_sftp), Some(new_fs)) =
                         (fresh.rt.take(), fresh.sftp.take(), fresh.fs.take())
@@ -120,14 +137,20 @@ impl SftpRemote {
                     // The old session's futures and timer go in its own runtime's context.
                     let old = {
                         let _in = rt.enter();
+                        if end == End::Back {
+                            worker.resumed();
+                        }
                         worker.requeue();
                         worker.timer = None;
                         worker.fs = new_fs;
                         std::mem::replace(&mut worker.sftp, new_sftp)
                     };
-                    let _ = rt
-                        .block_on(async { tokio::time::timeout(timing.close, old.close()).await });
-                    rt = new_rt;
+                    let theirs = std::mem::replace(&mut rt, new_rt);
+                    // Beside: one whose link is dead answers its close as little as the rest.
+                    std::thread::spawn(move || {
+                        let close = async { tokio::time::timeout(timing.close, old.close()).await };
+                        let _ = theirs.block_on(close);
+                    });
                 }
                 let sftp = {
                     let _in = rt.enter();
@@ -155,13 +178,15 @@ impl SftpRemote {
     }
 }
 
-/// Opens a fresh connection for the tree (on the worker's thread, outside its runtime);
-/// `None`: it could not, and the old one goes on.
-pub type Renew = Box<dyn FnMut() -> Option<SftpRemote> + Send>;
+/// Opens a fresh connection for the tree (on the worker's thread, outside its runtime); where it
+/// cannot, the old one goes on.
+pub type Renew = Box<dyn FnMut() -> anyhow::Result<SftpRemote> + Send>;
 
 enum Cmd {
     Send(u64, u64, Box<Ask>),
     Cancel(u64),
+    Link(Watch),
+    Back(Back),
     Close,
 }
 
@@ -207,6 +232,14 @@ impl TreeFs for SftpTree {
     fn is_local(&self) -> bool {
         false
     }
+
+    fn link(&mut self, link: Watch) {
+        let _ = self.cmds.send(Cmd::Link(link));
+    }
+
+    fn back(&mut self, why: Back) {
+        let _ = self.cmds.send(Cmd::Back(why));
+    }
 }
 
 impl Drop for SftpTree {
@@ -240,12 +273,82 @@ type Leaks = std::rc::Rc<std::cell::Cell<u32>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Closed,
-    /// Time for a fresh connection.
+    /// Time for a fresh connection: handles left open on the server.
     Renew,
+    /// …the host is there again.
+    Back,
 }
 
 /// A request's "no longer wanted", which its future reads between its steps.
 type Stop = std::rc::Rc<std::cell::Cell<bool>>;
+
+/// How a request was left without the server's answer (19 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    /// No reply in time: its connection may be well.
+    Late,
+    /// Its channel is gone, and with it every request on it.
+    Gone,
+}
+
+/// What a request's calls to the server share: how long each may take, and what is noted of them.
+#[derive(Clone)]
+struct Call {
+    limit: Duration,
+    leaks: Leaks,
+    /// One of them got no answer, whatever the request made of that.
+    loss: std::rc::Rc<std::cell::Cell<Option<Loss>>>,
+    /// The host's link is kept, which says whether an answer may still come.
+    linked: bool,
+}
+
+impl Call {
+    /// `what`'s answer, or why there is none, in words; an answer that did not come is counted
+    /// for the host's link (19 §4) — the tree's errors are words, without a chain.
+    fn took<T>(
+        &self,
+        what: &str,
+        got: Result<Result<T, SftpErr>, tokio::time::error::Elapsed>,
+    ) -> Result<T, String> {
+        match got {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => {
+                if !answered(&e) {
+                    self.loss.set(Some(Loss::Gone));
+                }
+                Err(failed(what, e).to_string())
+            }
+            Err(_) => {
+                self.loss.set(self.loss.get().or(Some(Loss::Late)));
+                let secs = self.limit.as_secs();
+                Err(link_lost(format!("{what}: no reply in {secs}s")).to_string())
+            }
+        }
+    }
+
+    /// One call.
+    async fn within<T>(
+        &self,
+        what: &str,
+        fut: impl Future<Output = Result<T, SftpErr>>,
+    ) -> Result<T, String> {
+        self.took(what, tokio::time::timeout(self.limit, fut).await)
+    }
+
+    /// One that opens a handle: its answer not in time, the handle may stay open on the server
+    /// (the client crate never closes a late one).
+    async fn opened<T>(
+        &self,
+        what: &str,
+        fut: impl Future<Output = Result<T, SftpErr>>,
+    ) -> Result<T, String> {
+        let got = tokio::time::timeout(self.limit, fut).await;
+        if got.is_err() {
+            self.leaks.set(self.leaks.get() + 1);
+        }
+        self.took(what, got)
+    }
+}
 
 /// What a request in flight is for.
 enum Flight {
@@ -261,6 +364,7 @@ enum Flight {
         /// It opens a handle (a listing): cancelled, it is drained, not dropped.
         handle: bool,
         stop: Stop,
+        call: Call,
         fut: Fut<Got>,
     },
     /// One folder of a scan: its listing, or `None` when its fence keeps it out.
@@ -270,6 +374,7 @@ enum Flight {
         since: Instant,
         warned: bool,
         stop: Stop,
+        call: Call,
         fut: Fut<Result<Option<Listing>, String>>,
     },
 }
@@ -278,6 +383,13 @@ impl Flight {
     fn id(&self) -> u64 {
         match self {
             Flight::Ask { id, .. } | Flight::Scan { id, .. } => *id,
+        }
+    }
+
+    /// How it was left without an answer, if it was.
+    fn loss(&self) -> Option<Loss> {
+        match self {
+            Flight::Ask { call, .. } | Flight::Scan { call, .. } => call.loss.get(),
         }
     }
 
@@ -313,6 +425,12 @@ struct RScan {
     seq: u64,
     queue: VecDeque<String>,
     flying: usize,
+    /// Folders that got no answer, kept as [`Held`] is.
+    held: Vec<String>,
+    /// Its last answer. Its clock runs to there: what comes after may be the host's silence.
+    heard: Instant,
+    /// Its time over in a silence, the link was asked to look for the host: found, it ends.
+    doubted: bool,
     totals: Totals,
     started: Instant,
     reported: Instant,
@@ -323,6 +441,16 @@ struct RScan {
     hold: HashSet<String>,
     seen: HashSet<(u64, u64)>,
     fence: Option<Vec<u64>>,
+}
+
+/// A request that got no answer, kept until the host is there ([`Worker::hold`]).
+struct Held {
+    id: u64,
+    prio: u64,
+    seq: u64,
+    ask: Ask,
+    /// What it says if it is not asked again.
+    got: Got,
 }
 
 struct Worker {
@@ -340,6 +468,19 @@ struct Worker {
     scans: HashMap<u64, RScan>,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
     leaks: Leaks,
+    /// The browser's link to the host, where it keeps one.
+    link: Option<Watch>,
+    held: Vec<Held>,
+    /// The channel is gone: nothing is asked on it.
+    gone: bool,
+    /// This connection was made because a look had found the host: the next look makes none, so
+    /// that a folder that hangs does not take one after another.
+    looked: bool,
+    /// The server had no room for another connection, and nothing was heard over this one since:
+    /// a key tries again.
+    refused: bool,
+    /// No other connection comes by itself: what is asked is answered with this.
+    given_up: Option<String>,
 }
 
 impl Worker {
@@ -356,13 +497,156 @@ impl Worker {
             scans: HashMap::new(),
             timer: None,
             leaks: Leaks::default(),
+            link: None,
+            held: Vec::new(),
+            gone: false,
+            looked: false,
+            refused: false,
+            given_up: None,
         }
     }
 
-    /// Puts what is in flight back to wait (a fresh connection takes over): requests in the
-    /// queue in their order, a scan's folders at the front of its queue. Their futures, and the
-    /// drains, go with the old session.
+    /// The host does not answer, or wants the person: its link alone connects to it.
+    fn away(&self) -> bool {
+        self.link.as_ref().is_some_and(Watch::away)
+    }
+
+    /// Keeps a request that got no answer, where the host's link says when it is there again.
+    /// Nothing is said of it: its row is not one the server refused.
+    fn hold(&mut self, flight: Flight, done: Done) {
+        if flight.loss() == Some(Loss::Gone) {
+            self.gone = true;
+        }
+        match (flight, done) {
+            (
+                Flight::Ask {
+                    id, ask, prio, seq, ..
+                },
+                Done::Ask(got),
+            ) => self.held.push(Held {
+                id,
+                prio,
+                seq,
+                ask: *ask,
+                got,
+            }),
+            (Flight::Scan { id, dir, .. }, _) => {
+                if let Some(scan) = self.scans.get_mut(&id) {
+                    scan.flying -= 1;
+                    scan.held.push(dir);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The host is there, as `why` says; whether another connection is made for what waits. Back
+    /// after a loss, always: nothing says what the old one is worth. After a look, once.
+    fn back(&mut self, why: Back) -> bool {
+        if why == Back::Looked && !self.gone {
+            // It is their folders that hang.
+            let doubted = self.scans.iter().filter(|(_, s)| s.doubted);
+            for id in doubted.map(|(id, _)| *id).collect::<Vec<_>>() {
+                self.overdue(id);
+            }
+        }
+        let waits =
+            self.gone || !self.held.is_empty() || self.scans.values().any(|s| !s.held.is_empty());
+        let renew = match why {
+            Back::Raised => true,
+            Back::Key => self.gone || self.refused,
+            Back::Looked => waits && !self.looked,
+        };
+        if renew {
+            self.looked = why != Back::Raised;
+            (self.refused, self.given_up) = (false, None);
+        } else if why == Back::Looked && waits {
+            self.give_up("no connection");
+        }
+        renew
+    }
+
+    /// The connection could not be made: for want of the host, which its link then looks at, or
+    /// because its server refused one session more, which is an answer: the one there goes on,
+    /// unless its channel is gone.
+    fn not_made(&mut self, e: &anyhow::Error) {
+        let why = crate::stream::explain(e);
+        if !crate::stream::session_refused(&why) {
+            self.gone = true;
+            crate::remote::link::report();
+            return;
+        }
+        if !self.gone {
+            self.refused = true;
+            self.resumed();
+            // Back after a loss, it is asked once more what it gave no answer to.
+            if !self.looked {
+                self.unhold();
+                return;
+            }
+        }
+        // Its words say what to do, and those of the loss before it do not.
+        for held in &mut self.held {
+            held.got = unasked(held.ask.clone(), &why);
+        }
+        self.give_up(&why);
+    }
+
+    /// No other connection comes for what is kept: each says how it ended, a scan's folders count
+    /// as unread. Where the channel is gone everything not sent yet goes the same way, and a scan
+    /// stops where it is, never whole.
+    fn give_up(&mut self, why: &str) {
+        for held in std::mem::take(&mut self.held) {
+            self.out.send(held.id, held.got);
+        }
+        let gone = self.gone;
+        let ids: Vec<u64> = self.scans.keys().copied().collect();
+        for id in ids {
+            let scan = self.scans.get_mut(&id).expect("a scan of the map");
+            let held = std::mem::take(&mut scan.held);
+            if !gone {
+                scan.totals.unread += held.len() as u64;
+                self.scan_moved(id);
+                continue;
+            }
+            scan.queue.extend(held);
+            self.end_scan(id);
+        }
+        if gone {
+            self.given_up = Some(why.to_string());
+            for (_, _, id, ask) in std::mem::take(&mut self.waiting) {
+                self.out.send(id, unasked(ask, why));
+            }
+        }
+    }
+
+    /// The host is back: the time since a scan's last answer is not the scan's.
+    fn resumed(&mut self) {
+        let now = Instant::now();
+        for scan in self.scans.values_mut() {
+            scan.started += now.saturating_duration_since(scan.heard);
+            (scan.heard, scan.doubted) = (now, false);
+        }
+    }
+
+    /// What was kept goes back to wait: requests in the queue in their order, a scan's folders at
+    /// the front of its queue.
+    fn unhold(&mut self) {
+        for held in std::mem::take(&mut self.held) {
+            (self.waiting).push((held.prio, held.seq, held.id, held.ask));
+        }
+        for scan in self.scans.values_mut() {
+            for dir in std::mem::take(&mut scan.held) {
+                scan.queue.push_front(dir);
+            }
+        }
+    }
+
+    /// A fresh connection takes over: what is in flight goes back to wait, as what was kept does
+    /// ([`Worker::unhold`]). Their futures, and the drains, go with the old session.
     fn requeue(&mut self) {
+        (self.gone, self.given_up) = (false, None);
+        self.unhold();
         for f in std::mem::take(&mut self.flights) {
             match f {
                 Flight::Ask {
@@ -387,16 +671,25 @@ impl Worker {
         renewable: bool,
     ) -> Poll<End> {
         loop {
-            if renewable && self.leaks.get() >= self.timing.recycle_after {
+            if renewable && self.leaks.get() >= self.timing.recycle_after && !self.away() {
                 return Poll::Ready(End::Renew);
             }
             loop {
                 match cmds.poll_recv(cx) {
-                    Poll::Ready(Some(Cmd::Send(id, prio, ask))) => {
-                        self.seq += 1;
-                        self.waiting.push((prio, self.seq, id, *ask));
-                    }
+                    Poll::Ready(Some(Cmd::Send(id, prio, ask))) => match &self.given_up {
+                        Some(why) => self.out.send(id, unasked(*ask, why)),
+                        None => {
+                            self.seq += 1;
+                            self.waiting.push((prio, self.seq, id, *ask));
+                        }
+                    },
                     Poll::Ready(Some(Cmd::Cancel(id))) => self.cancel(id),
+                    Poll::Ready(Some(Cmd::Link(link))) => self.link = Some(link),
+                    Poll::Ready(Some(Cmd::Back(why))) => {
+                        if self.back(why) {
+                            return Poll::Ready(End::Back);
+                        }
+                    }
                     Poll::Ready(Some(Cmd::Close)) | Poll::Ready(None) => {
                         return Poll::Ready(End::Closed)
                     }
@@ -404,14 +697,13 @@ impl Worker {
                 }
             }
             // A scan whose deadline passed ends on its own, whatever is in flight.
-            let late: Vec<u64> = self
-                .scans
-                .iter()
-                .filter(|(_, s)| s.budget.is_some_and(|b| s.started.elapsed() >= b.time))
+            let now = Instant::now();
+            let late = |s: &RScan| self.due(s).is_some_and(|due| now >= due);
+            let late: Vec<u64> = (self.scans.iter().filter(|(_, s)| late(s)))
                 .map(|(id, _)| *id)
                 .collect();
             for id in late {
-                self.scan_moved(id);
+                self.overdue(id);
             }
             self.draining
                 .retain_mut(|fut| fut.as_mut().poll(cx).is_pending());
@@ -438,7 +730,15 @@ impl Worker {
                 if let Flight::Scan { id, .. } = &flight {
                     moved.insert(*id);
                 }
-                self.finish(flight, d);
+                let kept = self.link.is_some() && self.given_up.is_none();
+                match flight.loss() {
+                    Some(_) if kept => self.hold(flight, d),
+                    loss => {
+                        // Answered, the connection there is as good as another.
+                        self.refused &= loss.is_some();
+                        self.finish(flight, d);
+                    }
+                }
             }
             for id in moved {
                 self.scan_moved(id);
@@ -450,6 +750,7 @@ impl Worker {
 
     fn cancel(&mut self, id: u64) {
         self.waiting.retain(|w| w.2 != id);
+        self.held.retain(|h| h.id != id);
         self.scans.remove(&id);
         self.drop_flights(id);
     }
@@ -467,6 +768,10 @@ impl Worker {
     /// Starts what waits, nearest first, while fewer than [`IN_FLIGHT`] are out: requests and
     /// the scans' next folders by one order.
     fn start(&mut self) {
+        // Nothing is asked where nothing is answered: it waits for the host.
+        if self.gone || self.away() {
+            return;
+        }
         while self.flights.len() + self.draining.len() < IN_FLIGHT {
             let ask = self
                 .waiting
@@ -494,27 +799,25 @@ impl Worker {
 
     fn start_ask(&mut self, id: u64, prio: u64, seq: u64, ask: Ask) {
         let fs = self.fs.clone();
-        let request = self.timing.request;
+        let call = self.call();
+        let theirs = call.clone();
         let stop = Stop::default();
         let handle = matches!(ask, Ask::List { .. } | Ask::Mounts);
-        let leaks = self.leaks.clone();
         let kept = Box::new(ask.clone());
         let fut: Fut<Got> = match ask {
             Ask::Resolve(path) => Box::pin(async move {
-                Got::Resolved(realpath(fs, &path, request).await.map(|path| Resolved {
+                Got::Resolved(realpath(fs, &path, &call).await.map(|path| Resolved {
                     path,
                     ids: Vec::new(),
                 }))
             }),
             Ask::Home(user) => {
                 let expand = self.sftp.support_expand_path();
-                Box::pin(async move { Got::Home(home(fs, user, expand, request).await) })
+                Box::pin(async move { Got::Home(home(fs, user, expand, &call).await) })
             }
             Ask::Mounts => {
                 let (opts, statvfs) = (self.sftp.options(), self.sftp.support_statvfs());
-                Box::pin(
-                    async move { Got::Mounts(mounts(fs, opts, statvfs, request, &leaks).await) },
-                )
+                Box::pin(async move { Got::Mounts(mounts(fs, opts, statvfs, &call).await) })
             }
             Ask::List {
                 path,
@@ -527,12 +830,12 @@ impl Worker {
                 };
                 let stop = stop.clone();
                 Box::pin(async move {
-                    Got::Listed(list(fs, Some(row), &path, budget, request, &stop, &leaks).await)
+                    Got::Listed(list(fs, Some(row), &path, budget, &stop, &call).await)
                 })
             }
             Ask::Statvfs(path) => {
                 let offered = self.sftp.support_statvfs();
-                Box::pin(async move { Got::Statvfs(statvfs(fs, &path, offered, request).await) })
+                Box::pin(async move { Got::Statvfs(statvfs(fs, &path, offered, &call).await) })
             }
             Ask::Scan(scan) => {
                 self.start_scan(id, prio, seq, scan);
@@ -548,8 +851,19 @@ impl Worker {
             warned: false,
             handle,
             stop,
+            call: theirs,
             fut,
         });
+    }
+
+    /// What a new request's calls share.
+    fn call(&self) -> Call {
+        Call {
+            limit: self.timing.request,
+            leaks: self.leaks.clone(),
+            loss: Default::default(),
+            linked: self.link.is_some(),
+        }
     }
 
     fn start_scan(&mut self, id: u64, prio: u64, seq: u64, ask: ScanAsk) {
@@ -562,6 +876,9 @@ impl Worker {
                 seq,
                 queue: ask.start.into_iter().collect(),
                 flying: 0,
+                held: Vec::new(),
+                heard: now,
+                doubted: false,
                 totals: ask.base,
                 started: now - ask.base.time,
                 reported: now,
@@ -585,22 +902,24 @@ impl Worker {
             return;
         };
         scan.flying += 1;
-        let (mut fs, request, fence) = (self.fs.clone(), self.timing.request, scan.fence.clone());
+        let (mut fs, fence) = (self.fs.clone(), scan.fence.clone());
         let budget = scan.listing;
         let path = dir.clone();
         let stop = Stop::default();
         let stopped = stop.clone();
-        let leaks = self.leaks.clone();
+        let call = self.call();
+        let theirs = call.clone();
         let fut: Fut<Result<Option<Listing>, String>> = Box::pin(async move {
             if let Some(allowed) = fence {
                 // 05 §4.1: a folder on another filesystem is a mount point, not entered — and a
                 // folder whose filesystem cannot be told is not entered either (fail closed).
-                let st = within(request, &format!("statvfs {path}"), fs.statvfs(&path)).await?;
+                let what = format!("statvfs {path}");
+                let st = call.within(&what, fs.statvfs(&path)).await?;
                 if !allowed.contains(&st.fsid) {
                     return Ok(None);
                 }
             }
-            list(fs, None, &path, budget, request, &stopped, &leaks)
+            list(fs, None, &path, budget, &stopped, &call)
                 .await
                 .map(Some)
         });
@@ -610,6 +929,7 @@ impl Worker {
             since: Instant::now(),
             warned: false,
             stop,
+            call: theirs,
             fut,
         });
     }
@@ -622,6 +942,7 @@ impl Worker {
                     return;
                 };
                 scan.flying -= 1;
+                scan.heard = Instant::now();
                 match got {
                     Ok(Some(listing)) => {
                         let RScan {
@@ -654,35 +975,61 @@ impl Worker {
         let Some(scan) = self.scans.get_mut(&id) else {
             return;
         };
-        scan.totals.time = scan.started.elapsed();
-        let end = if scan.totals.over(scan.budget) {
-            let mut left: Vec<String> = Vec::new();
-            for f in &self.flights {
-                if let Flight::Scan { id: of, dir, .. } = f {
-                    if *of == id {
-                        left.push(dir.clone());
-                    }
-                }
-            }
-            left.extend(scan.queue.drain(..));
-            Some(ScanEnd::Budget(left))
-        } else if scan.queue.is_empty() && scan.flying == 0 {
-            Some(ScanEnd::Complete)
-        } else {
-            None
-        };
-        if let Some(end) = end {
+        scan.totals.time = scan.heard.saturating_duration_since(scan.started);
+        if scan.totals.over(scan.budget) {
+            self.end_scan(id);
+        } else if scan.queue.is_empty() && scan.flying == 0 && scan.held.is_empty() {
             let totals = scan.totals;
             self.scans.remove(&id);
-            self.drop_flights(id);
-            self.out.send(
-                id,
-                Got::Scan(Scanned {
-                    totals,
-                    end: Some(end),
-                }),
-            );
+            self.ended(id, totals, ScanEnd::Complete);
         }
+    }
+
+    /// When a scan's time is over, whatever is in flight. Where the host's link is kept its next
+    /// answer ends it ([`Worker::scan_moved`]), and this is when that has not come for a while —
+    /// but not without a channel or a host, nor while the link looks for one.
+    fn due(&self, scan: &RScan) -> Option<Instant> {
+        let stands = self.gone || self.away() || scan.doubted;
+        let over = scan.started + scan.budget.filter(|_| !stands)?.time;
+        match self.link {
+            Some(_) => Some(over.max(scan.heard + self.timing.not_answering)),
+            None => Some(over),
+        }
+    }
+
+    /// A scan's time is over: it ends — but where a link is kept the host may be gone, and its
+    /// silence is not the scan's. The link looks first, and says ([`Worker::back`]).
+    fn overdue(&mut self, id: u64) {
+        let linked = self.link.is_some();
+        let Some(scan) = self.scans.get_mut(&id) else {
+            return;
+        };
+        if linked && !scan.doubted {
+            scan.doubted = true;
+            crate::remote::link::report();
+            return;
+        }
+        scan.totals.time = scan.started.elapsed();
+        self.end_scan(id);
+    }
+
+    /// The scan ends where it is, the folders it has not listed kept for a resume.
+    fn end_scan(&mut self, id: u64) {
+        let Some(scan) = self.scans.remove(&id) else {
+            return;
+        };
+        let flying = self.flights.iter().filter_map(|f| match f {
+            Flight::Scan { id: of, dir, .. } if *of == id => Some(dir.clone()),
+            _ => None,
+        });
+        let left = flying.chain(scan.held).chain(scan.queue).collect();
+        self.drop_flights(id);
+        self.ended(id, scan.totals, ScanEnd::Budget(left));
+    }
+
+    fn ended(&self, id: u64, totals: Totals, end: ScanEnd) {
+        let end = Some(end);
+        self.out.send(id, Got::Scan(Scanned { totals, end }));
     }
 
     /// Reports each request still unanswered after [`Timing::not_answering`] once, and sets the
@@ -712,11 +1059,8 @@ impl Worker {
             }
         }
         // A scan's own deadline wakes the worker too.
-        for s in self.scans.values() {
-            if let Some(b) = s.budget {
-                let due = s.started + b.time;
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
+        for due in self.scans.values().filter_map(|s| self.due(s)) {
+            next = Some(next.map_or(due, |n| n.min(due)));
         }
         for id in late {
             self.out.send(id, Got::NotAnswering);
@@ -735,25 +1079,24 @@ enum Done {
     Scan(Result<Option<Listing>, String>),
 }
 
-async fn within<T>(
-    limit: Duration,
-    what: &str,
-    fut: impl Future<Output = Result<T, SftpErr>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(limit, fut).await {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(failed(what, e).to_string()),
-        Err(_) => Err(unanswered(format!(
-            "{what}: no reply in {}s",
-            limit.as_secs()
-        ))),
+/// The answer of a request that was not sent, `why`.
+fn unasked(ask: Ask, why: &str) -> Got {
+    let why = why.to_string();
+    match ask {
+        Ask::Resolve(_) => Got::Resolved(Err(why)),
+        Ask::Home(_) => Got::Home(Err(why)),
+        Ask::Mounts => Got::Mounts(Mounts {
+            table: None,
+            macos: false,
+            statvfs: false,
+        }),
+        Ask::List { .. } => Got::Listed(Err(why)),
+        Ask::Statvfs(_) => Got::Statvfs(Err(why)),
+        Ask::Scan(scan) => Got::Scan(Scanned {
+            totals: scan.base,
+            end: Some(ScanEnd::Budget(scan.start)),
+        }),
     }
-}
-
-/// `what`, of a request that got no answer: counted for the host's link (19 §4) — the tree's
-/// errors are words, without a chain.
-fn unanswered(what: String) -> String {
-    link_lost(what).to_string()
 }
 
 fn text(p: std::path::PathBuf, of: &str) -> Result<String, String> {
@@ -762,28 +1105,24 @@ fn text(p: std::path::PathBuf, of: &str) -> Result<String, String> {
         .map_err(|_| format!("{of}: path is not valid UTF-8"))
 }
 
-async fn realpath(mut fs: Fs, path: &str, request: Duration) -> Result<String, String> {
-    let got = within(request, &format!("resolve {path}"), fs.canonicalize(path)).await?;
+async fn realpath(mut fs: Fs, path: &str, call: &Call) -> Result<String, String> {
+    let what = format!("resolve {path}");
+    let got = call.within(&what, fs.canonicalize(path)).await?;
     text(got, path)
 }
 
 /// `expand-path@openssh.com` of `~<user>` — the account's home even when `sftp-server -d` moved
 /// the start folder — else `realpath(".")`.
-async fn home(
-    fs: Fs,
-    user: Option<String>,
-    expand: bool,
-    request: Duration,
-) -> Result<Resolved, String> {
+async fn home(fs: Fs, user: Option<String>, expand: bool, call: &Call) -> Result<Resolved, String> {
     if let (Some(user), true) = (user, expand) {
-        if let Ok(path) = realpath(fs.clone(), &format!("~{user}"), request).await {
+        if let Ok(path) = realpath(fs.clone(), &format!("~{user}"), call).await {
             return Ok(Resolved {
                 path,
                 ids: Vec::new(),
             });
         }
     }
-    let path = realpath(fs, ".", request).await?;
+    let path = realpath(fs, ".", call).await?;
     Ok(Resolved {
         path,
         ids: Vec::new(),
@@ -796,13 +1135,12 @@ async fn mounts(
     mut fs: Fs,
     opts: openssh_sftp_client::file::OpenOptions,
     statvfs: bool,
-    request: Duration,
-    leaks: &Leaks,
+    call: &Call,
 ) -> Mounts {
     // Bounded in time as a whole, whatever the server answers.
     let started = Instant::now();
-    let go = || started.elapsed() < 2 * request;
-    let mountinfo = read_all(opts, "/proc/self/mountinfo", 1 << 20, request, &go, leaks).await;
+    let go = || started.elapsed() < 2 * call.limit;
+    let mountinfo = read_all(opts, "/proc/self/mountinfo", 1 << 20, &go, call).await;
     if let Ok(bytes) = mountinfo {
         let table = crate::remote::treefs::parse_mountinfo(&String::from_utf8_lossy(&bytes));
         if !table.is_empty() {
@@ -813,13 +1151,9 @@ async fn mounts(
             };
         }
     }
-    let tmp = realpath(fs.clone(), "/tmp", request).await;
-    let data = within(
-        request,
-        "stat /System/Volumes/Data",
-        fs.symlink_metadata("/System/Volumes/Data"),
-    )
-    .await;
+    let tmp = realpath(fs.clone(), "/tmp", call).await;
+    let data = "/System/Volumes/Data";
+    let data = call.within("stat", fs.symlink_metadata(data)).await;
     Mounts {
         table: None,
         macos: tmp.as_deref() == Ok("/private/tmp") && data.is_ok(),
@@ -829,26 +1163,17 @@ async fn mounts(
 
 /// Up to `max` bytes of `path`, each read at its own offset (a short reply is followed by a
 /// request for the rest; the crate's cursor moves by the length asked). `go` is asked before
-/// every READ — a stop or a deadline ends it there, and the handle it holds is closed. An open
-/// whose answer did not come in time is counted in `leaks`.
+/// every READ — a stop or a deadline ends it there, and the handle it holds is closed.
 async fn read_all(
     opts: openssh_sftp_client::file::OpenOptions,
     path: &str,
     max: u64,
-    request: Duration,
     go: &dyn Fn() -> bool,
-    leaks: &Leaks,
+    call: &Call,
 ) -> Result<Vec<u8>, String> {
     let mut opts = opts;
-    let file = match tokio::time::timeout(request, opts.read(true).open(path)).await {
-        Ok(Ok(file)) => file,
-        Ok(Err(e)) => return Err(failed(&format!("open {path}"), e).to_string()),
-        Err(_) => {
-            leaks.set(leaks.get() + 1);
-            let what = format!("open {path}: no reply in {}s", request.as_secs());
-            return Err(unanswered(what));
-        }
-    };
+    let what = format!("open {path}");
+    let file = call.opened(&what, opts.read(true).open(path)).await?;
     let mut out = Vec::new();
     let result = async {
         while (out.len() as u64) < max {
@@ -856,13 +1181,8 @@ async fn read_all(
                 return Err(format!("read {path}: stopped"));
             }
             let want = (max - out.len() as u64).min(32 * 1024) as u32;
-            match within(
-                request,
-                &format!("read {path}"),
-                read_at(&file, out.len() as u64, want),
-            )
-            .await?
-            {
+            let what = format!("read {path}");
+            match (call.within(&what, read_at(&file, out.len() as u64, want))).await? {
                 Some(bytes) => out.extend_from_slice(&bytes),
                 None => break,
             }
@@ -874,16 +1194,12 @@ async fn read_all(
     result.map(|()| out)
 }
 
-async fn statvfs(
-    mut fs: Fs,
-    path: &str,
-    offered: bool,
-    request: Duration,
-) -> Result<FsStat, String> {
+async fn statvfs(mut fs: Fs, path: &str, offered: bool, call: &Call) -> Result<FsStat, String> {
     if !offered {
         return Err("the server does not offer statvfs@openssh.com".into());
     }
-    let st = within(request, &format!("statvfs {path}"), fs.statvfs(path)).await?;
+    let what = format!("statvfs {path}");
+    let st = call.within(&what, fs.statvfs(path)).await?;
     Ok(fs_stat(&st))
 }
 
@@ -918,9 +1234,8 @@ async fn list(
     row: Option<Row>,
     path: &str,
     budget: Option<Budget>,
-    request: Duration,
     stop: &Stop,
-    leaks: &Leaks,
+    call: &Call,
 ) -> Result<Listing, String> {
     let cancelled = || Err::<Listing, _>(format!("list {path}: cancelled"));
     let started = Instant::now();
@@ -928,16 +1243,8 @@ async fn list(
     if stop.get() {
         return cancelled();
     }
-    let dir = match tokio::time::timeout(request, fs.open_dir(path)).await {
-        Ok(Ok(dir)) => dir,
-        Ok(Err(e)) => return Err(failed(&format!("list {path}"), e).to_string()),
-        Err(_) => {
-            // Its HANDLE, if it comes, will never be closed by the client.
-            leaks.set(leaks.get() + 1);
-            let what = format!("list {path}: no reply in {}s", request.as_secs());
-            return Err(unanswered(what));
-        }
-    };
+    let what = format!("list {path}");
+    let dir = call.opened(&what, fs.open_dir(path)).await?;
     if stop.get() {
         // Dropping the handle closes it.
         return cancelled();
@@ -959,24 +1266,25 @@ async fn list(
                         listing.complete = false;
                         break;
                     }
-                    left.min(request)
+                    match row {
+                        // A scan's folder is read in part only between two answers: without the
+                        // one on its way it is one the host's silence cut.
+                        None if call.linked => call.limit,
+                        _ => left.min(call.limit),
+                    }
                 }
-                _ => request,
+                _ => call.limit,
             };
             let next =
                 std::future::poll_fn(|cx| futures_core::Stream::poll_next(stream.as_mut(), cx));
-            match tokio::time::timeout(wait, next).await {
-                Err(_) if wait < request => {
-                    listing.complete = false;
-                    break;
-                }
-                Err(_) => {
-                    let what = format!("list {path}: no reply in {}s", request.as_secs());
-                    return Err(unanswered(what));
-                }
-                Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(failed(&format!("list {path}"), e).to_string()),
-                Ok(Some(Ok(entry))) => {
+            let got = tokio::time::timeout(wait, next).await;
+            if got.is_err() && wait < call.limit {
+                listing.complete = false;
+                break;
+            }
+            match call.took(&what, got.map(Option::transpose))? {
+                None => break,
+                Some(entry) => {
                     let name = entry.filename().as_os_str();
                     if name == "." || name == ".." {
                         continue;
@@ -1022,7 +1330,7 @@ async fn list(
         if !row.guard.is_empty() {
             // Resolved one component at a time, never looked up at or below a guard.
             let name = child.name.clone();
-            match follow(&mut fs, path, &name, &row.guard, &go, request).await {
+            match follow(&mut fs, path, &name, &row.guard, &go, call).await {
                 Some(t) => listing.children[i].kind = Kind::Link(t),
                 None => {
                     listing.complete = false;
@@ -1031,7 +1339,7 @@ async fn list(
             }
             continue;
         }
-        listing.children[i].kind = match within(request, "stat", fs.metadata(&full)).await {
+        listing.children[i].kind = match call.within("stat", fs.metadata(&full)).await {
             Ok(m) if m.file_type().is_some_and(|t| t.is_dir()) => Kind::Link(Target::Dir),
             Ok(m) if m.file_type().is_some_and(|t| t.is_file()) => Kind::Link(Target::File),
             _ => Kind::Link(Target::Other),
@@ -1047,7 +1355,7 @@ async fn list(
             return Ok(listing);
         }
         let tag = crate::remote::join(path, "CACHEDIR.TAG");
-        listing.cachedir = read_all(row.opts, &tag, 43, request, &go, leaks)
+        listing.cachedir = read_all(row.opts, &tag, 43, &go, call)
             .await
             .is_ok_and(|head| is_cachedir_tag(&head));
         if !go() {
@@ -1067,7 +1375,7 @@ async fn follow(
     name: &str,
     guard: &[String],
     go: &dyn Fn() -> bool,
-    request: Duration,
+    call: &Call,
 ) -> Option<Target> {
     // `dir` was listed by its path: it is a folder, and no link is in it.
     let mut at = dir.to_string();
@@ -1091,11 +1399,13 @@ async fn follow(
         if !go() {
             return None;
         }
-        let meta = match tokio::time::timeout(request, fs.symlink_metadata(&next)).await {
-            Ok(Ok(meta)) => meta,
+        let meta = match tokio::time::timeout(call.limit, fs.symlink_metadata(&next)).await {
             // Broken: nothing was followed.
             Ok(Err(e)) if super::is_not_found(&e) => return Some(Target::Other),
-            _ => return Some(Target::Unread),
+            got => match call.took("stat", got) {
+                Ok(meta) => meta,
+                Err(_) => return Some(Target::Unread),
+            },
         };
         match meta.file_type() {
             Some(t) if t.is_symlink() => {
@@ -1106,9 +1416,9 @@ async fn follow(
                 if !go() {
                     return None;
                 }
-                let to = match tokio::time::timeout(request, fs.read_link(&next)).await {
-                    Ok(Ok(to)) => to.to_string_lossy().into_owned(),
-                    _ => return Some(Target::Unread),
+                let to = match call.within("readlink", fs.read_link(&next)).await {
+                    Ok(to) => to.to_string_lossy().into_owned(),
+                    Err(_) => return Some(Target::Unread),
                 };
                 if to.starts_with('/') {
                     at = "/".to_string();
@@ -1127,6 +1437,11 @@ async fn follow(
     }
     Some(Target::Dir)
 }
+
+#[cfg(test)]
+pub(crate) mod hosted;
+#[cfg(test)]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1921,7 +2236,7 @@ mod tests {
         let count = renewed.clone();
         let renew: Renew = Box::new(move || {
             count.fetch_add(1, Ordering::SeqCst);
-            SftpRemote::local_server()
+            SftpRemote::local_server().ok_or_else(|| anyhow::anyhow!("no server"))
         });
         let timing = Timing {
             request: Duration::from_millis(300),
