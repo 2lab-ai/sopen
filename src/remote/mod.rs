@@ -22,14 +22,14 @@ pub(crate) use ranged::{
 };
 pub use ranged::{Asked, Completion, Ranged, Refused, Reply, Ticket, Wake};
 use sftp::refusal_row;
-#[cfg(test)]
-pub(crate) use sftp::unasked_refusal;
 pub(crate) use sftp::{asking, terminal_latched};
 pub use sftp::{
     connection_args, latch_terminal, master_only, session_ended, take_refusals, SftpRemote,
     MASTER_ONLY_OPTIONS,
 };
 pub(crate) use sftp::{connection_args_for, ssh_config, SshConfig};
+#[cfg(test)]
+pub(crate) use sftp::{unasked_refusal, Hosted};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};

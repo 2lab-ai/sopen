@@ -34,7 +34,7 @@ const CANCEL_CHECK: Duration = Duration::from_millis(100);
 const IDLE_AFTER: Duration = Duration::from_secs(2);
 /// The host is back (19 §3) and this long nothing a stream asked was answered: its session went
 /// with the old master, though nothing says so yet. As long as the link gives its own.
-const NO_ANSWER: Duration = Duration::from_secs(5);
+pub(crate) const NO_ANSWER: Duration = Duration::from_secs(5);
 /// One `read_at` asks at most this much at a time, so a long read is a sequential run.
 const READ_CHUNK: usize = 1 << 20;
 

@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+mod back;
+
 /// Set in the child: the scenario it runs.
 const CHILD: &str = "SOPEN_WEBKIT_CHILD";
 /// The child's last line when its scenario passed.
@@ -238,6 +240,15 @@ fn wv_a_the_view_follows_web() {
     webkit("follow");
 }
 
+/// 19 §3 on the engine: a page some of whose pictures the loss cut off is loaded again as the
+/// host comes back, at its scroll place and over one new session; one that had all it asked for,
+/// scrolled and its form half filled in, is left as it is; one whose first load was cut off
+/// comes.
+#[test]
+fn nt_a_page_comes_back_at_its_place() {
+    webkit("back");
+}
+
 /// F-timing: a web process held up at its view's close — stopped (SIGSTOP) for 3 s, as a loaded
 /// machine can hold it — still ends once it runs again, and the teardown's waits pass: a stall
 /// decides nothing. The stop held it: it was still there when it was continued.
@@ -406,6 +417,7 @@ fn scenario(name: &str) {
         "scripts" => scripts(mtm),
         "cookies" => cookies(mtm),
         "follow" => follow(mtm),
+        "back" => back::back(mtm),
         "stalled" => stalled(mtm),
         "keys" => keys(mtm),
         "menu" => menu(mtm),

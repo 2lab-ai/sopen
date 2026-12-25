@@ -109,13 +109,18 @@ reads on where it was, a video or a sound plays on from where it stopped (a paus
 file under the bar is previewed, and the git panel is refreshed. A file that changed meanwhile says so, as
 it always does: `Cmd/Ctrl+R` reloads it. Edits you have not saved are never touched.
 
+The directory tree keeps its rows, and none of them turns unreadable for the loss. Once the host answers the
+folders you have open are read again, with the bar and the first row where they were, and a size that was being
+counted is counted on. A page keeps what it shows: it is loaded again only when something of it had not arrived,
+at the place you had scrolled to, and a page that was all there is left as it is, with what you typed into it.
+`Cmd/Ctrl+R` on a page tries a new connection at any time; pressed while there is none, it is done once there is.
+
 - Nothing is asked by itself. Where ssh would ask for a password, a passphrase or a new host key, or
   the host's key has changed, the status row says so: open the host with `sopen` in another shell,
   and the lists come back. `Enter`, `Backspace` or `Cmd/Ctrl+R` in a window tries as well, and may
   ask in the terminal the window was started from.
 - Nothing is done twice: a copy, a move, a delete, a Save or a git action cut off by the loss says how
   far it came, and is yours to run again.
-- The directory tree and a page still come back when they are opened again.
 
 ## Keys
 

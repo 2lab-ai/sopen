@@ -264,11 +264,31 @@ fn tree_connect(label: Option<String>, state_dir: PathBuf) -> TreeConnect {
             let conn = SftpRemote::connect(&spec, &state_dir);
             let state_dir = state_dir.clone();
             built_unless_closed(closed, conn, move |conn| {
-                let renew = Box::new(move || SftpRemote::connect(&spec, &state_dir).ok());
+                let renew = Box::new(move || SftpRemote::connect(&spec, &state_dir));
                 (Box::new(conn).into_tree_renewing(renew), user)
             })
         }
     })
+}
+
+/// The tree's worker being made by `connect` on a thread, and the flag that tells it that the tree
+/// closed, or that another is made in its place.
+fn tree_dialled(connect: TreeConnect, waker: egui::Context) -> (TreeModel, Closed) {
+    let (tx, rx) = mpsc::channel();
+    let closed = Closed::new();
+    let flag = closed.flag();
+    std::thread::spawn(move || {
+        let made = connect(&flag);
+        // A tree closed meanwhile gets nothing: what was made goes here, and its connection
+        // closes with it.
+        if flag.load(Ordering::Acquire) {
+            drop(made);
+            return;
+        }
+        let _ = tx.send(made);
+        waker.request_repaint();
+    });
+    (TreeModel::Connecting(rx), closed)
 }
 
 /// The tree's worker built on `conn` once its connect has returned — unless the tree closed
@@ -720,6 +740,8 @@ struct TreeSide {
     /// The filesystem figure each boundary row showed last (the status row keeps it once a
     /// scan replaces the size, 05 §6.1).
     fs_seen: HashMap<crate::tree::RowId, u64>,
+    /// What the host's link last said to this tree, where there is one ([`Browser::tree_follow`]).
+    linked: link::TreeLink,
 }
 
 /// Whether a tree row is a folder's `· N hidden folders` row (its path is its folder's).
@@ -730,6 +752,9 @@ fn hidden_row(kind: &crate::tree::RowKind) -> bool {
 /// The tree's model, once its worker is made (a remote one connects first).
 enum TreeModel {
     Connecting(Receiver<Result<TreeWorker>>),
+    /// No connection was made for want of the host: made again once it is there
+    /// ([`Browser::tree_follow`]).
+    Cut,
     Open(Box<crate::tree::Tree>),
 }
 
@@ -756,7 +781,7 @@ impl TreeSide {
     /// puts the tree away, `Editing::tree_was`, where nothing waits for it.)
     fn settled_under(&self, whole: bool, covered: bool) -> bool {
         match &self.model {
-            TreeModel::Connecting(_) => false,
+            TreeModel::Connecting(_) | TreeModel::Cut => false,
             TreeModel::Open(model) => {
                 let rows = self.told.is_some() || covered && self.rows_given;
                 self.target.is_none()
@@ -2507,27 +2532,13 @@ impl Browser {
             .shown
             .as_ref()
             .map_or(view::Content::List, |shown| shown[1 - side].clone());
-        let (tx, rx) = mpsc::channel();
-        let (connect, waker) = (self.tree_connect.clone(), ctx.clone());
-        let closed = Closed::new();
-        let flag = closed.flag();
-        std::thread::spawn(move || {
-            let made = connect(&flag);
-            // A tree closed meanwhile gets nothing: what was made goes here, and its connection
-            // closes with it.
-            if flag.load(Ordering::Acquire) {
-                drop(made);
-                return;
-            }
-            let _ = tx.send(made);
-            waker.request_repaint();
-        });
+        let (model, closed) = tree_dialled(self.tree_connect.clone(), ctx.clone());
         let title = show(self.label.as_deref(), &folder);
         self.tree = Some(TreeSide {
             side,
             folder,
             snapshot,
-            model: TreeModel::Connecting(rx),
+            model,
             view: tree::TreeView::new(title, Vec::new(), 0),
             rows_given: false,
             built_seen: false,
@@ -2536,6 +2547,7 @@ impl Browser {
             closed,
             said: None,
             fs_seen: HashMap::new(),
+            linked: self.tree_linked(),
         });
         self.status = Status::default();
         self.moved_at = None;
@@ -2694,13 +2706,17 @@ impl Browser {
     /// 4); nor while one is on its way, but Esc, which stops it. A link's target resolved after a
     /// viewer came up is still listed: it is the owner's own Enter.
     fn tree_pass(&mut self, ctx: &egui::Context) {
+        let watch = self.host_watch();
         let Some(t) = self.tree.as_mut() else {
             return;
         };
         let mut failed = None;
         if let TreeModel::Connecting(rx) = &t.model {
             match rx.try_recv() {
-                Ok(Ok((fs, user))) => {
+                Ok(Ok((mut fs, user))) => {
+                    if let Some(watch) = watch {
+                        fs.link(watch);
+                    }
                     let params = crate::tree::Params {
                         e: self.visible + TREE_ROWS_OVER_LIST,
                         ..Default::default()
@@ -2718,7 +2734,10 @@ impl Browser {
                     model.set_wake(crate::remote::Wake::new(move || waker.request_repaint()));
                     t.model = TreeModel::Open(Box::new(model));
                 }
-                Ok(Err(e)) => failed = Some(format!("{e:#}")),
+                Ok(Err(e)) => match watch.is_some() && t.linked.waits(&e) {
+                    true => t.model = TreeModel::Cut,
+                    false => failed = Some(crate::stream::explain(&e)),
+                },
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     failed = Some("its worker stopped without a result".to_string())
@@ -2741,7 +2760,10 @@ impl Browser {
                         tree::view_row(row, t.fs_seen.get(&row.id).copied())
                     })
                     .collect::<Vec<_>>();
-                if t.rows_given {
+                if t.rows_given && std::mem::take(&mut t.linked.again) {
+                    t.view.set_rows_again(rows);
+                    t.linked.again = model.again();
+                } else if t.rows_given {
                     t.view.set_rows(rows);
                 } else {
                     // The first rows: the bar on the panel's folder, its row in the middle.
@@ -2767,13 +2789,16 @@ impl Browser {
         }
         // Enter on a link: its target, once resolved, is listed; one that does not resolve is
         // said, and the tree stays.
+        let mut lost = None;
         if let Some((shown, rx, _)) = &t.target {
             match rx.try_recv() {
                 Ok(Ok(path)) => went = Some(path),
                 Ok(Err(e)) => {
+                    t.linked.said = crate::remote::is_link_lost(&e);
                     t.said = Some(Status::error(format!(
                         "{shown}: the link's target cannot be reached: {e:#}"
                     )));
+                    lost = Some(e);
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
@@ -2785,6 +2810,10 @@ impl Browser {
             if went.is_some() || t.said.is_some() {
                 t.target = None;
             }
+        }
+        if let Some(e) = lost {
+            // It went over the lists' own session.
+            self.lists_lost(&e);
         }
         if let Some(why) = failed {
             self.close_tree();
@@ -2846,6 +2875,10 @@ impl Browser {
     fn tree_actions(&mut self, ctx: &egui::Context, actions: Vec<tree::TreeAction>) {
         use tree::TreeAction as A;
         for action in actions {
+            // One that needs the host while it does not answer waits for nothing (19 §3).
+            if self.tree_needs_host(&action) && self.link_holds(&Command::Tree) {
+                continue;
+            }
             let Some(t) = self.tree.as_mut() else {
                 return;
             };
@@ -2932,7 +2965,7 @@ impl Browser {
             return;
         };
         match outcome {
-            // The host does not answer (19 §3): the tree stays.
+            // The host stopped answering as a link's target came (19 §3): the tree stays.
             tree::TreeOutcome::GoTo(_) if self.link_holds(&Command::Open) => {}
             tree::TreeOutcome::GoTo(path) => {
                 self.close_tree();

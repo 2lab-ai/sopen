@@ -187,7 +187,7 @@ fn strip(fx: &Fx) -> String {
     fx.b.viewer.as_ref().expect("a viewer").views.strip().text()
 }
 
-fn loads(calls: &[Did]) -> Vec<String> {
+pub(super) fn loads(calls: &[Did]) -> Vec<String> {
     calls
         .iter()
         .filter_map(|d| match d {
@@ -197,13 +197,17 @@ fn loads(calls: &[Did]) -> Vec<String> {
         .collect()
 }
 
-fn count(calls: &[Did], what: &Did) -> usize {
+pub(super) fn count(calls: &[Did], what: &Did) -> usize {
     calls.iter().filter(|d| *d == what).count()
 }
 
 /// What view `n`'s glue is called for request `id` until it ends (at most 10 s): its head, its
 /// bytes, its failure.
-fn answer(fake: &FakeEngine, n: usize, id: RequestId) -> (Option<Head>, Vec<u8>, Option<String>) {
+pub(super) fn answer(
+    fake: &FakeEngine,
+    n: usize,
+    id: RequestId,
+) -> (Option<Head>, Vec<u8>, Option<String>) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let (mut head, mut body) = (None, Vec::new());
     loop {

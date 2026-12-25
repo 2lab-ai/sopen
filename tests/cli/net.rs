@@ -1,6 +1,7 @@
-//! The lists of a host whose link is lost, an open viewer and the preview come back by themselves
-//! (`.prd/19-reconnect.md` §6, NET-core, NET-view): `sopen --tui` on a pty on a folder of the
-//! private sshd, behind a TCP proxy that goes silent, is cut and comes back. The tests wait for
+//! The lists of a host whose link is lost, an open viewer, the preview and the directory tree come
+//! back by themselves (`.prd/19-reconnect.md` §6): `sopen --tui` on a pty on a folder of the
+//! private sshd, behind a TCP proxy that goes silent, is cut and comes back. (A page is drawn in no
+//! terminal: `gui::browser::tests::nt_page`, and on WebKit `gui::web::mac`.) The tests wait for
 //! what they assert, up to a hang's ceiling.
 
 use super::*;
@@ -241,7 +242,11 @@ struct Net {
 
 impl Net {
     fn start() -> Option<Net> {
-        let sshd = PrivateSshd::start()?;
+        let home = tempfile::tempdir().unwrap();
+        let served = std::fs::canonicalize(home.path()).unwrap();
+        // The account's home is this folder, never the machine's own: a tree reads below it.
+        let args = format!("-d {} -P expand-path", served.display());
+        let sshd = PrivateSshd::start_with(&args)?;
         let dir = sshd.dir.path().to_path_buf();
         let config = std::fs::read_to_string(dir.join("sshd_config")).unwrap();
         let port: u16 = (config.lines())
@@ -267,8 +272,7 @@ impl Net {
             host("far", port, "ProxyJump gate"),
         ];
         std::fs::write(&ssh_config, direct.clone() + &hosts.concat()).unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let folder = std::fs::canonicalize(home.path()).unwrap().join("on-box");
+        let folder = served.join("on-box");
         std::fs::create_dir_all(folder.join("sub")).unwrap();
         for n in 0..60 {
             std::fs::write(folder.join(format!("f{n:02}")), "x\n").unwrap();
@@ -530,5 +534,69 @@ fn nv_a_viewer_and_the_preview_come_back() {
     tui.shows("z-next: no connection");
     net.proxy.set(UP);
     tui.shows("the next one");
+    tui.quit();
+}
+
+/// The directory tree over the real thing, scrolled, two folders open: cut, its rows stay, none
+/// unreadable; back, with no key pressed, what was made meanwhile is in the open ones, over the
+/// link's one new master — the first row and the bar where they were.
+#[test]
+fn nt_the_tree_comes_back_where_it_was() {
+    let Some(net) = Net::start() else { return };
+    for n in 0..30 {
+        let folder = net.folder.join(format!("t{n:02}"));
+        std::fs::create_dir_all(folder.join(format!("in{n:02}"))).unwrap();
+        // So that it is a row of its own (05 §3).
+        std::fs::write(folder.join("file"), "x").unwrap();
+    }
+    let mut tui = Tui::open(&net, &net.source("box"));
+    tui.shows("t00");
+    tui.press("\x1b[21~");
+    tui.shows(" on-box ");
+    // Open; then, at its end, one of its last folders, the bar in the middle of the screen.
+    tui.press("\x1b[C");
+    tui.shows(" t10 ");
+    tui.press("\x1b[F");
+    tui.shows(" t29 ");
+    tui.press(&("\x1b[A".repeat(5) + "\x1b[C"));
+    let side = |rows: &[String]| -> Vec<String> {
+        let name = |row: &String| row.chars().skip(1).take(24).collect();
+        rows.iter().map(name).collect()
+    };
+    let before = tui.until("t24 open, and listed", |rows| {
+        let open = |row: &String| row.contains("▼ t24 ") && row.contains("1 d ");
+        rows.iter().any(open) && rows.iter().any(|row| row.contains(" in24 "))
+    });
+    assert!(!before.iter().any(|row| row.contains(" t00 ")), "scrolled");
+    net.proxy.set(CUT);
+    let down = tui.shows(NO_CONNECTION);
+    assert_eq!(
+        side(&down)[2..26],
+        side(&before)[2..26],
+        "what was shown stays"
+    );
+    // One above the screen, one between its first row and the bar, one in the open folder.
+    for new in ["a-new", "t20-new", "t24/a-in"] {
+        std::fs::create_dir(net.folder.join(new)).unwrap();
+    }
+    let logins = net.logins();
+    tui.press("\x1b[C\x1b[18~ ");
+    net.proxy.set(UP);
+    let rows = tui.until("listed again", |rows| {
+        let there = |name: &str| rows.iter().any(|row| row.contains(name));
+        there(" a-in ") && there(" t20-new ")
+    });
+    assert_eq!(side(&rows)[2], side(&before)[2], "the first row");
+    assert!(!rows.iter().any(|row| row.contains(" ? ")), "unreadable");
+    assert!(!rows.iter().any(|row| row.contains("no connection")));
+    assert_eq!(net.logins(), logins + 1, "the link's master, none beside");
+    // The bar is on the folder it was on: ← closes it, Enter lists it.
+    tui.press("\x1b[D");
+    tui.until("closed", |rows| {
+        !rows.iter().any(|row| row.contains(" a-in "))
+    });
+    tui.press("\r");
+    tui.shows("a-in");
+    tui.shows("/on-box/t24");
     tui.quit();
 }

@@ -1295,3 +1295,69 @@ fn a_remote_row_stops_at_its_budget_and_space_resumes_it() {
     }));
     tree.close();
 }
+
+/// 19 §3: the host back after a loss, each folder drawn open and each listed only in part is
+/// listed again — whole if it was whole, however long it takes by now — and no closed one. One
+/// that stops early takes no row away: it does not say that a folder it did not reach is gone.
+#[test]
+fn nt_back_after_a_loss_the_open_folders_are_listed_again() {
+    let (_tmp, home) = temp();
+    subs(&home, "whole", 6);
+    subs(&home, "part", 8);
+    subs(&home, "closed", 8);
+    subs(&home, "chain/in", 6);
+    mkdirs(&home, &["cur"]);
+    let fake = Fake::new(&home);
+    // `part` stops before its last folders, by itself listed as every row on screen is.
+    *fake.cut.lock().unwrap() = Some((5, "never".into()));
+    let pool = pool(Duration::from_secs(5));
+    let mut tree = open(&fake, &pool, &home.join("cur"), Params::default());
+    settle(&mut tree);
+    let whole = row(&tree, "whole").id;
+    let chain = row(&tree, "chain/in").id;
+    assert!(
+        tree.expand(whole) && tree.expand(chain),
+        "→ lists each whole"
+    );
+    settle(&mut tree);
+    let part = row(&tree, "part").id;
+    let i = tree.node_of(part).unwrap();
+    assert!(!tree.nodes[i].digest.as_ref().unwrap().complete);
+    tree.nodes[i].open = true;
+    let before = names(&tree);
+    assert_eq!(before.matches("    s").count(), 6 + 6 + 5, "{before}");
+    fake.lists.lock().unwrap().clear();
+    // Fewer now: a slow host.
+    *fake.cut.lock().unwrap() = Some((2, "s1".into()));
+    std::fs::remove_dir(home.join("whole/s2")).unwrap();
+    mkdirs(&home, &["chain/new"]);
+    tree.back(Back::Raised);
+    assert!(tree.again());
+    settle(&mut tree);
+    assert!(!tree.again());
+    // The chain is no chain any more: its row opens where it was, with what it showed.
+    let (above, rest) = before.split_once("  chain/in/ | ").unwrap();
+    let (chain, rest) = rest.split_once("  closed").unwrap();
+    let chain = chain.replace("    s", "      s");
+    let (between, whole) = rest.split_once("  whole/").unwrap();
+    let whole = whole.replacen("    s2 | ", "", 1);
+    assert_eq!(
+        names(&tree),
+        format!("{above}  chain/ |     in/ | {chain}    new |   closed{between}  whole/{whole}")
+    );
+    let asked = |dir: &str| -> Vec<Option<Budget>> {
+        let path = p(&home.join(dir));
+        let of = |l: &&Listed| l.full && l.path == path;
+        fake.lists().iter().filter(of).map(|l| l.budget).collect()
+    };
+    assert_eq!(asked("whole"), [None]);
+    assert_eq!(asked("part").len(), 1);
+    assert!(asked("part")[0].is_some());
+    assert_eq!(asked("closed").len(), 1, "it was listed in part");
+    assert_eq!(asked("cur"), [], "closed, and whole");
+    // A look, or a key's, lists nothing again.
+    fake.lists.lock().unwrap().clear();
+    tree.back(Back::Looked);
+    settle(&mut tree);
+    assert!(fake.lists().iter().all(|l| !l.full), "{:?}", fake.lists());
+}

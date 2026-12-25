@@ -24,11 +24,17 @@
 //! - **Budget**: a preview reads at most [`PREVIEW_BUDGET`]; a request that would read past it
 //!   fails before its head; [`Control::lift`] (the hand-over) removes it.
 //!
+//! - **Another connection** (19 §3, [`Control::renew`]): a new worker takes the place of the one
+//!   there, which may still hang on the old connection, and connects at its first request. The
+//!   requests that wait between turns go on there; the one in a turn ends with the old
+//!   connection. [`Pulse`] tells a connection that gave no answer from what the host answered.
+//!
 //! A local page goes the same way, read in place ([`serve_local`]).
 
 use super::{Throttle, Throttled};
 use crate::encoding::Encoding;
 use crate::kind;
+use crate::remote::link::{self, Watch};
 use crate::remote::{self, Asked, Completion, LocalFs, Ranged, RemoteFs, Stat, Ticket, Wake};
 use crate::scheme::{self, Body, Head, Reply, Request, RequestId, WINDOW};
 use anyhow::{anyhow, bail, Context};
@@ -62,6 +68,8 @@ pub const LINK_TIME: Duration = Duration::from_millis(100);
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// Where the connection goes when the server ends.
 pub type GiveBack = Box<dyn FnOnce(Box<dyn RemoteFs + Send>) + Send>;
+/// Makes a connection, on the worker's thread.
+pub type Dial = Box<dyn Fn() -> anyhow::Result<Box<dyn RemoteFs + Send>> + Send>;
 
 /// How a view's server runs.
 pub struct Options {
@@ -97,9 +105,48 @@ impl Options {
     }
 }
 
-/// The view's side of its server: the row's count and the budget.
+/// The view's side of its server: the row's count, the budget, and its connection.
 #[derive(Clone)]
-pub struct Control(Arc<Ledger>);
+pub struct Control {
+    site: Site,
+    front: Arc<Mutex<Front>>,
+}
+
+/// What every worker of a view serves alike.
+#[derive(Clone)]
+struct Site {
+    root: String,
+    in_place: bool,
+    ledger: Arc<Ledger>,
+    throttle: Option<Throttle>,
+    log: Option<Log>,
+}
+
+/// The worker the view's requests go to.
+struct Front {
+    /// `None`: the view closed.
+    tx: Option<Sender<Msg>>,
+    /// A credit message is on its way: credits between are one wake.
+    credited: Arc<AtomicBool>,
+    pulse: Arc<Mutex<Pulse>>,
+}
+
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a worker's connection is worth (19 §4), judged by what it was asked itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Pulse {
+    /// A turn is under way: it waits for the host, which it was last heard of then.
+    pub turn: Option<Instant>,
+    /// Answers the host gave so far, refusals too.
+    pub answers: u64,
+    /// A request the page waited for failed for want of an answer, or of a connection.
+    pub failed: bool,
+    /// Another worker is in its place: it begins no other turn.
+    over: bool,
+}
 
 struct Ledger {
     refused: AtomicU64,
@@ -115,7 +162,7 @@ struct Budget {
 
 impl Ledger {
     fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
-        self.budget.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.budget)
     }
 
     /// Reserves `n` bytes to read; `false` (and cut) when they would pass the budget.
@@ -141,18 +188,60 @@ impl Ledger {
 impl Control {
     /// Requests refused for reaching outside the root (403): the row's count (§3.1 step 2).
     pub fn refused(&self) -> u64 {
-        self.0.refused.load(Ordering::SeqCst)
+        self.site.ledger.refused.load(Ordering::SeqCst)
     }
 
     /// The budget failed a request.
     pub fn cut(&self) -> bool {
-        self.0.budget().cut
+        self.site.ledger.budget().cut
+    }
+
+    /// The page is loaded from its start again: so is its budget.
+    pub fn anew(&self) {
+        let mut b = self.site.ledger.budget();
+        (b.used, b.cut) = (0, false);
+    }
+
+    /// The connection it runs on now.
+    pub fn pulse(&self) -> Pulse {
+        *lock(&lock(&self.front).pulse)
+    }
+
+    /// Whether there is a view that asks: closed, it asks no more.
+    pub fn serves(&self) -> bool {
+        lock(&self.front).tx.is_some()
+    }
+
+    /// Another worker in the place of the one there, whose connection is gone or may be: it
+    /// connects by `dial` at its first request, never while the host is away (`link`), and gives
+    /// its connection to `give_back` when it ends. Requests that wait for their turn go on
+    /// there. `false`, and nothing done: a turn is under way — unless `now`: its request then
+    /// ends with the old connection.
+    pub fn renew(&self, dial: Dial, link: Watch, give_back: GiveBack, now: bool) -> bool {
+        let mut front = lock(&self.front);
+        let Some(old) = front.tx.clone() else {
+            return false;
+        };
+        {
+            // Under its lock, as a turn begins: none begins between the look and the word.
+            let mut pulse = lock(&front.pulse);
+            if pulse.turn.is_some() && !now {
+                return false;
+            }
+            pulse.over = true;
+        }
+        let link = Link::Dial(dial, link);
+        self.site
+            .launch(&mut front, &self.front, link, Some(give_back));
+        // After every request it was given, and before any the new one is.
+        let _ = old.send(Msg::Over);
+        true
     }
 
     /// The hand-over: no budget from now on. `true` when the budget failed anything — the view
     /// reloads once, so the viewer shows the whole page (§3.1).
     pub fn lift(&self) -> bool {
-        let mut b = self.0.budget();
+        let mut b = self.site.ledger.budget();
         b.limit = None;
         b.cut
     }
@@ -161,16 +250,22 @@ impl Control {
 /// A view's page server ([`scheme::Server`]): each call hands the work to its worker and returns.
 /// Dropped (the view closed), the worker ends after the piece or the step in progress and gives
 /// its connection back.
-pub struct Page {
-    tx: Sender<Msg>,
-    /// A credit message is on its way: credits between are one wake.
-    credited: Arc<AtomicBool>,
+pub struct Page(Arc<Mutex<Front>>);
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        lock(&self.0).tx = None;
+    }
 }
 
 enum Msg {
     Start(Request, Reply),
     Stop(RequestId),
     Credit,
+    /// Another worker is in this one's place: what waits is its.
+    Over,
+    /// A request that waited there.
+    Go(Req),
 }
 
 /// Serves the page under `root` (resolved, absolute: [`root`]) over `conn`.
@@ -198,49 +293,106 @@ fn spawn(
             cut: false,
         }),
     });
-    let (tx, rx) = mpsc::channel();
-    let credited = Arc::new(AtomicBool::new(false));
     let root = match root.trim_end_matches('/') {
         "" => "/".to_string(),
         r => r.to_string(),
     };
-    let worker = Worker {
-        rx,
-        credited: credited.clone(),
-        link: Link::Conn(conn),
-        in_place,
+    let site = Site {
         root,
-        checked: HashMap::new(),
-        charsets: HashMap::new(),
-        blocks: Blocks::default(),
-        queue: VecDeque::new(),
-        ledger: ledger.clone(),
+        in_place,
+        ledger,
         throttle: options.throttle,
         log: options.log,
-        give_back: options.give_back,
-        rate: None,
     };
-    // Should the thread not start, the worker drops with its receiver: every request fails as
-    // its reply drops.
-    let _ = std::thread::Builder::new()
-        .name("sopen-page".into())
-        .spawn(move || worker.run());
-    (Page { tx, credited }, Control(ledger))
+    let front = Arc::new(Mutex::new(Front {
+        tx: None,
+        credited: Arc::default(),
+        pulse: Arc::new(Mutex::new(Pulse::new())),
+    }));
+    let link = Link::Conn(conn);
+    site.launch(&mut lock(&front), &front, link, options.give_back);
+    let control = Control {
+        site,
+        front: front.clone(),
+    };
+    (Page(front), control)
+}
+
+impl Site {
+    /// A worker of this page over `link`, the one `front` names from now on.
+    fn launch(
+        &self,
+        front: &mut Front,
+        shared: &Arc<Mutex<Front>>,
+        link: Link,
+        give_back: Option<GiveBack>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        *front = Front {
+            tx: Some(tx),
+            credited: Arc::default(),
+            pulse: Arc::new(Mutex::new(Pulse::new())),
+        };
+        let worker = Worker {
+            rx,
+            front: shared.clone(),
+            credited: front.credited.clone(),
+            pulse: front.pulse.clone(),
+            missed: false,
+            link,
+            in_place: self.in_place,
+            root: self.root.clone(),
+            checked: HashMap::new(),
+            charsets: HashMap::new(),
+            blocks: Blocks::default(),
+            queue: VecDeque::new(),
+            ledger: self.ledger.clone(),
+            throttle: self.throttle,
+            log: self.log.clone(),
+            give_back,
+            rate: None,
+        };
+        // Should the thread not start, the worker drops with its receiver: every request fails as
+        // its reply drops.
+        let _ = std::thread::Builder::new()
+            .name("sopen-page".into())
+            .spawn(move || worker.run());
+    }
+}
+
+impl Pulse {
+    fn new() -> Pulse {
+        Pulse {
+            turn: None,
+            answers: 0,
+            failed: false,
+            over: false,
+        }
+    }
 }
 
 impl scheme::Server for Page {
     fn start(&mut self, request: Request, reply: Reply) {
         // A worker gone: the reply comes back in the error and fails as it drops.
-        let _ = self.tx.send(Msg::Start(request, reply));
+        lock(&self.0).send(Msg::Start(request, reply));
     }
 
     fn stop(&mut self, id: RequestId) {
-        let _ = self.tx.send(Msg::Stop(id));
+        lock(&self.0).send(Msg::Stop(id));
     }
 
     fn credit(&mut self, _id: RequestId) {
-        if !self.credited.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.send(Msg::Credit);
+        let front = lock(&self.0);
+        if !front.credited.swap(true, Ordering::SeqCst) {
+            front.send(Msg::Credit);
+        }
+    }
+}
+
+impl Front {
+    fn send(&self, msg: Msg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(msg);
         }
     }
 }
@@ -762,13 +914,43 @@ fn piece_for(rate: Option<f64>, others: bool) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // The worker.
 
+/// Why a request failed, and whether that was for want of the host's answer (19 §4): of its own
+/// first failure, whatever the connection was heard to say after it.
+#[derive(Debug, Clone)]
+struct Fault {
+    why: String,
+    lost: bool,
+}
+
+impl Fault {
+    /// `error`, said as `why`.
+    fn of(error: &anyhow::Error, why: String) -> Fault {
+        let lost = remote::is_link_lost(error);
+        Fault { why, lost }
+    }
+
+    /// One that is not of the connection's making.
+    fn own(why: impl Into<String>) -> Fault {
+        let (why, lost) = (why.into(), false);
+        Fault { why, lost }
+    }
+}
+
 /// The connection, as a `RemoteFs` between files or as one file's handle.
 enum Link {
+    /// None yet: made at the first request, unless the host is away.
+    Dial(Dial, Watch),
     Conn(Box<dyn RemoteFs + Send>),
     File(Box<dyn Ranged>),
-    /// The transport gave no reply: every request fails with this.
-    Lost(String),
+    /// The transport gave no reply, or none could be made: every request fails with this.
+    Lost(Fault),
 }
+
+/// What stands in its place while it is moved, and for good where a step fails to put it back.
+const GONE: Link = Link::Lost(Fault {
+    why: String::new(),
+    lost: false,
+});
 
 /// A path checked in this view (change 1): what it resolved to, the name its type is by, and
 /// the fingerprint its handle's `fstat` gave.
@@ -878,7 +1060,7 @@ impl Plan {
 enum Halt {
     /// The engine stopped the request: nothing more goes.
     Stopped,
-    Failed(String),
+    Failed(Fault),
 }
 
 impl Out {
@@ -905,7 +1087,7 @@ impl Out {
         };
         let Some(head) = plan.head(charset) else {
             reply.fail("the page server made a range it cannot answer");
-            return Err(Halt::Failed("a range it cannot answer".into()));
+            return Err(Halt::Failed(Fault::own("a range it cannot answer")));
         };
         let mut body = reply.head(head);
         let sent = match held.is_empty() {
@@ -951,7 +1133,7 @@ fn send(body: &mut Body, bytes: Vec<u8>) -> Result<(), Halt> {
     match body.data(bytes) {
         Ok(()) => Ok(()),
         Err(scheme::Refused::Stopped) => Err(Halt::Stopped),
-        Err(e) => Err(Halt::Failed(format!("the page server: {e}"))),
+        Err(e) => Err(Halt::Failed(Fault::own(format!("the page server: {e}")))),
     }
 }
 
@@ -959,13 +1141,14 @@ fn send(body: &mut Body, bytes: Vec<u8>) -> Result<(), Halt> {
 enum NotOpen {
     /// Its size or mtime moved since it was checked: it is forgotten.
     Moved(String),
-    Failed(String),
+    Failed(Fault),
 }
 
 impl NotOpen {
-    fn why(&self) -> &str {
+    fn fault(self) -> Fault {
         match self {
-            NotOpen::Moved(why) | NotOpen::Failed(why) => why,
+            NotOpen::Moved(why) => Fault::own(why),
+            NotOpen::Failed(fault) => fault,
         }
     }
 }
@@ -978,7 +1161,7 @@ enum NoFile {
     Folder,
     /// 404.
     Missing,
-    Failed(String),
+    Failed(Fault),
     Stopped,
 }
 
@@ -1038,7 +1221,11 @@ impl Blocks {
 /// One view's worker: its requests, its connection, what it checked and kept.
 struct Worker {
     rx: Receiver<Msg>,
+    front: Arc<Mutex<Front>>,
     credited: Arc<AtomicBool>,
+    pulse: Arc<Mutex<Pulse>>,
+    /// Something the connection was asked got no answer: it is nobody's to go on with.
+    missed: bool,
     link: Link,
     in_place: bool,
     root: String,
@@ -1060,9 +1247,12 @@ impl Worker {
     fn run(mut self) {
         // The request whose turn just ended: it goes back behind what arrived during its turn.
         let mut back = None;
+        // Whether another worker has this one's place.
+        let mut over = false;
         loop {
-            loop {
+            while !over {
                 match self.rx.try_recv() {
+                    Ok(Msg::Over) => over = true,
                     Ok(msg) => self.take(msg),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return self.end(),
@@ -1071,12 +1261,18 @@ impl Worker {
             if let Some(req) = back.take() {
                 self.queue.push_back(req);
             }
-            match self.queue.iter().position(Req::ready) {
+            if over {
+                return self.hand_over();
+            }
+            let ready = self.queue.iter().position(Req::ready);
+            match ready.filter(|_| self.begin()) {
                 Some(i) => {
                     let req = self.queue.remove(i).expect("a ready request");
                     back = self.turn(req);
+                    lock(&self.pulse).turn = None;
                 }
                 None => match self.rx.recv() {
+                    Ok(Msg::Over) => over = true,
                     Ok(msg) => self.take(msg),
                     Err(_) => return self.end(),
                 },
@@ -1084,8 +1280,41 @@ impl Worker {
         }
     }
 
+    /// A turn begins, unless another worker has this one's place.
+    fn begin(&self) -> bool {
+        let mut pulse = lock(&self.pulse);
+        pulse.turn = (!pulse.over).then(Instant::now);
+        !pulse.over
+    }
+
+    /// What the host said to one request of a turn: anything is an answer, a refusal too, but an
+    /// error for want of one.
+    fn heard(&mut self, error: Option<&anyhow::Error>) {
+        if error.is_some_and(remote::is_link_lost) {
+            self.missed = true;
+        } else {
+            let mut pulse = lock(&self.pulse);
+            pulse.answers += 1;
+            pulse.turn = pulse.turn.map(|_| Instant::now());
+        }
+    }
+
+    /// Everything that waits goes to the worker in this one's place; this one's connection is
+    /// given back to nobody.
+    fn hand_over(mut self) {
+        for req in std::mem::take(&mut self.queue) {
+            let front = lock(&self.front);
+            front.send(Msg::Go(req));
+        }
+        self.give_back = None;
+        self.end();
+    }
+
     fn take(&mut self, msg: Msg) {
         match msg {
+            // Seen by [`Worker::run`].
+            Msg::Over => {}
+            Msg::Go(req) => self.queue.push_back(req),
             Msg::Start(request, reply) => self.queue.push_back(Req {
                 id: request.id,
                 path: request.path,
@@ -1109,11 +1338,12 @@ impl Worker {
     fn end(mut self) {
         // The table stopped them all; each that was not drops as a failure.
         self.queue.clear();
-        let conn = match std::mem::replace(&mut self.link, Link::Lost(String::new())) {
+        let conn = match std::mem::replace(&mut self.link, GONE) {
             Link::Conn(conn) => Some(conn),
             Link::File(file) => Some(file.into_connection()),
-            Link::Lost(_) => None,
+            Link::Dial(..) | Link::Lost(_) => None,
         };
+        let conn = conn.filter(|_| !self.missed);
         if let (Some(conn), Some(back)) = (conn, self.give_back.take()) {
             back(conn);
         }
@@ -1133,14 +1363,23 @@ impl Worker {
         self.note(|| format!("page {} {} stopped", req.id.get(), req.path));
     }
 
-    fn failed(&self, req: &Req, out: Out, why: &str) {
-        self.note(|| format!("page {} {} failed: {why}", req.id.get(), req.path));
-        out.fail(why);
+    fn failed(&self, req: &Req, out: Out, fault: Fault) {
+        self.fault(req, &fault, out.stopped());
+        out.fail(&fault.why);
     }
 
-    fn fail_reply(&self, req: &Req, reply: Reply, why: &str) {
-        self.note(|| format!("page {} {} failed: {why}", req.id.get(), req.path));
-        reply.fail(why);
+    fn fail_reply(&self, req: &Req, reply: Reply, fault: Fault) {
+        self.fault(req, &fault, reply.stopped());
+        reply.fail(fault.why);
+    }
+
+    /// `req` ends as failed: for want of an answer, the page is without what it asked for — unless
+    /// it had `stopped` asking.
+    fn fault(&self, req: &Req, fault: &Fault, stopped: bool) {
+        self.note(|| format!("page {} {} failed: {}", req.id.get(), req.path, fault.why));
+        if fault.lost && !stopped {
+            lock(&self.pulse).failed = true;
+        }
     }
 
     /// A folder asked without its `/`: [`folder_page`], so the index is asked at `NAME/`.
@@ -1212,7 +1451,7 @@ impl Worker {
                         NoFile::Refused => self.empty(&req, reply, Head::forbidden()),
                         NoFile::Folder => self.to_folder(&req, reply),
                         NoFile::Missing => self.empty(&req, reply, Head::not_found()),
-                        NoFile::Failed(why) => self.fail_reply(&req, reply, &why),
+                        NoFile::Failed(fault) => self.fail_reply(&req, reply, fault),
                         NoFile::Stopped => self.stopped(&req),
                     }
                     return None;
@@ -1297,7 +1536,7 @@ impl Worker {
         let cost = body_cost + if sniff { sample } else { 0 };
         if !self.ledger.take(cost) {
             let why = "the preview's read budget is spent — Enter shows the whole page";
-            self.failed(&req, out, why);
+            self.failed(&req, out, Fault::own(why));
             return None;
         }
         req.owed = cost;
@@ -1311,7 +1550,7 @@ impl Worker {
                         return self.not_open(req, reply, no, recheck);
                     }
                     out => {
-                        self.failed(&req, out, no.why());
+                        self.failed(&req, out, no.fault());
                         return None;
                     }
                 },
@@ -1384,7 +1623,7 @@ impl Worker {
         match recheck {
             true => self.first(req, reply, false),
             false => {
-                self.fail_reply(&req, reply, no.why());
+                self.fail_reply(&req, reply, no.fault());
                 None
             }
         }
@@ -1397,7 +1636,7 @@ impl Worker {
             return None;
         }
         if let Err(no) = self.open(&open.file, false) {
-            self.failed(&req, open.out, no.why());
+            self.failed(&req, open.out, no.fault());
             return None;
         }
         let others = self.queue.iter().any(Req::ready);
@@ -1439,14 +1678,17 @@ impl Worker {
                 Err(scheme::Refused::Stopped) => self.stopped(req),
                 Err(e) => self.note(|| format!("page {} {} failed: {e}", req.id.get(), req.path)),
             },
-            out => self.failed(req, out, "the page server ended before its head"),
+            out => {
+                let why = "the page server ended before its head";
+                self.failed(req, out, Fault::own(why));
+            }
         }
     }
 
     fn halt(&self, req: &Req, out: Out, halt: Halt) -> Option<Req> {
         match halt {
             Halt::Stopped => self.stopped(req),
-            Halt::Failed(why) => self.failed(req, out, &why),
+            Halt::Failed(fault) => self.failed(req, out, fault),
         }
         None
     }
@@ -1455,28 +1697,52 @@ impl Worker {
     // The connection.
 
     /// The connection as a `RemoteFs`: the open file's handle closed (`into_connection`).
-    fn conn(&mut self) -> Result<Box<dyn RemoteFs + Send>, String> {
-        match std::mem::replace(&mut self.link, Link::Lost(String::new())) {
+    fn conn(&mut self) -> Result<Box<dyn RemoteFs + Send>, Fault> {
+        self.dial();
+        match std::mem::replace(&mut self.link, GONE) {
             Link::Conn(conn) => Ok(conn),
             Link::File(file) => Ok(file.into_connection()),
-            Link::Lost(why) => {
-                self.link = Link::Lost(why.clone());
-                Err(why)
+            Link::Dial(..) => unreachable!("made above, or lost"),
+            Link::Lost(fault) => {
+                self.link = Link::Lost(fault.clone());
+                Err(fault)
             }
         }
+    }
+
+    /// The connection made, where there is none yet ([`Control::renew`]).
+    fn dial(&mut self) {
+        let Link::Dial(dial, link) = &self.link else {
+            return;
+        };
+        let made = match link.away() {
+            true => Err(anyhow!(remote::LinkLost("no connection".into()))),
+            false => dial().map_err(|e| {
+                // The host's link looks: it may be the host.
+                link::report();
+                super::not_connected(e)
+            }),
+        };
+        self.heard(made.as_ref().err());
+        self.link = match made {
+            Ok(conn) => Link::Conn(conn),
+            Err(e) => Link::Lost(Fault::of(&e, super::explain(&e))),
+        };
     }
 
     /// `conn` becomes the transport of `path`: SFTP's `into_ranged`, or a local file in place;
     /// under the throttle hook.
     fn file_on(
-        &self,
+        &mut self,
         conn: Box<dyn RemoteFs + Send>,
         path: &str,
     ) -> Result<Box<dyn Ranged>, remote::Refused> {
         let file = match self.in_place {
-            true => InPlace::open(path).map_err(|error| remote::Refused { conn, error })?,
-            false => conn.into_ranged(path)?,
+            true => InPlace::open(path).map_err(|error| remote::Refused { conn, error }),
+            false => conn.into_ranged(path),
         };
+        self.heard(file.as_ref().err().map(|refused| &refused.error));
+        let file = file?;
         Ok(match self.throttle {
             Some(t) => Throttled::wrap(file, t),
             None => file,
@@ -1486,6 +1752,11 @@ impl Worker {
     /// Steps 2–4 for `joined` (§3.1): the file checked, its handle open.
     fn steps(&mut self, joined: &str, slash: bool, reply: &Reply) -> Result<Checked, NoFile> {
         let mut conn = self.conn().map_err(NoFile::Failed)?;
+        // One just made took a while.
+        if reply.stopped() {
+            self.link = Link::Conn(conn);
+            return Err(NoFile::Stopped);
+        }
         let checked = self.check(&mut *conn, joined, slash, reply);
         let (resolved, name, folder) = match checked {
             Ok(found) => found,
@@ -1508,7 +1779,8 @@ impl Worker {
             }
             Err(remote::Refused { conn, error }) => {
                 self.link = Link::Conn(conn);
-                Err(NoFile::Failed(format!("cannot open {resolved}: {error:#}")))
+                let why = format!("cannot open {resolved}: {error:#}");
+                Err(NoFile::Failed(Fault::of(&error, why)))
             }
         }
     }
@@ -1518,7 +1790,7 @@ impl Worker {
     /// its `/` (`slash`); without it, [`NoFile::Folder`]. A stop ends them after the step in
     /// progress.
     fn check(
-        &self,
+        &mut self,
         conn: &mut dyn RemoteFs,
         joined: &str,
         slash: bool,
@@ -1530,7 +1802,7 @@ impl Worker {
         };
         let resolved = self.resolve(conn, joined)?;
         live()?;
-        let at = stat(conn, &resolved)?;
+        let at = self.stat(conn, &resolved)?;
         live()?;
         if at.is_file {
             let name = joined.rsplit('/').next().unwrap_or_default();
@@ -1549,7 +1821,7 @@ impl Worker {
         };
         let resolved = self.resolve(conn, &index)?;
         live()?;
-        let at = stat(conn, &resolved)?;
+        let at = self.stat(conn, &resolved)?;
         live()?;
         match at.is_file {
             true => Ok((resolved, "index.html".to_string(), true)),
@@ -1559,14 +1831,30 @@ impl Worker {
 
     /// Step 2: `realpath`, inside the root. A path that does not resolve is 404 when nothing is
     /// there, else the error.
-    fn resolve(&self, conn: &mut dyn RemoteFs, path: &str) -> Result<String, NoFile> {
-        match conn.realpath(path) {
+    fn resolve(&mut self, conn: &mut dyn RemoteFs, path: &str) -> Result<String, NoFile> {
+        let resolved = conn.realpath(path);
+        self.heard(resolved.as_ref().err());
+        match resolved {
             Ok(resolved) if inside(&self.root, &resolved) => Ok(resolved),
             Ok(_) => Err(NoFile::Refused),
-            Err(error) => match conn.stat_opt(path) {
-                Ok(None) => Err(NoFile::Missing),
-                Ok(Some(_)) | Err(_) => Err(NoFile::Failed(format!("{error:#}"))),
-            },
+            Err(error) => {
+                let fault = Fault::of(&error, format!("{error:#}"));
+                // Without an answer there is nothing to tell apart.
+                if !fault.lost && matches!(self.stat(conn, path), Err(NoFile::Missing)) {
+                    return Err(NoFile::Missing);
+                }
+                Err(NoFile::Failed(fault))
+            }
+        }
+    }
+
+    fn stat(&mut self, conn: &mut dyn RemoteFs, path: &str) -> Result<Stat, NoFile> {
+        let at = conn.stat_opt(path);
+        self.heard(at.as_ref().err());
+        match at {
+            Ok(Some(at)) => Ok(at),
+            Ok(None) => Err(NoFile::Missing),
+            Err(e) => Err(NoFile::Failed(Fault::of(&e, format!("{e:#}")))),
         }
     }
 
@@ -1576,13 +1864,19 @@ impl Worker {
     /// `fresh`: opened again even when the handle is on it (a new whole-file request). A file that
     /// would not open is forgotten too.
     fn open(&mut self, file: &Checked, fresh: bool) -> Result<(), NotOpen> {
-        let opened = match std::mem::replace(&mut self.link, Link::Lost(String::new())) {
+        self.dial();
+        let opened = match std::mem::replace(&mut self.link, GONE) {
             Link::File(handle) if handle.path() == file.resolved && !fresh => Ok(handle),
-            Link::File(handle) => handle.reopen(&file.resolved),
+            Link::File(handle) => {
+                let opened = handle.reopen(&file.resolved);
+                self.heard(opened.as_ref().err().map(|refused| &refused.error));
+                opened
+            }
             Link::Conn(conn) => self.file_on(conn, &file.resolved),
-            Link::Lost(why) => {
-                self.link = Link::Lost(why.clone());
-                return Err(NotOpen::Failed(why));
+            Link::Dial(..) => unreachable!("made above, or lost"),
+            Link::Lost(fault) => {
+                self.link = Link::Lost(fault.clone());
+                return Err(NotOpen::Failed(fault));
             }
         };
         match opened {
@@ -1602,7 +1896,7 @@ impl Worker {
                 self.link = Link::Conn(conn);
                 self.forget(&file.resolved);
                 let why = format!("cannot open {}: {error:#}", file.resolved);
-                Err(NotOpen::Failed(why))
+                Err(NotOpen::Failed(Fault::of(&error, why)))
             }
         }
     }
@@ -1634,11 +1928,12 @@ impl Worker {
         len: u64,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), Halt>,
     ) -> Result<(), Halt> {
-        let mut file = match std::mem::replace(&mut self.link, Link::Lost(String::new())) {
+        let mut file = match std::mem::replace(&mut self.link, GONE) {
             Link::File(file) => file,
             other => {
                 self.link = other;
-                return Err(Halt::Failed("the page server has no file open".into()));
+                let why = "the page server has no file open";
+                return Err(Halt::Failed(Fault::own(why)));
             }
         };
         let path = file.path().to_string();
@@ -1668,8 +1963,11 @@ impl Worker {
                     continue;
                 }
                 let why = format!("{path}: the connection gave no reply");
-                self.link = Link::Lost(why.clone());
-                return Err(Halt::Failed(why));
+                let error = remote::link_lost(why.clone());
+                self.heard(Some(&error));
+                let fault = Fault::of(&error, why);
+                self.link = Link::Lost(fault.clone());
+                return Err(Halt::Failed(fault));
             };
             silent = 0;
             let now = file.now();
@@ -1687,21 +1985,25 @@ impl Worker {
                 continue;
             };
             let Completion { reply, .. } = c;
+            self.heard(reply.as_ref().err());
             let want = slots[i].len;
             let failure = match &reply {
-                Err(e) => Some(format!("cannot read {path}: {e:#}")),
-                Ok(remote::Reply::Data(b)) if b.is_empty() => Some(format!(
+                Err(e) => Some(Fault::of(e, format!("cannot read {path}: {e:#}"))),
+                Ok(remote::Reply::Data(b)) if b.is_empty() => Some(Fault::own(format!(
                     "{path} ended early: it changed since the page read it"
-                )),
-                Ok(remote::Reply::Data(b)) if b.len() as u64 > want => {
-                    Some(format!("{path}: the server sent more than was asked"))
+                ))),
+                Ok(remote::Reply::Data(b)) if b.len() as u64 > want => Some(Fault::own(format!(
+                    "{path}: the server sent more than was asked"
+                ))),
+                Ok(remote::Reply::Stat(_)) => {
+                    Some(Fault::own(format!("{path}: a read answered with a stat")))
                 }
-                Ok(remote::Reply::Stat(_)) => Some(format!("{path}: a read answered with a stat")),
                 Ok(remote::Reply::Data(_)) => None,
             };
             match (failure, reply) {
                 (Some(why), _) => {
                     fault = true;
+                    // The first says why the request failed, whatever comes after it.
                     halt.get_or_insert(Halt::Failed(why));
                     slots[i].state = Fill::Dead;
                 }
@@ -1769,14 +2071,6 @@ enum Fill {
     Got(Bytes),
     /// Failed: nothing to deliver.
     Dead,
-}
-
-fn stat(conn: &mut dyn RemoteFs, path: &str) -> Result<Stat, NoFile> {
-    match conn.stat_opt(path) {
-        Ok(Some(at)) => Ok(at),
-        Ok(None) => Err(NoFile::Missing),
-        Err(e) => Err(NoFile::Failed(format!("{e:#}"))),
-    }
 }
 
 /// What a folder asked without its `/` (`encoded`: the path as asked) gets instead of its index,

@@ -344,6 +344,16 @@ const MODE_ALLOWED: &[(&str, &str, &str)] = &[
         "a folder that could not be listed, given back",
     ),
     (
+        "src/gui/browser/tests/nt.rs",
+        "set_permissions(dir, std::fs::Permissions::from_mode(0o755)",
+        "a folder that could not be listed, given back",
+    ),
+    (
+        "src/remote/sftp/treefs/link_tests.rs",
+        "set_permissions(shut, std::fs::Permissions::from_mode(0o700)",
+        "a folder that could not be listed, given back",
+    ),
+    (
         "tests/cli.rs",
         "set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)",
         "a folder that could not be listed, given back",

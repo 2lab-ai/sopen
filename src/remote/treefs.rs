@@ -14,6 +14,7 @@
 //! never comes (05 §6.2); remotely it keeps waiting up to the request timeout. A cancelled
 //! request's answer never comes either.
 
+use super::link::Watch;
 use super::Wake;
 use std::time::Duration;
 
@@ -290,6 +291,18 @@ pub struct Reply {
     pub got: Got,
 }
 
+/// Why a remote worker's connection may be worth another try ([`TreeFs::back`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    /// The host is back after a loss, or over another master: whatever the old connection still
+    /// waits for.
+    Raised,
+    /// The host's link looked and found it there: for a connection lost alone, once.
+    Looked,
+    /// The owner asks for something: for a connection that is gone.
+    Key,
+}
+
 /// The tree's reads of one host, as a worker (05 §7). Nothing here blocks the caller: `send`
 /// queues, `next` takes what has come, `close` stops everything and never waits — a call
 /// blocked in the kernel is left behind (05 §6.2).
@@ -310,6 +323,17 @@ pub trait TreeFs: Send {
     fn held(&self) -> Option<String>;
     /// The local disk (the identity root rule, unbudgeted scans), not a remote.
     fn is_local(&self) -> bool;
+    /// The link a browser keeps to the host (19 §3), before anything is asked: a request that
+    /// gets no answer is no answer then. It is kept, said by nobody, and asked again over
+    /// another connection once the host is there ([`TreeFs::back`]). Without one, and locally,
+    /// it is a failure.
+    fn link(&mut self, link: Watch) {
+        let _ = link;
+    }
+    /// The host is there: another connection, where `why` is worth one, for all that waits.
+    fn back(&mut self, why: Back) {
+        let _ = why;
+    }
 }
 
 /// A call's link to the watchdog: `beat` says it is still making progress (the 2 s watchdog runs

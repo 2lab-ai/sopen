@@ -2066,11 +2066,15 @@ define_class!(
             } else {
                 WKNavigationResponsePolicy::Cancel
             },));
+            let page = |i: Rc<Inner>| matches!(i.scope, Scope::Page(_));
+            let page = self.ivars().upgrade().is_some_and(page);
             let line = match (shows, error) {
                 (true, _) => return,
                 (false, Some(code)) => format!("the page answered {code}"),
                 (false, None) => match mime {
                     Some(mime) => format!("cannot show {mime}"),
+                    // WebKit keeps no status of a scheme of ours; a file has a type there.
+                    None if page => "the file is not there".to_string(),
                     None => "cannot show a response without a type".to_string(),
                 },
             };

@@ -1,11 +1,11 @@
 //! The browser's side of its host's link (`.prd/19-reconnect.md` §3): what it says while the host
-//! does not answer, and the lists, the preview, the viewer and the git panel that come back by
-//! themselves once it does. The link itself is
+//! does not answer, and the lists, the preview, the viewer, the tree and the git panel that come
+//! back by themselves once it does. The link itself is
 //! [`crate::remote::link`]'s, on a thread of its own; here it is asked on each pass, so a hidden
 //! window, which runs none, catches up at its next.
 
 use super::*;
-use crate::remote::link::{Link, Session, State};
+use crate::remote::link::{Link, Session, State, Watch};
 
 /// The link, and what the last pass found of it.
 pub(super) struct HostLink {
@@ -16,6 +16,33 @@ pub(super) struct HostLink {
     front: Option<bool>,
     /// When a key in a viewer last had the link tried.
     kicked: Option<std::time::Instant>,
+}
+
+/// What a tree knows of its host's link ([`Browser::tree_follow`]).
+pub(super) struct TreeLink {
+    /// The link's generation and looks as the tree was last told of them.
+    seen: (u64, u64),
+    /// The looks when its worker's connection was asked for, and whether a look had it asked for:
+    /// then no other has.
+    asked: u64,
+    looked: bool,
+    /// The host is back, and the folders are being listed again.
+    pub again: bool,
+    /// Its status row's line is of a request the host gave no answer to.
+    pub said: bool,
+}
+
+impl TreeLink {
+    /// Whether a worker that could not connect, by `e`, waits for the host: any reason but its
+    /// server's refusal of one session more, which is an answer. The link is told, so that it
+    /// looks.
+    pub fn waits(&self, e: &anyhow::Error) -> bool {
+        let waits = !self.looked && !crate::stream::session_refused(&format!("{e:#}"));
+        if waits {
+            crate::remote::link::report();
+        }
+        waits
+    }
 }
 
 impl HostLink {
@@ -95,6 +122,7 @@ impl Browser {
             self.lists_back(ctx, session);
             self.git_back(ctx);
         }
+        self.tree_follow(ctx, &watch);
         self.preview.follow(&watch, self.host_away(), back);
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.embedded.window.follow(&watch);
@@ -157,6 +185,76 @@ impl Browser {
             if crate::remote::is_link_lost(e) || e.is::<ReconnectRefused>() {
                 side.link.lost();
             }
+        }
+    }
+
+    /// The tree on each pass (19 §3): while the host is away its rows stay, and Enter on a link
+    /// waits no longer for its target. Back, its worker connects again and the open folders are
+    /// listed again; one that lost its connection alone does so once a look has found the host. A
+    /// tree put away under the editor catches up when it is shown.
+    fn tree_follow(&mut self, ctx: &egui::Context, watch: &Watch) {
+        let away = self.host_away();
+        let connect = self.tree_connect.clone();
+        let Some(t) = self.tree.as_mut() else {
+            return;
+        };
+        if away {
+            t.target = None;
+            return;
+        }
+        let seen = watch.seen();
+        let was = std::mem::replace(&mut t.linked.seen, seen);
+        let raised = seen.0 != was.0;
+        if raised && std::mem::take(&mut t.linked.said) {
+            t.said = None;
+        }
+        let again = match &mut t.model {
+            TreeModel::Open(model) => {
+                if raised {
+                    model.back(crate::tree::Back::Raised);
+                    t.linked.again = true;
+                } else if seen.1 != was.1 {
+                    model.back(crate::tree::Back::Looked);
+                }
+                false
+            }
+            // Made over the old connection, whatever it still waits for.
+            TreeModel::Connecting(_) => raised,
+            TreeModel::Cut => raised || seen.1 != t.linked.asked,
+        };
+        if again {
+            (t.linked.asked, t.linked.looked) = (seen.1, !raised);
+            (t.model, t.closed) = tree_dialled(connect, ctx.clone());
+        }
+    }
+
+    /// What a tree opened now knows of the link.
+    pub(super) fn tree_linked(&self) -> TreeLink {
+        let seen = self.host_watch().map_or((0, 0), |watch| watch.seen());
+        TreeLink {
+            seen,
+            asked: seen.1,
+            looked: false,
+            again: false,
+            said: false,
+        }
+    }
+
+    /// The host's link as its readers see it, where one is kept.
+    pub(super) fn host_watch(&self) -> Option<Watch> {
+        Some(self.link.as_ref()?.link.watch())
+    }
+
+    /// Whether what a key of the tree's asks needs the host.
+    pub(super) fn tree_needs_host(&self, action: &tree::TreeAction) -> bool {
+        use tree::TreeAction as A;
+        let Some(TreeModel::Open(model)) = self.tree.as_ref().map(|t| &t.model) else {
+            return false;
+        };
+        match *action {
+            A::GoTo(_) | A::SizeNow(_) | A::Reread(_) => true,
+            A::Expand(id) => model.lists_on_expand(tree::model_id(id)),
+            A::Help | A::Close | A::Collapse(_) | A::Jump(_) => false,
         }
     }
 

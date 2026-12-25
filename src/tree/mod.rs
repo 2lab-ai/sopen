@@ -35,6 +35,10 @@
 //!   it in the panel, 02 §7 `TreeOutcome::GoTo`; `None` for a link: its resolved target comes
 //!   from [`Tree::entered`] after a poll). [`Tree::owner_busy`] / [`Tree::stop_owner`]: Esc stops
 //!   an owner's whole listing or Space's scan (05 §6.3) before it closes the tree.
+//! - **The host back** after a loss (19 §3): [`Tree::back`]. Given the browser's link
+//!   ([`TreeFs::link`]) before [`Tree::open`], the worker keeps what got no answer, so no row is
+//!   unreadable for want of the host; then all of it is asked again, and the open and the
+//!   unreadable rows are listed again ([`Tree::again`]: one of those is still on its way).
 //! - **Status row**: [`Tree::status`] (the watchdog's cap: `4 calls not answering; …`).
 //! - **Close**: [`Tree::close`] (or drop) stops every scan and listing and never waits.
 //!
@@ -55,6 +59,7 @@ pub(crate) mod watchdog;
 pub use expand::Params;
 pub use info::{human, Count, Info, Size, Tag, SCANNING_MARK};
 
+pub use crate::remote::treefs::Back;
 use crate::remote::treefs::{
     Ask, Child, Kind, Listing, Mnt, Resolved, ScanEnd, Target, Totals, TreeFs,
 };
@@ -227,6 +232,8 @@ struct Asked {
     id: u64,
     /// The owner's whole listing (→, Space, Cmd/Ctrl+R), not an automatic one.
     owner: bool,
+    /// Of a folder listed before, the host being back ([`Tree::back`]).
+    again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -997,6 +1004,58 @@ impl Tree {
         }
     }
 
+    /// The host is there (19 §3): the worker makes another connection where `why` is worth one, and
+    /// what waited is asked over it. Back after a loss, each folder drawn open, each that is
+    /// unreadable and each listed only in part is listed again: they may have changed, or been cut
+    /// off, meanwhile.
+    pub fn back(&mut self, why: Back) {
+        self.fs.back(why);
+        if why != Back::Raised {
+            return;
+        }
+        let drawn = self.drawn();
+        let bar = self.bar(&drawn);
+        for (ri, d) in drawn.iter().enumerate() {
+            let Drawn::Folder { head, end, .. } = *d else {
+                continue;
+            };
+            let prio = ri.abs_diff(bar) as u64;
+            let mut at = head;
+            loop {
+                // A chain's folders above its last are drawn open: one that holds another folder by
+                // now is a row of its own, open as the row it was in.
+                if at != end {
+                    self.nodes[at].open |= self.nodes[end].open;
+                }
+                let n = &self.nodes[at];
+                let open = n.open || at != end;
+                let part = n.digest.as_ref().map(|d| !d.complete);
+                let next = self.chain_next(at).filter(|_| at != end);
+                if n.failed || part.is_some_and(|part| part || open) {
+                    self.list_again(at, prio);
+                }
+                match next {
+                    Some(next) => at = next,
+                    None => break,
+                }
+            }
+        }
+        self.pump();
+    }
+
+    /// A listing [`Tree::back`] asked for is on its way.
+    pub fn again(&self) -> bool {
+        self.nodes.iter().any(|n| n.asked.is_some_and(|a| a.again))
+    }
+
+    /// Whether → on a row asks the host for its listing.
+    pub fn lists_on_expand(&self, id: RowId) -> bool {
+        self.node_of(id).is_some_and(|i| {
+            let n = &self.nodes[i];
+            !n.link && !n.open && !n.digest.as_ref().is_some_and(|d| d.complete)
+        })
+    }
+
     /// → on a row: opens it (listing it whole if it never was, or only in part); on the hidden
     /// row, one dimmed row each. `false`: nothing to open (a link, an open row).
     pub fn expand(&mut self, id: RowId) -> bool {
@@ -1019,6 +1078,7 @@ impl Tree {
                 self.nodes[i].open = true;
                 self.nodes[i].touched = true;
                 if !self.nodes[i].digest.as_ref().is_some_and(|d| d.complete) {
+                    self.fs.back(Back::Key);
                     self.list_with(i, 0, true);
                 }
                 self.pump();
@@ -1126,6 +1186,7 @@ impl Tree {
         if self.rule(i).is_some_and(|r| !r.sizable_on_space()) {
             return;
         }
+        self.fs.back(Back::Key);
         // An automatic scan of the row gives way: Space's lists every folder whole (D-6). What
         // it reached stays shown until Space's passes it.
         if let (false, Some(id)) = (self.nodes[i].deep.wanted, self.nodes[i].deep.running) {
@@ -1150,6 +1211,7 @@ impl Tree {
         if self.nodes[i].link {
             return;
         }
+        self.fs.back(Back::Key);
         if let Some(scan) = self.nodes[i].deep.running.take() {
             self.cancel(scan);
         }
@@ -1274,17 +1336,27 @@ impl Tree {
             n.mnt = c.mnt;
             kids.push(k);
         }
-        // A path folder the listing did not reach (it stopped early) is drawn all the same.
+        // A path folder the listing did not reach (it stopped early) is drawn all the same, and so
+        // is one that an earlier listing had: this one does not say that it went.
         let mut gone = Vec::new();
+        let mut kept = false;
         for &k in old.values() {
             if kids.contains(&k) {
                 continue;
             }
-            if self.nodes[k].on_path {
+            if self.nodes[k].on_path || !listing.complete {
+                kept |= !self.nodes[k].on_path;
                 kids.push(k);
             } else {
                 gone.push(k);
             }
+        }
+        if kept {
+            let name = |k: &usize| {
+                let name = &self.nodes[*k].name;
+                (name.to_lowercase(), name.clone())
+            };
+            kids.sort_by_cached_key(name);
         }
         self.nodes[i].children = kids;
         // A folder no longer there: its requests stop and its slot is used again.

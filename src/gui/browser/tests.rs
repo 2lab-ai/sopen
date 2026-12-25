@@ -19,6 +19,8 @@ mod f_window_refusal;
 mod m40_bars;
 mod m40_split;
 mod nc;
+mod nt;
+mod nt_page;
 mod nv;
 mod page;
 mod pl_loop_list;
@@ -1818,6 +1820,9 @@ impl RemoteFs for Gated {
         self.fs.lstat_opt(p)
     }
     fn realpath(&mut self, p: &str) -> Result<String> {
+        if self.at == "realpath" {
+            self.gate.hold();
+        }
         self.fs.realpath(p)
     }
     fn read_head(&mut self, p: &str, max: usize) -> Result<Vec<u8>> {

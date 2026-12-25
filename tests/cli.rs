@@ -7512,6 +7512,11 @@ impl PrivateSshd {
     /// `None` (a skip, said) without sshd, ssh-keygen or sftp-server, or when it does not start
     /// — unless `SOPEN_REQUIRE_SSHD` is set.
     fn start() -> Option<Self> {
+        Self::start_with("")
+    }
+
+    /// [`PrivateSshd::start`], `served` the arguments of its `sftp-server`.
+    fn start_with(served: &str) -> Option<Self> {
         let required = std::env::var_os("SOPEN_REQUIRE_SSHD").is_some();
         let skip = |why: &str| {
             assert!(!required, "SOPEN_REQUIRE_SSHD is set but {why}");
@@ -7560,7 +7565,7 @@ impl PrivateSshd {
                     "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hostkey\n\
                      AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\nStrictModes no\n\
                      UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-                     PubkeyAuthentication yes\nSubsystem sftp {server}\nLogLevel VERBOSE\n"
+                     PubkeyAuthentication yes\nSubsystem sftp {server} {served}\nLogLevel VERBOSE\n"
                 ),
             )
             .unwrap();

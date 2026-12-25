@@ -327,6 +327,16 @@ today's egui windows (the same rect, given by egui) when it has not; WV-F binds 
   item 3, `streamed::Lease`); in the viewer the connection that opened the file (prepare.rs:188-203),
   or the preview's, carried over. A page view hidden in 08's set (WV-F) gives its session back, as 08
   D14 does a save connection, and connects again at its next request. WV-D adds the row to 06 §6.
+- **A lost host** (19 §3): where the browser keeps a link to the host, the view's server can have another worker
+  in the running one's place (`Control::renew`), which connects at its first request and never while the host
+  is away. The requests that wait for their turn go on there — one whose bytes have begun, on the file opened
+  again, if its fingerprint holds — and the one in a turn ends with the old connection. The host back after a
+  loss, a page a request of which failed for want of an answer (`Pulse::failed`: a refusal, a 404, a file that
+  changed are answers) is loaded again once, as the engine reloads it; one that had all it asked for is not.
+  Its session lost alone, the link up, does the same once a look has found the host, once between two losses.
+  **Cmd/Ctrl+R** takes another worker each time, so a session that hangs keeps nobody waiting; pressed while
+  the host is away, it is done once the host is back. A page of a `sopen B` session has no link: nothing here
+  applies.
 - **Preview budget** **[decision]**: a preview's page reads at most 32 MiB in all (02 §4.3's bound
   for an image read whole, a terminal's since M40), counted as bytes read — a small range's block and a charset's sample
   included: each request reserves what it will read before its head, one that would pass the bound
@@ -1074,8 +1084,7 @@ looked at (06 §13).
 - **Change 1's kept handle vs a changed file.** During a run of ranges on one open handle, a file
   rewritten in place goes unseen until the next reopen (a file renamed over it keeps reading the old
   one, as 06 §5's "replaced"), and ranges answered from kept blocks never see a change for the view's
-  life; a whole file asked again is a reopen, so a reload does see it. No reconnect: a connection that
-  stops replying fails the view's later requests until WV-F's reconnect (§3.1 "Channels") covers it.
+  life; a whole file asked again is a reopen, so a reload does see it.
 - **01 A10a vs §7 route 1.** A10a: `sopen URL` opened the default browser and exited 0; from 09 it lasts
   until its window closes. Resolved: WV-E2 rewrote A10a (and §4a) to the window, `--browser` keeping
   the old route.
